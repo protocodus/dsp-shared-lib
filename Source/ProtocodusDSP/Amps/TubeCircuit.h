@@ -1,6 +1,6 @@
 #pragma once
 
-// Triodes and pentodes inside a linear circuit, solved every sample.
+// Triodes, pentodes and diodes inside a linear circuit, solved every sample.
 //
 // The linear part is a LinearCircuit, so each node voltage a tube sees is
 // an offset (the reactive parts' history and the external inputs) plus a
@@ -18,10 +18,11 @@
 // grid path's high one, that lag is stable. The grid's Miller capacitance
 // belongs in the driving circuit, as a capacitor to the cathode's AC ground.
 //
-// The tube models are shared and must outlive the circuit.
+// The tube and diode models are shared and must outlive the circuit.
 
 #include "ProtocodusDSP/Circuits/LinearCircuit.h"
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Semiconductors/Diode.h"
 #include "ProtocodusDSP/Tubes/Pentode.h"
 #include "ProtocodusDSP/Tubes/Triode.h"
 
@@ -30,8 +31,8 @@
 namespace protocodus::dsp::amps {
 
 // MaxInputs and MaxOutputs count only the circuit's own inputs and outputs;
-// room for the tubes' currents (two a triode, two or three a pentode, one a
-// grid) and the voltages they sense is added.
+// room for the devices' currents (two a triode, two or three a pentode, one
+// a grid or a diode) and the voltages they sense is added.
 template <int MaxNodes, int MaxReactive, int MaxInputs, int MaxOutputs, int MaxCurrents = 2>
 class TubeCircuit
 {
@@ -98,6 +99,16 @@ public:
         return deviceCount++;
     }
 
+    // A diode conducting from anode to cathode.
+    int AddDiode(const semiconductors::DiodeModel& model, int anode, int cathode) noexcept
+    {
+        Device& device = NewDevice(Kind::Diode);
+        device.diode = &model;
+        AddCurrent(device, cathode, anode);
+        AddSensed(device, anode, cathode);
+        return deviceCount++;
+    }
+
     // Discretises at the rate and settles at the operating point the
     // external inputs set now.
     void Prepare(double sampleRate) noexcept
@@ -155,6 +166,7 @@ public:
     double IncrementalGain(int input, int output) noexcept
     {
         Linearise();
+        Jacobian();
         // dx/du = J^-1 f'(v) dv/du, with dv/du the input's column of D.
         std::array<double, kMaxCurrents> rhs {};
         for (int k = 0; k < currentCount; ++k)
@@ -187,6 +199,7 @@ public:
             for (int k = 0; k < currentCount; ++k)
                 gain[s][k] = steady[sensed[s]][currentInput[k]];
         }
+        Reach();
         x.fill(0.0);
         Solve(kSettleIterations, false);
         before = x;
@@ -204,6 +217,7 @@ private:
         PentodeNoGrid,
         TriodeGrid,
         PentodeGrid,
+        Diode,
     };
 
     struct Device
@@ -211,12 +225,19 @@ private:
         Kind kind = Kind::Triode;
         const tubes::TriodeModel* triode = nullptr;
         const tubes::PentodeModel* pentode = nullptr;
+        const semiconductors::DiodeModel* diode = nullptr;
         int firstCurrent = 0, currents = 0;
         int firstSensed = 0, sensedPairs = 0;
         double cathode = 0.0; // a grid load's cathode, from its own circuit
     };
 
-    static constexpr int kSampleIterations = 8;
+    // On the hardest material measured, a Hot Rod Deluxe clipped into its
+    // flyback diodes by plucks at 8 V into a Vintage 30, at 96 kHz, a
+    // sample that has not converged by then differs from the converged
+    // answer by -40 dB in the audible band after 8 iterations, -70 after
+    // 12 and -75 after 16; with 12 the worst 64 samples cost 3.5 times the
+    // mean. Undriven and mid-drive samples converge well before the cap.
+    static constexpr int kSampleIterations = 12;
     static constexpr int kSettleIterations = 200;
 
     // After the circuit is discretised anew: which inputs are external, and
@@ -231,6 +252,18 @@ private:
         for (int s = 0; s < sensedCount; ++s)
             for (int k = 0; k < currentCount; ++k)
                 gain[s][k] = network.D(sensed[s], currentInput[k]);
+        Reach();
+    }
+
+    // The most volts a unit of any current makes at each sensed pair.
+    void Reach() noexcept
+    {
+        for (int s = 0; s < sensedCount; ++s)
+        {
+            reach[s] = 0.0;
+            for (int k = 0; k < currentCount; ++k)
+                reach[s] = math::Max(reach[s], math::Abs(gain[s][k]));
+        }
     }
 
     Device& NewDevice(Kind kind) noexcept
@@ -247,6 +280,7 @@ private:
     {
         const int input = network.AddCurrentInput(into, from);
         isCurrent[input] = true;
+        owner[currentCount] = deviceCount;
         currentInput[currentCount++] = input;
         ++device.currents;
     }
@@ -261,13 +295,13 @@ private:
     // slopes into slope[current][sensed].
     void Evaluate() noexcept
     {
-        for (int k = 0; k < currentCount; ++k)
-            for (int s = 0; s < sensedCount; ++s)
-                slope[k][s] = 0.0;
         for (int n = 0; n < deviceCount; ++n)
         {
             const Device& device = devices[n];
             const int c = device.firstCurrent, s = device.firstSensed;
+            for (int k = c; k < c + device.currents; ++k)
+                for (int j = s; j < s + device.sensedPairs; ++j)
+                    slope[k][j] = 0.0;
             switch (device.kind)
             {
             case Kind::Triode:
@@ -312,10 +346,18 @@ private:
                 slope[c][s] = t.gridByGrid;
                 break;
             }
+            case Kind::Diode:
+            {
+                const auto t = device.diode->Evaluate(voltage[s]);
+                model[c] = t.current;
+                slope[c][s] = t.slope;
+                break;
+            }
             }
         }
     }
 
+    // The voltages at x, and the devices' currents and slopes there.
     void Linearise() noexcept
     {
         for (int s = 0; s < sensedCount; ++s)
@@ -326,27 +368,58 @@ private:
             voltage[s] = sum;
         }
         Evaluate();
-        // J = I - f'(v) D
-        for (int k = 0; k < currentCount; ++k)
-            for (int j = 0; j < currentCount; ++j)
-            {
-                double sum = k == j ? 1.0 : 0.0;
-                for (int s = 0; s < sensedCount; ++s)
-                    sum -= slope[k][s] * gain[s][j];
-                jacobian[k][j] = sum;
-            }
     }
 
-    // Solves J z = rhs in place (Gaussian elimination, partial pivoting).
-    // J is diagonally dominant in practice, as every tube current falls as
-    // its own current raises the voltage drops that feed it.
+    // The Jacobian J = I - f'(v) D at the slopes Linearise left; a
+    // current's slopes are zero but at its own device's voltages. A slope
+    // whose entries in J would all be under kNegligible is left out, and a
+    // current left with none is passive: its row is the identity's, so its
+    // step is its own residual and the elimination skips it. Most of the
+    // time every grid that is off and every diode that blocks is passive,
+    // a third of a power amp's currents, and the elimination's cost goes
+    // with the cube of the rest. The steps move by about a part in 1e12.
+    void Jacobian() noexcept
+    {
+        activeCount = passiveCount = 0;
+        for (int k = 0; k < currentCount; ++k)
+        {
+            auto& row = jacobian[k];
+            for (int j = 0; j < currentCount; ++j)
+                row[j] = k == j ? 1.0 : 0.0;
+            const Device& device = devices[owner[k]];
+            bool coupled = false;
+            for (int s = device.firstSensed; s < device.firstSensed + device.sensedPairs; ++s)
+            {
+                const double by = slope[k][s];
+                if (math::Abs(by) * reach[s] < kNegligible)
+                    continue;
+                coupled = true;
+                for (int j = 0; j < currentCount; ++j)
+                    row[j] -= by * gain[s][j];
+            }
+            (coupled ? active[activeCount++] : passive[passiveCount++]) = k;
+        }
+    }
+
+    // Solves J z = rhs in place: the passive currents' z is their rhs, and
+    // the active ones' by Gaussian elimination with partial pivoting on
+    // their block, with the passive steps moved to the right. That block is
+    // diagonally dominant in practice, as every tube current falls as its
+    // own current raises the voltage drops that feed it.
     void SolveLinear(std::array<double, kMaxCurrents>& rhs) noexcept
     {
-        const int n = currentCount;
-        double m[kMaxCurrents][kMaxCurrents];
+        const int n = activeCount;
+        double m[kMaxCurrents][kMaxCurrents], b[kMaxCurrents];
         for (int r = 0; r < n; ++r)
+        {
+            const auto& row = jacobian[active[r]];
+            double sum = rhs[active[r]];
+            for (int p = 0; p < passiveCount; ++p)
+                sum -= row[passive[p]] * rhs[passive[p]];
+            b[r] = sum;
             for (int c = 0; c < n; ++c)
-                m[r][c] = jacobian[r][c];
+                m[r][c] = row[active[c]];
+        }
         for (int col = 0; col < n; ++col)
         {
             int pivot = col;
@@ -361,9 +434,9 @@ private:
                     m[col][k] = m[pivot][k];
                     m[pivot][k] = t;
                 }
-                const double t = rhs[col];
-                rhs[col] = rhs[pivot];
-                rhs[pivot] = t;
+                const double t = b[col];
+                b[col] = b[pivot];
+                b[pivot] = t;
             }
             const double inverse = 1.0 / m[col][col];
             for (int r = col + 1; r < n; ++r)
@@ -371,32 +444,39 @@ private:
                 const double factor = m[r][col] * inverse;
                 for (int k = col; k < n; ++k)
                     m[r][k] -= factor * m[col][k];
-                rhs[r] -= factor * rhs[col];
+                b[r] -= factor * b[col];
             }
         }
         for (int r = n - 1; r >= 0; --r)
         {
-            double sum = rhs[r];
+            double sum = b[r];
             for (int k = r + 1; k < n; ++k)
-                sum -= m[r][k] * rhs[k];
-            rhs[r] = sum / m[r][r];
+                sum -= m[r][k] * b[k];
+            b[r] = sum / m[r][r];
         }
+        for (int r = 0; r < n; ++r)
+            rhs[active[r]] = b[r];
     }
 
-    // Newton's method on x = f(base + gain x) from the current x. A step that
-    // would raise the residual is halved, which only the operating point's
-    // cold start needs; a non-finite result keeps the last sample's currents.
-    // Per sample a step under a millionth of the currents is taken without
-    // checking: Newton's next step would be some 1e-12 of them.
+    // Newton's method on x = f(base + gain x) from the current x. A step
+    // must lower the sum of the residuals' squares by its share of what
+    // Newton's method promises (Armijo's rule), else it is halved. Along the
+    // Newton direction that sum always falls at first; the largest residual
+    // need not, and a search on it stalls where a stiff plate or a diode
+    // trades one current's error for another's. A non-finite result keeps
+    // the last sample's currents. Per sample a step under a millionth of
+    // the currents is taken without checking: Newton's next step would be
+    // some 1e-12 of them.
     void Solve(int iterations, bool sample) noexcept
     {
-        double residual = Residual();
-        for (int n = 0; n < iterations && residual > kTolerance; ++n)
+        double squares = Residual();
+        for (int n = 0; n < iterations && worst > kTolerance; ++n)
         {
             std::array<double, kMaxCurrents> step;
             for (int k = 0; k < currentCount; ++k)
                 step[k] = model[k] - x[k];
-            SolveLinear(step); // the Jacobian Residual left at x
+            Jacobian();
+            SolveLinear(step);
             std::array<double, kMaxCurrents> start;
             for (int k = 0; k < currentCount; ++k)
                 start[k] = x[k];
@@ -418,9 +498,9 @@ private:
                 for (int k = 0; k < currentCount; ++k)
                     x[k] = start[k] + fraction * step[k];
                 const double next = Residual();
-                if (next <= residual || next <= kTolerance)
+                if (next <= (1.0 - 2.0 * kArmijo * fraction) * squares || worst <= kTolerance)
                 {
-                    residual = next;
+                    squares = next;
                     break;
                 }
             }
@@ -435,25 +515,37 @@ private:
             }
     }
 
-    // max |x - f(base + gain x)|, leaving the model, slopes and Jacobian at x.
+    // The sum of the residuals' squares at x, and the largest in worst,
+    // leaving the model and slopes at x.
     double Residual() noexcept
     {
         Linearise();
-        double worst = 0.0;
+        double squares = 0.0;
+        worst = 0.0;
         for (int k = 0; k < currentCount; ++k)
-            worst = math::Max(worst, math::Abs(x[k] - model[k]));
-        return worst;
+        {
+            const double r = x[k] - model[k];
+            squares += r * r;
+            worst = math::Max(worst, math::Abs(r));
+        }
+        return squares;
     }
 
     // Currents to a picoamp, or a part in 1e9 of the largest.
     static constexpr double kTolerance = 1.0e-12;
     static constexpr double kRelativeTolerance = 1.0e-9;
     static constexpr double kQuadraticTolerance = 1.0e-6;
+    // Armijo's rule as usual: a step keeps 1e-4 of the fall it promised,
+    // which for a sum of squares along Newton's direction is twice the sum.
+    static constexpr double kArmijo = 1.0e-4;
+    static constexpr double kNegligible = 1.0e-12;
 
     Network network;
     std::array<Device, kMaxDevices> devices {};
     int deviceCount = 0, currentCount = 0, sensedCount = 0;
-    std::array<int, kMaxCurrents> currentInput {};
+    std::array<int, kMaxCurrents> currentInput {}, owner {}, active {}, passive {};
+    int activeCount = 0, passiveCount = 0;
+    double worst = 0.0;
     std::array<int, kMaxSensed> sensed {};
     std::array<bool, MaxInputs + kMaxCurrents> isCurrent {};
 
@@ -461,7 +553,7 @@ private:
     std::array<double, kMaxCurrents> x {}, before {}, model {};
     std::array<int, MaxInputs> external {};
     int externalCount = 0, version = -1;
-    std::array<double, kMaxSensed> base {}, voltage {};
+    std::array<double, kMaxSensed> base {}, voltage {}, reach {};
     std::array<std::array<double, kMaxCurrents>, kMaxSensed> gain {};
     std::array<std::array<double, kMaxSensed>, kMaxCurrents> slope {};
     std::array<std::array<double, kMaxCurrents>, kMaxCurrents> jacobian {};

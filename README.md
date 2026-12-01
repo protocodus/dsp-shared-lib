@@ -37,6 +37,7 @@ Source/ProtocodusDSP/   the library; one folder per kind of component
   Spectral/             FFTs
   Dynamics/             the output compressor and peak limiter
   Circuits/             circuit solvers: linear networks, passive pickup circuits
+  Semiconductors/       diodes and other junctions, for the circuit solvers
   Tubes/                vacuum tube models
   Pickups/              piezo and magnetic pickups
   Amps/                 amplifier stages, power amps and complete amp models
@@ -67,9 +68,11 @@ Every header, what it gives you, where it came from and who uses it.
 | `Math/FastMathTables.h` | the tables `FastMath.h` reads, written by `Tools/generate_math_tables.py` from exact arithmetic; `ProtocodusDSP.MathTables` fails when they differ | new | — |
 | `Math/HermiteTable.h` | a smooth function of one variable as a table of cubic pieces, built at setup from the function and its slope, read per sample for both | new | — |
 | `Circuits/LinearCircuit.h` | any circuit of resistors, capacitors, inductors and pots, driven by voltage and current inputs, as a discrete state space (trapezoidal, the bilinear transform); re-discretised when a pot moves, keeping its charge; the steady state for constant inputs | new | — |
+| `Semiconductors/Diode.h` | a junction diode's current and its slope for a Newton solver: Shockley's law behind the bulk's series resistance, tabulated, continuing as straight lines beyond the table; the R3000 rectifier from MCC's curve | new | — |
 | `Tubes/Triode.h` | a triode's plate and grid currents and their slopes for a Newton solver (Dempwolf and Zölzer's law); the 12AX7 | new (Retra's 12AX7 and Electry's tube tables are earlier work) | — |
-| `Tubes/Pentode.h` | a pentode's or beam tetrode's plate, screen and grid currents and their slopes (Koren's law and grid diode); the 6L6GC, EL34 and 6550 | new | — |
-| `Amps/TubeCircuit.h` | triodes and pentodes inside any linear circuit, solved by Newton's method each sample from the last sample's currents; grid loads for chaining circuits at tube grids, the operating point, and the small-signal gain for Miller capacitances | new | — |
+| `Tubes/Pentode.h` | a pentode's or beam tetrode's plate, screen and grid currents and their slopes (Koren's law and grid diode), a plate below its cathode drawing nothing; tubes in parallel as one; the 6L6GC, EL34 and 6550 | new | — |
+| `Amps/TubeCircuit.h` | triodes, pentodes and diodes inside any linear circuit, solved by Newton's method each sample from the last sample's currents, each step held to Armijo's rule on the residuals' squares; grid loads for chaining circuits at tube grids, the operating point, and the small-signal gain for Miller capacitances | new | — |
+| `Amps/PowerAmp.h` | a push-pull power amp from its phase inverter to the speaker, solved as one circuit with its feedback, presence and grid blocking, the output transformer and a speaker or resistive load, on a supply that sags by the rectifier's own law, biased as a technician biases it; Fender's Hot Rod Deluxe from its schematic and Hammond's replacement transformers | new | — |
 | `Speakers/Loudspeaker.h` | a speaker cabinet as the electrical load an amp drives (Small's equivalent circuit, closed or open back, any series and parallel wiring) and its cones' velocity; Celestion's Vintage 30, G12T-75 and A-Type from their published specifications | new | — |
 
 ## Planned
@@ -93,8 +96,8 @@ when the better copy changes its sound), and delete the product's copy.
 | `Circuits/PassiveCircuit.h` | the ramp-invariant pickup, pot and cable circuit | Electry `StratCircuit`, Basstra's copy |
 | `Pickups/PiezoCircuit.h` | a piezo element, its cable and preamp | Acustra, copied into Aculyre and Aculele |
 | `Pickups/MagneticPickup.h` | a magnetic pickup reading a string by the flux law | Electry, Basstra's copy |
-| `Amps/` | preamp stages, tone stacks, phase inverter, push-pull power amp, supply, and three guitar amp models with clean, overdrive and distortion channels | new, for Electry; Basstra adds its bass amps |
-| `Speakers/` | a loudspeaker from its Thiele-Small values with cone breakup, open, closed and ported cabinets | new (Retra's `Speaker.h` is earlier work) |
+| `Amps/` | preamp stages, tone stacks, the other two power amps, and three guitar amp models with clean, overdrive and distortion channels | new, for Electry; Basstra adds its bass amps |
+| `Speakers/` | the cones' breakup and radiation, ported cabinets | new (Retra's `Speaker.h` is earlier work) |
 | `Microphones/` | dynamic, ribbon and condenser microphones by position, distance and angle | new |
 | `Reverbs/Church.h` | the church the organ stands in | Oregana `Nave.h`, used by the organ and by Churech |
 | `Reverbs/Room.h` | a room's diffuse field, a feedback delay network | Keyra's room in `PianoModel.cpp`; Respira `Room.h`, Binaurel `LateReverb`, Maremba's rooms are the others to compare |
@@ -144,6 +147,7 @@ C library on this machine.
 | --- | --- |
 | 0.1.0 | The library's layout, rules and checks; fast maths, Hermite tables, linear circuits, and the 12AX7, 6L6GC, EL34 and 6550. |
 | 0.2.0 | Fast maths gathered from the products: `Exp2` and `Exp` on a 128-entry table (within 0.52 ulp, where `Exp` was 441 ulp out near 700) and `Log` and `Log2` on another (0.75 and 0.85 ulp, from 2.9 and 3.9), all faster; `Sin`, `Cos`, `Tan` and the turns forms, and `SinTurnsFast`; `TanhFast` without an exponential up to 19; exact `Trunc`, `Floor`, `Ceil` and `Round`; `RoundToInt` no longer rounds 0.49999999999999994 up. Every result of `Exp`, `Exp2`, `Log`, `Log2`, `Pow`, `Softplus`, `Tanh` and `TanhFast` at or above 1 may move in its last bits. |
+| 0.4.0 | A speaker cabinet as the load an amp drives, with Celestion's Vintage 30, G12T-75 and A-Type; junction diodes and the R3000; the push-pull power amp on its sagging supply, with Fender's Hot Rod Deluxe. `TubeCircuit` solves diodes too, and its Newton steps now keep to Armijo's rule on the sum of the residuals' squares, so a stage clipped hard into its flyback diodes converges; a pentode's plate below its cathode draws nothing (Koren's arctangent ran it backwards); tubes in parallel as one; the 6L6GC's capacitances from SED's data sheet (10, 0.6 and 6.5 pF, where they were the 6550's). |
 
 ## Licensing
 

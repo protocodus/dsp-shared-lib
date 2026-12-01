@@ -164,6 +164,24 @@ void PentodeMeetsTheDataSheet(const char* name, const PentodeParameters& p, doub
     CHECK(std::fabs(c.plateByGrid / gm - 1.0) < 0.35);
 }
 
+// A plate below its cathode repels the electrons, so it draws nothing and
+// its current does not move with it, however hard the grid is driven.
+void PlateBelowItsCathodeDrawsNothing()
+{
+    PentodeModel model;
+    model.Prepare(k6L6GC);
+    double worst = 0.0;
+    for (double vpk : {-2000.0, -300.0, -1.0, -1.0e-9, 0.0})
+        for (double vg1k : {-60.0, -20.0, 0.0, 10.0})
+        {
+            const auto c = model.Evaluate(vg1k, vpk, 400.0);
+            worst = std::fmax(worst, std::fmax(std::fabs(c.plate), std::fabs(c.plateByPlate)));
+            worst = std::fmax(worst, std::fmax(std::fabs(c.plateByGrid), std::fabs(c.plateByScreen)));
+        }
+    std::printf("Pentode plate below its cathode: worst current or slope %.3g\n", worst);
+    CHECK(worst == 0.0);
+}
+
 // Koren's grid diode, I R + Vt log(I / Is + 1) = V, solved here by Newton's
 // method on V(I) from the resistor's line, against the table: within 1e-5
 // (relative, 1 nA floor) across the table, and within 1e-3 up to 30 V on its
@@ -210,6 +228,7 @@ int main()
     PentodeMeetsTheDataSheet("6L6GC", k6L6GC, 250.0, 250.0, -14.0, 72e-3, 5e-3, 6.0e-3);
     PentodeMeetsTheDataSheet("EL34", kEL34, 250.0, 250.0, -12.2, 100e-3, 14.9e-3, 11.0e-3);
     PentodeMeetsTheDataSheet("6550", k6550, 250.0, 250.0, -14.0, 140e-3, 12e-3, 11.0e-3);
+    PlateBelowItsCathodeDrawsNothing();
     GridDiode();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Tubes");
 }
