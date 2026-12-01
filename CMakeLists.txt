@@ -85,6 +85,7 @@ protocodusdsp_suite(Math)
 protocodusdsp_suite(Circuits)
 protocodusdsp_suite(Tubes)
 protocodusdsp_suite(Amps)
+protocodusdsp_suite(Speakers)
 
 # Speed against the C library, for choosing between implementations. A
 # development-machine figure, never a pass or fail.
