@@ -32,6 +32,12 @@ struct DiodeParameters
 // parameters: n Vt 0.104 V, four junctions' worth, R 0.22 ohm, Is 21 nA.
 constexpr DiodeParameters kR3000 {2.1e-8, 0.104, 0.22};
 
+// 1N4148, the small-signal silicon diode: the SPICE model NXP publishes,
+// IS 2.52 nA, N 1.752, RS 0.568 ohm (reported), at 25 C (Vt 25.69 mV). It
+// stands in for the forward junction of a small zener, whose sheets give
+// only a maximum forward drop (sibling: the same small silicon junction).
+constexpr DiodeParameters k1N4148 {2.52e-9, 1.752 * 0.025693, 0.568};
+
 struct DiodeCurrent
 {
     double current = 0.0, slope = 0.0;

@@ -2,10 +2,12 @@
 // bisection on the tube equations, small-signal gains from the tubes'
 // slopes in closed form, and a grid clipping into its stopper integrated
 // here by Runge-Kutta at 64 times the rate; the Hot Rod Deluxe's power amp
-// against the voltages its schematic prints and its output test.
+// against the voltages its schematic prints and its output test, and its
+// preamp against the readings the same drawing prints for it.
 
 #include "Check.h"
 
+#include "ProtocodusDSP/Amps/HotRodPreamp.h"
 #include "ProtocodusDSP/Amps/PowerAmp.h"
 #include "ProtocodusDSP/Amps/TubeCircuit.h"
 
@@ -396,6 +398,141 @@ void PowerAmpCost()
     std::printf("The Hot Rod Deluxe's power amp costs %.0f ns a sample here (%g)\n", ns, sink * 0.0);
 }
 
+// ---- The Hot Rod Deluxe's preamp ---------------------------------------
+//
+// Note 4 of the same drawing: Drive selected, every control at half, 4.0 mV
+// at 1 kHz into input 1, readings with a 1 Mohm AC meter, each good to
+// 20 %. The meter loads what it reads, about 5 % at a plate and 10 to 15 %
+// at V2A's grid behind the tone stack and at the inverter's input behind
+// 220 k (estimate, from those points' source impedances), so a reading
+// alone would hold the model to the meter. A stage's gain, the ratio of
+// the readings either side of it, cancels most of that: each is held to
+// the drawn ratio within the note's 20 %. With no signal the drawing puts
+// every cathode at 1.72 V.
+
+struct HotRodFront
+{
+    tubes::TriodeModel tube;
+    amps::HotRodPreamp preamp;
+
+    explicit HotRodFront(amps::HotRodPreamp::Channel channel)
+    {
+        tube.Prepare(tubes::k12AX7EHX);
+        preamp.Build(tube);
+        preamp.SetChannel(channel);
+        preamp.Prepare(kAmpRate, 345.0);
+    }
+};
+
+struct TestPoint
+{
+    const char* name;
+    double drawn, read;
+};
+
+void PreampMeetsNote4()
+{
+    const auto front = std::make_unique<HotRodFront>(amps::HotRodPreamp::Channel::Drive);
+    auto& pre = front->preamp;
+    double cathodes[4];
+    for (int t = 0; t < 4; ++t)
+        cathodes[t] = pre.Cathode(t);
+    const int settle = static_cast<int>(0.5 * kAmpRate) / kAmpPeriod * kAmpPeriod, measured = 50 * kAmpPeriod;
+    std::complex<double> sums[10] {};
+    for (int n = 0; n < settle + measured; ++n)
+    {
+        const double phase = 2.0 * kPi * n / kAmpPeriod;
+        const double in = 0.004 * std::sqrt(2.0) * std::sin(phase);
+        const double out = pre.Process(in);
+        if (n < settle)
+            continue;
+        const double v[10] = {in, pre.V1APlate(), pre.V1BGrid(), pre.V1BPlate(), pre.V2AGrid(),
+                              pre.V2APlate(), pre.V2BGrid(), pre.V2BPlate(), pre.Send(), out};
+        for (int k = 0; k < 10; ++k)
+            sums[k] += v[k] * std::polar(1.0, -phase);
+    }
+    TestPoint points[10] = {{"TP1", 0.004}, {"TP2", 0.180}, {"TP4", 0.013}, {"TP5", 0.252},   {"TP7", 0.033},
+                            {"TP8", 0.850}, {"TP10", 0.580}, {"TP11", 13.3}, {"TP13", 1.20}, {"TP23", 0.744}};
+    for (int k = 0; k < 10; ++k)
+        points[k].read = std::abs(sums[k]) * 2.0 / measured / std::sqrt(2.0);
+    std::printf("Hot Rod Deluxe preamp, Note 4 (drawn):");
+    for (const TestPoint& p : points)
+        std::printf(" %s %.3g V (%.3g)", p.name, p.read, p.drawn);
+    std::printf("\n  stage gains against the drawn:");
+    for (int k = 1; k < 10; ++k)
+    {
+        const double ratio = (points[k].read / points[k - 1].read) / (points[k].drawn / points[k - 1].drawn);
+        std::printf(" %s %.3f", points[k].name, ratio);
+        CHECK(Near(ratio, 1.0, kDrawnTolerance));
+    }
+    std::printf("; cathodes %.2f %.2f %.2f %.2f V (1.72)\n", cathodes[0], cathodes[1], cathodes[2], cathodes[3]);
+    for (double cathode : cathodes)
+        CHECK(Near(cathode, 1.72, kDrawnTolerance));
+}
+
+// The fundamental at the inverter's input for a sine at input 1.
+double PreampGain(amps::HotRodPreamp& pre, double peak)
+{
+    pre.Settle();
+    const int settle = static_cast<int>(0.3 * kAmpRate) / kAmpPeriod * kAmpPeriod, measured = 20 * kAmpPeriod;
+    std::complex<double> sum = 0.0;
+    for (int n = 0; n < settle + measured; ++n)
+    {
+        const double phase = 2.0 * kPi * n / kAmpPeriod;
+        const double out = pre.Process(peak * std::sin(phase));
+        if (n >= settle)
+            sum += out * std::polar(1.0, -phase);
+    }
+    return std::abs(sum) * 2.0 / measured / peak;
+}
+
+// Normal, Drive and More Drive each add gain to the one before, and the
+// zeners hold K2A's common within their 15 V (spec: 1N5245B) and a
+// junction's forward drop, however hard the guitar.
+void PreampChannelsAndZeners()
+{
+    using Channel = amps::HotRodPreamp::Channel;
+    double gains[3];
+    for (int c = 0; c < 3; ++c)
+    {
+        const auto front = std::make_unique<HotRodFront>(static_cast<Channel>(c));
+        gains[c] = PreampGain(front->preamp, 0.5e-3);
+    }
+    const auto front = std::make_unique<HotRodFront>(Channel::MoreDrive);
+    auto& pre = front->preamp;
+    amps::HotRodPreamp::Controls loud;
+    loud.drive = loud.master = 1.0;
+    pre.SetControls(loud);
+    pre.Settle();
+    double peak = 0.0;
+    bool finite = true;
+    for (int n = 0; n < static_cast<int>(kAmpRate); ++n)
+    {
+        const double out = pre.Process(2.0 * std::sin(2.0 * kPi * 82.4 * n / kAmpRate));
+        finite = finite && std::isfinite(out);
+        peak = std::fmax(peak, std::fabs(pre.Send()));
+    }
+    std::printf("Hot Rod Deluxe preamp at 1 kHz: Normal %.1f, Drive %.0f, More Drive %.0f times; "
+                "K2A's common peaks at %.2f V with 2 V of guitar\n",
+                gains[0], gains[1], gains[2], peak);
+    CHECK(gains[0] < gains[1] && gains[1] < gains[2]);
+    CHECK(finite);
+    CHECK(peak > 15.0 && peak < 15.8);
+}
+
+// Development-machine figure, never a pass or fail.
+void PreampCost()
+{
+    const auto front = std::make_unique<HotRodFront>(amps::HotRodPreamp::Channel::MoreDrive);
+    const int n = static_cast<int>(kAmpRate);
+    double sink = 0.0;
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < n; ++i)
+        sink += front->preamp.Process(0.2 * std::sin(2.0 * kPi * 220.0 * i / kAmpRate));
+    const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / n;
+    std::printf("The Hot Rod Deluxe's preamp costs %.0f ns a sample here (%g)\n", ns, sink * 0.0);
+}
+
 } // namespace
 
 int main()
@@ -409,5 +546,8 @@ int main()
     PowerAmpMeetsItsOutputTest();
     PowerAmpRestsIntoASpeaker();
     PowerAmpCost();
+    PreampMeetsNote4();
+    PreampChannelsAndZeners();
+    PreampCost();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Amps");
 }
