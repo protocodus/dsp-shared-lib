@@ -250,4 +250,63 @@ private:
     filters::Biquad lowAngle, highAngle;
 };
 
+// What the cone radiates in every direction, for a room's diffuse field: the
+// pressure an omni of the same power gives 1 m away. A baffled piston's
+// power is its on-axis pressure over the root of its directivity factor,
+// Q = (ka)^2 / (1 - J1(2ka) / (ka)), which is 2 in the bass and (ka)^2 in
+// the treble; 1 / sqrt(Q) is then 1 / sqrt(2) under a one-pole low-pass at
+// ka = 1.62, which follows it within 1.2 dB from ka = 0.01 to 40 (the corner
+// set to the least worst error). Each part takes its own radius.
+class ConePower
+{
+public:
+    // `delay` samples after the cone moves.
+    void Aim(const Cone& cone, double delaySamples) noexcept
+    {
+        delay = delaySamples;
+        low.Design(cone.Radius(), cone.Rate());
+        high.Design(cone.InnerRadius(), cone.Rate());
+    }
+
+    void Clear() noexcept
+    {
+        low.Clear();
+        high.Clear();
+    }
+
+    double Process(const Cone& cone) noexcept
+    {
+        return low.Process(cone.Low(delay)) + high.Process(cone.High(delay));
+    }
+
+private:
+    // A one-pole low-pass by the trapezoidal rule, its corner prewarped,
+    // with the bass's 1 / sqrt(2) in its gain.
+    struct OnePole
+    {
+        void Design(double radius, double rate) noexcept
+        {
+            const double hertz = 1.62 * kSoundSpeed / (math::kTwoPi * radius);
+            const double k = std::tan(math::kPi * math::Min(hertz, 0.45 * rate) / rate);
+            gain = k / (1.0 + k) / math::kSqrt2;
+            pole = (1.0 - k) / (1.0 + k);
+        }
+
+        void Clear() noexcept { last = state = 0.0; }
+
+        double Process(double x) noexcept
+        {
+            const double y = gain * (x + last) + pole * state;
+            last = x;
+            state = y;
+            return y;
+        }
+
+        double gain = 0.0, pole = 0.0, last = 0.0, state = 0.0;
+    };
+
+    double delay = 1.0;
+    OnePole low, high;
+};
+
 } // namespace protocodus::dsp::speakers

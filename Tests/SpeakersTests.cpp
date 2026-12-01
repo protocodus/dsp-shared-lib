@@ -350,6 +350,52 @@ void PistonAngleFollowsTheEnvelope()
     CHECK(worst <= 1.6);
 }
 
+// The power each part radiates against a baffled piston's,
+// 1 / sqrt(Q), Q = (ka)^2 / (1 - J1(2ka) / (ka)), from ka = 0.05 to 6, at
+// 96 kHz. A cone whose breakup is at a thousandth of a hertz sends
+// everything through its inner part, so its radius alone is measured: the
+// power against the path 1 m along the axis, both reading the same cone.
+void PowerFollowsThePiston()
+{
+    const double rate = 96000.0;
+    double worst = 0.0;
+    for (double radius : {0.13, 0.04})
+    {
+        speakers::ConeParameters parameters {};
+        parameters.sections = 0;
+        parameters.innerRadius = radius;
+        parameters.breakupHz = 1e-3;
+        auto cone = std::make_unique<speakers::Cone>();
+        cone->Prepare(parameters, speakers::kCelestionVintage30, rate);
+        for (double ka = 0.05; ka <= 6.0; ka *= 1.25)
+        {
+            const double f = ka * speakers::kSoundSpeed / (2.0 * kPi * radius);
+            cone->Clear();
+            speakers::ConePath path;
+            speakers::ConePower power;
+            path.Aim(*cone, 1.0, 0.0, 1.0);
+            power.Aim(*cone, path.DelaySamples());
+            const int settle = static_cast<int>(rate / 2), measured = static_cast<int>(rate);
+            Complex onAxis, all;
+            for (int n = 0; n < settle + measured; ++n)
+            {
+                const double phase = 2.0 * kPi * f * n / rate;
+                cone->Process(std::sin(phase));
+                const double p = path.Process(*cone), w = power.Process(*cone);
+                if (n >= settle)
+                {
+                    onAxis += p * std::polar(1.0, -phase);
+                    all += w * std::polar(1.0, -phase);
+                }
+            }
+            const double q = ka * ka / (1.0 - 2.0 * BesselJ1(2.0 * ka) / (2.0 * ka));
+            worst = std::fmax(worst, std::fabs(20.0 * std::log10(std::abs(all / onAxis) * std::sqrt(q))));
+        }
+    }
+    std::printf("Cone power: within %.2f dB of the baffled piston's from ka = 0.05 to 6\n", worst);
+    CHECK(worst <= 1.3);
+}
+
 // A microphone 1 cm and 30 cm off the cone, moved from the cap to the edge
 // (13 cm across): how much more of the inner cone's level it loses than of
 // the whole cone's, as Radiation.h's header says.
@@ -378,5 +424,6 @@ int main()
     PistonLevelMatchesTheClosedForm();
     PistonAngleFollowsTheEnvelope();
     CloseMicrophoneLosesTheInnerConeFirst();
+    PowerFollowsThePiston();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Speakers");
 }

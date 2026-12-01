@@ -4,6 +4,7 @@
 
 #include "Check.h"
 
+#include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Microphones/Microphone.h"
 
 #include <cmath>
@@ -190,6 +191,62 @@ void OnAxisTheShelfPassesUnchanged()
     CHECK(same);
 }
 
+
+// A diffuse field's share: the pattern's mean square over the sphere, by the
+// midpoint rule in the cosine (the sphere's area is even in it).
+void DiffuseIsThePatternsMeanSquare()
+{
+    double worst = 0.0;
+    for (double g : {0.0, 0.25, 0.4, 0.5, 1.0})
+    {
+        const int steps = 100000;
+        double sum = 0.0;
+        for (int n = 0; n < steps; ++n)
+        {
+            const double c = -1.0 + (n + 0.5) * 2.0 / steps, p = 1.0 - g + g * c;
+            sum += p * p;
+        }
+        worst = std::fmax(worst, std::fabs(Microphone::Diffuse(g) - std::sqrt(sum / steps)));
+    }
+    std::printf("Diffuse field: within %.2g of the pattern's mean square over the sphere\n", worst);
+    CHECK(worst < 1e-9);
+}
+
+// Arrivals from elsewhere, weighed by the caller, against a microphone of
+// their own for each: a ribbon (the strongest lift, and no loss off its axis
+// beyond its pattern, nor any distortion, so the two are the same sum) with
+// its source 5 cm away on the axis and a second one 40 cm away at 120
+// degrees.
+void ArrivalsAddAsTheirOwnMicrophones()
+{
+    const MicrophoneParameters& p = microphones::kRoyerR121;
+    CHECK(p.offAxis.decibels == 0.0 && p.distortion == 0.0);
+    const double c = 343.2, near = 0.05, far = 0.4, cosine = std::cos(120.0 * kPi / 180.0);
+    Microphone together, first, second;
+    together.Prepare(p, kRate);
+    first.Prepare(p, kRate);
+    second.Prepare(p, kRate);
+    together.SetNearField(near, c);
+    first.SetNearField(near, c);
+    second.SetNearField(far, c);
+    second.SetAngle(cosine);
+    protocodus::dsp::math::Random noise(7);
+    double worst = 0.0, peak = 0.0;
+    for (int n = 0; n < 48000; ++n)
+    {
+        const double a = noise.Bipolar(), b = noise.Bipolar();
+        const double got =
+            together.Process(a, Microphone::Pattern(p.gradient, cosine) * b, cosine * c / far * b);
+        const double want = first.Process(a) + second.Process(b);
+        worst = std::fmax(worst, std::fabs(got - want));
+        peak = std::fmax(peak, std::fabs(want));
+    }
+    std::printf("Arrivals beside the source: within %.2g of their own microphones (peak %.3g)\n", worst, peak);
+    // The same linear map summed in another order: rounding alone, carried
+    // through the curve's sections.
+    CHECK(worst < 1e-10 * peak);
+}
+
 } // namespace
 
 int main()
@@ -277,5 +334,7 @@ int main()
     MeetsItsDistortion("Neumann U 87 Ai", microphones::kNeumannU87Ai);
     NearFieldLiftsTheGradient();
     OnAxisTheShelfPassesUnchanged();
+    DiffuseIsThePatternsMeanSquare();
+    ArrivalsAddAsTheirOwnMicrophones();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Microphones");
 }

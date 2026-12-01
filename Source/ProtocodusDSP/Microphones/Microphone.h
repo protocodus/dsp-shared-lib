@@ -7,8 +7,11 @@
 //
 // The pattern is first order, (1 - g) + g cos(angle), with g the share of
 // the capsule that answers the pressure's gradient: 0 an omni, 0.5 a
-// cardioid, 1 a figure of eight. A caller that sums sound arriving from
-// several directions weighs each by Pattern; one source takes SetAngle.
+// cardioid, 1 a figure of eight. One source takes SetAngle and
+// SetNearField; sound arriving from elsewhere, such as a room's reflections,
+// comes in beside it, weighed by the caller (Process). A diffuse field, from
+// every direction at once, reaches the capsule with the root of the
+// pattern's mean square over the sphere, (1 - g)^2 + g^2 / 3 (Diffuse).
 //
 // Near a source the gradient grows in the bass: a point source r away gives
 // a gradient capsule 1 + c / (j w r) of what it gives in the far field, so
@@ -205,6 +208,12 @@ public:
         return 1.0 - gradient + gradient * cosine;
     }
 
+    // The pattern's response to a diffuse field, against an omni's.
+    static double Diffuse(double gradient) noexcept
+    {
+        return math::Sqrt((1.0 - gradient) * (1.0 - gradient) + gradient * gradient / 3.0);
+    }
+
     // Designs its curve at the rate, on axis with no near field, input in
     // pascals.
     void Prepare(const MicrophoneParameters& p, double sampleRate) noexcept
@@ -225,6 +234,7 @@ public:
         leakPole = (twice - kLeak) / (twice + kLeak);
         leakGain = kLeak / (twice + kLeak);
         nearLift = 0.0;
+        aroundLift = p.gradient / kLeak;
         // Nothing under 10 Hz is sound, and the curvature leaves a little DC.
         lowCut = std::exp(-2.0 * math::kPi * 10.0 / sampleRate);
         Clear();
@@ -265,16 +275,25 @@ public:
         for (auto& s : curve)
             s.Clear();
         tilt.Clear();
-        leaked = lastIn = lowCutIn = lowCutOut = 0.0;
+        leaked = lastIn = leakedAround = lastAround = lowCutIn = lowCutOut = 0.0;
     }
 
-    double Process(double x) noexcept
+    // The source, and what arrives from elsewhere: `around`, each arrival
+    // weighed by Pattern at its own angle, and `aroundNear`, each weighed by
+    // the cosine of its angle and the speed of sound over its distance, from
+    // which the gradient takes its lift near them as it does near the
+    // source. Their loss off the axis is left out (estimate: a room's
+    // reflections are weaker than the source and spread round the capsule).
+    double Process(double x, double around = 0.0, double aroundNear = 0.0) noexcept
     {
         leaked = leakPole * leaked + leakGain * (x + lastIn);
         lastIn = x;
         x = axis * x + lift * leaked;
         if (tilted)
             x = tilt.Process(x);
+        leakedAround = leakPole * leakedAround + leakGain * (aroundNear + lastAround);
+        lastAround = aroundNear;
+        x += around + aroundLift * leakedAround;
         for (int n = 0; n < sections; ++n)
             x = curve[n].Process(x);
         x += bend * x * x;
@@ -295,8 +314,8 @@ private:
     int sections = 0;
     bool tilted = false;
     double curvature = 0.0, bend = 0.0;
-    double cosine = 1.0, axis = 1.0, nearLift = 0.0, lift = 0.0;
-    double leakPole = 0.0, leakGain = 0.0, leaked = 0.0, lastIn = 0.0;
+    double cosine = 1.0, axis = 1.0, nearLift = 0.0, lift = 0.0, aroundLift = 0.0;
+    double leakPole = 0.0, leakGain = 0.0, leaked = 0.0, lastIn = 0.0, leakedAround = 0.0, lastAround = 0.0;
     double lowCut = 0.0, lowCutIn = 0.0, lowCutOut = 0.0;
 };
 
