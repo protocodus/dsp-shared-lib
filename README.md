@@ -64,7 +64,10 @@ Every header, what it gives you, where it came from and who uses it.
 | --- | --- | --- | --- |
 | `Math/Builtins.h` | `Sqrt`, `Abs`, `Copysign`, `IsFinite`, bit casts, `FloorToInt`, `RoundToInt`, `PowerOfTwo`, `Min`/`Max`/`Clamp` and constants: each one instruction under the Rack's `-fno-builtin` | the `DspMath.h` of Oregana, Respira and Aculyre, Binaurel's `Builtins.h`, Retra's `RetraMath.h` | — |
 | `Math/FastMath.h` | `Exp2`, `Exp`, `Log`, `Log2`, `Log1p`, `Pow`, `Softplus`, `Tanh`, `TanhFast`, `Atan`, `DecibelsToGain`, `GainToDecibels`, with no libm call; each with its tested error bound | Cephes kernels (as Press78's `FastMath.h` carried `Exp2`), YouKnow's PolyZoned tanh | — |
+| `Math/HermiteTable.h` | a smooth function of one variable as a table of cubic pieces, built at setup from the function and its slope, read per sample for both | new | — |
 | `Circuits/LinearCircuit.h` | any circuit of resistors, capacitors, inductors and pots, driven by voltage and current inputs, as a discrete state space (trapezoidal, the bilinear transform); re-discretised when a pot moves, keeping its charge; the steady state for constant inputs | new | — |
+| `Tubes/Triode.h` | a triode's plate and grid currents and their slopes for a Newton solver (Dempwolf and Zölzer's law); the 12AX7 | new (Retra's 12AX7 and Electry's tube tables are earlier work) | — |
+| `Tubes/Pentode.h` | a pentode's or beam tetrode's plate, screen and grid currents and their slopes (Koren's law and grid diode); the 6L6GC, EL34 and 6550 | new | — |
 
 ## Planned
 
@@ -86,7 +89,6 @@ when the better copy changes its sound), and delete the product's copy.
 | `Spectral/Fft.h` | real and complex FFTs with no allocation | Binaurel, Reform and Unrest `Fft.h` (three different ones) |
 | `Dynamics/OutputStage.h` | the output compressor and transparent peak limiter | the Rack repo's portfolio master, carried by Acukoto, Aculele, Aculyre, Acustra, Electry, Keyra, Oregana, Reboot and Respira |
 | `Circuits/PassiveCircuit.h` | the ramp-invariant pickup, pot and cable circuit | Electry `StratCircuit`, Basstra's copy |
-| `Tubes/Triode.h`, `Tubes/Pentode.h` | 12AX7, 6L6GC, EL34 and 6550 models | new, for the amps (Retra's 12AX7 and Electry's tube tables are earlier work) |
 | `Pickups/PiezoCircuit.h` | a piezo element, its cable and preamp | Acustra, copied into Aculyre and Aculele |
 | `Pickups/MagneticPickup.h` | a magnetic pickup reading a string by the flux law | Electry, Basstra's copy |
 | `Amps/` | preamp stages, tone stacks, phase inverter, push-pull power amp, supply, and three guitar amp models with clean, overdrive and distortion channels | new, for Electry; Basstra adds its bass amps |
@@ -138,7 +140,7 @@ C library on this machine.
 
 | Version | Change |
 | --- | --- |
-| 0.1.0 | The library's layout, rules and checks; `Math/Builtins.h` and `Math/FastMath.h`. |
+| 0.1.0 | The library's layout, rules and checks; fast maths, Hermite tables, linear circuits, and the 12AX7, 6L6GC, EL34 and 6550. |
 
 ## Licensing
 

@@ -1,0 +1,115 @@
+#pragma once
+
+// A triode's plate and grid currents from its grid and plate voltages, with
+// the slopes a Newton solver needs.
+//
+// Dempwolf and Zölzer, "A physically-motivated triode model for circuit
+// simulations", DAFx-11 (2011), equations (10)-(12):
+//
+//   Ik = G (log(1 + exp(C (Vpk / mu + Vgk))) / C)^gamma
+//   Ig = Gg (log(1 + exp(Cg Vgk)) / Cg)^xi + Ig0
+//   Ip = Ik - Ig
+//
+// Child's law smoothed through cutoff, with a grid current that is the same
+// law for the grid's own diode. Both are functions of one variable each
+// (Vpk / mu + Vgk, and Vgk), so a TriodeModel tabulates them at setup and a
+// sample costs two table reads. One TriodeModel serves every stage built
+// with the same tube.
+
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/HermiteTable.h"
+
+#include <cmath>
+
+namespace protocodus::dsp::tubes {
+
+struct TriodeParameters
+{
+    double g, mu, gamma, c;  // cathode current
+    double gg, xi, cg, ig0;  // grid current
+    double cgk, cgp, cpk;    // interelectrode capacitances, farads
+};
+
+// 12AX7 (ECC83): reported, Dempwolf and Zölzer's fit to an RSD 12AX7 (their
+// Table 1, RSD-1). Capacitances reported from Koren's 12AX7 model, which
+// adds 0.7 pF between adjacent pins and 0.5 pF to the others for the socket
+// and wiring a built amplifier has.
+constexpr TriodeParameters k12AX7 {2.242e-3, 103.2, 1.26, 3.40, 6.177e-4, 1.314, 9.901, 8.025e-8,
+                                   2.3e-12, 2.4e-12, 0.9e-12};
+
+struct TriodeCurrents
+{
+    double plate = 0.0, grid = 0.0;
+    double plateByGrid = 0.0;  // dIp/dVgk
+    double plateByPlate = 0.0; // dIp/dVpk
+    double gridByGrid = 0.0;   // dIg/dVgk
+};
+
+class TriodeModel
+{
+public:
+    void Prepare(const TriodeParameters& p) noexcept
+    {
+        parameters = p;
+        // (softplus(C x)/C)^gamma and its slope, for x = Vpk/mu + Vgk. Below
+        // -20/C the softplus is under 2e-9 and a 12AX7's currents under
+        // 1e-14 A, so the table's straight-line start, clamped at zero, is
+        // exact enough; above 12 V the law is a pure power and Direct takes
+        // over from the table's straight-line end.
+        cathode.Build([&](double x) { return PowerOfSoftplus(x, p.c, p.gamma); }, -20.0 / p.c, kCathodeTop);
+        grid.Build([&](double v) { return PowerOfSoftplus(v, p.cg, p.xi); }, -20.0 / p.cg, kGridTop);
+    }
+
+    TriodeCurrents Evaluate(double vgk, double vpk) const noexcept
+    {
+        const TriodeParameters& p = parameters;
+        const double x = vpk / p.mu + vgk;
+        const auto k = x < kCathodeTop ? cathode.Evaluate(x) : Direct(x, p.c, p.gamma);
+        const auto g = vgk < kGridTop ? grid.Evaluate(vgk) : Direct(vgk, p.cg, p.xi);
+        const double ik = math::Max(p.g * k.value, 0.0);
+        const double dik = ik > 0.0 ? p.g * k.slope : 0.0;
+        const double ig = math::Max(p.gg * g.value, 0.0) + p.ig0;
+        const double dig = g.value > 0.0 ? p.gg * g.slope : 0.0;
+        TriodeCurrents out;
+        out.grid = ig;
+        out.gridByGrid = dig;
+        out.plate = ik - ig;
+        out.plateByGrid = dik - dig;
+        out.plateByPlate = dik / p.mu;
+        return out;
+    }
+
+    const TriodeParameters& Parameters() const noexcept { return parameters; }
+
+private:
+    using Table = math::HermiteTable<1024>;
+    static constexpr double kCathodeTop = 12.0;
+    static constexpr double kGridTop = 12.0;
+
+    // (softplus(c x)/c)^e and its slope; setup time, so libm is fine here.
+    static Table::Sample PowerOfSoftplus(double x, double c, double e) noexcept
+    {
+        const double a = c * x;
+        const double softplus = (a > 0.0 ? a : 0.0) + std::log1p(std::exp(-std::fabs(a)));
+        const double s = softplus / c;
+        if (s <= 0.0)
+            return {0.0, 0.0};
+        const double sigmoid = 1.0 / (1.0 + std::exp(-a));
+        const double value = std::pow(s, e);
+        return {value, e * value / s * sigmoid};
+    }
+
+    // Beyond the table the softplus is its argument: x^e, per sample only on
+    // overdrive far past anything a stage reaches.
+    static Table::Sample Direct(double x, double, double e) noexcept
+    {
+        const double value = math::Exp2(e * math::Log2(x));
+        return {value, e * value / x};
+    }
+
+    TriodeParameters parameters {};
+    Table cathode, grid;
+};
+
+} // namespace protocodus::dsp::tubes

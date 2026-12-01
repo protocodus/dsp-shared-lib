@@ -1,0 +1,136 @@
+#pragma once
+
+// A beam tetrode's or pentode's plate, screen and control-grid currents,
+// with the slopes a Newton solver needs.
+//
+// Koren, "Improved VT models for Spice simulations" (1996, 2003), the
+// pentode model:
+//
+//   E1  = (Vg2k / Kp) log(1 + exp(Kp (1/mu + Vg1k / Vg2k)))
+//   Ip  = 2 E1^Ex / Kg1 atan(Vpk / Kvb)
+//   Ig2 = (Vg2k / mu + Vg1k)^Ex / Kg2
+//
+// and Koren's grid diode for control-grid current: 1 nA saturation current
+// behind RGI = 1 kohm (his model DX and resistor R1). E1 / Vg2k is a
+// function of Vg1k / Vg2k alone, and the grid diode of Vg1k alone, so a
+// PentodeModel tabulates both at setup; a sample costs two table reads, two
+// powers and an arctangent. The screen law is computed, not tabulated: its
+// curvature is unbounded where the screen current starts, which no table
+// of cubics follows.
+
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/HermiteTable.h"
+
+#include <cmath>
+
+namespace protocodus::dsp::tubes {
+
+struct PentodeParameters
+{
+    double mu, ex, kg1, kg2, kp, kvb;
+    double gridResistance;   // RGI, ohms
+    double cg1k, cpg1, cpk;  // interelectrode capacitances, farads
+};
+
+// Reported: Koren's tube library, as it is widely reproduced (the 6550 is
+// also on his page). Capacitances: the 6550's are Koren's; the 6L6GC takes
+// them as sibling values (the same beam construction, one size smaller);
+// the EL34's are Philips' data sheet (spec).
+constexpr PentodeParameters k6L6GC {8.7, 1.35, 1460.0, 4500.0, 48.0, 12.0, 1000.0, 14e-12, 0.85e-12, 12e-12};
+constexpr PentodeParameters kEL34 {11.0, 1.35, 650.0, 4200.0, 60.0, 24.0, 1000.0, 15.2e-12, 1.1e-12, 8.4e-12};
+constexpr PentodeParameters k6550 {7.9, 1.35, 890.0, 4200.0, 60.0, 24.0, 1000.0, 14e-12, 0.85e-12, 12e-12};
+
+struct PentodeCurrents
+{
+    double plate = 0.0, screen = 0.0, grid = 0.0;
+    double plateByGrid = 0.0, plateByPlate = 0.0, plateByScreen = 0.0;
+    double screenByGrid = 0.0, screenByScreen = 0.0;
+    double gridByGrid = 0.0;
+};
+
+class PentodeModel
+{
+public:
+    void Prepare(const PentodeParameters& p) noexcept
+    {
+        parameters = p;
+        // h(t) = softplus(Kp (1/mu + t))/Kp for t = Vg1k / Vg2k, then h^Ex.
+        drive.Build([&](double t) {
+            const double a = p.kp * (1.0 / p.mu + t);
+            const double h = ((a > 0.0 ? a : 0.0) + std::log1p(std::exp(-std::fabs(a)))) / p.kp;
+            if (h <= 0.0)
+                return Table::Sample {0.0, 0.0};
+            const double sigmoid = 1.0 / (1.0 + std::exp(-a));
+            const double value = std::pow(h, p.ex);
+            return Table::Sample {value, p.ex * value / h * sigmoid};
+        }, -0.6, 0.3);
+        // The grid diode, I R + Vt log(1 + I / Is) = V, solved for I by
+        // bisection (the left side rises with I). Below -1 V the current is
+        // -Is; above 16 V, more than a power stage's grid reaches through its
+        // stopper, it is a straight line of slope 1/R to within 1e-4. The
+        // knee is a few Vt wide, hence the finer table.
+        grid.Build([&](double v) {
+            const double r = p.gridResistance;
+            double lo = v < 0.0 ? -kGridSaturation : 0.0, hi = v < 0.0 ? 0.0 : v / r;
+            for (int n = 0; n < 100; ++n)
+            {
+                const double mid = 0.5 * (lo + hi);
+                (mid * r + kThermalVoltage * std::log1p(mid / kGridSaturation) > v ? hi : lo) = mid;
+            }
+            const double i = 0.5 * (lo + hi);
+            return GridTable::Sample {i, 1.0 / (r + kThermalVoltage / (kGridSaturation + i))};
+        }, -1.0, 16.0);
+    }
+
+    // Vg2k is the screen's voltage over the cathode, at least a few volts.
+    PentodeCurrents Evaluate(double vg1k, double vpk, double vg2k) const noexcept
+    {
+        const PentodeParameters& p = parameters;
+        const double screenVolts = math::Max(vg2k, 1.0);
+        const double t = vg1k / screenVolts;
+        const auto h = drive.Evaluate(t);
+        const double screenPower = math::Exp2(p.ex * math::Log2(screenVolts)); // Vg2k^Ex
+        const double e1Power = math::Max(h.value, 0.0) * screenPower;           // E1^Ex
+        const double angle = math::Atan(vpk / p.kvb);
+        const double angleSlope = 1.0 / (p.kvb * (1.0 + (vpk / p.kvb) * (vpk / p.kvb)));
+
+        PentodeCurrents out;
+        out.plate = 2.0 * e1Power / p.kg1 * angle;
+        out.plateByPlate = 2.0 * e1Power / p.kg1 * angleSlope;
+        // dE1^Ex/dVg1k = Vg2k^Ex h'(t) / Vg2k; dE1^Ex/dVg2k = Ex E1^Ex / Vg2k - Vg2k^Ex h'(t) t / Vg2k
+        const double byGrid = screenPower * h.slope / screenVolts;
+        const double byScreen = p.ex * e1Power / screenVolts - byGrid * t;
+        out.plateByGrid = 2.0 / p.kg1 * angle * byGrid;
+        out.plateByScreen = 2.0 / p.kg1 * angle * byScreen;
+
+        const double z = screenVolts / p.mu + vg1k;
+        if (z > 0.0)
+        {
+            const double zPower = math::Exp2(p.ex * math::Log2(z));
+            out.screen = zPower / p.kg2;
+            out.screenByGrid = p.ex * zPower / (z * p.kg2);
+            out.screenByScreen = out.screenByGrid / p.mu;
+        }
+
+        const auto g = grid.Evaluate(vg1k);
+        out.grid = g.value;
+        out.gridByGrid = g.slope;
+        return out;
+    }
+
+    const PentodeParameters& Parameters() const noexcept { return parameters; }
+
+private:
+    using Table = math::HermiteTable<1024>;
+    using GridTable = math::HermiteTable<4096>;
+    // Koren's grid diode: Is 1 nA (reported, his DX model), at room
+    // temperature (kT/q at 300 K).
+    static constexpr double kGridSaturation = 1.0e-9;
+    static constexpr double kThermalVoltage = 0.025852;
+    PentodeParameters parameters {};
+    Table drive;
+    GridTable grid;
+};
+
+} // namespace protocodus::dsp::tubes
