@@ -4,6 +4,7 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/ConstexprMath.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 
 #include <cmath>
@@ -186,6 +187,40 @@ void Rounding()
     CHECK(m::RoundToInt(0.49999999999999994) == 0 && m::RoundToInt(-0.49999999999999994) == 0);
 }
 
+// The constexpr forms at compile time, then against the C library at run
+// time: ConstexprSqrt bit for bit, Exp and Log within their 0.85 ulp and the
+// C library's 0.5.
+static_assert(m::ConstexprSqrt(2.25) == 1.5 && m::ConstexprExp(0.0) == 1.0 && m::ConstexprLog(1.0) == 0.0,
+              "the constexpr maths run at compile time");
+constexpr double kAtCompileTime[3] = {m::ConstexprSqrt(2.0), m::ConstexprExp(-3.5), m::ConstexprLog(1234.5)};
+
+double ConstexprExpAt(double x) { return m::ConstexprExp(x); }
+double ConstexprLogAt(double x) { return m::ConstexprLog(x); }
+
+void ConstexprMaths()
+{
+    CHECK(kAtCompileTime[0] == std::sqrt(2.0));
+    CHECK(std::fabs(kAtCompileTime[1] / std::exp(-3.5) - 1.0) < 3.0e-16);
+    CHECK(std::fabs(kAtCompileTime[2] / std::log(1234.5) - 1.0) < 3.0e-16);
+    int sqrtMismatches = 0;
+    std::uint64_t state = 0x2545f4914f6cdd1dull;
+    for (int i = 0; i < 1000000; ++i)
+    {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        const std::uint64_t exponent = (state >> 53) % 2047; // every binade, subnormals too
+        const double x = m::DoubleFromBits((state & 0x000fffffffffffffull) | exponent << 52);
+        sqrtMismatches += m::ConstexprSqrt(x) != std::sqrt(x);
+    }
+    CHECK(sqrtMismatches == 0);
+    CHECK(WorstError("CxExp", ConstexprExpAt, LibExp, {-700.0, 700.0, 400003}, 0.0, 3.0e-16) <= 3.0e-16);
+    CHECK(WorstError("CxLog", ConstexprLogAt, LibLog, {1.0e-6, 1.0e6, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    CHECK(WorstError("CxLog", ConstexprLogAt, LibLog, {0.5, 2.0, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    const double inf = std::numeric_limits<double>::infinity();
+    CHECK(m::ConstexprSqrt(0.0) == 0.0 && m::ConstexprSqrt(inf) == inf && std::isnan(m::ConstexprSqrt(-1.0)));
+    CHECK(m::ConstexprExp(800.0) == inf && m::ConstexprExp(-800.0) == 0.0 && m::ConstexprExp(-745.0) == std::exp(-745.0));
+    CHECK(m::ConstexprLog(0.0) == -inf && std::isnan(m::ConstexprLog(-1.0)) && m::ConstexprLog(4.9e-324) == std::log(4.9e-324));
+}
+
 void Builtins()
 {
     CHECK(m::FloorToInt(-1.5) == -2 && m::FloorToInt(-1.0) == -1 && m::FloorToInt(1.5) == 1);
@@ -203,6 +238,7 @@ int main()
     Accuracy();
     EdgeCases();
     Rounding();
+    ConstexprMaths();
     Builtins();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }
