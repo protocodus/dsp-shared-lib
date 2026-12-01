@@ -6,6 +6,7 @@
 
 #include "ProtocodusDSP/Circuits/LinearCircuit.h"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <random>
@@ -167,6 +168,98 @@ void PotMovesKeepTheCharge()
     CHECK(before > 0.05 && before < 0.99);
 }
 
+// An ideal 20:1 transformer between a 2 kohm source and an 8 ohm load: the
+// load reflects as 20^2 * 8 = 3.2 kohm, so the primary takes 3.2/5.2 of the
+// source and the secondary 1/20 of that; the source delivers V / 5.2 kohm.
+void TransformerReflectsItsLoad()
+{
+    LinearCircuit<4, 1, 1, 3> circuit;
+    const int source = circuit.AddVoltageInput(1);
+    circuit.AddResistor(1, 2, 2000.0);
+    circuit.AddTransformer(2, 0, 3, 0, 20.0);
+    circuit.AddResistor(3, 0, 8.0);
+    const int primary = circuit.AddVoltageOutput(2);
+    const int secondary = circuit.AddVoltageOutput(3);
+    const int drawn = circuit.AddSourceCurrentOutput(source);
+    circuit.Prepare(kRate);
+    const double u[1] = {10.0};
+    double y[3] = {};
+    circuit.Process(u, y);
+    CHECK(std::fabs(y[primary] - 10.0 * 3200.0 / 5200.0) < 1e-9);
+    CHECK(std::fabs(y[secondary] - 10.0 * 3200.0 / 5200.0 / 20.0) < 1e-9);
+    CHECK(std::fabs(y[drawn] - 10.0 / 5200.0) < 1e-12);
+
+    // A centre-tapped primary as two 10:1 halves on one secondary: equal and
+    // opposite plate swings of 50 mA put 10 * 0.05 + 10 * 0.05 = 1 A, 8 V,
+    // into the 8 ohm load, and nothing flows in the tap.
+    LinearCircuit<5, 1, 3, 3> pushPull;
+    const int supply = pushPull.AddVoltageInput(1);           // the tap at B+
+    const int plateA = pushPull.AddCurrentInput(0, 2);        // drawn from plate A
+    const int plateB = pushPull.AddCurrentInput(0, 3);        // drawn from plate B
+    pushPull.AddTransformer(1, 2, 4, 0, 10.0);                // tap to plate A
+    pushPull.AddTransformer(3, 1, 4, 0, 10.0);                // plate B to tap
+    pushPull.AddResistor(4, 0, 8.0);
+    const int load = pushPull.AddVoltageOutput(4);
+    const int tap = pushPull.AddSourceCurrentOutput(supply);
+    const int a = pushPull.AddVoltageOutput(2);
+    pushPull.Prepare(kRate);
+    double v[3] = {400.0, 0.05, -0.05};
+    double w[3] = {};
+    pushPull.Process(v, w);
+    std::printf("Push-pull: load %.6f V, tap %.3g A, plate A %.3f V\n", w[load], w[tap], w[a]);
+    CHECK(std::fabs(w[load] - 8.0) < 1e-9);
+    CHECK(std::fabs(w[tap]) < 1e-12);
+    CHECK(std::fabs(w[a] - (400.0 - 80.0)) < 1e-9);
+    (void)plateA;
+    (void)plateB;
+}
+
+// Steady gains: an RC low-pass passes DC whole, a coupling capacitor none,
+// and a divider behind an inductor its ratio.
+void SteadyGainsAreDc()
+{
+    LinearCircuit<4, 3, 1, 3> circuit;
+    circuit.AddVoltageInput(1);
+    circuit.AddResistor(1, 2, 1000.0);
+    circuit.AddCapacitor(2, 0, 1e-6);
+    circuit.AddCapacitor(1, 3, 1e-6);
+    circuit.AddResistor(3, 0, 1000.0);
+    circuit.AddInductor(1, 4, 0.1);
+    circuit.AddResistor(4, 0, 1000.0);
+    circuit.AddVoltageOutput(2);
+    circuit.AddVoltageOutput(3);
+    circuit.AddVoltageOutput(4);
+    circuit.Prepare(kRate);
+    std::array<std::array<double, 1>, 3> gains {};
+    circuit.SteadyGains(gains);
+    CHECK(std::fabs(gains[0][0] - 1.0) < 1e-9);
+    CHECK(std::fabs(gains[1][0]) < 1e-9);
+    CHECK(std::fabs(gains[2][0] - 1.0) < 1e-9);
+}
+
+// A capacitor changed at setup takes effect once settled: from 1 V held,
+// the input dropped to 0 discharges 2 uF through 1 kohm, one trapezoidal
+// step v1 = v0 (1 - k)/(1 + k) after the first, k = T / 2RC.
+void ReactanceChanges()
+{
+    LinearCircuit<2, 1, 1, 1> circuit;
+    circuit.AddVoltageInput(1);
+    circuit.AddResistor(1, 2, 1000.0);
+    const int cap = circuit.AddCapacitor(2, 0, 1e-6);
+    circuit.AddVoltageOutput(2);
+    circuit.Prepare(kRate);
+    circuit.SetReactance(cap, 2e-6);
+    circuit.Update();
+    const double held[1] = {1.0}, zero[1] = {0.0};
+    circuit.Settle(held);
+    double first[1] = {}, second[1] = {};
+    circuit.Process(zero, first);
+    circuit.Process(zero, second);
+    const double k = 1.0 / (2.0 * kRate * 1000.0 * 2e-6);
+    CHECK(std::fabs(first[0] - 1.0 / (1.0 + k)) < 1e-12);
+    CHECK(std::fabs(second[0] - first[0] * (1.0 - k) / (1.0 + k)) < 1e-12);
+}
+
 } // namespace
 
 int main()
@@ -176,5 +269,8 @@ int main()
     DividersAndPots();
     SettleAndCurrentInputs();
     PotMovesKeepTheCharge();
+    TransformerReflectsItsLoad();
+    SteadyGainsAreDc();
+    ReactanceChanges();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Circuits");
 }

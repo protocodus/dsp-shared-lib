@@ -68,6 +68,7 @@ Every header, what it gives you, where it came from and who uses it.
 | `Circuits/LinearCircuit.h` | any circuit of resistors, capacitors, inductors and pots, driven by voltage and current inputs, as a discrete state space (trapezoidal, the bilinear transform); re-discretised when a pot moves, keeping its charge; the steady state for constant inputs | new | — |
 | `Tubes/Triode.h` | a triode's plate and grid currents and their slopes for a Newton solver (Dempwolf and Zölzer's law); the 12AX7 | new (Retra's 12AX7 and Electry's tube tables are earlier work) | — |
 | `Tubes/Pentode.h` | a pentode's or beam tetrode's plate, screen and grid currents and their slopes (Koren's law and grid diode); the 6L6GC, EL34 and 6550 | new | — |
+| `Amps/TubeCircuit.h` | triodes and pentodes inside any linear circuit, solved by Newton's method each sample from the last sample's currents; grid loads for chaining circuits at tube grids, the operating point, and the small-signal gain for Miller capacitances | new | — |
 
 ## Planned
 

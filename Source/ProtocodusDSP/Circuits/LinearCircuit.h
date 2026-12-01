@@ -68,7 +68,8 @@ class LinearCircuit
 public:
     static constexpr int kMaxResistors = 4 * MaxNodes;
     static constexpr int kMaxPots = 8;
-    static constexpr int kMaxUnknowns = MaxNodes + MaxInputs;
+    static constexpr int kMaxTransformers = 4;
+    static constexpr int kMaxUnknowns = MaxNodes + MaxInputs + kMaxTransformers;
 
     // ---- Describing the circuit (setup time) ----------------------------
 
@@ -82,8 +83,20 @@ public:
         return resistorCount++;
     }
 
-    void AddCapacitor(int a, int b, double farads) noexcept { AddReactive(a, b, farads, -1.0); }
-    void AddInductor(int a, int b, double henries) noexcept { AddReactive(a, b, henries, 1.0); }
+    // Each returns the part's index, for SetReactance.
+    int AddCapacitor(int a, int b, double farads) noexcept { return AddReactive(a, b, farads, -1.0); }
+    int AddInductor(int a, int b, double henries) noexcept { return AddReactive(a, b, henries, 1.0); }
+
+    // An ideal transformer: V(p1) - V(p2) = turns (V(s1) - V(s2)), and the
+    // current into p1 is 1/turns of the current out of s1. Its windings'
+    // resistances, leakage and magnetising inductance are parts of their own.
+    void AddTransformer(int p1, int p2, int s1, int s2, double turns) noexcept
+    {
+        transformers[transformerCount++] = {p1, p2, s1, s2, turns};
+        Touch(p1, p2);
+        Touch(s1, s2);
+        dirty = true;
+    }
 
     // A potentiometer from `ccw` through `wiper` to `cw`; position 0 puts the
     // wiper at `ccw`. Its ends keep 1 ohm, as a real track's do. Returns the
@@ -150,6 +163,14 @@ public:
         dirty = true;
     }
 
+    // A capacitor's farads or an inductor's henries, at setup: the history
+    // is meaningless afterwards until Settle or Reset.
+    void SetReactance(int index, double value) noexcept
+    {
+        reactive[index].value = value;
+        dirty = true;
+    }
+
     void Prepare(double sampleRate) noexcept
     {
         period = 1.0 / sampleRate;
@@ -190,6 +211,30 @@ public:
             for (int r = 0; r < reactiveCount; ++r)
                 history[r] = system[r][reactiveCount];
         Ready();
+    }
+
+    // The outputs' response to inputs held forever, y = (C (I - A)^-1 B + D) u,
+    // into gains[output][input]: what an operating-point solver needs.
+    void SteadyGains(std::array<std::array<double, MaxInputs>, MaxOutputs>& gains) const noexcept
+    {
+        std::array<std::array<double, MaxReactive + MaxInputs>, MaxReactive> system {};
+        for (int r = 0; r < reactiveCount; ++r)
+        {
+            for (int c = 0; c < reactiveCount; ++c)
+                system[r][c] = (r == c ? 1.0 : 0.0) - a[r][c];
+            for (int i = 0; i < inputCount; ++i)
+                system[r][reactiveCount + i] = b[r][i];
+        }
+        const bool solved = Eliminate<MaxReactive, MaxReactive + MaxInputs>(system, reactiveCount, reactiveCount + inputCount);
+        for (int o = 0; o < outputCount; ++o)
+            for (int i = 0; i < inputCount; ++i)
+            {
+                double sum = d[o][i];
+                if (solved)
+                    for (int r = 0; r < reactiveCount; ++r)
+                        sum += c[o][r] * system[r][reactiveCount + i];
+                gains[o][i] = sum;
+            }
     }
 
     // ---- Running it (per sample) ----------------------------------------
@@ -245,6 +290,9 @@ public:
     }
 
     int Inputs() const noexcept { return inputCount; }
+    // Changes whenever the circuit is discretised anew, so a solver can
+    // cache what it takes from C and D.
+    int Version() const noexcept { return version; }
     int Outputs() const noexcept { return outputCount; }
     int Reactive() const noexcept { return reactiveCount; }
 
@@ -272,6 +320,11 @@ private:
         int plus = 0, minus = 0;
         int voltageIndex = -1;
     };
+    struct TransformerSpec
+    {
+        int p1 = 0, p2 = 0, s1 = 0, s2 = 0;
+        double turns = 1.0;
+    };
     struct OutputSpec
     {
         int plus = 0, minus = 0;
@@ -280,11 +333,12 @@ private:
 
     using Matrix = std::array<std::array<double, kMaxUnknowns + MaxReactive + MaxInputs>, kMaxUnknowns>;
 
-    void AddReactive(int a_, int b_, double value, double sign) noexcept
+    int AddReactive(int a_, int b_, double value, double sign) noexcept
     {
-        reactive[reactiveCount++] = {a_, b_, value, sign};
+        reactive[reactiveCount] = {a_, b_, value, sign};
         Touch(a_, b_);
         dirty = true;
+        return reactiveCount++;
     }
 
     void Touch(int x, int y) noexcept
@@ -338,7 +392,8 @@ private:
     void Discretise() noexcept
     {
         dirty = false;
-        const int n = nodeCount + voltageInputCount;
+        ++version;
+        const int n = nodeCount + voltageInputCount + transformerCount;
         const int width = n + reactiveCount + inputCount;
         Matrix m {};
 
@@ -397,6 +452,23 @@ private:
             }
         }
 
+        for (int t = 0; t < transformerCount; ++t)
+        {
+            // The primary's current, into p1 and out of p2, is unknown
+            // nodeCount + voltageInputCount + t; the secondary carries -turns
+            // times it, and the row holds the voltage ratio.
+            const TransformerSpec& x = transformers[t];
+            const int row = nodeCount + voltageInputCount + t;
+            const int ends[4] = {x.p1, x.p2, x.s1, x.s2};
+            const double weights[4] = {1.0, -1.0, -x.turns, x.turns};
+            for (int e = 0; e < 4; ++e)
+                if (ends[e] > 0)
+                {
+                    m[ends[e] - 1][row] += weights[e];
+                    m[row][ends[e] - 1] += weights[e];
+                }
+        }
+
         if (!Eliminate<kMaxUnknowns, kMaxUnknowns + MaxReactive + MaxInputs>(m, n, width))
             return; // a floating node: keep the last good discretisation
 
@@ -434,11 +506,13 @@ private:
     std::array<Pot, kMaxPots> pots {};
     std::array<InputSpec, MaxInputs> inputs {};
     std::array<OutputSpec, MaxOutputs> outputs {};
-    int resistorCount = 0, reactiveCount = 0, potCount = 0;
+    std::array<TransformerSpec, kMaxTransformers> transformers {};
+    int resistorCount = 0, reactiveCount = 0, potCount = 0, transformerCount = 0;
     int inputCount = 0, voltageInputCount = 0, outputCount = 0, nodeCount = 0;
 
     double period = 1.0 / 48000.0;
     bool dirty = true;
+    int version = 0;
 
     std::array<double, MaxReactive> conductance {};
     std::array<std::array<double, MaxReactive>, MaxReactive> a {};
