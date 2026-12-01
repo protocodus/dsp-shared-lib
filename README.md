@@ -44,6 +44,7 @@ Source/ProtocodusDSP/   the library; one folder per kind of component
   Microphones/          microphone models
   Reverbs/              rooms and halls
   Rigs/                 an amp, its cabinet, the room and the microphones together
+  Tape/                 analog magnetic tape machine models
   Testing/              the portfolio's test harnesses
 Scripts/                the portfolio's build and validation scripts
 Tests/                  one suite per folder: Tests/<Folder>Tests.cpp is ProtocodusDSP.<Folder>
@@ -73,6 +74,7 @@ Every header, what it gives you, where it came from and who uses it.
 | `Tubes/Triode.h` | a triode's plate and grid currents and their slopes for a Newton solver (Dempwolf and Zölzer's law); the 12AX7 | new (Retra's 12AX7 and Electry's tube tables are earlier work) | — |
 | `Tubes/Pentode.h` | a pentode's or beam tetrode's plate, screen and grid currents and their slopes (Koren's law and grid diode); the 6L6GC, EL34 and 6550 | new | — |
 | `Amps/TubeCircuit.h` | triodes and pentodes inside any linear circuit, solved by Newton's method each sample from the last sample's currents; grid loads for chaining circuits at tube grids, the operating point, and the small-signal gain for Miller capacitances | new | — |
+| `Tape/TapeMachine.h` | `TapeMachine`: stereo and mono magnetic tape machine processor with `Thru`/`Input`/`Sync`/`Repro` paths, adaptive 12-pole elliptic halfband oversampling, prewarped NAB/IEC1/IEC2 emphasis and exact reciprocal de-emphasis, AC-biased Jiles-Atherton hysteresis plus a fast allpass-split p-norm behavioral engine, speed-dependent head contour, modulation and cubic oxide noise, quadrature hum, Hermite wow/flutter, AM flutter, crosstalk and VU ballistics | new | — |
 
 ## Planned
 
@@ -146,6 +148,7 @@ C library on this machine.
 | 0.1.0 | The library's layout, rules and checks; fast maths, Hermite tables, linear circuits, and the 12AX7, 6L6GC, EL34 and 6550. |
 | 0.2.0 | Fast maths gathered from the products: `Exp2` and `Exp` on a 128-entry table (within 0.52 ulp, where `Exp` was 441 ulp out near 700) and `Log` and `Log2` on another (0.75 and 0.85 ulp, from 2.9 and 3.9), all faster; `Sin`, `Cos`, `Tan` and the turns forms, and `SinTurnsFast`; `TanhFast` without an exponential up to 19; exact `Trunc`, `Floor`, `Ceil` and `Round`; `RoundToInt` no longer rounds 0.49999999999999994 up. Every result of `Exp`, `Exp2`, `Log`, `Log2`, `Pow`, `Softplus`, `Tanh` and `TanhFast` at or above 1 may move in its last bits. |
 | 0.3.0 | `ConstexprSqrt` (correctly rounded), `ConstexprExp` and `ConstexprLog` (within 0.76 and 0.83 ulp) for tables built at compile time, the same on every platform. `Random`: one generator in place of the products' ten, with exact skip-ahead and a Gaussian about ten times faster than Box-Muller. `Double2` and `Float4` in place of eight copies, safe as members on the Rack's heap. |
+| 0.4.0 | `Tape/TapeMachine.h`: stereo/mono magnetic tape machine model with `Thru`/`Input`/`Sync`/`Repro` paths, adaptive 4x/2x/1x polyphase halfband oversampling, NAB/IEC1/IEC2 emphasis sandwich, AC-biased Jiles-Atherton and behavioral saturation engines, head contour, modulation and cubic oxide noise, hum, wow/flutter, crosstalk and VU metering. |
 
 ## Licensing
 
