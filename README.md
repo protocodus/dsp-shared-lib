@@ -76,6 +76,8 @@ Every header, what it gives you, where it came from and who uses it.
 | `Tubes/Pentode.h` | a pentode's or beam tetrode's plate, screen and grid currents and their slopes (Koren's law and grid diode), a plate below its cathode drawing nothing; tubes in parallel as one; the 6L6GC, EL34 and 6550 | new | — |
 | `Amps/TubeCircuit.h` | triodes, pentodes and diodes inside any linear circuit, solved by Newton's method each sample from the last sample's currents, each step held to Armijo's rule on the residuals' squares; grid loads for chaining circuits at tube grids, the operating point, and the small-signal gain for Miller capacitances | new | — |
 | `Amps/PowerAmp.h` | a push-pull power amp from its phase inverter to the speaker, solved as one circuit with its feedback, presence and grid blocking, the output transformer and a speaker or resistive load, on a supply that sags by the rectifier's own law, biased as a technician biases it; Fender's Hot Rod Deluxe from its schematic and Hammond's replacement transformers | new | — |
+| `Filters/Biquad.h` | a second-order section and the cookbook's high-pass, low-pass, peak, high-shelf and band-pass designs, prewarped at their corner | Keyra's `PianoModel.cpp` (Binaurel `Filters.h`, Retra `Filters.h` and Reboot `Render/Filters.h` are the others to compare) | — |
+| `Microphones/Microphone.h` | a microphone after its capsule: the first-order pattern, the gradient's lift near a source, its loss off axis, its maker's on-axis curve and its amplifier's second harmonic; the DPA 4006A, Schoeps MK 4 and MK 2S, Neumann M 150, Telefunken ELA M 251E, Shure SM57, Royer R-121 and Neumann U 87 Ai | Keyra's microphones in `PianoModel.cpp`, with the lift's leak made trapezoidal | — |
 | `Speakers/Loudspeaker.h` | a speaker cabinet as the electrical load an amp drives (Small's equivalent circuit, closed or open back, any series and parallel wiring) and its cones' velocity; Celestion's Vintage 30, G12T-75 and A-Type from their published specifications | new | — |
 
 ## Planned
@@ -89,7 +91,7 @@ when the better copy changes its sound), and delete the product's copy.
 | --- | --- | --- |
 | `Math/CpuFeatures.h` | AVX2 detection with no runtime library | Aculyre and Acukoto `CpuFeatures.h` |
 | `Filters/Thiran.h`, `Filters/StringLoss.h` | the fractional-delay allpass design and a string's loss sections | Acustra, copied unchanged into Aculyre and Aculele |
-| `Filters/Biquad.h`, `Filters/DelayLine.h` | the common filters and an interpolated delay line | Binaurel `Filters.h`, `DelayLine.h`; Retra `Filters.h`; Reboot `Render/Filters.h` |
+| `Filters/DelayLine.h`, the one-poles | an interpolated delay line and the one-pole filters | Binaurel `Filters.h`, `DelayLine.h`; Retra `Filters.h`; Reboot `Render/Filters.h` |
 | `Oversampling/PolyphaseHalfband.h` | low-latency IIR halfband stages, 2x to 16x | Maremba `Oversampler.h`, copied into Respira `Decimator.h` |
 | `Oversampling/LinearPhaseHalfband.h` | linear-phase FIR halfband stages with a whole-sample delay | Unrest `Oversampler.h`, Retra and Lamer `Halfband.h`, Reboot `HalfbandKernel.h`, Trancera `Oversampling.h` |
 | `Oversampling/RateBridge.h` | a fixed-rate engine at any host rate | Oregana `RateBridge.h`, Trancera `Resampler.h` |
@@ -100,7 +102,7 @@ when the better copy changes its sound), and delete the product's copy.
 | `Pickups/MagneticPickup.h` | a magnetic pickup reading a string by the flux law | Electry, Basstra's copy |
 | `Amps/` | preamp stages, tone stacks, the other two power amps, and three guitar amp models with clean, overdrive and distortion channels | new, for Electry; Basstra adds its bass amps |
 | `Speakers/` | the cones' breakup and radiation, ported cabinets | new (Retra's `Speaker.h` is earlier work) |
-| `Microphones/` | dynamic, ribbon and condenser microphones by position, distance and angle | new |
+| `Microphones/` | the polar plots of the DPA 4006A, Schoeps MK 4 and MK 2S, Neumann M 150 and ELA M 251E read into their loss off axis | new |
 | `Reverbs/Church.h` | the church the organ stands in | Oregana `Nave.h`, used by the organ and by Churech |
 | `Reverbs/Room.h` | a room's diffuse field, a feedback delay network | Keyra's room in `PianoModel.cpp`; Respira `Room.h`, Binaurel `LateReverb`, Maremba's rooms are the others to compare |
 | `Reverbs/StudioRoom.h` | the amp's living-room studio: early reflections to each microphone, then the room | new |
@@ -151,6 +153,7 @@ C library on this machine.
 | 0.2.0 | Fast maths gathered from the products: `Exp2` and `Exp` on a 128-entry table (within 0.52 ulp, where `Exp` was 441 ulp out near 700) and `Log` and `Log2` on another (0.75 and 0.85 ulp, from 2.9 and 3.9), all faster; `Sin`, `Cos`, `Tan` and the turns forms, and `SinTurnsFast`; `TanhFast` without an exponential up to 19; exact `Trunc`, `Floor`, `Ceil` and `Round`; `RoundToInt` no longer rounds 0.49999999999999994 up. Every result of `Exp`, `Exp2`, `Log`, `Log2`, `Pow`, `Softplus`, `Tanh` and `TanhFast` at or above 1 may move in its last bits. |
 | 0.3.0 | `ConstexprSqrt` (correctly rounded), `ConstexprExp` and `ConstexprLog` (within 0.76 and 0.83 ulp) for tables built at compile time, the same on every platform. `Random`: one generator in place of the products' ten, with exact skip-ahead and a Gaussian about ten times faster than Box-Muller. `Double2` and `Float4` in place of eight copies, safe as members on the Rack's heap. |
 | 0.4.0 | A speaker cabinet as the load an amp drives, with Celestion's Vintage 30, G12T-75 and A-Type; junction diodes and the R3000; the push-pull power amp on its sagging supply, with Fender's Hot Rod Deluxe. `TubeCircuit` solves diodes too, and its Newton steps now keep to Armijo's rule on the sum of the residuals' squares, so a stage clipped hard into its flyback diodes converges; a pentode's plate below its cathode draws nothing (Koren's arctangent ran it backwards); tubes in parallel as one; the 6L6GC's capacitances from SED's data sheet (10, 0.6 and 6.5 pF, where they were the 6550's). |
+| 0.5.0 | Cookbook biquads, and microphones: Keyra's five (DPA 4006A, Schoeps MK 4 and MK 2S, Neumann M 150, Telefunken ELA M 251E) and the Shure SM57, Royer R-121 and Neumann U 87 Ai, each on its maker's curve, with the first-order pattern, the lift near a source (its leak now trapezoidal, which takes 0.3 dB of Keyra's lift off at 2 kHz 5 cm from a source) and, where a polar plot has been read, the loss off axis. |
 
 ## Licensing
 
