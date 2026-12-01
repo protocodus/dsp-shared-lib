@@ -1,0 +1,452 @@
+#pragma once
+
+// Any linear circuit of resistors, capacitors, inductors and potentiometers,
+// driven by voltage and current inputs, as a discrete state space.
+//
+// The circuit is described once, by its parts and the nodes they join
+// (node 0 is ground), and discretised by the trapezoidal rule: each
+// capacitor and inductor becomes a conductance G and a history source J
+// (modified nodal analysis with companion models):
+//
+//   capacitor  G = 2C/T, i = G v - J, next J = 2 G v - J
+//   inductor   G = T/2L, i = G v + J, next J = 2 G v + J
+//
+// The nodal equations M x = P_J J + P_u u then give, with E taking each
+// reactive part's voltage and O each output from x,
+//
+//   y      = C J + D u,     C = O M^-1 P_J,  D = O M^-1 P_u
+//   next J = A J + B u,     A = diag(s) + 2 diag(G) E M^-1 P_J,
+//                           B = 2 diag(G) E M^-1 P_u,   s = -1 (C), +1 (L)
+//
+// so a sample costs (R + O)(R + I) multiply-adds for R reactive parts, I
+// inputs and O outputs, whatever the number of resistors. Outputs are node
+// voltages and the currents the voltage inputs deliver. A nonlinear part
+// (a tube, a diode) connects through a current input and a voltage output:
+// its solver reads Offset() + D() u, solves, then calls Advance(u).
+//
+// Moving a potentiometer or changing a resistor re-discretises the circuit
+// (Update), keeping the history sources, which stay valid because they are
+// the reactive parts' own currents and voltages. Update is bounded and
+// allocates nothing: call it at control rate, not per sample, when a knob
+// moves.
+
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
+
+#include <array>
+
+namespace protocodus::dsp::circuits {
+
+// How a potentiometer's resistance follows its knob. Audio is the common
+// log taper, 10 % of the track at half rotation (a^p - 1)/(a - 1) with a = 81;
+// ReverseAudio mirrors it.
+enum class Taper
+{
+    Linear,
+    Audio,
+    ReverseAudio,
+};
+
+inline double TaperFraction(Taper taper, double position) noexcept
+{
+    const double p = math::Clamp(position, 0.0, 1.0);
+    switch (taper)
+    {
+    case Taper::Linear:
+        return p;
+    case Taper::Audio:
+        return (math::Exp2(p * 6.3398500028846252) - 1.0) / 80.0; // log2(81)
+    case Taper::ReverseAudio:
+        return 1.0 - (math::Exp2((1.0 - p) * 6.3398500028846252) - 1.0) / 80.0;
+    }
+    return p;
+}
+
+template <int MaxNodes, int MaxReactive, int MaxInputs, int MaxOutputs>
+class LinearCircuit
+{
+public:
+    static constexpr int kMaxResistors = 4 * MaxNodes;
+    static constexpr int kMaxPots = 8;
+    static constexpr int kMaxUnknowns = MaxNodes + MaxInputs;
+
+    // ---- Describing the circuit (setup time) ----------------------------
+
+    // Returns the resistor's index, for SetResistance.
+    int AddResistor(int a, int b, double ohms) noexcept
+    {
+        Resistor& r = resistors[resistorCount];
+        r = {a, b, ohms};
+        Touch(a, b);
+        dirty = true;
+        return resistorCount++;
+    }
+
+    void AddCapacitor(int a, int b, double farads) noexcept { AddReactive(a, b, farads, -1.0); }
+    void AddInductor(int a, int b, double henries) noexcept { AddReactive(a, b, henries, 1.0); }
+
+    // A potentiometer from `ccw` through `wiper` to `cw`; position 0 puts the
+    // wiper at `ccw`. Its ends keep 1 ohm, as a real track's do. Returns the
+    // pot's index, for SetPot.
+    int AddPot(int ccw, int wiper, int cw, double ohms, Taper taper, double position) noexcept
+    {
+        Pot& pot = pots[potCount];
+        pot.ohms = ohms;
+        pot.taper = taper;
+        pot.ccwSide = AddResistor(ccw, wiper, ohms);
+        pot.cwSide = AddResistor(wiper, cw, ohms);
+        SetPotResistances(pot, position);
+        return potCount++;
+    }
+
+    // An ideal voltage source between `plus` and `minus`; returns its input index.
+    int AddVoltageInput(int plus, int minus = 0) noexcept
+    {
+        InputSpec& in = inputs[inputCount];
+        in = {true, plus, minus, voltageInputCount++};
+        Touch(plus, minus);
+        dirty = true;
+        return inputCount++;
+    }
+
+    // A current pushed into `into` and drawn from `from`; returns its input index.
+    int AddCurrentInput(int into, int from = 0) noexcept
+    {
+        InputSpec& in = inputs[inputCount];
+        in = {false, into, from, -1};
+        Touch(into, from);
+        dirty = true;
+        return inputCount++;
+    }
+
+    // The voltage of `plus` against `minus`; returns its output index.
+    int AddVoltageOutput(int plus, int minus = 0) noexcept
+    {
+        outputs[outputCount] = {plus, minus, -1};
+        dirty = true;
+        return outputCount++;
+    }
+
+    // The current a voltage input delivers out of its plus terminal into the
+    // circuit; returns its output index.
+    int AddSourceCurrentOutput(int voltageInput) noexcept
+    {
+        outputs[outputCount] = {0, 0, inputs[voltageInput].voltageIndex};
+        dirty = true;
+        return outputCount++;
+    }
+
+    // ---- Changing it while it runs (control rate) -----------------------
+
+    void SetPot(int index, double position) noexcept
+    {
+        SetPotResistances(pots[index], position);
+        dirty = true;
+    }
+
+    void SetResistance(int index, double ohms) noexcept
+    {
+        resistors[index].ohms = ohms;
+        dirty = true;
+    }
+
+    void Prepare(double sampleRate) noexcept
+    {
+        period = 1.0 / sampleRate;
+        dirty = true;
+        Update();
+        Reset();
+    }
+
+    // Re-discretises after a change; does nothing when nothing changed.
+    void Update() noexcept
+    {
+        if (dirty)
+            Discretise();
+    }
+
+    void Reset() noexcept
+    {
+        history.fill(0.0);
+        offset.fill(0.0);
+    }
+
+    // The history for constant inputs held forever: the steady state, so a
+    // circuit starts at its operating point instead of charging up audibly.
+    void Settle(const double* u) noexcept
+    {
+        // (I - A) J = B u
+        std::array<std::array<double, MaxReactive + 1>, MaxReactive> system {};
+        for (int r = 0; r < reactiveCount; ++r)
+        {
+            for (int c = 0; c < reactiveCount; ++c)
+                system[r][c] = (r == c ? 1.0 : 0.0) - a[r][c];
+            double rhs = 0.0;
+            for (int i = 0; i < inputCount; ++i)
+                rhs += b[r][i] * u[i];
+            system[r][reactiveCount] = rhs;
+        }
+        if (Eliminate<MaxReactive, MaxReactive + 1>(system, reactiveCount, reactiveCount + 1))
+            for (int r = 0; r < reactiveCount; ++r)
+                history[r] = system[r][reactiveCount];
+        Ready();
+    }
+
+    // ---- Running it (per sample) ----------------------------------------
+
+    // Computes this sample's offsets C J; call once before reading outputs.
+    void Ready() noexcept
+    {
+        for (int o = 0; o < outputCount; ++o)
+        {
+            double sum = 0.0;
+            for (int r = 0; r < reactiveCount; ++r)
+                sum += c[o][r] * history[r];
+            offset[o] = sum;
+        }
+    }
+
+    // Output o = Offset(o) + sum over i of D(o, i) u_i.
+    double Offset(int o) const noexcept { return offset[o]; }
+    double D(int o, int i) const noexcept { return d[o][i]; }
+
+    double Output(int o, const double* u) const noexcept
+    {
+        double y = offset[o];
+        for (int i = 0; i < inputCount; ++i)
+            y += d[o][i] * u[i];
+        return y;
+    }
+
+    // Moves the history on by one sample with this sample's inputs.
+    void Advance(const double* u) noexcept
+    {
+        std::array<double, MaxReactive> next {};
+        for (int r = 0; r < reactiveCount; ++r)
+        {
+            double sum = 0.0;
+            for (int k = 0; k < reactiveCount; ++k)
+                sum += a[r][k] * history[k];
+            for (int i = 0; i < inputCount; ++i)
+                sum += b[r][i] * u[i];
+            next[r] = sum;
+        }
+        for (int r = 0; r < reactiveCount; ++r)
+            history[r] = next[r];
+    }
+
+    // One whole sample: outputs into y, then the history moves on.
+    void Process(const double* u, double* y) noexcept
+    {
+        Ready();
+        for (int o = 0; o < outputCount; ++o)
+            y[o] = Output(o, u);
+        Advance(u);
+    }
+
+    int Inputs() const noexcept { return inputCount; }
+    int Outputs() const noexcept { return outputCount; }
+    int Reactive() const noexcept { return reactiveCount; }
+
+private:
+    struct Resistor
+    {
+        int a = 0, b = 0;
+        double ohms = 1.0;
+    };
+    struct ReactivePart
+    {
+        int a = 0, b = 0;
+        double value = 0.0; // farads or henries
+        double sign = -1.0; // -1 capacitor, +1 inductor
+    };
+    struct Pot
+    {
+        double ohms = 0.0;
+        Taper taper = Taper::Linear;
+        int ccwSide = 0, cwSide = 0;
+    };
+    struct InputSpec
+    {
+        bool voltage = false;
+        int plus = 0, minus = 0;
+        int voltageIndex = -1;
+    };
+    struct OutputSpec
+    {
+        int plus = 0, minus = 0;
+        int sourceCurrent = -1; // a voltage input's index, or -1 for a node voltage
+    };
+
+    using Matrix = std::array<std::array<double, kMaxUnknowns + MaxReactive + MaxInputs>, kMaxUnknowns>;
+
+    void AddReactive(int a_, int b_, double value, double sign) noexcept
+    {
+        reactive[reactiveCount++] = {a_, b_, value, sign};
+        Touch(a_, b_);
+        dirty = true;
+    }
+
+    void Touch(int x, int y) noexcept
+    {
+        nodeCount = math::Max(nodeCount, math::Max(x, y));
+    }
+
+    void SetPotResistances(const Pot& pot, double position) noexcept
+    {
+        const double fraction = TaperFraction(pot.taper, position);
+        resistors[pot.ccwSide].ohms = math::Max(pot.ohms * fraction, 1.0);
+        resistors[pot.cwSide].ohms = math::Max(pot.ohms * (1.0 - fraction), 1.0);
+    }
+
+    // Gauss-Jordan elimination with partial pivoting on the first n columns
+    // of an n x width augmented matrix; the right-hand columns become the
+    // solutions. False when the matrix is singular.
+    template <int Rows, int Columns>
+    static bool Eliminate(std::array<std::array<double, Columns>, Rows>& m, int n, int width) noexcept
+    {
+        for (int col = 0; col < n; ++col)
+        {
+            int pivot = col;
+            for (int r = col + 1; r < n; ++r)
+                if (math::Abs(m[r][col]) > math::Abs(m[pivot][col]))
+                    pivot = r;
+            if (math::Abs(m[pivot][col]) < 1.0e-300)
+                return false;
+            if (pivot != col)
+                for (int k = 0; k < width; ++k)
+                {
+                    const double t = m[col][k];
+                    m[col][k] = m[pivot][k];
+                    m[pivot][k] = t;
+                }
+            const double inverse = 1.0 / m[col][col];
+            for (int k = col; k < width; ++k)
+                m[col][k] *= inverse;
+            for (int r = 0; r < n; ++r)
+            {
+                if (r == col || m[r][col] == 0.0)
+                    continue;
+                const double factor = m[r][col];
+                for (int k = col; k < width; ++k)
+                    m[r][k] -= factor * m[col][k];
+            }
+        }
+        return true;
+    }
+
+    void Discretise() noexcept
+    {
+        dirty = false;
+        const int n = nodeCount + voltageInputCount;
+        const int width = n + reactiveCount + inputCount;
+        Matrix m {};
+
+        const auto stamp = [&](int x, int y, double g) {
+            if (x > 0)
+                m[x - 1][x - 1] += g;
+            if (y > 0)
+                m[y - 1][y - 1] += g;
+            if (x > 0 && y > 0)
+            {
+                m[x - 1][y - 1] -= g;
+                m[y - 1][x - 1] -= g;
+            }
+        };
+        for (int i = 0; i < resistorCount; ++i)
+            stamp(resistors[i].a, resistors[i].b, 1.0 / resistors[i].ohms);
+        for (int r = 0; r < reactiveCount; ++r)
+        {
+            const ReactivePart& p = reactive[r];
+            conductance[r] = p.sign < 0.0 ? 2.0 * p.value / period : period / (2.0 * p.value);
+            stamp(p.a, p.b, conductance[r]);
+            // The history source's current s J leaves through the part from
+            // a to b, so it enters the right-hand side as -s J at a, +s J at b.
+            if (p.a > 0)
+                m[p.a - 1][n + r] -= p.sign;
+            if (p.b > 0)
+                m[p.b - 1][n + r] += p.sign;
+        }
+        for (int i = 0; i < inputCount; ++i)
+        {
+            const InputSpec& in = inputs[i];
+            const int column = n + reactiveCount + i;
+            if (in.voltage)
+            {
+                // The source's own current, from plus through the source to
+                // minus, is unknown nodeCount + voltageIndex.
+                const int row = nodeCount + in.voltageIndex;
+                if (in.plus > 0)
+                {
+                    m[in.plus - 1][row] += 1.0;
+                    m[row][in.plus - 1] += 1.0;
+                }
+                if (in.minus > 0)
+                {
+                    m[in.minus - 1][row] -= 1.0;
+                    m[row][in.minus - 1] -= 1.0;
+                }
+                m[row][column] = 1.0;
+            }
+            else
+            {
+                if (in.plus > 0)
+                    m[in.plus - 1][column] += 1.0;
+                if (in.minus > 0)
+                    m[in.minus - 1][column] -= 1.0;
+            }
+        }
+
+        if (!Eliminate<kMaxUnknowns, kMaxUnknowns + MaxReactive + MaxInputs>(m, n, width))
+            return; // a floating node: keep the last good discretisation
+
+        // x = X [J; u] with X the solved right-hand columns.
+        const auto solved = [&](int unknown, int column) { return unknown < 0 ? 0.0 : m[unknown][n + column]; };
+        const auto voltage = [&](int plus, int minus, int column) {
+            return solved(plus - 1, column) - solved(minus - 1, column);
+        };
+        for (int r = 0; r < reactiveCount; ++r)
+        {
+            const ReactivePart& p = reactive[r];
+            const double twoG = 2.0 * conductance[r];
+            for (int k = 0; k < reactiveCount; ++k)
+                a[r][k] = twoG * voltage(p.a, p.b, k) + (r == k ? p.sign : 0.0);
+            for (int i = 0; i < inputCount; ++i)
+                b[r][i] = twoG * voltage(p.a, p.b, reactiveCount + i);
+        }
+        for (int o = 0; o < outputCount; ++o)
+        {
+            const OutputSpec& out = outputs[o];
+            for (int k = 0; k < reactiveCount + inputCount; ++k)
+            {
+                const double value = out.sourceCurrent >= 0 ? -solved(nodeCount + out.sourceCurrent, k)
+                                                            : voltage(out.plus, out.minus, k);
+                if (k < reactiveCount)
+                    c[o][k] = value;
+                else
+                    d[o][k - reactiveCount] = value;
+            }
+        }
+    }
+
+    std::array<Resistor, kMaxResistors> resistors {};
+    std::array<ReactivePart, MaxReactive> reactive {};
+    std::array<Pot, kMaxPots> pots {};
+    std::array<InputSpec, MaxInputs> inputs {};
+    std::array<OutputSpec, MaxOutputs> outputs {};
+    int resistorCount = 0, reactiveCount = 0, potCount = 0;
+    int inputCount = 0, voltageInputCount = 0, outputCount = 0, nodeCount = 0;
+
+    double period = 1.0 / 48000.0;
+    bool dirty = true;
+
+    std::array<double, MaxReactive> conductance {};
+    std::array<std::array<double, MaxReactive>, MaxReactive> a {};
+    std::array<std::array<double, MaxInputs>, MaxReactive> b {};
+    std::array<std::array<double, MaxReactive>, MaxOutputs> c {};
+    std::array<std::array<double, MaxInputs>, MaxOutputs> d {};
+    std::array<double, MaxReactive> history {};
+    std::array<double, MaxOutputs> offset {};
+};
+
+} // namespace protocodus::dsp::circuits

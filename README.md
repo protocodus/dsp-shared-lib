@@ -64,6 +64,7 @@ Every header, what it gives you, where it came from and who uses it.
 | --- | --- | --- | --- |
 | `Math/Builtins.h` | `Sqrt`, `Abs`, `Copysign`, `IsFinite`, bit casts, `FloorToInt`, `RoundToInt`, `PowerOfTwo`, `Min`/`Max`/`Clamp` and constants: each one instruction under the Rack's `-fno-builtin` | the `DspMath.h` of Oregana, Respira and Aculyre, Binaurel's `Builtins.h`, Retra's `RetraMath.h` | — |
 | `Math/FastMath.h` | `Exp2`, `Exp`, `Log`, `Log2`, `Log1p`, `Pow`, `Softplus`, `Tanh`, `TanhFast`, `Atan`, `DecibelsToGain`, `GainToDecibels`, with no libm call; each with its tested error bound | Cephes kernels (as Press78's `FastMath.h` carried `Exp2`), YouKnow's PolyZoned tanh | — |
+| `Circuits/LinearCircuit.h` | any circuit of resistors, capacitors, inductors and pots, driven by voltage and current inputs, as a discrete state space (trapezoidal, the bilinear transform); re-discretised when a pot moves, keeping its charge; the steady state for constant inputs | new | — |
 
 ## Planned
 
@@ -84,7 +85,6 @@ when the better copy changes its sound), and delete the product's copy.
 | `Oversampling/RateBridge.h` | a fixed-rate engine at any host rate | Oregana `RateBridge.h`, Trancera `Resampler.h` |
 | `Spectral/Fft.h` | real and complex FFTs with no allocation | Binaurel, Reform and Unrest `Fft.h` (three different ones) |
 | `Dynamics/OutputStage.h` | the output compressor and transparent peak limiter | the Rack repo's portfolio master, carried by Acukoto, Aculele, Aculyre, Acustra, Electry, Keyra, Oregana, Reboot and Respira |
-| `Circuits/LinearCircuit.h` | any linear R, C, L network as a discrete state space, rebuilt when a pot moves | new, for the amps |
 | `Circuits/PassiveCircuit.h` | the ramp-invariant pickup, pot and cable circuit | Electry `StratCircuit`, Basstra's copy |
 | `Tubes/Triode.h`, `Tubes/Pentode.h` | 12AX7, 6L6GC, EL34 and 6550 models | new, for the amps (Retra's 12AX7 and Electry's tube tables are earlier work) |
 | `Pickups/PiezoCircuit.h` | a piezo element, its cable and preamp | Acustra, copied into Aculyre and Aculele |

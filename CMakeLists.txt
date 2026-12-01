@@ -82,6 +82,7 @@ function(protocodusdsp_suite folder)
 endfunction()
 
 protocodusdsp_suite(Math)
+protocodusdsp_suite(Circuits)
 
 # Speed against the C library, for choosing between implementations. A
 # development-machine figure, never a pass or fail.
