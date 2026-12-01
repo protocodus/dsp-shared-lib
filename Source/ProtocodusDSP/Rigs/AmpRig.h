@@ -37,6 +37,12 @@
 // a metre from the cone on its axis, so moving it changes its tone and its
 // share of the room, not its loudness (ours). With one microphone off, the
 // other feeds both sides; with both off, nothing does.
+//
+// The room's share. SetRoom scales what the room adds at both microphones,
+// the cones' reflections off its six surfaces and its later field, from
+// none (the cabinet alone, as in an anechoic room) to the living room as it
+// is (ours: the owner's Room control, 2026-12-01). The cabinet's own paths,
+// its other cones and an open back's rear wave, stay as they are.
 
 #include "ProtocodusDSP/Amps/HotRodPreamp.h"
 #include "ProtocodusDSP/Amps/PowerAmp.h"
@@ -122,6 +128,7 @@ public:
         micStep = 1.0 / (kFadeSeconds * roomRate);
         for (int side = 0; side < 2; ++side)
             micGain[side] = placements[side].on ? 1.0 : 0.0;
+        roomGain = room;
     }
 
     // Control rate. A change of amp or channel fades the speakers out and
@@ -144,6 +151,9 @@ public:
         nextCabinet = c;
         switching = true;
     }
+
+    // Control rate: the room's share, 0 to 1, reached over kFadeSeconds.
+    void SetRoom(double share) noexcept { room = math::Clamp(share, 0.0, 1.0); }
 
     // Control rate; side 0 is the left microphone.
     void SetMicrophone(int side, const MicPlacement& p) noexcept
@@ -183,6 +193,7 @@ public:
             power -= rear.Process(cone);
         double diffuse[2];
         field.Process(power, diffuse[0], diffuse[1]);
+        roomGain = room > roomGain ? math::Min(roomGain + micStep, room) : math::Max(roomGain - micStep, room);
         double mic[2];
         for (int side = 0; side < 2; ++side)
         {
@@ -235,6 +246,7 @@ private:
     {
         speakers::ConePath path;
         double pattern = 0.0, near = 0.0;
+        bool reflection = false; // off a surface: the room's, which SetRoom scales
     };
 
     static const speakers::DriverParameters& Driver(Cabinet c) noexcept
@@ -398,6 +410,7 @@ private:
                     const double cosine = -Dot(axis, out) / straight;
                     a.pattern = microphones::Microphone::Pattern(gradient, cosine);
                     a.near = cosine * speakers::kSoundSpeed / r;
+                    a.reflection = surface >= 0;
                 }
         diffuseShare[side] = microphones::Microphone::Diffuse(gradient);
         // The later field starts a mean free path after the direct sound.
@@ -421,15 +434,18 @@ private:
             arrivals[side][n].path.Clear();
     }
 
+    // The room's share multiplies its terms' weights, so at a share of one
+    // every sum is what it was without it, bit for bit.
     double Hear(int side, double diffuse) noexcept
     {
-        double around = diffuseShare[side] * diffuse, aroundNear = 0.0;
+        double around = (roomGain * diffuseShare[side]) * diffuse, aroundNear = 0.0;
         for (int n = 0; n < count[side]; ++n)
         {
             Arrival& a = arrivals[side][n];
             const double p = a.path.Process(cone);
-            around += a.pattern * p;
-            aroundNear += a.near * p;
+            const double share = a.reflection ? roomGain : 1.0;
+            around += (share * a.pattern) * p;
+            aroundNear += (share * a.near) * p;
         }
         return makeup[side] * microphones[side].Process(direct[side].Process(cone), around, aroundNear);
     }
@@ -458,6 +474,7 @@ private:
     Arrival arrivals[2][kMaxArrivals];
     int count[2] {};
     double makeup[2] {1.0, 1.0}, diffuseShare[2] {1.0, 1.0}, micGain[2] {1.0, 1.0}, micStep = 0.0;
+    double room = 1.0, roomGain = 1.0;
 };
 
 } // namespace protocodus::dsp::rigs

@@ -1,6 +1,7 @@
 // ProtocodusDSP.Rigs: the amp rig's microphones against their contract (one
 // off, the other on both sides; the direct sound's level kept as a
 // microphone moves, against the piston's closed form without the makeup),
+// the room's share taken away leaving the direct sound and no later field,
 // a cabinet switched while playing against the same cabinet played from
 // rest, and the oversampled amp's aliasing against a sine's harmonics.
 
@@ -108,6 +109,49 @@ void MovingAMicrophoneKeepsItsLevel()
     std::printf("Omni at 3 and 10 cm, %g Hz: %.2f dB apart (the piston alone %.2f dB)\n", hertz, kept, piston);
     CHECK(std::fabs(kept) < 1.0);
     CHECK(std::fabs(piston) > 3.0);
+}
+
+// A 2 ms burst of the cone's motion heard by the left microphone at 30 cm,
+// with the room at its full share and with none: the same for its first
+// millisecond, before the floor's reflection arrives (1.9 ms on), and with
+// none, nothing left 30 ms on but the microphone's own ringing, where the
+// room's later field is still sounding.
+double RoomTail(double share, std::vector<double>& early)
+{
+    auto rig = MakeRig();
+    MicPlacement mic;
+    mic.distance = 0.3;
+    rig->SetMicrophone(0, mic);
+    rig->SetRoom(share);
+    for (int n = 0; n < static_cast<int>(0.05 * kRoomRate); ++n) // past the room's fade
+    {
+        double left, right;
+        rig->Process(0.0, left, right);
+    }
+    const int burst = static_cast<int>(0.002 * kRoomRate), direct = static_cast<int>(0.001 * kRoomRate),
+              from = static_cast<int>(0.03 * kRoomRate);
+    double tail = 0.0;
+    early.clear();
+    for (int n = 0; n < static_cast<int>(0.3 * kRoomRate); ++n)
+    {
+        double left, right;
+        rig->Process(n < burst ? Velocity(n, 1000.0) : 0.0, left, right);
+        if (n < direct)
+            early.push_back(left);
+        if (n >= from)
+            tail += left * left;
+    }
+    return tail;
+}
+
+void RoomScalesItsShare()
+{
+    std::vector<double> full, none;
+    const double withRoom = RoomTail(1.0, full), without = RoomTail(0.0, none);
+    std::printf("Room: tail from 30 ms %.3g of its full share's with none\n", without / withRoom);
+    CHECK(withRoom > 0.0);
+    CHECK(without < 1e-6 * withRoom);
+    CHECK(full == none);
 }
 
 // A phrase through the amp from `from`, switched to `to` at `switchAt`
@@ -235,6 +279,7 @@ int main()
 {
     OneMicrophoneFeedsBothSides();
     MovingAMicrophoneKeepsItsLevel();
+    RoomScalesItsShare();
     SwitchingCabinetsIsQuiet();
     OversampledAmpFoldsLittle();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Rigs");
