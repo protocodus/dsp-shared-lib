@@ -11,9 +11,11 @@
 // builtin, the bare instruction, is preferred where it exists. memcpy is a
 // library call under -fno-builtin too, so bits move with __builtin_bit_cast.
 //
-// Floor and round are left out on purpose: below SSE4.1 an x86 compiler
-// lowers __builtin_floor to a libm call. FloorToInt and RoundToInt use the
-// truncating conversion, which is one instruction everywhere.
+// Floor and round are not the builtins: below SSE4.1, the baseline x86-64 the
+// Rack builds for, clang lowers __builtin_floor, __builtin_round and their
+// kin to calls into the C library (checked with clang 18, -fno-builtin). The
+// ones here use the truncating conversion, which is one instruction
+// everywhere, and give the C library's results bit for bit.
 //
 // Gathered from Oregana's, Respira's and Aculyre's DspMath.h, Binaurel's
 // Builtins.h and Retra's RetraMath.h, which all carried the same rule.
@@ -74,8 +76,49 @@ inline int FloorToInt(double x) noexcept
     return truncated - (x < static_cast<double>(truncated) ? 1 : 0);
 }
 
-// The nearest integer, halves away from zero, for |x| < 2^31.
-inline int RoundToInt(double x) noexcept { return static_cast<int>(x >= 0.0 ? x + 0.5 : x - 0.5); }
+// The nearest integer, halves away from zero, for |x| < 2^31. Not x + 0.5
+// truncated: that sum rounds 0.49999999999999994 up to 1.
+inline int RoundToInt(double x) noexcept
+{
+    const int t = static_cast<int>(x);
+    const double fraction = x - static_cast<double>(t); // exact
+    return t + (fraction >= 0.5 ? 1 : 0) - (fraction <= -0.5 ? 1 : 0);
+}
+
+// trunc, floor, ceil and round (halves away from zero) of any double, bit
+// for bit the C library's, signed zeros, infinities and NaN included. A
+// double of magnitude 2^52 or more has no fraction and comes back as it is;
+// below that the 64-bit conversion drops the fraction exactly, and the sign
+// is put back so that -0.5 truncates to -0. On arm64, where the builtins are
+// one instruction, these are about four.
+inline double Trunc(double x) noexcept
+{
+    if (!(Abs(x) < 4503599627370496.0)) // 2^52; also NaN
+        return x;
+    return Copysign(static_cast<double>(static_cast<std::int64_t>(x)), x);
+}
+
+inline double Floor(double x) noexcept
+{
+    const double t = Trunc(x);
+    return t > x ? t - 1.0 : t;
+}
+
+inline double Ceil(double x) noexcept
+{
+    const double t = Trunc(x);
+    return t < x ? t + 1.0 : t;
+}
+
+// After Press78's round, which was checked against std::round on 150M values.
+// x - t is exact: t is x with its fraction bits cleared.
+inline double Round(double x) noexcept
+{
+    double t = Trunc(x);
+    if (Abs(x - t) >= 0.5)
+        t += Copysign(1.0, x);
+    return Copysign(t, x);
+}
 
 // 2^n exactly, for -1022 <= n <= 1023 (the normal range).
 inline double PowerOfTwo(int n) noexcept

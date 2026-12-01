@@ -7,6 +7,7 @@
 #include "ProtocodusDSP/Math/FastMath.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <limits>
@@ -54,16 +55,30 @@ double LibTanh(double x) { return std::tanh(x); }
 double LibAtan(double x) { return std::atan(x); }
 double LibSoftplus(double x) { return x > 0 ? x + std::log1p(std::exp(-x)) : std::log1p(std::exp(x)); }
 double LibPow15(double x) { return std::pow(x, 1.5); }
+double LibSin(double x) { return std::sin(x); }
+double LibCos(double x) { return std::cos(x); }
+double LibTan(double x) { return std::tan(x); }
+// In long double, so that 2 pi p's rounding stays below the bounds.
+double LibSinTurns(double p) { return static_cast<double>(std::sin(6.283185307179586476925286766559L * p)); }
+double LibCosTurns(double p) { return static_cast<double>(std::cos(6.283185307179586476925286766559L * p)); }
+double SinCosSine(double x) { double s, c; m::SinCos(x, s, c); return s; }
+double SinCosCosine(double x) { double s, c; m::SinCos(x, s, c); return c; }
 double FastPow15(double x) { return m::Pow(x, 1.5); }
 
+// The headers state errors in ulp of the exact result; against the C
+// library, itself within about 0.5 ulp, a relative error of 2.5e-16 is 1.1
+// ulp of 2^-52 and 3e-16 is 1.35.
 void Accuracy()
 {
-    CHECK(WorstError("Exp2", m::Exp2, LibExp2, {-60.0, 60.0, 400003}, 0.0, 4.5e-16) <= 4.5e-16);
-    CHECK(WorstError("Exp", m::Exp, LibExp, {-700.0, 700.0, 400003}, 0.0, 1.0e-13) <= 1.0e-13);
-    CHECK(WorstError("Exp", m::Exp, LibExp, {-2.0, 2.0, 400003}, 0.0, 1.0e-15) <= 1.0e-15);
-    CHECK(WorstError("Log", m::Log, LibLog, {1.0e-6, 1.0e6, 400003}, 1.0e-300, 1.0e-15) <= 1.0e-15);
-    CHECK(WorstError("Log", m::Log, LibLog, {0.5, 2.0, 400003}, 1.0e-300, 1.0e-15) <= 1.0e-15);
-    CHECK(WorstError("Log2", m::Log2, LibLog2, {1.0e-6, 1.0e6, 400003}, 1.0e-300, 1.0e-15) <= 1.0e-15);
+    CHECK(WorstError("Exp2", m::Exp2, LibExp2, {-1000.0, 1000.0, 400003}, 0.0, 2.5e-16) <= 2.5e-16);
+    CHECK(WorstError("Exp2", m::Exp2, LibExp2, {-1.0, 1.0, 400003}, 0.0, 2.5e-16) <= 2.5e-16);
+    CHECK(WorstError("Exp", m::Exp, LibExp, {-700.0, 700.0, 400003}, 0.0, 2.5e-16) <= 2.5e-16);
+    CHECK(WorstError("Exp", m::Exp, LibExp, {-2.0, 2.0, 400003}, 0.0, 2.5e-16) <= 2.5e-16);
+    CHECK(WorstError("Log", m::Log, LibLog, {1.0e-6, 1.0e6, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    CHECK(WorstError("Log", m::Log, LibLog, {0.5, 2.0, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    CHECK(WorstError("Log", m::Log, LibLog, {0.98, 1.02, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    CHECK(WorstError("Log2", m::Log2, LibLog2, {1.0e-6, 1.0e6, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    CHECK(WorstError("Log2", m::Log2, LibLog2, {0.98, 1.02, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
     CHECK(WorstError("Log1p", m::Log1p, LibLog1p, {-0.9, 4.0, 400003}, 1.0e-300, 1.0e-15) <= 1.0e-15);
     CHECK(WorstError("Log1p", m::Log1p, LibLog1p, {-1.0e-9, 1.0e-9, 4003}, 1.0e-300, 1.0e-15) <= 1.0e-15);
     CHECK(WorstError("Pow^1.5", FastPow15, LibPow15, {1.0e-3, 1.0e3, 400003}, 1.0e-300, 4.0e-15) <= 4.0e-15);
@@ -71,6 +86,21 @@ void Accuracy()
     CHECK(WorstError("Softplus", m::Softplus, LibSoftplus, {-60.0, 60.0, 400003}, 1.0e-300, 1.0e-14) <= 1.0e-14);
     CHECK(WorstError("Tanh", m::Tanh, LibTanh, {-25.0, 25.0, 400003}, 1.0e-300, 4.5e-16) <= 4.5e-16);
     CHECK(WorstError("TanhFast", m::TanhFast, LibTanh, {-25.0, 25.0, 400003}, 1.0, 4.31e-7) <= 4.31e-7);
+    CHECK(WorstError("TanhFast", m::TanhFast, LibTanh, {1.0, 20.0, 400003}, 1.0, 1.2e-8) <= 1.2e-8); // the Hermite tail
+    CHECK(WorstError("Sin", m::Sin, LibSin, {-10.0, 10.0, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    CHECK(WorstError("Sin", m::Sin, LibSin, {-1.0e6, 1.0e6, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    CHECK(WorstError("Cos", m::Cos, LibCos, {-10.0, 10.0, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    CHECK(WorstError("SinCos.s", SinCosSine, LibSin, {-100.0, 100.0, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    CHECK(WorstError("SinCos.c", SinCosCosine, LibCos, {-100.0, 100.0, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    // Tan: 1.4 ulp of its own below pi/4, 2.5 beyond, and the C library's 0.5.
+    CHECK(WorstError("Tan", m::Tan, LibTan, {-0.785, 0.785, 400003}, 1.0e-300, 4.3e-16) <= 4.3e-16);
+    CHECK(WorstError("Tan", m::Tan, LibTan, {-10.0, 10.0, 400003}, 1.0e-300, 6.7e-16) <= 6.7e-16);
+    // The turns forms as absolute errors: the long double reference's own
+    // rounding of 2 pi p would swamp a relative one at the zeros.
+    CHECK(WorstError("SinTurns", m::SinTurns, LibSinTurns, {-1.0, 1.0, 400003}, 1.0, 2.5e-16) <= 2.5e-16);
+    CHECK(WorstError("CosTurns", m::CosTurns, LibCosTurns, {-1.0, 1.0, 400003}, 1.0, 2.5e-16) <= 2.5e-16);
+    CHECK(WorstError("SinTurnsF", m::SinTurnsFast, LibSinTurns, {-3.0, 3.0, 400003}, 1.0, 7.0e-9) <= 7.0e-9);
+    CHECK(WorstError("CosTurnsF", m::CosTurnsFast, LibCosTurns, {-3.0, 3.0, 400003}, 1.0, 7.0e-9) <= 7.0e-9);
     CHECK(WorstError("Atan", m::Atan, LibAtan, {-50.0, 50.0, 400003}, 1.0e-300, 4.5e-16) <= 4.5e-16);
 }
 
@@ -82,23 +112,78 @@ void EdgeCases()
     CHECK(m::Exp2(2000.0) == inf);
     CHECK(m::Exp2(0.0) == 1.0);
     CHECK(m::Exp2(10.0) == 1024.0);
+    CHECK(m::Exp2(-1022.0) == std::ldexp(1.0, -1022) && m::Exp2(1023.0) == std::ldexp(1.0, 1023));
+    CHECK(m::Exp2(1023.99) == std::exp2(1023.99)); // near the top, still finite
+    CHECK(m::Exp2(1023.997) == inf);
     CHECK(std::isnan(m::Exp2(nan)));
+    CHECK(m::Exp(0.0) == 1.0 && m::Exp(-800.0) == 0.0 && m::Exp(710.0) == inf);
+    CHECK(std::fabs(m::Exp(709.7) / std::exp(709.7) - 1.0) < 2.5e-16);
+    CHECK(std::fabs(m::Exp(-708.3) / std::exp(-708.3) - 1.0) < 2.5e-16);
+    CHECK(std::isnan(m::Exp(nan)));
     CHECK(m::Log(0.0) == -inf);
     CHECK(std::isnan(m::Log(-1.0)));
     CHECK(m::Log(inf) == inf);
     CHECK(m::Log(1.0) == 0.0);
     CHECK(std::fabs(m::Log(4.9e-320) - std::log(4.9e-320)) < 1.0e-12); // subnormal
-    CHECK(m::Log2(8.0) == 3.0);
+    CHECK(m::Log2(8.0) == 3.0 && m::Log2(0.5) == -1.0 && m::Log2(inf) == inf && m::Log2(0.0) == -inf);
+    CHECK(std::fabs(m::Log2(4.9e-320) - std::log2(4.9e-320)) < 1.0e-12); // subnormal
+    CHECK(m::Log(std::numeric_limits<double>::max()) == std::log(std::numeric_limits<double>::max()));
+    CHECK(std::isnan(m::Log(nan)) && std::isnan(m::Log2(-1.0)));
     CHECK(m::Log1p(0.0) == 0.0);
     CHECK(m::Log1p(1.0e-300) == 1.0e-300);
     CHECK(m::Pow(0.0, 2.0) == 0.0);
     CHECK(m::Tanh(0.0) == 0.0);
+    CHECK(m::TanhFast(19.0) == 1.0 && m::TanhFast(-1.0e300) == -1.0 && std::isnan(m::TanhFast(nan)));
+    CHECK(m::Sin(0.0) == 0.0 && std::signbit(m::Sin(-0.0)) && m::Cos(0.0) == 1.0 && std::isnan(m::Sin(inf)));
+    CHECK(m::SinTurns(0.25) == 1.0 && m::SinTurns(0.5) == 0.0 && m::CosTurns(0.5) == -1.0 && m::CosTurns(1.0) == 1.0);
+    CHECK(m::SinTurns(1.0e6 + 0.25) == 1.0); // whole turns split off exactly
+    CHECK(m::Tan(0.0) == 0.0 && std::fabs(m::Tan(1.5) / std::tan(1.5) - 1.0) < 1.0e-15);
     CHECK(m::Tanh(30.0) == 1.0 && m::Tanh(-30.0) == -1.0);
     CHECK(m::TanhFast(0.0) == 0.0);
     CHECK(std::fabs(m::Atan(inf) - m::kHalfPi) < 1.0e-16);
     CHECK(m::Softplus(-800.0) == 0.0 && m::Softplus(800.0) == 800.0);
     CHECK(std::fabs(m::DecibelsToGain(-6.0205999132796239) - 0.5) < 1.0e-15);
     CHECK(std::fabs(m::GainToDecibels(10.0) - 20.0) < 1.0e-13);
+}
+
+bool SameBits(double a, double b) { return (a != a && b != b) || m::BitsOf(a) == m::BitsOf(b); }
+
+// Trunc, Floor, Ceil and Round against the C library bit for bit, signed
+// zeros included: the awkward values, then random doubles of every sign and
+// of magnitudes from 2^-60 to 2^60, where the fraction runs out.
+void Rounding()
+{
+    const double inf = std::numeric_limits<double>::infinity();
+    const double awkward[] = {0.0, -0.0, 0.5, -0.5, 0.49999999999999994, -0.49999999999999994, 1.5, -2.5,
+                              2.5000000000000004, 4503599627370495.5, -4503599627370495.5, 4503599627370496.0,
+                              -4503599627370497.0, 1.0e300, -1.0e300, 5.0e-324, -5.0e-324, inf, -inf,
+                              std::numeric_limits<double>::quiet_NaN()};
+    int mismatches = 0;
+    const auto check = [&](double x) {
+        mismatches += !SameBits(m::Trunc(x), std::trunc(x)) + !SameBits(m::Floor(x), std::floor(x))
+                    + !SameBits(m::Ceil(x), std::ceil(x)) + !SameBits(m::Round(x), std::round(x));
+    };
+    for (const double x : awkward)
+        check(x);
+    std::uint64_t state = 0x9e3779b97f4a7c15ull;
+    for (int i = 0; i < 2000000; ++i)
+    {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        const std::uint64_t exponent = 1023 - 60 + (state >> 57) % 121; // 2^-60 to 2^60
+        check(m::DoubleFromBits((state & 0x800fffffffffffffull) | exponent << 52));
+    }
+    CHECK(mismatches == 0);
+
+    int intMismatches = 0;
+    for (int i = 0; i < 2000000; ++i)
+    {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        const double x = (static_cast<double>(state >> 11) / 9007199254740992.0 - 0.5) * 4.0e9 / (1 + i % 1000);
+        intMismatches += m::FloorToInt(x) != static_cast<int>(std::floor(x));
+        intMismatches += m::RoundToInt(x) != static_cast<int>(std::lround(x));
+    }
+    CHECK(intMismatches == 0);
+    CHECK(m::RoundToInt(0.49999999999999994) == 0 && m::RoundToInt(-0.49999999999999994) == 0);
 }
 
 void Builtins()
@@ -117,6 +202,7 @@ int main()
 {
     Accuracy();
     EdgeCases();
+    Rounding();
     Builtins();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }
