@@ -79,6 +79,7 @@ Every header, what it gives you, where it came from and who uses it.
 | `Filters/Biquad.h` | a second-order section and the cookbook's high-pass, low-pass, peak, high-shelf and band-pass designs, prewarped at their corner | Keyra's `PianoModel.cpp` (Binaurel `Filters.h`, Retra `Filters.h` and Reboot `Render/Filters.h` are the others to compare) | — |
 | `Microphones/Microphone.h` | a microphone after its capsule: the first-order pattern, the gradient's lift near a source, its loss off axis, its maker's on-axis curve and its amplifier's second harmonic; the DPA 4006A, Schoeps MK 4 and MK 2S, Neumann M 150, Telefunken ELA M 251E, Shure SM57, Royer R-121 and Neumann U 87 Ai | Keyra's microphones in `PianoModel.cpp`, with the lift's leak made trapezoidal | — |
 | `Speakers/Loudspeaker.h` | a speaker cabinet as the electrical load an amp drives (Small's equivalent circuit, closed or open back, any series and parallel wiring) and its cones' velocity; Celestion's Vintage 30, G12T-75 and A-Type from their published specifications | new | — |
+| `Speakers/Radiation.h` | what a cone sends 1 m along its axis (a rigid piston, with sections fitted to the maker's chart for the breakup and the coil's real inductance), split at its breakup into the whole cone's part and the inner cone's, each reaching a point at any distance and angle as a baffled piston of its radius does; the Vintage 30, G12T-75 and A-Type cones | new | — |
 
 ## Planned
 
@@ -101,7 +102,7 @@ when the better copy changes its sound), and delete the product's copy.
 | `Pickups/PiezoCircuit.h` | a piezo element, its cable and preamp | Acustra, copied into Aculyre and Aculele |
 | `Pickups/MagneticPickup.h` | a magnetic pickup reading a string by the flux law | Electry, Basstra's copy |
 | `Amps/` | preamp stages, tone stacks, the other two power amps, and three guitar amp models with clean, overdrive and distortion channels | new, for Electry; Basstra adds its bass amps |
-| `Speakers/` | the cones' breakup and radiation, ported cabinets | new (Retra's `Speaker.h` is earlier work) |
+| `Speakers/` | ported cabinets | new (Retra's `Speaker.h` is earlier work) |
 | `Microphones/` | the ELA M 251E's loss off axis, once a polar plot of it is published | new |
 | `Reverbs/Church.h` | the church the organ stands in | Oregana `Nave.h`, used by the organ and by Churech |
 | `Reverbs/Room.h` | a room's diffuse field, a feedback delay network | Keyra's room in `PianoModel.cpp`; Respira `Room.h`, Binaurel `LateReverb`, Maremba's rooms are the others to compare |
@@ -154,6 +155,7 @@ C library on this machine.
 | 0.3.0 | `ConstexprSqrt` (correctly rounded), `ConstexprExp` and `ConstexprLog` (within 0.76 and 0.83 ulp) for tables built at compile time, the same on every platform. `Random`: one generator in place of the products' ten, with exact skip-ahead and a Gaussian about ten times faster than Box-Muller. `Double2` and `Float4` in place of eight copies, safe as members on the Rack's heap. |
 | 0.4.0 | A speaker cabinet as the load an amp drives, with Celestion's Vintage 30, G12T-75 and A-Type; junction diodes and the R3000; the push-pull power amp on its sagging supply, with Fender's Hot Rod Deluxe. `TubeCircuit` solves diodes too, and its Newton steps now keep to Armijo's rule on the sum of the residuals' squares, so a stage clipped hard into its flyback diodes converges; a pentode's plate below its cathode draws nothing (Koren's arctangent ran it backwards); tubes in parallel as one; the 6L6GC's capacitances from SED's data sheet (10, 0.6 and 6.5 pF, where they were the 6550's). |
 | 0.5.0 | Cookbook biquads, and microphones: Keyra's five (DPA 4006A, Schoeps MK 4 and MK 2S, Neumann M 150, Telefunken ELA M 251E) and the Shure SM57, Royer R-121 and Neumann U 87 Ai, each on its maker's curve, with the first-order pattern, the lift near a source (its leak now trapezoidal, which takes 0.3 dB of Keyra's lift off at 2 kHz 5 cm from a source) and the loss off axis, one shelf fitted to each published polar plot (the ELA M 251E has none) under a 1 - cos law. |
+| 0.6.0 | A cone's sound at any distance and angle: what it sends along its axis, from the rigid piston and Celestion's charts, the whole cone below its breakup and the inner cone above, each with a baffled piston's level and angle. |
 
 ## Licensing
 

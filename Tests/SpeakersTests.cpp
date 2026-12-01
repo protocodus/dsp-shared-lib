@@ -1,15 +1,19 @@
 // ProtocodusDSP.Speakers: the conversions against Celestion's published
 // table, and the stamped speaker against Small's impedance, his closed-box
-// resonance and the cone's own equation of motion, all in closed form.
+// resonance and the cone's own equation of motion, all in closed form; the
+// cones' sound against Celestion's charts, and its paths against the baffled
+// piston's closed forms.
 
 #include "Check.h"
 
 #include "ProtocodusDSP/Circuits/LinearCircuit.h"
 #include "ProtocodusDSP/Speakers/Loudspeaker.h"
+#include "ProtocodusDSP/Speakers/Radiation.h"
 
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <memory>
 
 using namespace protocodus::dsp;
 using speakers::Cabinet;
@@ -177,6 +181,190 @@ void VelocityFollowsTheForce()
     CHECK(worst < 1e-9);
 }
 
+
+// ---- Radiation -----------------------------------------------------------
+
+// Celestion's charts (each speaker's 8-ohm frequency response on
+// celestion.com), read at these points: dB SPL at 2.83 V, 1 m, on axis.
+struct ChartPoint
+{
+    double hertz, decibels;
+};
+
+constexpr ChartPoint kATypeChart[] = {{50, 88.4},    {100, 95.3},   {200, 97.7},   {400, 96.9},
+                                      {700, 99.9},   {1000, 97.3},  {1500, 101.6}, {2000, 102.8},
+                                      {2500, 102.7}, {3000, 103.4}, {3500, 101.6}, {4000, 99.9},
+                                      {5000, 87.6},  {6000, 81.1},  {8000, 80.4},  {10000, 75.4}};
+constexpr ChartPoint kVintage30Chart[] = {{50, 87.8},    {100, 94.5},   {200, 98.1},   {400, 98.1},
+                                          {700, 100.7},  {1000, 100.9}, {1500, 101.3}, {2000, 103.6},
+                                          {2500, 103.9}, {3000, 104.3}, {3500, 104.2}, {4000, 102.4},
+                                          {5000, 96.6},  {6000, 86.1},  {8000, 78.5},  {10000, 80.1}};
+constexpr ChartPoint kG12T75Chart[] = {{50, 87.6},    {100, 94.9},   {200, 97.7},   {400, 96.9},
+                                       {700, 99.3},   {1000, 99.1},  {1500, 99.3},  {2000, 103.0},
+                                       {2500, 105.7}, {3000, 104.5}, {3500, 99.8},  {4000, 96.5},
+                                       {5000, 95.6},  {6000, 81.8},  {8000, 80.6},  {10000, 72.5}};
+
+constexpr double kChartRate = 48000.0;
+
+// The pressure phasor a path gives, the cone in free air driven at 2.83 V by
+// a sine of f, at 48 kHz. Half a second settles the cone's resonance; the
+// next half second holds a whole number of periods of any even f, so the
+// demodulation is exact.
+Complex ConePressure(const DriverParameters& driver, const speakers::ConeParameters& parameters, double f,
+                     double distance, double sine)
+{
+    circuits::LinearCircuit<3, 3, 1, 2> circuit;
+    circuit.AddVoltageInput(1);
+    const auto load = speakers::Load(driver, Cabinet {});
+    const int motional = speakers::AddLoudspeaker(circuit, 1, 0, 2, 3, load);
+    circuit.Prepare(kChartRate);
+    auto cone = std::make_unique<speakers::Cone>();
+    cone->Prepare(parameters, driver, kChartRate);
+    speakers::ConePath path;
+    path.Aim(*cone, distance, sine, 1.0);
+    const int settle = 24000, measured = 24000;
+    Complex sum;
+    double u[1] = {0.0}, y[1] = {0.0};
+    for (int n = 0; n < settle + measured; ++n)
+    {
+        const double phase = 2.0 * kPi * f * n / kChartRate;
+        u[0] = 2.83 * std::sin(phase);
+        circuit.Process(u, y);
+        cone->Process(y[motional] * load.velocityPerVolt);
+        const double p = path.Process(*cone);
+        if (n >= settle)
+            sum += p * std::polar(1.0, -phase);
+    }
+    // sin(phase) demodulates to amplitude / (2 j): the phasor of the sine.
+    return sum * Complex(0.0, 2.0 / measured);
+}
+
+// Each cone 1 m along its axis against its chart, to the figures its
+// constants promise: below 6 kHz, and from there up, where the cones are
+// 20 dB down and the fit weighed them half.
+void ConesMeetTheirCharts()
+{
+    struct Case
+    {
+        const char* name;
+        const DriverParameters& driver;
+        const speakers::ConeParameters& cone;
+        const ChartPoint* chart;
+        double below, above;
+    };
+    const Case cases[] = {
+        {"A-Type", speakers::kCelestionAType, speakers::kATypeCone, kATypeChart, 2.3, 4.8},
+        {"Vintage 30", speakers::kCelestionVintage30, speakers::kVintage30Cone, kVintage30Chart, 1.6, 6.5},
+        {"G12T-75", speakers::kCelestionG12T75, speakers::kG12T75Cone, kG12T75Chart, 2.4, 5.2},
+    };
+    for (const Case& c : cases)
+    {
+        double worstBelow = 0.0, worstAbove = 0.0;
+        for (int i = 0; i < 16; ++i)
+        {
+            const ChartPoint& point = c.chart[i];
+            const double spl = 20.0 * std::log10(std::abs(ConePressure(c.driver, c.cone, point.hertz, 1.0, 0.0)) / 20e-6);
+            double& worst = point.hertz < 6000.0 ? worstBelow : worstAbove;
+            worst = std::fmax(worst, std::fabs(spl - point.decibels));
+        }
+        std::printf("%s against its chart: within %.2f dB below 6 kHz, %.2f above\n", c.name, worstBelow, worstAbove);
+        CHECK(worstBelow <= c.below);
+        CHECK(worstAbove <= c.above);
+    }
+}
+
+// Far along the axis a path falls as the piston's level and arrives R / c
+// later: its phasor against the 1 m path's, at 100 Hz, where the inner cone
+// carries a hundredth of the sound and both parts' levels agree to 0.3%.
+void PathsTakeTheirTimeAndLevel()
+{
+    const double f = 100.0;
+    const Complex reference = ConePressure(speakers::kCelestionVintage30, speakers::kVintage30Cone, f, 1.0, 0.0);
+    double worstLevel = 0.0, worstPhase = 0.0;
+    for (double distance : {2.0, 4.0, 8.0})
+    {
+        const Complex got = ConePressure(speakers::kCelestionVintage30, speakers::kVintage30Cone, f, distance, 0.0);
+        const double a = 0.13, want = (std::sqrt(distance * distance + a * a) - distance) / (std::sqrt(1.0 + a * a) - 1.0);
+        const Complex ratio = got / reference;
+        const double lag = 2.0 * kPi * f * (distance - 1.0) / speakers::kSoundSpeed;
+        worstLevel = std::fmax(worstLevel, std::fabs(std::abs(ratio) / want - 1.0));
+        worstPhase = std::fmax(worstPhase, std::fabs(std::arg(ratio * std::polar(1.0, lag))));
+    }
+    std::printf("Paths at 2, 4 and 8 m: level within %.2g, time within %.2g rad of the piston at 100 Hz\n", worstLevel,
+                worstPhase);
+    CHECK(worstLevel < 1e-3);
+    CHECK(worstPhase < 1e-3);
+}
+
+// The level law is the baffled piston's exact on-axis pressure,
+// |2 sin(k (sqrt(z^2 + a^2) - z) / 2)|, in its low-frequency limit: at 20 Hz,
+// from touching the cone to 4 m, for the whole cone and the inner one.
+void PistonLevelMatchesTheClosedForm()
+{
+    const double k = 2.0 * kPi * 20.0 / speakers::kSoundSpeed;
+    double worst = 0.0;
+    for (double a : {0.13, 0.04})
+    {
+        auto exact = [&](double z) { return std::fabs(2.0 * std::sin(k * (std::sqrt(z * z + a * a) - z) / 2.0)); };
+        for (double z = 0.0; z <= 4.0; z += 0.005)
+            worst = std::fmax(worst, std::fabs(speakers::PistonLevel(z, a) / (exact(z) / exact(1.0)) - 1.0));
+    }
+    std::printf("Piston level: within %.2g of the exact piston at 20 Hz\n", worst);
+    CHECK(worst < 1e-3);
+}
+
+// J1 by its power series, which holds to 1e-12 up to the arguments used here.
+double BesselJ1(double v)
+{
+    double term = v / 2.0, sum = term;
+    for (int m = 1; m < 60; ++m)
+    {
+        term *= -(v * v / 4.0) / (m * (m + 1.0));
+        sum += term;
+    }
+    return sum;
+}
+
+// The angle's low-pass against the envelope of the piston's 2 J1(v) / v: the
+// pattern itself over the main lobe, and beyond it the larger of the pattern
+// and its sidelobes' envelope sqrt(8 / pi) v^-1.5 (from J1's large-argument
+// form), which runs through the nulls. The low-pass is the analog prototype
+// of the section, for two radii and three angles.
+void PistonAngleFollowsTheEnvelope()
+{
+    double worst = 0.0;
+    for (double a : {0.13, 0.04})
+        for (double sine : {0.25, 0.5, 1.0})
+        {
+            const filters::Section s = speakers::PistonAngle(a, sine);
+            for (double v = 0.01; v <= 12.0; v += 0.01)
+            {
+                const double pattern = std::fabs(2.0 * BesselJ1(v) / v);
+                const double envelope = v < 2.0 ? pattern : std::fmax(pattern, std::sqrt(8.0 / kPi) * std::pow(v, -1.5));
+                const double x = v * speakers::kSoundSpeed / (2.0 * kPi * a * sine) / s.hertz;
+                const double lowPass = 1.0 / std::sqrt((1.0 - x * x) * (1.0 - x * x) + (x / s.q) * (x / s.q));
+                worst = std::fmax(worst, std::fabs(20.0 * std::log10(lowPass / envelope)));
+            }
+        }
+    std::printf("Piston angle: within %.2f dB of 2 J1(v) / v's envelope up to v = 12\n", worst);
+    CHECK(worst <= 1.6);
+}
+
+// A microphone 1 cm and 30 cm off the cone, moved from the cap to the edge
+// (13 cm across): how much more of the inner cone's level it loses than of
+// the whole cone's, as Radiation.h's header says.
+void CloseMicrophoneLosesTheInnerConeFirst()
+{
+    auto loss = [](double distance, double radius) {
+        const double edge = std::sqrt(distance * distance + 0.13 * 0.13);
+        return 20.0 * std::log10(speakers::PistonLevel(distance, radius) / speakers::PistonLevel(edge, radius));
+    };
+    const double close = loss(0.01, 0.04) - loss(0.01, 0.13), far = loss(0.3, 0.04) - loss(0.3, 0.13);
+    std::printf("Cap to edge: the inner cone loses %.2f dB more at 1 cm, %.3f at 30 cm\n", close, far);
+    CHECK(std::fabs(close - 7.3) < 0.05);
+    CHECK(std::fabs(far - 0.05) < 0.005);
+}
+
 } // namespace
 
 int main()
@@ -185,5 +373,10 @@ int main()
     ImpedanceMatchesSmall();
     ClosedBoxRaisesTheResonance();
     VelocityFollowsTheForce();
+    ConesMeetTheirCharts();
+    PathsTakeTheirTimeAndLevel();
+    PistonLevelMatchesTheClosedForm();
+    PistonAngleFollowsTheEnvelope();
+    CloseMicrophoneLosesTheInnerConeFirst();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Speakers");
 }
