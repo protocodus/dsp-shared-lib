@@ -83,22 +83,25 @@ public:
     void Accumulate(const double* x, int columns, math::Double2* sums, int pairCount) const noexcept
     {
         int p = 0;
-        for (; p + 4 <= pairCount; p += 4)
-        {
-            math::Double2 s0 = sums[p], s1 = sums[p + 1], s2 = sums[p + 2], s3 = sums[p + 3];
-            for (int k = 0; k < columns; ++k)
+        // Under four pairs there is nothing to unroll, and GCC would warn
+        // of the fourth pair's index past the array.
+        if constexpr (kPairs >= 4)
+            for (; p + 4 <= pairCount; p += 4)
             {
-                const math::Double2 xk = math::Double2::Splat(x[k]);
-                s0 = math::MulAdd(s0, Pair(p, k), xk);
-                s1 = math::MulAdd(s1, Pair(p + 1, k), xk);
-                s2 = math::MulAdd(s2, Pair(p + 2, k), xk);
-                s3 = math::MulAdd(s3, Pair(p + 3, k), xk);
+                math::Double2 s0 = sums[p], s1 = sums[p + 1], s2 = sums[p + 2], s3 = sums[p + 3];
+                for (int k = 0; k < columns; ++k)
+                {
+                    const math::Double2 xk = math::Double2::Splat(x[k]);
+                    s0 = math::MulAdd(s0, Pair(p, k), xk);
+                    s1 = math::MulAdd(s1, Pair(p + 1, k), xk);
+                    s2 = math::MulAdd(s2, Pair(p + 2, k), xk);
+                    s3 = math::MulAdd(s3, Pair(p + 3, k), xk);
+                }
+                sums[p] = s0;
+                sums[p + 1] = s1;
+                sums[p + 2] = s2;
+                sums[p + 3] = s3;
             }
-            sums[p] = s0;
-            sums[p + 1] = s1;
-            sums[p + 2] = s2;
-            sums[p + 3] = s3;
-        }
         for (; p < pairCount; ++p)
         {
             math::Double2 s = sums[p];
