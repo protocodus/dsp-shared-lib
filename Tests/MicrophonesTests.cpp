@@ -165,6 +165,31 @@ void MeetsItsPolarPlot(const char* name, const MicrophoneParameters& p, const Re
     CHECK(worst <= within);
 }
 
+// On its axis a microphone's shelf passes the input unchanged, to the bit,
+// so a caller that never turns it hears what it heard before the shelf.
+void OnAxisTheShelfPassesUnchanged()
+{
+    bool same = true;
+    for (const MicrophoneParameters* p : {&microphones::kDpa4006A, &microphones::kSchoepsMk4, &microphones::kSchoepsMk2S,
+                                         &microphones::kNeumannM150, &microphones::kShureSm57, &microphones::kNeumannU87Ai})
+    {
+        MicrophoneParameters bare = *p;
+        bare.offAxis = {};
+        Microphone with, without;
+        with.Prepare(*p, kRate);
+        without.Prepare(bare, kRate);
+        unsigned noise = 1;
+        for (int n = 0; n < 48000; ++n)
+        {
+            noise = noise * 1664525u + 1013904223u;
+            const double x = static_cast<double>(noise >> 8) / 8388608.0 - 1.0;
+            same = same && with.Process(x) == without.Process(x);
+        }
+    }
+    std::printf("On axis the off-axis shelf %s\n", same ? "passes the input bit for bit" : "changes the output");
+    CHECK(same);
+}
+
 } // namespace
 
 int main()
@@ -213,7 +238,37 @@ int main()
         {30.0, 4000.0, -0.8},  {45.0, 4000.0, -1.8},  {60.0, 4000.0, -3.1},   {90.0, 4000.0, -5.6},
         {30.0, 8000.0, -0.6},  {45.0, 8000.0, -1.3},  {60.0, 8000.0, -1.8},   {90.0, 8000.0, -2.0},
         {30.0, 16000.0, -3.9}, {45.0, 16000.0, -9.0}, {60.0, 16000.0, -16.3}, {90.0, 16000.0, -24.0}};
-    MeetsItsPolarPlot("Neumann U 87 Ai", microphones::kNeumannU87Ai, u87Polar, 1.6);
+    MeetsItsPolarPlot("Neumann U 87 Ai", microphones::kNeumannU87Ai, u87Polar, 0.9);
+    // DPA 4006A on its free-field grid, both sides averaged.
+    const Reading dpaPolar[] = {
+        {30.0, 1000.0, 0.0},   {45.0, 1000.0, -0.1},  {60.0, 1000.0, 0.0},   {90.0, 1000.0, 0.0},
+        {90.0, 2000.0, -1.55}, {90.0, 4000.0, -1.9},  {30.0, 8000.0, -0.6},  {45.0, 8000.0, -1.25},
+        {60.0, 8000.0, -2.5},  {90.0, 8000.0, -4.05}, {30.0, 16000.0, -1.35}, {45.0, 16000.0, -3.35},
+        {60.0, 16000.0, -5.5}, {90.0, 16000.0, -9.85}, {30.0, 20000.0, -2.3}, {45.0, 20000.0, -4.85},
+        {60.0, 20000.0, -7.65}, {90.0, 20000.0, -13.15}};
+    MeetsItsPolarPlot("DPA 4006A", microphones::kDpa4006A, dpaPolar, 1.1);
+    // Schoeps MK 4: 2 kHz lies under the other curves and is not read.
+    const Reading mk4Polar[] = {
+        {30.0, 1000.0, -0.6}, {45.0, 1000.0, -1.5}, {60.0, 1000.0, -2.8},   {90.0, 1000.0, -6.7},
+        {30.0, 4000.0, -0.8}, {45.0, 4000.0, -1.8}, {60.0, 4000.0, -3.2},   {90.0, 4000.0, -7.5},
+        {30.0, 8000.0, -0.5}, {45.0, 8000.0, -1.2}, {60.0, 8000.0, -2.4},   {90.0, 8000.0, -6.3},
+        {45.0, 16000.0, -3.7}, {60.0, 16000.0, -5.3}, {90.0, 16000.0, -8.8}};
+    MeetsItsPolarPlot("Schoeps MK 4", microphones::kSchoepsMk4, mk4Polar, 1.4);
+    // Schoeps MK 2 family, where the curves can be told apart.
+    const Reading mk2sPolar[] = {
+        {30.0, 1000.0, 0.0},  {45.0, 1000.0, 0.0},  {60.0, 1000.0, 0.0},   {90.0, 1000.0, -0.2},
+        {60.0, 2000.0, -0.6}, {90.0, 2000.0, -1.1}, {30.0, 4000.0, -0.6},  {45.0, 4000.0, -0.8},
+        {60.0, 4000.0, -1.3}, {90.0, 4000.0, -2.3}, {45.0, 8000.0, -1.9},  {60.0, 8000.0, -3.2},
+        {90.0, 8000.0, -5.7}, {30.0, 16000.0, -2.1}, {60.0, 16000.0, -7.0}, {90.0, 16000.0, -11.6}};
+    MeetsItsPolarPlot("Schoeps MK 2S", microphones::kSchoepsMk2S, mk2sPolar, 1.0);
+    // Neumann M 150 Tube.
+    const Reading m150Polar[] = {
+        {30.0, 1000.0, -0.1},  {45.0, 1000.0, -0.3},  {60.0, 1000.0, -0.5},  {90.0, 1000.0, -0.8},
+        {30.0, 2000.0, -0.4},  {45.0, 2000.0, -0.9},  {60.0, 2000.0, -1.6},  {90.0, 2000.0, -3.6},
+        {30.0, 4000.0, -0.3},  {45.0, 4000.0, -0.6},  {60.0, 4000.0, -1.0},  {90.0, 4000.0, -2.0},
+        {30.0, 8000.0, -0.5},  {45.0, 8000.0, -1.0},  {60.0, 8000.0, -1.8},  {90.0, 8000.0, -3.6},
+        {30.0, 16000.0, -1.1}, {45.0, 16000.0, -2.0}, {60.0, 16000.0, -3.2}, {90.0, 16000.0, -8.4}};
+    MeetsItsPolarPlot("Neumann M 150", microphones::kNeumannM150, m150Polar, 1.7);
 
     MeetsItsDistortion("DPA 4006A", microphones::kDpa4006A);
     MeetsItsDistortion("Schoeps MK 4", microphones::kSchoepsMk4);
@@ -221,5 +276,6 @@ int main()
     MeetsItsDistortion("Telefunken ELA M 251E", microphones::kTelefunkenElaM251E);
     MeetsItsDistortion("Neumann U 87 Ai", microphones::kNeumannU87Ai);
     NearFieldLiftsTheGradient();
+    OnAxisTheShelfPassesUnchanged();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Microphones");
 }

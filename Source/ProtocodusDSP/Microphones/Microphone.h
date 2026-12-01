@@ -23,9 +23,10 @@
 // A capsule is not first order in the treble: its size and housing narrow
 // or widen it there. Each microphone carries one section, fitted to its
 // polar plot as the loss at 90 degrees beyond the pattern, whose decibels
-// scale with sin^2 of the angle (an estimate of the law in between, which
-// the U 87 Ai's plot holds to within 1.6 dB from 30 to 90 degrees). A
-// microphone whose plot has not been read carries none.
+// scale with 1 - cos(angle). That law is an estimate: it holds the five
+// plots read here at 30, 45, 60 and 90 degrees to within 1.7 dB, where
+// sin^2 of the angle held them to within 2.9. Behind the microphone no plot
+// checks it. A microphone whose plot has not been read carries none.
 //
 // The on-axis curve is the maker's typical one, fitted with cookbook
 // sections at 48 kHz, and the curvature gives the distortion its data sheet
@@ -54,34 +55,62 @@ struct MicrophoneParameters
 // DPA 4006A, a pressure omni, with its free-field grid: flat to 10 kHz and
 // about 1 dB up from there to 20 kHz (the grid's published response), 20 Hz
 // to 20 kHz within 2 dB; under 1 % THD to 139 dB SPL peak, 136 RMS (spec).
-// Fitted within 0.2 dB.
-constexpr MicrophoneParameters kDpa4006A {
-    0.0, {{filters::Shape::HighPass, 8.0, 0.73, 0.0}, {filters::Shape::HighShelf, 12934.0, 0.84, 1.11}}, 2, {}, 0.01, 136.0};
+// Fitted within 0.2 dB. Its polar plot with that grid, at 90 degrees: 0 dB
+// at 1 kHz, -1.6 at 2, -1.9 at 4, -4.1 at 8, -9.9 at 16 and -13.2 at 20
+// (spec: dpa.com, read); the shelf is fitted to it from 30 to 90 degrees
+// within 1.1 dB.
+constexpr MicrophoneParameters kDpa4006A {0.0,
+                                          {{filters::Shape::HighPass, 8.0, 0.73, 0.0},
+                                           {filters::Shape::HighShelf, 12934.0, 0.84, 1.11}},
+                                          2,
+                                          {filters::Shape::HighShelf, 13467.0, 0.39, -16.64},
+                                          0.01,
+                                          136.0};
 
 // Schoeps CMC 6 MK 4, a cardioid: in the far field -3.2 dB at 50 Hz, -1.3
 // at 100, flat from 200 Hz, a 0.5 dB rise at 7.5 kHz (schoeps.de, MK 4 +
-// CMC 6); THD under 0.5 % to 131 dB SPL (spec). Fitted within 0.3 dB.
-constexpr MicrophoneParameters kSchoepsMk4 {
-    0.5, {{filters::Shape::HighPass, 27.0, 0.42, 0.0}, {filters::Shape::Peak, 7494.0, 2.62, 0.51}}, 2, {}, 0.005, 131.0};
+// CMC 6); THD under 0.5 % to 131 dB SPL (spec). Fitted within 0.3 dB. Its
+// polar plot (schoeps.de, read) is a little narrower than a cardioid, -6.7
+// dB at 90 degrees at 1 kHz and -7.5 at 4, while 16 kHz falls to -3.7 at
+// 45 and -8.8 at 90; the shelf is fitted to 1 to 16 kHz from 30 to 90
+// degrees within 1.4 dB.
+constexpr MicrophoneParameters kSchoepsMk4 {0.5,
+                                            {{filters::Shape::HighPass, 27.0, 0.42, 0.0},
+                                             {filters::Shape::Peak, 7494.0, 2.62, 0.51}},
+                                            2,
+                                            {filters::Shape::HighShelf, 15703.0, 0.57, -6.87},
+                                            0.005,
+                                            131.0};
 
 // Schoeps CMC 6 MK 2S, an omni with a moderate lift for the diffuse field
 // at the reverberation radius: flat to 3.7 kHz, +1 dB at 5, +3 at 10 and
 // +3.9 at 15 to 18 kHz (schoeps.de, MK 2S + CMC 6); THD under 0.5 % to 131
-// dB SPL (spec). Fitted within 0.6 dB.
-constexpr MicrophoneParameters kSchoepsMk2S {
-    0.0, {{filters::Shape::Peak, 11530.0, 0.62, 2.13}, {filters::Shape::Peak, 20108.0, 0.3, 3.34}}, 2, {}, 0.005, 131.0};
+// dB SPL (spec). Fitted within 0.6 dB. The polar plot Schoeps draws for its
+// MK 2 family, at 90 degrees: -0.2 dB at 1 kHz, -1.1 at 2, -2.3 at 4, -5.7
+// at 8 and -11.6 at 16 (schoeps.de, read); the shelf is fitted to it from
+// 30 to 90 degrees within 1.0 dB.
+constexpr MicrophoneParameters kSchoepsMk2S {0.0,
+                                             {{filters::Shape::Peak, 11530.0, 0.62, 2.13},
+                                              {filters::Shape::Peak, 20108.0, 0.3, 3.34}},
+                                             2,
+                                             {filters::Shape::HighShelf, 10575.0, 0.42, -16.15},
+                                             0.005,
+                                             131.0};
 
 // Neumann M 150 Tube, a pressure omni flush in a 40 mm sphere, filter at
 // LIN: flat to 1 kHz, +3.7 dB at 3.2 kHz, +2.5 at 5, +4.4 at 9, 0 at 16 and
 // -4 at 20 kHz (neumann.com, its frequency diagram); the valve gives 0.5 %
 // THD at 114 dB SPL and 5 % at 134, which one second-order term gives both
-// (spec). Fitted within 0.7 dB.
+// (spec). Fitted within 0.7 dB. Its polar plot at 90 degrees: -0.8 dB at
+// 1 kHz, -3.6 at 2, -2.0 at 4, -3.6 at 8 and -8.4 at 16 (neumann.com, its
+// SVG, read). The sphere narrows 2 kHz more than 4, which one shelf cannot
+// follow: it is fitted from 30 to 90 degrees within 1.7 dB.
 constexpr MicrophoneParameters kNeumannM150 {0.0,
                                              {{filters::Shape::Peak, 3136.0, 0.96, 3.39},
                                               {filters::Shape::Peak, 8948.0, 1.22, 4.07},
                                               {filters::Shape::LowPass, 19203.0, 0.73, 0.0}},
                                              3,
-                                             {},
+                                             {filters::Shape::HighShelf, 5119.0, 0.29, -7.87},
                                              0.005,
                                              114.0};
 
@@ -91,7 +120,8 @@ constexpr MicrophoneParameters kNeumannM150 {0.0,
 // easing below 100 Hz (spec). Those peaks' heights are not published: they
 // are set at 2.5 and 3 dB, inside the rated tolerance, and -3 dB at 30 Hz
 // (estimate). Under 1 % THD to 138 dB SPL (spec: Telefunken USA). Fitted
-// within 1 dB.
+// within 1 dB. No polar plot is published, so it loses nothing off axis
+// beyond its cardioid.
 constexpr MicrophoneParameters kTelefunkenElaM251E {0.5,
                                                     {{filters::Shape::HighPass, 23.0, 0.57, 0.0},
                                                      {filters::Shape::Peak, 5037.0, 1.22, 2.36},
@@ -152,7 +182,7 @@ constexpr MicrophoneParameters kRoyerR121 {1.0,
 // within 1 dB from 500 Hz to 4 kHz out to 90 degrees, while at 90 degrees
 // 8 kHz widens to -2 dB and 16 kHz narrows to -24 (spec: neumann.com, the
 // diagrams' SVGs, read). The shelf is fitted to its 30 to 90 degrees from
-// 1 to 16 kHz within 1.6 dB. 0.5 % THD at 117 dB SPL (spec). Fitted
+// 1 to 16 kHz within 0.9 dB. 0.5 % THD at 117 dB SPL (spec). Fitted
 // within 0.6 dB.
 constexpr MicrophoneParameters kNeumannU87Ai {0.5,
                                               {{filters::Shape::HighPass, 18.0, 0.35, 0.0},
@@ -161,7 +191,7 @@ constexpr MicrophoneParameters kNeumannU87Ai {0.5,
                                                {filters::Shape::LowPass, 17969.0, 0.4, 0.0},
                                                {filters::Shape::LowPass, 21004.0, 1.07, 0.0}},
                                               5,
-                                              {filters::Shape::HighShelf, 12500.0, 1.44, -14.44},
+                                              {filters::Shape::HighShelf, 14229.0, 3.78, -13.13},
                                               0.005,
                                               117.0};
 
@@ -217,7 +247,7 @@ public:
         axis = Pattern(parameters.gradient, cosine);
         lift = nearLift * cosine;
         filters::Section s = parameters.offAxis;
-        s.decibels *= 1.0 - cosine * cosine;
+        s.decibels *= 1.0 - cosine;
         const filters::Biquad d = filters::Design(s, rate);
         tilt.b0 = d.b0;
         tilt.b1 = d.b1;
