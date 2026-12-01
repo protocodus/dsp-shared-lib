@@ -62,8 +62,9 @@ Every header, what it gives you, where it came from and who uses it.
 
 | File | What it gives you | From | Used by |
 | --- | --- | --- | --- |
-| `Math/Builtins.h` | `Sqrt`, `Abs`, `Copysign`, `IsFinite`, bit casts, `FloorToInt`, `RoundToInt`, `PowerOfTwo`, `Min`/`Max`/`Clamp` and constants: each one instruction under the Rack's `-fno-builtin` | the `DspMath.h` of Oregana, Respira and Aculyre, Binaurel's `Builtins.h`, Retra's `RetraMath.h` | — |
-| `Math/FastMath.h` | `Exp2`, `Exp`, `Log`, `Log2`, `Log1p`, `Pow`, `Softplus`, `Tanh`, `TanhFast`, `Atan`, `DecibelsToGain`, `GainToDecibels`, with no libm call; each with its tested error bound | Cephes kernels (as Press78's `FastMath.h` carried `Exp2`), YouKnow's PolyZoned tanh | — |
+| `Math/Builtins.h` | `Sqrt`, `Abs`, `Copysign`, `IsFinite`, bit casts, `FloorToInt`, `RoundToInt`, `PowerOfTwo`, `Min`/`Max`/`Clamp` and constants: each one instruction under the Rack's `-fno-builtin`; `Trunc`, `Floor`, `Ceil` and `Round`, bit for bit the C library's without its call | the `DspMath.h` of Oregana, Respira and Aculyre, Binaurel's `Builtins.h`, Retra's `RetraMath.h`; Press78's round | — |
+| `Math/FastMath.h` | `Exp2`, `Exp`, `Log`, `Log2`, `Log1p`, `Pow`, `Softplus`, `Tanh`, `TanhFast`, `Atan`, `Sin`, `Cos`, `SinCos`, `SinTurns`, `CosTurns`, `SinCosTurns`, `SinTurnsFast`, `CosTurnsFast`, `Tan`, `DecibelsToGain`, `GainToDecibels`, with no libm call; each with its tested error bound | Ceres's table exp2 (on 128 entries), ARM's table log, fdlibm's sin and cos, Cephes's tan, tanh and atan, YouKnow's PolyZoned tanh with its Hermite tail | — |
+| `Math/FastMathTables.h` | the tables `FastMath.h` reads, written by `Tools/generate_math_tables.py` from exact arithmetic; `ProtocodusDSP.MathTables` fails when they differ | new | — |
 | `Math/HermiteTable.h` | a smooth function of one variable as a table of cubic pieces, built at setup from the function and its slope, read per sample for both | new | — |
 | `Circuits/LinearCircuit.h` | any circuit of resistors, capacitors, inductors and pots, driven by voltage and current inputs, as a discrete state space (trapezoidal, the bilinear transform); re-discretised when a pot moves, keeping its charge; the steady state for constant inputs | new | — |
 | `Tubes/Triode.h` | a triode's plate and grid currents and their slopes for a Newton solver (Dempwolf and Zölzer's law); the 12AX7 | new (Retra's 12AX7 and Electry's tube tables are earlier work) | — |
@@ -79,7 +80,6 @@ when the better copy changes its sound), and delete the product's copy.
 
 | File | What it will give you | Today in |
 | --- | --- | --- |
-| `Math/FastMath.h` (more) | `Sin`, `Cos` and both at once; the zoned tanh tables | Press78 `FastMath.h`, Maremba `FastSinCos`, YouKnow `zonedHermiteTanh` |
 | `Math/Simd.h` | two- and four-lane vectors that keep each lane's scalar arithmetic, aligned for the Rack's 8-byte heap | Keyra `Four.h`, Maremba `SimdLanes.h`, Aculyre `Pair.h`, Oregana `DspMath.h`, YouKnow `Double2`, Binaurel, Remit and Unrest `Simd.h` |
 | `Math/CpuFeatures.h` | AVX2 detection with no runtime library | Aculyre and Acukoto `CpuFeatures.h` |
 | `Filters/Thiran.h`, `Filters/StringLoss.h` | the fractional-delay allpass design and a string's loss sections | Acustra, copied unchanged into Aculyre and Aculele |
@@ -142,6 +142,7 @@ C library on this machine.
 | Version | Change |
 | --- | --- |
 | 0.1.0 | The library's layout, rules and checks; fast maths, Hermite tables, linear circuits, and the 12AX7, 6L6GC, EL34 and 6550. |
+| 0.2.0 | Fast maths gathered from the products: `Exp2` and `Exp` on a 128-entry table (within 0.52 ulp, where `Exp` was 441 ulp out near 700) and `Log` and `Log2` on another (0.75 and 0.85 ulp, from 2.9 and 3.9), all faster; `Sin`, `Cos`, `Tan` and the turns forms, and `SinTurnsFast`; `TanhFast` without an exponential up to 19; exact `Trunc`, `Floor`, `Ceil` and `Round`; `RoundToInt` no longer rounds 0.49999999999999994 up. Every result of `Exp`, `Exp2`, `Log`, `Log2`, `Pow`, `Softplus`, `Tanh` and `TanhFast` at or above 1 may move in its last bits. |
 
 ## Licensing
 
