@@ -113,11 +113,11 @@ constexpr FormulationSpec GetFormulationSpec(TapeFormulation f) noexcept
     switch (f)
     {
         case TapeFormulation::Flux185: return { 0.78, 0.44, 0.24, 0.70, 0.65, 0.00, 0.00, +3.0 };
-        case TapeFormulation::Flux250: return { 1.00, 0.48, 0.22, 0.75, 0.85, 0.22, 0.00,  0.0 };
-        case TapeFormulation::Flux355: return { 1.22, 0.52, 0.20, 0.80, 1.08, 0.30, 0.08, -2.0 };
-        case TapeFormulation::Flux510: return { 1.38, 0.56, 0.18, 0.84, 1.25, 0.34, 0.10, -3.5 };
+        case TapeFormulation::Flux250: return { 1.00, 0.48, 0.22, 0.75, 0.85, 0.12, 0.00,  0.0 };
+        case TapeFormulation::Flux355: return { 1.22, 0.52, 0.20, 0.80, 1.08, 0.20, 0.04, -2.0 };
+        case TapeFormulation::Flux510: return { 1.38, 0.56, 0.18, 0.84, 1.25, 0.28, 0.06, -3.5 };
     }
-    return { 1.00, 0.48, 0.22, 0.75, 0.85, 0.22, 0.00, 0.0 };
+    return { 1.00, 0.48, 0.22, 0.75, 0.85, 0.12, 0.00, 0.0 };
 }
 
 namespace detail {
@@ -1021,9 +1021,9 @@ struct TapeNoiseAndHum
         rngMod1  = math::Random(0x85EBCA6B133111EBull ^ (channelSeed * 3ull));
         rngMod2  = math::Random(0xC2B2AE3594D049BBull ^ (channelSeed * 7ull));
 
-        hissShape.Reset(); hissShape.SetLowPass(fs1x, 8500.0, 0.707);
-        mod1Pre.Reset();   mod1Pre.SetBandPass(fs1x, 210.0, 0.70);
-        mod2Pre.Reset();   mod2Pre.SetBandPass(fs1x, 2000.0, 0.45);
+        hissShape.Reset(); hissShape.SetLowPass(fs1x, 9000.0, 0.707);
+        mod1Pre.Reset();   mod1Pre.SetBandPass(fs1x, 180.0, 0.75);
+        mod2Pre.Reset();   mod2Pre.SetBandPass(fs1x, 2400.0, 0.55);
         mod1Post.Reset();  mod1Post.SetLowPass(fs1x, 1200.0, 0.707);
         mod2Post.Reset();  mod2Post.SetLowPass(fs1x, 9000.0, 0.707);
         humOsc.Prepare(fs1x, mainsHz, (channelSeed & 1ull) ? 0.35 : 0.0);
@@ -1072,10 +1072,10 @@ public:
         sampleRate = fs;
         buffer.fill(0.0);
         writeIdx = 0;
-        // [estimate] Non-harmonic capstan wow (0.43 Hz), pinch-roller flutter (3.17 Hz), and contact AM (5.71 Hz)
-        wowOsc.Prepare(fs, 0.43, phaseOffsetRad);
-        flutterOsc.Prepare(fs, 3.17, phaseOffsetRad * 1.7);
-        amOsc.Prepare(fs, 5.71, phaseOffsetRad * 0.9);
+        // [estimate] Non-harmonic reel wow (0.55 Hz), pinch-roller flutter (3.80 Hz), and contact AM (6.20 Hz)
+        wowOsc.Prepare(fs, 0.55, phaseOffsetRad);
+        flutterOsc.Prepare(fs, 3.80, phaseOffsetRad * 1.7);
+        amOsc.Prepare(fs, 6.20, phaseOffsetRad * 0.9);
         driftState = 0.0;
         driftCoeff = math::Exp(-math::kTwoPi * 1.4 / fs);
         rng = math::Random(seedVal);
