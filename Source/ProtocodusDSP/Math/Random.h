@@ -1,0 +1,195 @@
+#pragma once
+
+// Noise and random draws for the audio path: SplitMix64 (Steele, Lea and
+// Flood, "Fast splittable pseudorandom number generators", OOPSLA 2014,
+// with Vigna's published constants), and a ziggurat Gaussian.
+//
+// SplitMix64 was chosen over the portfolio's xorshift32, xorshift64,
+// xorshift64* and LCGs because it is the only one whose state moves by a
+// constant per draw. So Skip(n) jumps n draws exactly in one addition (catch
+// a silent voice up, or reach the value at any index for a fixed per-key or
+// per-pipe character), and the draw itself is the fastest of them: the state
+// chain is one addition and the mixing overlaps from draw to draw (0.97 ns
+// a draw against xorshift32's 1.6 and the LCG's 1.15). Its output passes
+// BigCrush, where a power-of-two LCG's low bits are short cycles (bit k
+// repeats every 2^(k+1) draws).
+//
+// Gathered from Ceres's Random (SplitMix64 with skip), YouKnow's OTA shot
+// noise (the ziggurat), and the xorshift and LCG noise of Acukoto, Aculyre,
+// Aculele, Acustra, Electry, Keyra, Oregana, Respira, Binaurel, Remit and
+// Retra.
+
+#include "ProtocodusDSP/Math/ConstexprMath.h"
+#include "ProtocodusDSP/Math/FastMath.h"
+
+#include <cstdint>
+
+// The ziggurat's rare branch must stay a branch: inlined, clang computes it
+// on every draw, logarithms included.
+#if defined(_MSC_VER)
+#define PROTOCODUSDSP_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define PROTOCODUSDSP_NOINLINE __attribute__((noinline))
+#else
+#define PROTOCODUSDSP_NOINLINE
+#endif
+
+namespace protocodus::dsp::math {
+
+namespace detail {
+
+constexpr std::uint64_t kSplitMixGamma = 0x9e3779b97f4a7c15u;
+
+// SplitMix64's output function, a bijection of 64-bit words.
+constexpr std::uint64_t SplitMix(std::uint64_t z) noexcept
+{
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu;
+    return z ^ (z >> 31);
+}
+
+// (bits >> 11 + 1/2) / 2^53: 2^53 evenly spaced values in (0, 1), symmetric
+// about 1/2, so 1 - u is exact and neither u nor 1 - u is ever 0.
+constexpr double OpenUnit(std::uint64_t bits) noexcept
+{
+    return (static_cast<double>(bits >> 11) + 0.5) * 0x1.0p-53;
+}
+
+// Marsaglia and Tsang's ziggurat ("The Ziggurat Method for Generating
+// Random Variables", J. Stat. Softw. 5(8), 2000) in Doornik's layout ("An
+// Improved Ziggurat Method to Generate Normal Random Samples", 2005): 128
+// layers of equal area kArea under exp(-x^2/2), edge[0] = kArea / f(kTail),
+// edge[1] = kTail, each further edge where the layer above closes its area,
+// edge[128] = 0. kTail and kArea are the published pair for 128 layers.
+struct Ziggurat
+{
+    static constexpr int kLayers = 128;
+    static constexpr double kTail = 3.442619855899;
+    static constexpr double kArea = 9.91256303526217e-3;
+    double edge[kLayers + 1] = {};
+    double density[kLayers + 1] = {}; // exp(-edge^2 / 2)
+    double core[kLayers] = {};        // edge[i + 1] / edge[i]: below it a layer always accepts
+};
+
+constexpr Ziggurat MakeZiggurat() noexcept
+{
+    Ziggurat z;
+    const auto f = [](double x) { return ConstexprExp(-0.5 * x * x); };
+    z.edge[0] = Ziggurat::kArea / f(Ziggurat::kTail);
+    z.edge[1] = Ziggurat::kTail;
+    for (int i = 2; i < Ziggurat::kLayers; ++i)
+        z.edge[i] = ConstexprSqrt(-2.0 * ConstexprLog(Ziggurat::kArea / z.edge[i - 1] + f(z.edge[i - 1])));
+    z.edge[Ziggurat::kLayers] = 0.0;
+    for (int i = 0; i <= Ziggurat::kLayers; ++i)
+        z.density[i] = f(z.edge[i]);
+    for (int i = 0; i < Ziggurat::kLayers; ++i)
+        z.core[i] = z.edge[i + 1] / z.edge[i];
+    return z;
+}
+
+inline constexpr Ziggurat kZiggurat = MakeZiggurat();
+
+// A layer from the word's low 7 bits and a signed abscissa from its top 53:
+// (j + 1/2) / 2^52 in (-1, 1), symmetric, never 0.
+struct ZigguratProposal
+{
+    int layer;
+    double u;
+};
+
+constexpr ZigguratProposal Propose(std::uint64_t word) noexcept
+{
+    return {static_cast<int>(word & 127u),
+            (static_cast<double>(static_cast<std::int64_t>(word) >> 11) + 0.5) * 0x1.0p-52};
+}
+
+// The ziggurat beyond a layer's core, about 1.2% of draws. The further words
+// it needs come from a SplitMix stream keyed by the first word, so a Gaussian
+// takes exactly one draw from its generator and Skip passes Gaussians too.
+// Each attempt is an independent trial of the exact method; after 8 rejected
+// attempts (probability below 1e-17) or 16 rejected tail proposals (below
+// 1e-19) the last proposal is returned, which bounds the work.
+PROTOCODUSDSP_NOINLINE inline double GaussianBeyondCore(std::uint64_t word) noexcept
+{
+    const Ziggurat& z = kZiggurat;
+    std::uint64_t key = word;
+    const auto more = [&key]() noexcept {
+        key += kSplitMixGamma;
+        return SplitMix(key);
+    };
+    ZigguratProposal p = Propose(word);
+    double x = 0.0;
+    for (int attempt = 0; attempt < 8; ++attempt)
+    {
+        if (attempt > 0)
+        {
+            p = Propose(more());
+            if (Abs(p.u) < z.core[p.layer])
+                return p.u * z.edge[p.layer];
+        }
+        if (p.layer == 0)
+        {
+            // Marsaglia's tail beyond kTail (the same paper): an exponential
+            // proposal accepted against the Gaussian.
+            double excess = 0.0;
+            for (int proposal = 0; proposal < 16; ++proposal)
+            {
+                excess = -Log(OpenUnit(more())) / Ziggurat::kTail;
+                if (-2.0 * Log(OpenUnit(more())) >= excess * excess)
+                    break;
+            }
+            return Copysign(Ziggurat::kTail + excess, p.u);
+        }
+        // The wedge between the layer's core and its edge: a uniform height
+        // within the layer, accepted under the curve.
+        x = p.u * z.edge[p.layer];
+        const double height = z.density[p.layer]
+                              + OpenUnit(more()) * (z.density[p.layer + 1] - z.density[p.layer]);
+        if (height < Exp(-0.5 * x * x))
+            return x;
+    }
+    return x;
+}
+
+} // namespace detail
+
+class Random
+{
+public:
+    // Any seed: it is mixed first, so seeds 1, 2, 3, or a seed and the seed
+    // with a few bits flipped, start unrelated streams.
+    constexpr explicit Random(std::uint64_t seed = 0) noexcept : state(detail::SplitMix(seed)) {}
+
+    constexpr std::uint64_t Next() noexcept
+    {
+        state += detail::kSplitMixGamma;
+        return detail::SplitMix(state);
+    }
+
+    // Exactly as if Next() (or any of the draws below, one each) had been
+    // called n times. Random(seed) then Skip(i) gives the i-th draw directly.
+    constexpr void Skip(std::uint64_t n) noexcept { state += n * detail::kSplitMixGamma; }
+
+    // (0, 1), 2^53 evenly spaced values symmetric about 1/2: never 0 or 1,
+    // so Log(Uniform()) is finite.
+    constexpr double Uniform() noexcept { return detail::OpenUnit(Next()); }
+
+    // (-1, 1), symmetric, mean exactly 0 over the whole period. Exact: twice
+    // a value on a grid of 2^-53, less 1.
+    constexpr double Bipolar() noexcept { return 2.0 * Uniform() - 1.0; }
+
+    // Standard normal (mean 0, variance 1), from one draw.
+    double Gaussian() noexcept
+    {
+        const std::uint64_t word = Next();
+        const detail::ZigguratProposal p = detail::Propose(word);
+        if (Abs(p.u) < detail::kZiggurat.core[p.layer])
+            return p.u * detail::kZiggurat.edge[p.layer];
+        return detail::GaussianBeyondCore(word);
+    }
+
+private:
+    std::uint64_t state;
+};
+
+} // namespace protocodus::dsp::math

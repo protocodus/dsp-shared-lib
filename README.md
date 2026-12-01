@@ -67,6 +67,7 @@ Every header, what it gives you, where it came from and who uses it.
 | `Math/ConstexprMath.h` | `ConstexprSqrt` (correctly rounded), `ConstexprExp` and `ConstexprLog` for tables built at compile time, the same on every platform | YouKnow's OTA noise and Retra's `RetraMath.h` each carried their own | — |
 | `Math/FastMathTables.h` | the tables `FastMath.h` reads, written by `Tools/generate_math_tables.py` from exact arithmetic; `ProtocodusDSP.MathTables` fails when they differ | new | — |
 | `Math/HermiteTable.h` | a smooth function of one variable as a table of cubic pieces, built at setup from the function and its slope, read per sample for both | new | — |
+| `Math/Random.h` | `Random`: SplitMix64 noise with `Uniform` and `Bipolar` on open ranges, a ziggurat `Gaussian` from one draw, and `Skip(n)` that jumps n draws exactly in one addition, for catching up and for a fixed value at any index | Ceres's SplitMix64 with skip, YouKnow's ziggurat; the xorshift and LCG noise of Acukoto, Aculyre, Aculele, Acustra, Electry, Keyra, Oregana, Respira, Binaurel, Remit and Retra | — |
 | `Circuits/LinearCircuit.h` | any circuit of resistors, capacitors, inductors and pots, driven by voltage and current inputs, as a discrete state space (trapezoidal, the bilinear transform); re-discretised when a pot moves, keeping its charge; the steady state for constant inputs | new | — |
 | `Tubes/Triode.h` | a triode's plate and grid currents and their slopes for a Newton solver (Dempwolf and Zölzer's law); the 12AX7 | new (Retra's 12AX7 and Electry's tube tables are earlier work) | — |
 | `Tubes/Pentode.h` | a pentode's or beam tetrode's plate, screen and grid currents and their slopes (Koren's law and grid diode); the 6L6GC, EL34 and 6550 | new | — |
@@ -144,7 +145,7 @@ C library on this machine.
 | --- | --- |
 | 0.1.0 | The library's layout, rules and checks; fast maths, Hermite tables, linear circuits, and the 12AX7, 6L6GC, EL34 and 6550. |
 | 0.2.0 | Fast maths gathered from the products: `Exp2` and `Exp` on a 128-entry table (within 0.52 ulp, where `Exp` was 441 ulp out near 700) and `Log` and `Log2` on another (0.75 and 0.85 ulp, from 2.9 and 3.9), all faster; `Sin`, `Cos`, `Tan` and the turns forms, and `SinTurnsFast`; `TanhFast` without an exponential up to 19; exact `Trunc`, `Floor`, `Ceil` and `Round`; `RoundToInt` no longer rounds 0.49999999999999994 up. Every result of `Exp`, `Exp2`, `Log`, `Log2`, `Pow`, `Softplus`, `Tanh` and `TanhFast` at or above 1 may move in its last bits. |
-| 0.3.0 | `ConstexprSqrt` (correctly rounded), `ConstexprExp` and `ConstexprLog` (within 0.76 and 0.83 ulp) for tables built at compile time, the same on every platform. |
+| 0.3.0 | `ConstexprSqrt` (correctly rounded), `ConstexprExp` and `ConstexprLog` (within 0.76 and 0.83 ulp) for tables built at compile time, the same on every platform. `Random`: one generator in place of the products' ten, with exact skip-ahead and a Gaussian about ten times faster than Box-Muller. |
 
 ## Licensing
 

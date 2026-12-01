@@ -6,7 +6,9 @@
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/ConstexprMath.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Random.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -221,6 +223,98 @@ void ConstexprMaths()
     CHECK(m::ConstexprLog(0.0) == -inf && std::isnan(m::ConstexprLog(-1.0)) && m::ConstexprLog(4.9e-324) == std::log(4.9e-324));
 }
 
+// Random against the published SplitMix64 and against the normal law by
+// the C library's erfc. The seed is mixed and SplitMix(0) is 0, so seed 0
+// starts the published generator at x = 0.
+double NormalBelow(double x) { return 0.5 * std::erfc(-x / std::sqrt(2.0)); }
+
+void Randomness()
+{
+    m::Random published(0);
+    CHECK(published.Next() == 0xe220a8397b1dcdafull && published.Next() == 0x6e789e6aa1b965f4ull
+          && published.Next() == 0x06c45d188009454full);
+
+    // Skip(i) lands on the i-th draw, and each Gaussian takes exactly one.
+    m::Random walked(42);
+    bool skipped = true;
+    for (std::uint64_t i = 0; i < 2000; ++i)
+    {
+        m::Random direct(42);
+        direct.Skip(i);
+        skipped = skipped && direct.Next() == walked.Next();
+    }
+    CHECK(skipped);
+    m::Random gaussians(9), jumped(9);
+    for (int i = 0; i < 100000; ++i)
+        (void)gaussians.Gaussian();
+    jumped.Skip(100000);
+    CHECK(gaussians.Next() == jumped.Next());
+
+    // Uniform and Bipolar: open ranges, mean and variance within 5 sigma.
+    constexpr int kUniforms = 1000000;
+    m::Random uniforms(3);
+    double sum = 0.0, squares = 0.0;
+    bool open = true;
+    for (int i = 0; i < kUniforms; ++i)
+    {
+        const double u = uniforms.Uniform();
+        const double b = uniforms.Bipolar();
+        open = open && u > 0.0 && u < 1.0 && b > -1.0 && b < 1.0;
+        sum += b;
+        squares += b * b;
+    }
+    CHECK(open);
+    CHECK(std::fabs(sum / kUniforms) < 5.0 * std::sqrt(1.0 / 3.0 / kUniforms));
+    CHECK(std::fabs(squares / kUniforms - 1.0 / 3.0) < 5.0 * std::sqrt(4.0 / 45.0 / kUniforms));
+
+    // The ziggurat's layers against the same recurrence in the C library.
+    const auto& z = m::detail::kZiggurat;
+    double worstEdge = 0.0;
+    double edge = z.kTail;
+    for (int i = 2; i < z.kLayers; ++i)
+    {
+        edge = std::sqrt(-2.0 * std::log(z.kArea / edge + std::exp(-0.5 * edge * edge)));
+        worstEdge = std::fmax(worstEdge, std::fabs(z.edge[i] / edge - 1.0));
+    }
+    CHECK(worstEdge < 1.0e-14);
+
+    // Gaussian: chi-square over 90 bins of 0.1 from -4.5 to 4.5 and the two
+    // tails beyond, against erfc. 91 degrees of freedom: mean 91, sigma 13.5;
+    // the bound is about 6 sigma, where a wrong wedge or tail gives
+    // thousands. The bins straddle the ziggurat's layer edges and its tail
+    // start, 3.44.
+    constexpr int kGaussians = 4000000;
+    constexpr int kBins = 92;
+    double counts[kBins] = {};
+    double moments[4] = {};
+    m::Random normal(2026);
+    for (int i = 0; i < kGaussians; ++i)
+    {
+        const double x = normal.Gaussian();
+        const int inner = 1 + std::min(89, static_cast<int>(std::floor((x + 4.5) * 10.0)));
+        counts[x < -4.5 ? 0 : (x >= 4.5 ? kBins - 1 : inner)] += 1.0;
+        moments[0] += x;
+        moments[1] += x * x;
+        moments[2] += x * x * x;
+        moments[3] += x * x * x * x;
+    }
+    double chiSquare = 0.0;
+    for (int bin = 0; bin < kBins; ++bin)
+    {
+        const double below = bin == 0 ? 0.0 : NormalBelow(-4.5 + 0.1 * (bin - 1));
+        const double above = bin == kBins - 1 ? 1.0 : NormalBelow(-4.5 + 0.1 * bin);
+        const double expected = kGaussians * (above - below);
+        chiSquare += (counts[bin] - expected) * (counts[bin] - expected) / expected;
+    }
+    std::printf("Gaussian  chi-square %.1f over %d bins, mean %.2e, variance %.5f, skew %.2e, kurtosis %.4f\n",
+                chiSquare, kBins, moments[0] / kGaussians, moments[1] / kGaussians, moments[2] / kGaussians,
+                moments[3] / kGaussians);
+    CHECK(chiSquare < 170.0);
+    CHECK(std::fabs(moments[0] / kGaussians) < 5.0 / std::sqrt(static_cast<double>(kGaussians)));
+    CHECK(std::fabs(moments[1] / kGaussians - 1.0) < 5.0 * std::sqrt(2.0 / kGaussians));
+    CHECK(std::fabs(moments[3] / kGaussians - 3.0) < 5.0 * std::sqrt(96.0 / kGaussians));
+}
+
 void Builtins()
 {
     CHECK(m::FloorToInt(-1.5) == -2 && m::FloorToInt(-1.0) == -1 && m::FloorToInt(1.5) == 1);
@@ -239,6 +333,7 @@ int main()
     EdgeCases();
     Rounding();
     ConstexprMaths();
+    Randomness();
     Builtins();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }
