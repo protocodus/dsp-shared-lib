@@ -103,6 +103,9 @@ public:
                const speakers::Cabinet& cabinet) noexcept
     {
         d = design;
+        // The output transformer's primary makes the currents a poor
+        // unknown (TubeCircuit::SolveForVoltages).
+        amp.SolveForVoltages();
         BuildInverter(inverterTube);
         BuildOutput(powerTubes, driver, cabinet);
         BuildSupply();

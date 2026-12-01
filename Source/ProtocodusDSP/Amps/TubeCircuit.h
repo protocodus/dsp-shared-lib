@@ -7,7 +7,9 @@
 // fixed matrix D times the tubes' own currents. Each sample Newton's method
 // solves x = f(v0 + D x) for the tube currents x, starting from the last
 // sample's, with the Jacobian I - f'(v) D; then the circuit advances with
-// those currents. Two or three iterations are typical.
+// those currents. Two or three iterations are typical. A circuit whose
+// currents meet a large impedance solves for the tubes' voltages instead
+// (SolveForVoltages).
 //
 // A whole amplifier is a chain of such circuits joined at tube grids. The
 // circuit that drives a grid holds that grid's current as a load
@@ -109,6 +111,21 @@ public:
         return deviceCount++;
     }
 
+    // Solve each sample for the tubes' voltages, v = v0 + D f(v), rather
+    // than their currents. Where a current meets a large impedance, such as
+    // an output transformer's primary, a small error in the current is a
+    // large one in a voltage: each sample's start on the currents lands on
+    // the wrong side of a tube's cutoff, and the line search halves step
+    // after step. A Hot Rod Deluxe's power amp took 4.5 to 5.5 Jacobians and
+    // 9 to 12 evaluations a sample on its currents and takes 2.3 and 2.7 on
+    // its voltages, and it lands nearer a solve run to convergence (rig at
+    // 96 kHz, ten seconds of Strat strums through each channel: within -60
+    // to -86 dB of it, where the currents came within -54 to -67 dB). The
+    // preamps' small stages take two iterations on their currents and are
+    // cheaper as they are. A sample the voltages do not settle in
+    // kVoltageIterations is solved for its currents as before.
+    void SolveForVoltages() noexcept { forVoltages = true; }
+
     // Discretises at the rate and settles at the operating point the
     // external inputs set now.
     void Prepare(double sampleRate) noexcept
@@ -138,14 +155,19 @@ public:
                 sum += network.D(sensed[s], external[e]) * u[external[e]];
             base[s] = sum;
         }
-        // Start from the straight line through the last two samples' currents.
-        for (int k = 0; k < currentCount; ++k)
+        if (forVoltages)
+            ProcessForVoltages();
+        else
         {
-            const double last = x[k];
-            x[k] = 2.0 * last - before[k];
-            before[k] = last;
+            // Start from the straight line through the last two samples' currents.
+            for (int k = 0; k < currentCount; ++k)
+            {
+                const double last = x[k];
+                x[k] = 2.0 * last - before[k];
+                before[k] = last;
+            }
+            Solve(kSampleIterations, true);
         }
-        Solve(kSampleIterations, true);
         for (int k = 0; k < currentCount; ++k)
             u[currentInput[k]] = x[k];
         network.Advance(u.data());
@@ -208,6 +230,7 @@ public:
             u[currentInput[k]] = x[k];
         network.Settle(u.data());
         version = -1;
+        started = false;
     }
 
 private:
@@ -254,6 +277,7 @@ private:
     void Refresh() noexcept
     {
         version = network.Version();
+        factored = false; // the factors were of the last D
         externalCount = 0;
         for (int i = 0; i < network.Inputs(); ++i)
             if (!isCurrent[i])
@@ -596,6 +620,175 @@ private:
             }
     }
 
+    // ---- Solving for the voltages (SolveForVoltages) ----------------------
+    //
+    // Newton's method on R(v) = v - base - D f(v), whose Jacobian
+    // I - D f'(v) is inverted through the currents' J = I - f'(v) D
+    // (Woodbury): J_v^-1 r = r + D J^-1 f'(v) r, so the step needs only the
+    // currents' factors.
+
+    void ProcessForVoltages() noexcept
+    {
+        if (!started)
+        {
+            Linearise();
+            voltageLast = voltageBefore = voltage;
+            baseLast = baseBefore = base;
+            before = x;
+            started = true;
+        }
+        const auto last = x;
+        // The straight line through the last two samples' voltages, moved by
+        // how far the linear part's own offset strays from its straight line,
+        // through the last factors: the step Newton's method would take for
+        // that change from the last solution.
+        std::array<double, kMaxSensed> change {};
+        for (int s = 0; s < sensedCount; ++s)
+        {
+            voltage[s] = 2.0 * voltageLast[s] - voltageBefore[s];
+            change[s] = base[s] - (2.0 * baseLast[s] - baseBefore[s]);
+        }
+        if (factored)
+        {
+            ThroughVoltageJacobian(change);
+            for (int s = 0; s < sensedCount; ++s)
+                voltage[s] += change[s];
+        }
+        baseBefore = baseLast;
+        baseLast = base;
+        if (!SolveVoltages())
+        {
+            for (int k = 0; k < currentCount; ++k)
+                x[k] = 2.0 * last[k] - before[k];
+            before = last;
+            Solve(kSampleIterations, true);
+            Linearise();
+        }
+        before = last;
+        voltageBefore = voltageLast;
+        voltageLast = voltage;
+    }
+
+    // r through J_v^-1 at the last factors and slopes, in place.
+    void ThroughVoltageJacobian(std::array<double, kMaxSensed>& r) noexcept
+    {
+        std::array<double, kMaxCurrents> z {};
+        for (int k = 0; k < currentCount; ++k)
+        {
+            const Device& device = devices[owner[k]];
+            double sum = 0.0;
+            for (int q = device.firstSensed; q < device.firstSensed + device.sensedPairs; ++q)
+                sum += slope[k][q] * r[q];
+            z[k] = sum;
+        }
+        Substitute(z);
+        const int pairs = (sensedCount + 1) / 2;
+        math::Double2 sums[kSensedPairs];
+        for (int p = 0; p < pairs; ++p)
+            sums[p] = math::Double2::Of(r[2 * p], 2 * p + 1 < sensedCount ? r[2 * p + 1] : 0.0);
+        gain.Accumulate(z.data(), currentCount, sums, pairs);
+        for (int s = 0; s < sensedCount; ++s)
+            r[s] = sums[s / 2][s & 1];
+    }
+
+    // The residuals R(v) at voltage, their sum of squares and the largest in
+    // worstVolts, leaving the model and slopes at voltage.
+    double VoltageResidual() noexcept
+    {
+        Evaluate();
+        const int pairs = (sensedCount + 1) / 2;
+        math::Double2 sums[kSensedPairs];
+        for (int p = 0; p < pairs; ++p)
+            sums[p] = math::Double2::Of(base[2 * p], base[2 * p + 1]);
+        gain.Accumulate(model.data(), currentCount, sums, pairs);
+        double squares = 0.0;
+        worstVolts = 0.0;
+        for (int s = 0; s < sensedCount; ++s)
+        {
+            const double r = voltage[s] - sums[s / 2][s & 1];
+            residual[s] = r;
+            squares += r * r;
+            worstVolts = math::Max(worstVolts, math::Abs(r));
+        }
+        return squares;
+    }
+
+    // Newton's method on the voltages from voltage, with Armijo's rule as
+    // in Solve. False, leaving the currents as they were, when a step finds
+    // no fall in kVoltageHalvings halvings, kVoltageIterations pass, or a
+    // current is not finite: a pentode's grid starting to conduct, say,
+    // where the exponential's curvature cuts the steps to a sixty-fourth
+    // and the search creeps for a hundred iterations or more either way.
+    bool SolveVoltages() noexcept
+    {
+        double squares = VoltageResidual();
+        bool settled = worstVolts <= kVoltTolerance;
+        for (int n = 0; n < kVoltageIterations && !settled; ++n)
+        {
+            Jacobian();
+            Factor();
+            factored = true;
+            std::array<double, kMaxSensed> step = residual, start = voltage;
+            ThroughVoltageJacobian(step);
+            double size = 0.0;
+            for (int s = 0; s < sensedCount; ++s)
+            {
+                step[s] = -step[s];
+                size = math::Max(size, math::Abs(step[s]));
+            }
+            if (size < kQuickVolts)
+            {
+                // Newton's next step would be of the order of this one's
+                // square times the curvature: the currents follow their
+                // slopes, unchecked.
+                for (int k = 0; k < currentCount; ++k)
+                {
+                    const Device& device = devices[owner[k]];
+                    double sum = model[k];
+                    for (int q = device.firstSensed; q < device.firstSensed + device.sensedPairs; ++q)
+                        sum += slope[k][q] * step[q];
+                    model[k] = sum;
+                }
+                for (int s = 0; s < sensedCount; ++s)
+                    voltage[s] = start[s] + step[s];
+                settled = true;
+                break;
+            }
+            double fraction = 1.0;
+            bool accepted = false;
+            for (int halving = 0; halving < kVoltageHalvings && !accepted; ++halving, fraction *= 0.5)
+            {
+                for (int s = 0; s < sensedCount; ++s)
+                    voltage[s] = start[s] + fraction * step[s];
+                const double next = VoltageResidual();
+                if (next <= (1.0 - 2.0 * kArmijo * fraction) * squares || worstVolts <= kVoltTolerance)
+                {
+                    squares = next;
+                    accepted = true;
+                }
+            }
+            if (!accepted)
+                return false;
+            settled = worstVolts <= kVoltTolerance;
+        }
+        if (!settled)
+            return false;
+        for (int k = 0; k < currentCount; ++k)
+            if (!math::IsFinite(model[k]))
+                return false;
+        x = model;
+        return true;
+    }
+
+    // A nanovolt; a step under 10 mV is taken unchecked. Against a solve run
+    // to convergence (a sample's currents to 2000 iterations), that cap
+    // moved the rig's output by under -140 dB; 0.1 V moved it by -99 to -109
+    // dB, for a sixth fewer Jacobians (rig at 96 kHz, as above).
+    static constexpr double kVoltTolerance = 1.0e-9;
+    static constexpr double kQuickVolts = 1.0e-2;
+    static constexpr int kVoltageIterations = 8;
+    static constexpr int kVoltageHalvings = 8;
+
     // The sum of the residuals' squares at x, and the largest in worst,
     // leaving the model and slopes at x.
     double Residual() noexcept
@@ -641,6 +834,12 @@ private:
     // base is padded to whole pairs for Linearise.
     std::array<double, 2 * kSensedPairs> base {};
     std::array<double, kMaxSensed> voltage {}, reach {};
+
+    // The voltage solve's (SolveForVoltages).
+    bool forVoltages = false, started = false, factored = false;
+    double worstVolts = 0.0;
+    std::array<double, kMaxSensed> voltageLast {}, voltageBefore {}, residual {};
+    std::array<double, 2 * kSensedPairs> baseLast {}, baseBefore {};
     circuits::PairedRows<kMaxSensed, kMaxCurrents> gain;
     std::array<std::array<double, kCurrentLanes>, kMaxSensed> gainRows {};
     std::array<std::array<double, kMaxSensed>, kMaxCurrents> slope {};

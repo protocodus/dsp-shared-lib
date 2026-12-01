@@ -210,6 +210,66 @@ void GridClipsIntoItsStopper()
     CHECK(mean < -1.0);
 }
 
+// A 6L6 into a transformer's primary, solved for its voltages and for its
+// currents: two forms of the same equations, each run to its own
+// tolerance, agree. 400 V through the primary's 20 H and 100 ohms, with the
+// 5 k its load reflects across it; the screen through 470 ohms; the grid
+// through a 1.5 k stopper from -40 V and a 60 V, 440 Hz sine, so the tube
+// cuts off, the inductance flies the plate far above the supply, and the
+// grid conducts.
+struct SingleEnded
+{
+    static constexpr double kRate = 96000.0, kSupply = 400.0, kBias = -40.0, kSwing = 60.0, kHz = 440.0;
+    amps::TubeCircuit<6, 1, 2, 1, 3> circuit;
+    int supply = 0, drive = 0, plateOut = 0;
+
+    SingleEnded(const tubes::PentodeModel& tube, bool forVoltages)
+    {
+        auto& c = circuit.Circuit();
+        supply = c.AddVoltageInput(1);
+        drive = c.AddVoltageInput(5);
+        c.AddResistor(1, 6, 100.0);
+        c.AddInductor(6, 2, 20.0);
+        c.AddResistor(1, 2, 5e3);
+        c.AddResistor(1, 3, 470.0);
+        c.AddResistor(5, 4, 1.5e3);
+        circuit.AddPentode(tube, 4, 2, 3, 0);
+        plateOut = c.AddVoltageOutput(2);
+        if (forVoltages)
+            circuit.SolveForVoltages();
+        circuit.SetInput(supply, kSupply);
+        circuit.SetInput(drive, kBias);
+        circuit.Prepare(kRate);
+    }
+
+    double Process(int n)
+    {
+        circuit.SetInput(drive, kBias + kSwing * std::sin(2.0 * kPi * kHz * n / kRate));
+        circuit.Process();
+        return circuit.Output(plateOut);
+    }
+};
+
+void VoltagesSolveAsCurrents()
+{
+    tubes::PentodeModel tube;
+    tube.Prepare(tubes::k6L6GC);
+    SingleEnded currents(tube, false), voltages(tube, true);
+    double worst = 0.0, low = 1e9, high = -1e9;
+    const int samples = static_cast<int>(0.1 * SingleEnded::kRate);
+    for (int n = 0; n < samples; ++n)
+    {
+        const double a = currents.Process(n), b = voltages.Process(n);
+        worst = std::fmax(worst, std::fabs(a - b));
+        low = std::fmin(low, a);
+        high = std::fmax(high, a);
+    }
+    std::printf("A 6L6 into 20 H: plate %.0f to %.0f V; solved for voltages, worst %.3g V from its currents\n", low,
+                high, worst);
+    CHECK(high > 1.5 * SingleEnded::kSupply); // the inductance flies the plate
+    CHECK(worst < 1e-6 * (high - low));
+}
+
 // Development-machine figure, never a pass or fail: one stage's sample.
 void StageCost()
 {
@@ -540,6 +600,7 @@ int main()
     StageSettlesAtItsOperatingPoint();
     StageGainMatchesItsSlopes();
     GridClipsIntoItsStopper();
+    VoltagesSolveAsCurrents();
     StageCost();
     PowerAmpIdlesAsDrawn();
     PowerAmpGainsAsDrawn();
