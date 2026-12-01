@@ -1,0 +1,15 @@
+# CMake and IDE output
+/build*/
+/out/
+/cmake-build-*/
+CMakeUserPresets.json
+compile_commands.json
+__pycache__/
+
+# macOS metadata
+.DS_Store
+
+# Editor files
+.idea/
+.vscode/
+*~

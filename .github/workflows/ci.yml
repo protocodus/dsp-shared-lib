@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Unit tier (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure, build and run the unit tier
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure --no-tests=error -L unit
+      - name: Benchmark (informational)
+        run: build/ProtocodusDSPBenchmark
+
+  sanitizers:
+    name: Unit tier under ASan and UBSan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure, build and run
+        env:
+          CXX: g++
+        run: |
+          cmake -S . -B build-sanitized -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPROTOCODUSDSP_ENABLE_SANITIZERS=ON
+          cmake --build build-sanitized --parallel
+          ctest --test-dir build-sanitized --output-on-failure --no-tests=error -L unit

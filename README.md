@@ -1,0 +1,147 @@
+# Protocodus DSP
+
+The building blocks the Protocodus instruments and effects share: fast maths,
+oversampling, the output limiter, circuit and tube solvers, amplifiers,
+speakers, microphones and rooms. Each is written once, tested here, and used
+by every product that needs it, so a better implementation improves all of
+them. Header-only C++17, free of JUCE, and built the way Reason's Rack
+Extension toolchain builds a device, so the same code runs in the plug-ins
+and in the Rack Extensions.
+
+## What belongs here
+
+A component belongs here when it is **neutral**: it computes something
+general (a tanh, a halfband filter, a 12AX7, a loudspeaker, a room) and
+carries no instrument's voice. Two rules keep the products independent:
+
+- **The best implementation wins.** There is one implementation of each job.
+  A new one replaces it only when the tests show it at least as accurate and
+  the benchmark at least as fast; every product then gains it.
+- **Nothing reaches a product until it asks.** Each product pins a commit of
+  this library. A change here reaches an instrument only when that instrument
+  advances its pin, runs its own suites, and bumps its version if its sound
+  changed. Two products never change each other.
+
+What stays in the products: strings, bodies, pipes, reeds and bellows,
+performers and articulations, presets and controls, measured or fitted
+tables, chip cores and firmware. They are each instrument's own sound, and
+sharing them would make one instrument's fix another's regression.
+
+## Layout
+
+```
+Source/ProtocodusDSP/   the library; one folder per kind of component
+  Math/                 elementary functions, in-line IEEE operations, vector lanes
+  Filters/              biquads, one-poles, delay lines, fractional delays
+  Oversampling/         halfband up- and down-samplers, rate bridges
+  Spectral/             FFTs
+  Dynamics/             the output compressor and peak limiter
+  Circuits/             circuit solvers: linear networks, passive pickup circuits
+  Tubes/                vacuum tube models
+  Pickups/              piezo and magnetic pickups
+  Amps/                 amplifier stages, power amps and complete amp models
+  Speakers/             loudspeaker drivers and cabinets
+  Microphones/          microphone models
+  Reverbs/              rooms and halls
+  Rigs/                 an amp, its cabinet, the room and the microphones together
+  Testing/              the portfolio's test harnesses
+Scripts/                the portfolio's build and validation scripts
+Tests/                  one suite per folder: Tests/<Folder>Tests.cpp is ProtocodusDSP.<Folder>
+Tools/                  benchmarks and table generators
+Docs/                   the research behind the models, by the portfolio's Docs/ taxonomy
+```
+
+Code lives in `namespace protocodus::dsp::<folder>`, in lower case
+(`protocodus::dsp::math::Tanh`). A folder appears when its first component
+does.
+
+## In the library
+
+Every header, what it gives you, where it came from and who uses it.
+`ProtocodusDSP.Index` fails when this table and `Source/` disagree.
+
+| File | What it gives you | From | Used by |
+| --- | --- | --- | --- |
+| `Math/Builtins.h` | `Sqrt`, `Abs`, `Copysign`, `IsFinite`, bit casts, `FloorToInt`, `RoundToInt`, `PowerOfTwo`, `Min`/`Max`/`Clamp` and constants: each one instruction under the Rack's `-fno-builtin` | the `DspMath.h` of Oregana, Respira and Aculyre, Binaurel's `Builtins.h`, Retra's `RetraMath.h` | — |
+| `Math/FastMath.h` | `Exp2`, `Exp`, `Log`, `Log2`, `Log1p`, `Pow`, `Softplus`, `Tanh`, `TanhFast`, `Atan`, `DecibelsToGain`, `GainToDecibels`, with no libm call; each with its tested error bound | Cephes kernels (as Press78's `FastMath.h` carried `Exp2`), YouKnow's PolyZoned tanh | — |
+
+## Planned
+
+Components that already exist, often more than once, in the products. Each
+moves here by the same steps: bring in the best of the copies with its tests,
+switch every product that carries one (identical output, or a version bump
+when the better copy changes its sound), and delete the product's copy.
+
+| File | What it will give you | Today in |
+| --- | --- | --- |
+| `Math/FastMath.h` (more) | `Sin`, `Cos` and both at once; the zoned tanh tables | Press78 `FastMath.h`, Maremba `FastSinCos`, YouKnow `zonedHermiteTanh` |
+| `Math/Simd.h` | two- and four-lane vectors that keep each lane's scalar arithmetic, aligned for the Rack's 8-byte heap | Keyra `Four.h`, Maremba `SimdLanes.h`, Aculyre `Pair.h`, Oregana `DspMath.h`, YouKnow `Double2`, Binaurel, Remit and Unrest `Simd.h` |
+| `Math/CpuFeatures.h` | AVX2 detection with no runtime library | Aculyre and Acukoto `CpuFeatures.h` |
+| `Filters/Thiran.h`, `Filters/StringLoss.h` | the fractional-delay allpass design and a string's loss sections | Acustra, copied unchanged into Aculyre and Aculele |
+| `Filters/Biquad.h`, `Filters/DelayLine.h` | the common filters and an interpolated delay line | Binaurel `Filters.h`, `DelayLine.h`; Retra `Filters.h`; Reboot `Render/Filters.h` |
+| `Oversampling/PolyphaseHalfband.h` | low-latency IIR halfband stages, 2x to 16x | Maremba `Oversampler.h`, copied into Respira `Decimator.h` |
+| `Oversampling/LinearPhaseHalfband.h` | linear-phase FIR halfband stages with a whole-sample delay | Unrest `Oversampler.h`, Retra and Lamer `Halfband.h`, Reboot `HalfbandKernel.h`, Trancera `Oversampling.h` |
+| `Oversampling/RateBridge.h` | a fixed-rate engine at any host rate | Oregana `RateBridge.h`, Trancera `Resampler.h` |
+| `Spectral/Fft.h` | real and complex FFTs with no allocation | Binaurel, Reform and Unrest `Fft.h` (three different ones) |
+| `Dynamics/OutputStage.h` | the output compressor and transparent peak limiter | the Rack repo's portfolio master, carried by Acukoto, Aculele, Aculyre, Acustra, Electry, Keyra, Oregana, Reboot and Respira |
+| `Circuits/LinearCircuit.h` | any linear R, C, L network as a discrete state space, rebuilt when a pot moves | new, for the amps |
+| `Circuits/PassiveCircuit.h` | the ramp-invariant pickup, pot and cable circuit | Electry `StratCircuit`, Basstra's copy |
+| `Tubes/Triode.h`, `Tubes/Pentode.h` | 12AX7, 6L6GC, EL34 and 6550 models | new, for the amps (Retra's 12AX7 and Electry's tube tables are earlier work) |
+| `Pickups/PiezoCircuit.h` | a piezo element, its cable and preamp | Acustra, copied into Aculyre and Aculele |
+| `Pickups/MagneticPickup.h` | a magnetic pickup reading a string by the flux law | Electry, Basstra's copy |
+| `Amps/` | preamp stages, tone stacks, phase inverter, push-pull power amp, supply, and three guitar amp models with clean, overdrive and distortion channels | new, for Electry; Basstra adds its bass amps |
+| `Speakers/` | a loudspeaker from its Thiele-Small values with cone breakup, open, closed and ported cabinets | new (Retra's `Speaker.h` is earlier work) |
+| `Microphones/` | dynamic, ribbon and condenser microphones by position, distance and angle | new |
+| `Reverbs/Church.h` | the church the organ stands in | Oregana `Nave.h`, used by the organ and by Churech |
+| `Reverbs/Room.h` | a room's diffuse field, a feedback delay network | Keyra's room in `PianoModel.cpp`; Respira `Room.h`, Binaurel `LateReverb`, Maremba's rooms are the others to compare |
+| `Reverbs/StudioRoom.h` | the amp's living-room studio: early reflections to each microphone, then the room | new |
+| `Rigs/AmpRig.h` | amp, cabinet, room and two microphones to stereo | new |
+| `Testing/` | `ParameterMatrix.h`, `FuzzHarness.h`, `PresetDemoRenderer.h` | the Rack repo's `Tools/portfolio/`, copied into every product |
+| `Scripts/` | `update_readme_blocks.py`, `validate-plugins.sh` | the Rack repo's `Tools/portfolio/`, copied into every product |
+
+## Using it in a product
+
+A product mounts this repository as the submodule `External/ProtocodusDSP`,
+pinned to a commit, and includes headers by their path under `Source/`:
+
+```cmake
+add_subdirectory(External/ProtocodusDSP)
+target_link_libraries(<Name>DSP PUBLIC Protocodus::DSP)
+```
+
+```cpp
+#include "ProtocodusDSP/Math/FastMath.h"
+```
+
+The Rack adapter compiles the product's sources with
+`Instrument/External/ProtocodusDSP/Source` on its include path; the Rack
+checkout fetches the nested submodule with `git submodule update --init
+--recursive`. Never put a folder below `Source/` on an include path.
+
+## Build and test
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 2
+ctest --test-dir build -L unit --output-on-failure
+build/ProtocodusDSPBenchmark
+```
+
+`ProtocodusDSPCxx17` compiles every header as the Rack does (C++17,
+`-fno-builtin -fno-exceptions -fno-rtti`, warnings as errors), and
+`ProtocodusDSP.NoLoadTimeGlobals` asks Clang that no header needs code to run
+when a device loads. `-DPROTOCODUSDSP_ENABLE_SANITIZERS=ON` builds the suites
+under ASan and UBSan. `ProtocodusDSPBenchmark` times each function against the
+C library on this machine.
+
+## Version history
+
+| Version | Change |
+| --- | --- |
+| 0.1.0 | The library's layout, rules and checks; `Math/Builtins.h` and `Math/FastMath.h`. |
+
+## Licensing
+
+Source-available under the PolyForm Noncommercial License 1.0.0, with an
+additional permission for official Protocodus builds (`LICENSE`). Third-party
+attributions are in `THIRD_PARTY_NOTICES.md`.
