@@ -54,6 +54,16 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(ProtocodusDSPCxx17 PRIVATE
         -Wall -Wextra -Werror -fno-exceptions -fno-rtti -fno-builtin)
 
+    # Again with Simd.h's arrays, which compilers without GNU vectors (MSVC,
+    # for the plug-ins) get.
+    add_library(ProtocodusDSPScalarLanes OBJECT "${CMAKE_CURRENT_BINARY_DIR}/IncludeAll.cpp")
+    target_link_libraries(ProtocodusDSPScalarLanes PRIVATE ProtocodusDSP)
+    set_target_properties(ProtocodusDSPScalarLanes PROPERTIES
+        CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_compile_options(ProtocodusDSPScalarLanes PRIVATE
+        -Wall -Wextra -Werror -fno-exceptions -fno-rtti -fno-builtin)
+    target_compile_definitions(ProtocodusDSPScalarLanes PRIVATE PROTOCODUSDSP_SCALAR_LANES)
+
     # The Rack's SDK refuses a global whose value is computed when the device
     # loads (a namespace-scope constant that needs std::exp, say), and GCC
     # does not warn about one; Clang's -Wglobal-constructors does.

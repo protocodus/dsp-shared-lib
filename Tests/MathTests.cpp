@@ -7,6 +7,7 @@
 #include "ProtocodusDSP/Math/ConstexprMath.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Random.h"
+#include "ProtocodusDSP/Math/Simd.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <functional>
 #include <limits>
+#include <new>
 
 namespace m = protocodus::dsp::math;
 
@@ -315,6 +317,107 @@ void Randomness()
     CHECK(std::fabs(moments[3] / kGaussians - 3.0) < 5.0 * std::sqrt(96.0 / kGaussians));
 }
 
+// Simd: every lane bit for bit the scalar operation, infinities and signed
+// zeros included, through references at the 8-byte (and, for floats,
+// 4-byte) boundaries the Rack's heap gives. A NaN need only meet a NaN:
+// which of two NaN operands comes through depends on the operand order the
+// compiler picks for a commutative operation, in scalar code as in vector.
+bool Same(double a, double b) { return m::BitsOf(a) == m::BitsOf(b) || (a != a && b != b); }
+bool Same(float a, float b) { return m::BitsOf(a) == m::BitsOf(b) || (a != a && b != b); }
+
+template <typename Lanes, typename Scalar, int kCount>
+bool LanesMatch(Lanes got, const Scalar (&want)[kCount])
+{
+    bool same = true;
+    for (int lane = 0; lane < kCount; ++lane)
+        same = same && Same(got[lane], want[lane]);
+    return same;
+}
+
+template <typename Lanes, typename Scalar, int kCount>
+bool LaneOperations(m::Random& random, const Scalar* specials, int specialCount)
+{
+    bool same = true;
+    for (int round = 0; round < 20000; ++round)
+    {
+        Scalar a[kCount], b[kCount], c[kCount];
+        for (int lane = 0; lane < kCount; ++lane)
+        {
+            const auto pick = [&]() {
+                return random.Uniform() < 0.1 ? specials[random.Next() % specialCount]
+                                              : static_cast<Scalar>(100.0 * random.Bipolar());
+            };
+            a[lane] = pick();
+            b[lane] = pick();
+            c[lane] = pick();
+        }
+        const Lanes x = Lanes::Load(a), y = Lanes::Load(b), z = Lanes::Load(c);
+        Scalar sum[kCount], difference[kCount], product[kCount], quotient[kCount], negated[kCount];
+        Scalar mulAdd[kCount], mulSub[kCount], low[kCount], high[kCount], magnitude[kCount], root[kCount];
+        for (int lane = 0; lane < kCount; ++lane)
+        {
+            sum[lane] = a[lane] + b[lane];
+            difference[lane] = a[lane] - b[lane];
+            product[lane] = a[lane] * b[lane];
+            quotient[lane] = a[lane] / b[lane];
+            negated[lane] = -a[lane];
+            mulAdd[lane] = c[lane] + a[lane] * b[lane];
+            mulSub[lane] = c[lane] - a[lane] * b[lane];
+            low[lane] = m::Min(a[lane], b[lane]);
+            high[lane] = m::Max(a[lane], b[lane]);
+            magnitude[lane] = m::Abs(a[lane]);
+            root[lane] = m::Sqrt(a[lane]);
+        }
+        Lanes accumulated = x;
+        accumulated += y;
+        accumulated -= z;
+        accumulated *= y;
+        accumulated /= z;
+        Scalar steps[kCount];
+        for (int lane = 0; lane < kCount; ++lane)
+            steps[lane] = (a[lane] + b[lane] - c[lane]) * b[lane] / c[lane];
+        same = same && LanesMatch(x + y, sum) && LanesMatch(x - y, difference) && LanesMatch(x * y, product)
+               && LanesMatch(x / y, quotient) && LanesMatch(-x, negated) && LanesMatch(m::MulAdd(z, x, y), mulAdd)
+               && LanesMatch(m::MulSub(z, x, y), mulSub) && LanesMatch(m::Min(x, y), low)
+               && LanesMatch(m::Max(x, y), high) && LanesMatch(m::Abs(x), magnitude) && LanesMatch(m::Sqrt(x), root)
+               && LanesMatch(accumulated, steps);
+        Scalar stored[kCount];
+        x.Store(stored);
+        Scalar first[kCount];
+        for (int lane = 0; lane < kCount; ++lane)
+            first[lane] = a[0];
+        same = same && LanesMatch(Lanes::Load(stored), a) && LanesMatch(Lanes::Splat(a[0]), first);
+    }
+    return same;
+}
+
+void Lanes()
+{
+    const double inf = std::numeric_limits<double>::infinity(), nan = std::numeric_limits<double>::quiet_NaN();
+    const double doubles[] = {0.0, -0.0, 1.0, -1.0, inf, -inf, nan, -nan, 4.9e-324, 1.0e300};
+    const float floats[] = {0.0f, -0.0f, 1.0f, -1.0f, static_cast<float>(inf), static_cast<float>(-inf),
+                            static_cast<float>(nan), static_cast<float>(-nan), 1.4e-45f, 3.0e38f};
+    m::Random random(11);
+    CHECK((LaneOperations<m::Double2, double, 2>(random, doubles, 10)));
+    CHECK((LaneOperations<m::Float4, float, 4>(random, floats, 10)));
+
+    const m::Double2 p = m::Double2::Of(1.0, 2.0), q = m::Double2::Of(3.0, 4.0);
+    CHECK(m::Sum(p) == 3.0 && m::Low(p, q)[0] == 1.0 && m::Low(p, q)[1] == 3.0 && m::High(p, q)[0] == 2.0
+          && m::High(p, q)[1] == 4.0);
+    CHECK(m::Sum(m::Float4::Of(1.0f, 1.0e8f, -1.0e8f, 1.0f)) == (1.0f + 1.0e8f) + (-1.0e8f + 1.0f));
+
+    // Members off a 16-byte boundary, read and written through references:
+    // an aligned 16-byte move there faults on x86.
+    alignas(16) unsigned char heap[96];
+    m::Double2& d0 = *new (heap + 8) m::Double2(m::Double2::Of(1.0, 2.0));
+    m::Double2& d1 = *new (heap + 40) m::Double2(m::Double2::Of(0.5, 0.25));
+    m::Float4& f0 = *new (heap + 60) m::Float4(m::Float4::Splat(2.0f));
+    d0 = m::MulAdd(d0, d1, d1);
+    d0 += d1;
+    f0 *= f0;
+    CHECK(d0[0] == 1.75 && d0[1] == 2.3125 && f0[3] == 4.0f);
+}
+
 void Builtins()
 {
     CHECK(m::FloorToInt(-1.5) == -2 && m::FloorToInt(-1.0) == -1 && m::FloorToInt(1.5) == 1);
@@ -334,6 +437,7 @@ int main()
     Rounding();
     ConstexprMaths();
     Randomness();
+    Lanes();
     Builtins();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }
