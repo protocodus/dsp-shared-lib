@@ -1,11 +1,14 @@
 // Nanoseconds per call of each Math/ function against the C library's, on
-// arguments in the range the function is used over. A development-machine
-// figure for choosing between implementations, never a pass or fail.
+// arguments in the range the function is used over, and of Random against
+// the forms the products carried. A development-machine figure for choosing
+// between implementations, never a pass or fail.
 
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Random.h"
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <vector>
 
@@ -50,6 +53,15 @@ void Row(const char* name, Fast fast, Lib lib, double from, double to)
     std::printf("%-13s %7.2f ns   libm %7.2f ns   %5.2fx\n", name, a, b, b / a);
 }
 
+template <typename Ours, typename Theirs>
+void Versus(const char* name, Ours ours, const char* theirName, Theirs theirs)
+{
+    const auto arguments = Range(0.0, 1.0);
+    const double a = NanosecondsPerCall([&](double) { return ours(); }, arguments);
+    const double b = NanosecondsPerCall([&](double) { return theirs(); }, arguments);
+    std::printf("%-13s %7.2f ns   %s %7.2f ns   %5.2fx\n", name, a, theirName, b, b / a);
+}
+
 } // namespace
 
 int main()
@@ -70,5 +82,18 @@ int main()
     Row("SinTurns", [](double p) { return m::SinTurns(p); }, [](double p) { return std::sin(m::kTwoPi * p); }, 0.0, 1.0);
     Row("SinTurnsFast", [](double p) { return m::SinTurnsFast(p); }, [](double p) { return std::sin(m::kTwoPi * p); }, 0.0, 1.0);
     Row("Tan", [](double x) { return m::Tan(x); }, [](double x) { return std::tan(x); }, 0.0, 0.7);
+
+    m::Random random(1);
+    std::uint32_t xorshift = 1;
+    Versus("Bipolar", [&] { return random.Bipolar(); }, "xorshift32", [&] {
+        xorshift ^= xorshift << 13;
+        xorshift ^= xorshift >> 17;
+        xorshift ^= xorshift << 5;
+        return xorshift * (2.0 / 4294967296.0) - 1.0;
+    });
+    Versus("Gaussian", [&] { return random.Gaussian(); }, "Box-Muller", [&] {
+        const double radius = std::sqrt(-2.0 * std::log(random.Uniform()));
+        return radius * std::cos(m::kTwoPi * random.Uniform());
+    });
     return 0;
 }

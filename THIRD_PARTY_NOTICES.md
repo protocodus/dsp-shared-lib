@@ -17,3 +17,12 @@ equations that the code uses, and is credited beside the code that uses it.
   Microsystems, Inc. business. Permission to use, copy, modify, and
   distribute this software is freely granted, provided that this notice is
   preserved."
+- SplitMix64 (Guy L. Steele Jr., Doug Lea and Christopher H. Flood, "Fast
+  splittable pseudorandom number generators", OOPSLA 2014) with the mixing
+  constants of Sebastiano Vigna's `splitmix64.c`, which he dedicated to the
+  public domain (CC0): `Random` in `Source/ProtocodusDSP/Math/Random.h`.
+- The ziggurat method (George Marsaglia and Wai Wan Tsang, "The Ziggurat
+  Method for Generating Random Variables", Journal of Statistical Software
+  5(8), 2000) in Jurgen A. Doornik's layout ("An Improved Ziggurat Method to
+  Generate Normal Random Samples", 2005): the 128-layer constants of
+  `Random::Gaussian`, in the same header.

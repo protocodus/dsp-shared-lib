@@ -4,13 +4,18 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/ConstexprMath.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Random.h"
+#include "ProtocodusDSP/Math/Simd.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <limits>
+#include <new>
 
 namespace m = protocodus::dsp::math;
 
@@ -186,6 +191,233 @@ void Rounding()
     CHECK(m::RoundToInt(0.49999999999999994) == 0 && m::RoundToInt(-0.49999999999999994) == 0);
 }
 
+// The constexpr forms at compile time, then against the C library at run
+// time: ConstexprSqrt bit for bit, Exp and Log within their 0.85 ulp and the
+// C library's 0.5.
+static_assert(m::ConstexprSqrt(2.25) == 1.5 && m::ConstexprExp(0.0) == 1.0 && m::ConstexprLog(1.0) == 0.0,
+              "the constexpr maths run at compile time");
+constexpr double kAtCompileTime[3] = {m::ConstexprSqrt(2.0), m::ConstexprExp(-3.5), m::ConstexprLog(1234.5)};
+
+double ConstexprExpAt(double x) { return m::ConstexprExp(x); }
+double ConstexprLogAt(double x) { return m::ConstexprLog(x); }
+
+void ConstexprMaths()
+{
+    CHECK(kAtCompileTime[0] == std::sqrt(2.0));
+    CHECK(std::fabs(kAtCompileTime[1] / std::exp(-3.5) - 1.0) < 3.0e-16);
+    CHECK(std::fabs(kAtCompileTime[2] / std::log(1234.5) - 1.0) < 3.0e-16);
+    int sqrtMismatches = 0;
+    std::uint64_t state = 0x2545f4914f6cdd1dull;
+    for (int i = 0; i < 1000000; ++i)
+    {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        const std::uint64_t exponent = (state >> 53) % 2047; // every binade, subnormals too
+        const double x = m::DoubleFromBits((state & 0x000fffffffffffffull) | exponent << 52);
+        sqrtMismatches += m::ConstexprSqrt(x) != std::sqrt(x);
+    }
+    CHECK(sqrtMismatches == 0);
+    CHECK(WorstError("CxExp", ConstexprExpAt, LibExp, {-700.0, 700.0, 400003}, 0.0, 3.0e-16) <= 3.0e-16);
+    CHECK(WorstError("CxLog", ConstexprLogAt, LibLog, {1.0e-6, 1.0e6, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    CHECK(WorstError("CxLog", ConstexprLogAt, LibLog, {0.5, 2.0, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    const double inf = std::numeric_limits<double>::infinity();
+    CHECK(m::ConstexprSqrt(0.0) == 0.0 && m::ConstexprSqrt(inf) == inf && std::isnan(m::ConstexprSqrt(-1.0)));
+    CHECK(m::ConstexprExp(800.0) == inf && m::ConstexprExp(-800.0) == 0.0 && m::ConstexprExp(-745.0) == std::exp(-745.0));
+    CHECK(m::ConstexprLog(0.0) == -inf && std::isnan(m::ConstexprLog(-1.0)) && m::ConstexprLog(4.9e-324) == std::log(4.9e-324));
+}
+
+// Random against the published SplitMix64 and against the normal law by
+// the C library's erfc. The seed is mixed and SplitMix(0) is 0, so seed 0
+// starts the published generator at x = 0.
+double NormalBelow(double x) { return 0.5 * std::erfc(-x / std::sqrt(2.0)); }
+
+void Randomness()
+{
+    m::Random published(0);
+    CHECK(published.Next() == 0xe220a8397b1dcdafull && published.Next() == 0x6e789e6aa1b965f4ull
+          && published.Next() == 0x06c45d188009454full);
+
+    // Skip(i) lands on the i-th draw, and each Gaussian takes exactly one.
+    m::Random walked(42);
+    bool skipped = true;
+    for (std::uint64_t i = 0; i < 2000; ++i)
+    {
+        m::Random direct(42);
+        direct.Skip(i);
+        skipped = skipped && direct.Next() == walked.Next();
+    }
+    CHECK(skipped);
+    m::Random gaussians(9), jumped(9);
+    for (int i = 0; i < 100000; ++i)
+        (void)gaussians.Gaussian();
+    jumped.Skip(100000);
+    CHECK(gaussians.Next() == jumped.Next());
+
+    // Uniform and Bipolar: open ranges, mean and variance within 5 sigma.
+    constexpr int kUniforms = 1000000;
+    m::Random uniforms(3);
+    double sum = 0.0, squares = 0.0;
+    bool open = true;
+    for (int i = 0; i < kUniforms; ++i)
+    {
+        const double u = uniforms.Uniform();
+        const double b = uniforms.Bipolar();
+        open = open && u > 0.0 && u < 1.0 && b > -1.0 && b < 1.0;
+        sum += b;
+        squares += b * b;
+    }
+    CHECK(open);
+    CHECK(std::fabs(sum / kUniforms) < 5.0 * std::sqrt(1.0 / 3.0 / kUniforms));
+    CHECK(std::fabs(squares / kUniforms - 1.0 / 3.0) < 5.0 * std::sqrt(4.0 / 45.0 / kUniforms));
+
+    // The ziggurat's layers against the same recurrence in the C library.
+    const auto& z = m::detail::kZiggurat;
+    double worstEdge = 0.0;
+    double edge = z.kTail;
+    for (int i = 2; i < z.kLayers; ++i)
+    {
+        edge = std::sqrt(-2.0 * std::log(z.kArea / edge + std::exp(-0.5 * edge * edge)));
+        worstEdge = std::fmax(worstEdge, std::fabs(z.edge[i] / edge - 1.0));
+    }
+    CHECK(worstEdge < 1.0e-14);
+
+    // Gaussian: chi-square over 90 bins of 0.1 from -4.5 to 4.5 and the two
+    // tails beyond, against erfc. 91 degrees of freedom: mean 91, sigma 13.5;
+    // the bound is about 6 sigma, where a wrong wedge or tail gives
+    // thousands. The bins straddle the ziggurat's layer edges and its tail
+    // start, 3.44.
+    constexpr int kGaussians = 4000000;
+    constexpr int kBins = 92;
+    double counts[kBins] = {};
+    double moments[4] = {};
+    m::Random normal(2026);
+    for (int i = 0; i < kGaussians; ++i)
+    {
+        const double x = normal.Gaussian();
+        const int inner = 1 + std::min(89, static_cast<int>(std::floor((x + 4.5) * 10.0)));
+        counts[x < -4.5 ? 0 : (x >= 4.5 ? kBins - 1 : inner)] += 1.0;
+        moments[0] += x;
+        moments[1] += x * x;
+        moments[2] += x * x * x;
+        moments[3] += x * x * x * x;
+    }
+    double chiSquare = 0.0;
+    for (int bin = 0; bin < kBins; ++bin)
+    {
+        const double below = bin == 0 ? 0.0 : NormalBelow(-4.5 + 0.1 * (bin - 1));
+        const double above = bin == kBins - 1 ? 1.0 : NormalBelow(-4.5 + 0.1 * bin);
+        const double expected = kGaussians * (above - below);
+        chiSquare += (counts[bin] - expected) * (counts[bin] - expected) / expected;
+    }
+    std::printf("Gaussian  chi-square %.1f over %d bins, mean %.2e, variance %.5f, skew %.2e, kurtosis %.4f\n",
+                chiSquare, kBins, moments[0] / kGaussians, moments[1] / kGaussians, moments[2] / kGaussians,
+                moments[3] / kGaussians);
+    CHECK(chiSquare < 170.0);
+    CHECK(std::fabs(moments[0] / kGaussians) < 5.0 / std::sqrt(static_cast<double>(kGaussians)));
+    CHECK(std::fabs(moments[1] / kGaussians - 1.0) < 5.0 * std::sqrt(2.0 / kGaussians));
+    CHECK(std::fabs(moments[3] / kGaussians - 3.0) < 5.0 * std::sqrt(96.0 / kGaussians));
+}
+
+// Simd: every lane bit for bit the scalar operation, infinities and signed
+// zeros included, through references at the 8-byte (and, for floats,
+// 4-byte) boundaries the Rack's heap gives. A NaN need only meet a NaN:
+// which of two NaN operands comes through depends on the operand order the
+// compiler picks for a commutative operation, in scalar code as in vector.
+bool Same(double a, double b) { return m::BitsOf(a) == m::BitsOf(b) || (a != a && b != b); }
+bool Same(float a, float b) { return m::BitsOf(a) == m::BitsOf(b) || (a != a && b != b); }
+
+template <typename Lanes, typename Scalar, int kCount>
+bool LanesMatch(Lanes got, const Scalar (&want)[kCount])
+{
+    bool same = true;
+    for (int lane = 0; lane < kCount; ++lane)
+        same = same && Same(got[lane], want[lane]);
+    return same;
+}
+
+template <typename Lanes, typename Scalar, int kCount>
+bool LaneOperations(m::Random& random, const Scalar* specials, int specialCount)
+{
+    bool same = true;
+    for (int round = 0; round < 20000; ++round)
+    {
+        Scalar a[kCount], b[kCount], c[kCount];
+        for (int lane = 0; lane < kCount; ++lane)
+        {
+            const auto pick = [&]() {
+                return random.Uniform() < 0.1 ? specials[random.Next() % specialCount]
+                                              : static_cast<Scalar>(100.0 * random.Bipolar());
+            };
+            a[lane] = pick();
+            b[lane] = pick();
+            c[lane] = pick();
+        }
+        const Lanes x = Lanes::Load(a), y = Lanes::Load(b), z = Lanes::Load(c);
+        Scalar sum[kCount], difference[kCount], product[kCount], quotient[kCount], negated[kCount];
+        Scalar mulAdd[kCount], mulSub[kCount], low[kCount], high[kCount], magnitude[kCount], root[kCount];
+        for (int lane = 0; lane < kCount; ++lane)
+        {
+            sum[lane] = a[lane] + b[lane];
+            difference[lane] = a[lane] - b[lane];
+            product[lane] = a[lane] * b[lane];
+            quotient[lane] = a[lane] / b[lane];
+            negated[lane] = -a[lane];
+            mulAdd[lane] = c[lane] + a[lane] * b[lane];
+            mulSub[lane] = c[lane] - a[lane] * b[lane];
+            low[lane] = m::Min(a[lane], b[lane]);
+            high[lane] = m::Max(a[lane], b[lane]);
+            magnitude[lane] = m::Abs(a[lane]);
+            root[lane] = m::Sqrt(a[lane]);
+        }
+        Lanes accumulated = x;
+        accumulated += y;
+        accumulated -= z;
+        accumulated *= y;
+        accumulated /= z;
+        Scalar steps[kCount];
+        for (int lane = 0; lane < kCount; ++lane)
+            steps[lane] = (a[lane] + b[lane] - c[lane]) * b[lane] / c[lane];
+        same = same && LanesMatch(x + y, sum) && LanesMatch(x - y, difference) && LanesMatch(x * y, product)
+               && LanesMatch(x / y, quotient) && LanesMatch(-x, negated) && LanesMatch(m::MulAdd(z, x, y), mulAdd)
+               && LanesMatch(m::MulSub(z, x, y), mulSub) && LanesMatch(m::Min(x, y), low)
+               && LanesMatch(m::Max(x, y), high) && LanesMatch(m::Abs(x), magnitude) && LanesMatch(m::Sqrt(x), root)
+               && LanesMatch(accumulated, steps);
+        Scalar stored[kCount];
+        x.Store(stored);
+        Scalar first[kCount];
+        for (int lane = 0; lane < kCount; ++lane)
+            first[lane] = a[0];
+        same = same && LanesMatch(Lanes::Load(stored), a) && LanesMatch(Lanes::Splat(a[0]), first);
+    }
+    return same;
+}
+
+void Lanes()
+{
+    const double inf = std::numeric_limits<double>::infinity(), nan = std::numeric_limits<double>::quiet_NaN();
+    const double doubles[] = {0.0, -0.0, 1.0, -1.0, inf, -inf, nan, -nan, 4.9e-324, 1.0e300};
+    const float floats[] = {0.0f, -0.0f, 1.0f, -1.0f, static_cast<float>(inf), static_cast<float>(-inf),
+                            static_cast<float>(nan), static_cast<float>(-nan), 1.4e-45f, 3.0e38f};
+    m::Random random(11);
+    CHECK((LaneOperations<m::Double2, double, 2>(random, doubles, 10)));
+    CHECK((LaneOperations<m::Float4, float, 4>(random, floats, 10)));
+
+    const m::Double2 p = m::Double2::Of(1.0, 2.0), q = m::Double2::Of(3.0, 4.0);
+    CHECK(m::Sum(p) == 3.0 && m::Low(p, q)[0] == 1.0 && m::Low(p, q)[1] == 3.0 && m::High(p, q)[0] == 2.0
+          && m::High(p, q)[1] == 4.0);
+    CHECK(m::Sum(m::Float4::Of(1.0f, 1.0e8f, -1.0e8f, 1.0f)) == (1.0f + 1.0e8f) + (-1.0e8f + 1.0f));
+
+    // Members off a 16-byte boundary, read and written through references:
+    // an aligned 16-byte move there faults on x86.
+    alignas(16) unsigned char heap[96];
+    m::Double2& d0 = *new (heap + 8) m::Double2(m::Double2::Of(1.0, 2.0));
+    m::Double2& d1 = *new (heap + 40) m::Double2(m::Double2::Of(0.5, 0.25));
+    m::Float4& f0 = *new (heap + 60) m::Float4(m::Float4::Splat(2.0f));
+    d0 = m::MulAdd(d0, d1, d1);
+    d0 += d1;
+    f0 *= f0;
+    CHECK(d0[0] == 1.75 && d0[1] == 2.3125 && f0[3] == 4.0f);
+}
+
 void Builtins()
 {
     CHECK(m::FloorToInt(-1.5) == -2 && m::FloorToInt(-1.0) == -1 && m::FloorToInt(1.5) == 1);
@@ -203,6 +435,9 @@ int main()
     Accuracy();
     EdgeCases();
     Rounding();
+    ConstexprMaths();
+    Randomness();
+    Lanes();
     Builtins();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }
