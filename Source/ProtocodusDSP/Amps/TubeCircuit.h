@@ -167,6 +167,7 @@ public:
     {
         Linearise();
         Jacobian();
+        Factor();
         // dx/du = J^-1 f'(v) dv/du, with dv/du the input's column of D.
         std::array<double, kMaxCurrents> rhs {};
         for (int k = 0; k < currentCount; ++k)
@@ -176,7 +177,7 @@ public:
                 sum += slope[k][s] * network.D(sensed[s], input);
             rhs[k] = sum;
         }
-        SolveLinear(rhs);
+        Substitute(rhs);
         double g = network.D(output, input);
         for (int k = 0; k < currentCount; ++k)
             g += network.D(output, currentInput[k]) * rhs[k];
@@ -197,7 +198,7 @@ public:
                     sum += steady[sensed[s]][i] * u[i];
             base[s] = sum;
             for (int k = 0; k < currentCount; ++k)
-                gain[s][k] = steady[sensed[s]][currentInput[k]];
+                SetGain(s, k, steady[sensed[s]][currentInput[k]]);
         }
         Reach();
         x.fill(0.0);
@@ -231,13 +232,21 @@ private:
         double cathode = 0.0; // a grid load's cathode, from its own circuit
     };
 
-    // On the hardest material measured, a Hot Rod Deluxe clipped into its
-    // flyback diodes by plucks at 8 V into a Vintage 30, at 96 kHz, a
-    // sample that has not converged by then differs from the converged
-    // answer by -40 dB in the audible band after 8 iterations, -70 after
-    // 12 and -75 after 16; with 12 the worst 64 samples cost 3.5 times the
-    // mean. Undriven and mid-drive samples converge well before the cap.
-    static constexpr int kSampleIterations = 12;
+    // A sample stopped short of converging leaves its error in the
+    // circuit's history, and the next sample starts from it. Where a power
+    // amp clips into its flyback diodes, one tube's plate flying to twice
+    // the supply while the other's diode takes a quarter of an amp, a few
+    // samples a cycle need 20 to 100 iterations; a Hot Rod Deluxe's drive
+    // channel at 96 kHz, a steady 1234.5 Hz note at 0.5 V and master at 2,
+    // a sample in 27 needs more than 12. Capped at 12, those errors fed back
+    // through the output transformer and the speaker into a 40-70 Hz rumble
+    // louder than the note; at 30 it was 30 dB under the note, at 50 and
+    // 100 it was gone (only the aliasing, at multiples of 290 Hz, 35 dB
+    // under). The mean cost does not grow: a converged sample hands the
+    // next a better start (plucked chords at 0.5 and 1 V through every
+    // channel, 17 to 35% of a core for the power amp at either cap, on the
+    // development machine).
+    static constexpr int kSampleIterations = 100;
     static constexpr int kSettleIterations = 200;
 
     // After the circuit is discretised anew: which inputs are external, and
@@ -251,8 +260,17 @@ private:
                 external[externalCount++] = i;
         for (int s = 0; s < sensedCount; ++s)
             for (int k = 0; k < currentCount; ++k)
-                gain[s][k] = network.D(sensed[s], currentInput[k]);
+                SetGain(s, k, network.D(sensed[s], currentInput[k]));
         Reach();
+    }
+
+    // D between the currents and the sensed voltages is kept twice: in pairs
+    // of sensed rows for Linearise's product, and a row each, padded to whole
+    // pairs, for the Jacobian's rows.
+    void SetGain(int s, int k, double value) noexcept
+    {
+        gain(s, k) = value;
+        gainRows[s][k] = value;
     }
 
     // The most volts a unit of any current makes at each sensed pair.
@@ -262,7 +280,7 @@ private:
         {
             reach[s] = 0.0;
             for (int k = 0; k < currentCount; ++k)
-                reach[s] = math::Max(reach[s], math::Abs(gain[s][k]));
+                reach[s] = math::Max(reach[s], math::Abs(gain(s, k)));
         }
     }
 
@@ -292,16 +310,15 @@ private:
     }
 
     // The currents each device draws at `voltage`, into model, and their
-    // slopes into slope[current][sensed].
+    // slopes into slope[current][sensed]. A slope a device's kind never
+    // writes (a triode's grid current by its plate voltage, say) keeps the
+    // zero it was built with.
     void Evaluate() noexcept
     {
         for (int n = 0; n < deviceCount; ++n)
         {
             const Device& device = devices[n];
             const int c = device.firstCurrent, s = device.firstSensed;
-            for (int k = c; k < c + device.currents; ++k)
-                for (int j = s; j < s + device.sensedPairs; ++j)
-                    slope[k][j] = 0.0;
             switch (device.kind)
             {
             case Kind::Triode:
@@ -360,13 +377,13 @@ private:
     // The voltages at x, and the devices' currents and slopes there.
     void Linearise() noexcept
     {
+        const int pairs = (sensedCount + 1) / 2;
+        math::Double2 sums[kSensedPairs];
+        for (int p = 0; p < pairs; ++p)
+            sums[p] = math::Double2::Of(base[2 * p], base[2 * p + 1]);
+        gain.Accumulate(x.data(), currentCount, sums, pairs);
         for (int s = 0; s < sensedCount; ++s)
-        {
-            double sum = base[s];
-            for (int k = 0; k < currentCount; ++k)
-                sum += gain[s][k] * x[k];
-            voltage[s] = sum;
-        }
+            voltage[s] = sums[s / 2][s & 1];
         Evaluate();
     }
 
@@ -374,42 +391,97 @@ private:
     // current's slopes are zero but at its own device's voltages. A slope
     // whose entries in J would all be under kNegligible is left out, and a
     // current left with none is passive: its row is the identity's, so its
-    // step is its own residual and the elimination skips it. Most of the
-    // time every grid that is off and every diode that blocks is passive,
-    // a third of a power amp's currents, and the elimination's cost goes
-    // with the cube of the rest. The steps move by about a part in 1e12.
+    // step is its own residual, the elimination skips it and its row is
+    // never written. Most of the time every grid that is off and every
+    // diode that blocks is passive, a third of a power amp's currents, and
+    // the elimination's cost goes with the cube of the rest. The steps move
+    // by about a part in 1e12.
     void Jacobian() noexcept
     {
         activeCount = passiveCount = 0;
         for (int k = 0; k < currentCount; ++k)
         {
-            auto& row = jacobian[k];
-            for (int j = 0; j < currentCount; ++j)
-                row[j] = k == j ? 1.0 : 0.0;
             const Device& device = devices[owner[k]];
+            const int first = device.firstSensed, end = first + device.sensedPairs;
             bool coupled = false;
-            for (int s = device.firstSensed; s < device.firstSensed + device.sensedPairs; ++s)
+            for (int s = first; s < end && !coupled; ++s)
+                coupled = math::Abs(slope[k][s]) * reach[s] >= kNegligible;
+            if (!coupled)
+            {
+                passive[passiveCount++] = k;
+                continue;
+            }
+            active[activeCount++] = k;
+            double* row = jacobian[k].data();
+            for (int j = 0; j < kCurrentLanes; ++j)
+                row[j] = 0.0;
+            row[k] = 1.0;
+            for (int s = first; s < end; ++s)
             {
                 const double by = slope[k][s];
                 if (math::Abs(by) * reach[s] < kNegligible)
                     continue;
-                coupled = true;
-                for (int j = 0; j < currentCount; ++j)
-                    row[j] -= by * gain[s][j];
+                // row - by D, two columns to an instruction.
+                const math::Double2 minus = math::Double2::Splat(-by);
+                const double* d = gainRows[s].data();
+                for (int j = 0; j < currentCount; j += 2)
+                    math::MulAdd(math::Double2::Load(row + j), minus, math::Double2::Load(d + j)).Store(row + j);
             }
-            (coupled ? active[activeCount++] : passive[passiveCount++]) = k;
         }
     }
 
-    // Solves J z = rhs in place: the passive currents' z is their rhs, and
-    // the active ones' by Gaussian elimination with partial pivoting on
-    // their block, with the passive steps moved to the right. That block is
-    // diagonally dominant in practice, as every tube current falls as its
-    // own current raises the voltage drops that feed it.
-    void SolveLinear(std::array<double, kMaxCurrents>& rhs) noexcept
+    // J z = rhs is solved in two parts: Factor, at the Jacobian's rows,
+    // and Substitute, for each right-hand side. The passive currents' z is
+    // their rhs, and the active ones' comes by Gaussian elimination with
+    // partial pivoting on their block, with the passive steps moved to the
+    // right. That block is diagonally dominant in practice, as every tube
+    // current falls as its own current raises the voltage drops that feed
+    // it. Factor leaves the eliminated rows in lu, each row's multipliers
+    // below the diagonal where they were made (rows are swapped from the
+    // pivot's column on), and the pivots in order.
+    void Factor() noexcept
     {
         const int n = activeCount;
-        double m[kMaxCurrents][kMaxCurrents], b[kMaxCurrents];
+        for (int r = 0; r < n; ++r)
+        {
+            const auto& row = jacobian[active[r]];
+            for (int c = 0; c < n; ++c)
+                lu[r][c] = row[active[c]];
+            if (n & 1)
+                lu[r][n] = 0.0; // rows padded to whole pairs, the pad a zero
+        }
+        for (int col = 0; col < n; ++col)
+        {
+            int pivot = col;
+            for (int r = col + 1; r < n; ++r)
+                if (math::Abs(lu[r][col]) > math::Abs(lu[pivot][col]))
+                    pivot = r;
+            pivots[col] = pivot;
+            if (pivot != col)
+                for (int k = col; k < n; ++k)
+                {
+                    const double t = lu[col][k];
+                    lu[col][k] = lu[pivot][k];
+                    lu[pivot][k] = t;
+                }
+            // Two columns to an instruction, from the pair holding col + 1,
+            // so that the column before col keeps its multipliers.
+            const double inverse = 1.0 / lu[col][col];
+            for (int r = col + 1; r < n; ++r)
+            {
+                const double factor = lu[r][col] * inverse;
+                const math::Double2 minus = math::Double2::Splat(-factor);
+                for (int k = (col + 1) & ~1; k < n; k += 2)
+                    math::MulAdd(math::Double2::Load(&lu[r][k]), minus, math::Double2::Load(&lu[col][k])).Store(&lu[r][k]);
+                lu[r][col] = factor;
+            }
+        }
+    }
+
+    void Substitute(std::array<double, kMaxCurrents>& rhs) const noexcept
+    {
+        const int n = activeCount;
+        double b[kMaxCurrents];
         for (int r = 0; r < n; ++r)
         {
             const auto& row = jacobian[active[r]];
@@ -417,42 +489,25 @@ private:
             for (int p = 0; p < passiveCount; ++p)
                 sum -= row[passive[p]] * rhs[passive[p]];
             b[r] = sum;
-            for (int c = 0; c < n; ++c)
-                m[r][c] = row[active[c]];
         }
         for (int col = 0; col < n; ++col)
         {
-            int pivot = col;
-            for (int r = col + 1; r < n; ++r)
-                if (math::Abs(m[r][col]) > math::Abs(m[pivot][col]))
-                    pivot = r;
+            const int pivot = pivots[col];
             if (pivot != col)
             {
-                for (int k = col; k < n; ++k)
-                {
-                    const double t = m[col][k];
-                    m[col][k] = m[pivot][k];
-                    m[pivot][k] = t;
-                }
                 const double t = b[col];
                 b[col] = b[pivot];
                 b[pivot] = t;
             }
-            const double inverse = 1.0 / m[col][col];
             for (int r = col + 1; r < n; ++r)
-            {
-                const double factor = m[r][col] * inverse;
-                for (int k = col; k < n; ++k)
-                    m[r][k] -= factor * m[col][k];
-                b[r] -= factor * b[col];
-            }
+                b[r] -= lu[r][col] * b[col];
         }
         for (int r = n - 1; r >= 0; --r)
         {
             double sum = b[r];
             for (int k = r + 1; k < n; ++k)
-                sum -= m[r][k] * b[k];
-            b[r] = sum / m[r][r];
+                sum -= lu[r][k] * b[k];
+            b[r] = sum / lu[r][r];
         }
         for (int r = 0; r < n; ++r)
             rhs[active[r]] = b[r];
@@ -467,16 +522,30 @@ private:
     // the last sample's currents. Per sample a step under a millionth of
     // the currents is taken without checking: Newton's next step would be
     // some 1e-12 of them.
+    //
+    // After a whole step under kChordStep of the currents, the next step
+    // reuses the last factors (the chord method), never twice running: the
+    // Jacobian has moved by that step's share of its curvature, so the step
+    // misses Newton's by about that share of itself. Most samples end with
+    // such a step, and it saves a Jacobian and its elimination: a fifth of
+    // a Hot Rod Deluxe's time, which stays as close to a solve run to 1e-13
+    // as before (rig at 96 kHz, clean, mid and heavy drive). A chord step
+    // that fails Armijo's test is taken again with a fresh Jacobian.
     void Solve(int iterations, bool sample) noexcept
     {
         double squares = Residual();
+        bool chord = false;
         for (int n = 0; n < iterations && worst > kTolerance; ++n)
         {
             std::array<double, kMaxCurrents> step;
             for (int k = 0; k < currentCount; ++k)
                 step[k] = model[k] - x[k];
-            Jacobian();
-            SolveLinear(step);
+            if (!chord)
+            {
+                Jacobian();
+                Factor();
+            }
+            Substitute(step);
             std::array<double, kMaxCurrents> start;
             for (int k = 0; k < currentCount; ++k)
                 start[k] = x[k];
@@ -493,6 +562,7 @@ private:
                 break;
             }
             double fraction = 1.0;
+            bool accepted = false;
             for (int halving = 0; halving < 30; ++halving, fraction *= 0.5)
             {
                 for (int k = 0; k < currentCount; ++k)
@@ -501,11 +571,22 @@ private:
                 if (next <= (1.0 - 2.0 * kArmijo * fraction) * squares || worst <= kTolerance)
                 {
                     squares = next;
+                    accepted = true;
                     break;
                 }
+                if (chord)
+                    break;
+            }
+            if (chord && !accepted)
+            {
+                x = start;
+                squares = Residual();
+                chord = false;
+                continue;
             }
             if (size * fraction < kTolerance + kRelativeTolerance * scale)
                 break;
+            chord = !chord && sample && fraction == 1.0 && size < kChordStep * scale;
         }
         for (int k = 0; k < currentCount; ++k)
             if (!math::IsFinite(x[k]))
@@ -535,6 +616,7 @@ private:
     static constexpr double kTolerance = 1.0e-12;
     static constexpr double kRelativeTolerance = 1.0e-9;
     static constexpr double kQuadraticTolerance = 1.0e-6;
+    static constexpr double kChordStep = 1.0e-4;
     // Armijo's rule as usual: a step keeps 1e-4 of the fall it promised,
     // which for a sum of squares along Newton's direction is twice the sum.
     static constexpr double kArmijo = 1.0e-4;
@@ -553,10 +635,17 @@ private:
     std::array<double, kMaxCurrents> x {}, before {}, model {};
     std::array<int, MaxInputs> external {};
     int externalCount = 0, version = -1;
-    std::array<double, kMaxSensed> base {}, voltage {}, reach {};
-    std::array<std::array<double, kMaxCurrents>, kMaxSensed> gain {};
+    static constexpr int kSensedPairs = (kMaxSensed + 1) / 2;
+    static constexpr int kCurrentLanes = 2 * ((kMaxCurrents + 1) / 2);
+
+    // base is padded to whole pairs for Linearise.
+    std::array<double, 2 * kSensedPairs> base {};
+    std::array<double, kMaxSensed> voltage {}, reach {};
+    circuits::PairedRows<kMaxSensed, kMaxCurrents> gain;
+    std::array<std::array<double, kCurrentLanes>, kMaxSensed> gainRows {};
     std::array<std::array<double, kMaxSensed>, kMaxCurrents> slope {};
-    std::array<std::array<double, kMaxCurrents>, kMaxCurrents> jacobian {};
+    std::array<std::array<double, kCurrentLanes>, kMaxCurrents> jacobian {}, lu {};
+    std::array<int, kMaxCurrents> pivots {};
     std::array<std::array<double, MaxInputs + kMaxCurrents>, MaxOutputs + kMaxSensed> steady {};
 };
 

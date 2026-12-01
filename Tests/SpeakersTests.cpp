@@ -53,7 +53,7 @@ Phasors Measure(const DriverParameters& driver, const Cabinet& cabinet, double f
     circuits::LinearCircuit<3, 3, 1, 2> circuit;
     const int source = circuit.AddVoltageInput(1);
     const auto load = speakers::Load(driver, cabinet);
-    const int motional = speakers::AddLoudspeaker(circuit, 1, 0, 2, 3, load);
+    const int motional = speakers::AddLoudspeaker(circuit, 1, 0, 2, 3, load).motional;
     const int current = circuit.AddSourceCurrentOutput(source);
     circuit.Prepare(kRate);
     const int period = static_cast<int>(kRate / f + 0.5);
@@ -216,7 +216,7 @@ Complex ConePressure(const DriverParameters& driver, const speakers::ConeParamet
     circuits::LinearCircuit<3, 3, 1, 2> circuit;
     circuit.AddVoltageInput(1);
     const auto load = speakers::Load(driver, Cabinet {});
-    const int motional = speakers::AddLoudspeaker(circuit, 1, 0, 2, 3, load);
+    const int motional = speakers::AddLoudspeaker(circuit, 1, 0, 2, 3, load).motional;
     circuit.Prepare(kChartRate);
     auto cone = std::make_unique<speakers::Cone>();
     cone->Prepare(parameters, driver, kChartRate);

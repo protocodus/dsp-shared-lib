@@ -77,19 +77,40 @@ constexpr LoadElements Load(const DriverParameters& p, const Cabinet& cabinet) n
             1.0 / (cabinet.series * p.bl)};
 }
 
-// Stamps the cabinet between `plus` and `minus`, through the two nodes the
-// caller gives it (after the coil's resistance, after its inductance);
-// returns the output index of the voltage across the resonator.
-template <class Circuit>
-int AddLoudspeaker(Circuit& circuit, int plus, int minus, int coilNode, int motionalNode,
-                   const LoadElements& load) noexcept
+// The stamped cabinet's parts, to change them later, and the output index
+// of the voltage across the resonator.
+struct LoudspeakerParts
 {
-    circuit.AddResistor(plus, coilNode, load.re);
-    circuit.AddInductor(coilNode, motionalNode, load.le);
-    circuit.AddCapacitor(motionalNode, minus, load.cmes);
-    circuit.AddInductor(motionalNode, minus, load.lces);
-    circuit.AddResistor(motionalNode, minus, load.res);
-    return circuit.AddVoltageOutput(motionalNode, minus);
+    int re, le, cmes, lces, res;
+    int motional;
+};
+
+// Stamps the cabinet between `plus` and `minus`, through the two nodes the
+// caller gives it (after the coil's resistance, after its inductance).
+template <class Circuit>
+LoudspeakerParts AddLoudspeaker(Circuit& circuit, int plus, int minus, int coilNode, int motionalNode,
+                                const LoadElements& load) noexcept
+{
+    LoudspeakerParts parts {};
+    parts.re = circuit.AddResistor(plus, coilNode, load.re);
+    parts.le = circuit.AddInductor(coilNode, motionalNode, load.le);
+    parts.cmes = circuit.AddCapacitor(motionalNode, minus, load.cmes);
+    parts.lces = circuit.AddInductor(motionalNode, minus, load.lces);
+    parts.res = circuit.AddResistor(motionalNode, minus, load.res);
+    parts.motional = circuit.AddVoltageOutput(motionalNode, minus);
+    return parts;
+}
+
+// Another cabinet in the same place, at control rate: the circuit needs an
+// Update after it.
+template <class Circuit>
+void SetLoudspeaker(Circuit& circuit, const LoudspeakerParts& parts, const LoadElements& load) noexcept
+{
+    circuit.SetResistance(parts.re, load.re);
+    circuit.SetReactance(parts.le, load.le);
+    circuit.SetReactance(parts.cmes, load.cmes);
+    circuit.SetReactance(parts.lces, load.lces);
+    circuit.SetResistance(parts.res, load.res);
 }
 
 // ---- Drivers -----------------------------------------------------------

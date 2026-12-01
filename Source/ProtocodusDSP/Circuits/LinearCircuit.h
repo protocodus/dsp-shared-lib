@@ -19,7 +19,8 @@
 //                           B = 2 diag(G) E M^-1 P_u,   s = -1 (C), +1 (L)
 //
 // so a sample costs (R + O)(R + I) multiply-adds for R reactive parts, I
-// inputs and O outputs, whatever the number of resistors. Outputs are node
+// inputs and O outputs, whatever the number of resistors, two rows of C, A
+// and B to an instruction. Outputs are node
 // voltages and the currents the voltage inputs deliver. A nonlinear part
 // (a tube, a diode) connects through a current input and a voltage output:
 // its solver reads Offset() + D() u, solves, then calls Advance(u).
@@ -32,6 +33,7 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
 
 #include <array>
 
@@ -61,6 +63,56 @@ inline double TaperFraction(Taper taper, double position) noexcept
     }
     return p;
 }
+
+// A matrix kept two rows at a time, the pair's entries interleaved column
+// by column, so that its product with a vector takes two rows to an
+// instruction (math::Double2), each row summed in the scalar loop's order.
+// Four pairs run side by side: a row's sum is a chain of additions, and one
+// chain at a time would wait on each addition's latency.
+template <int Rows, int Columns>
+class PairedRows
+{
+public:
+    static constexpr int kPairs = (Rows + 1) / 2;
+
+    double& operator()(int row, int column) noexcept { return pairs[row / 2][2 * column + (row & 1)]; }
+    double operator()(int row, int column) const noexcept { return pairs[row / 2][2 * column + (row & 1)]; }
+
+    // sums[p] += rows 2p and 2p + 1 times x, over the first `columns`
+    // columns, for the first `pairCount` pairs.
+    void Accumulate(const double* x, int columns, math::Double2* sums, int pairCount) const noexcept
+    {
+        int p = 0;
+        for (; p + 4 <= pairCount; p += 4)
+        {
+            math::Double2 s0 = sums[p], s1 = sums[p + 1], s2 = sums[p + 2], s3 = sums[p + 3];
+            for (int k = 0; k < columns; ++k)
+            {
+                const math::Double2 xk = math::Double2::Splat(x[k]);
+                s0 = math::MulAdd(s0, Pair(p, k), xk);
+                s1 = math::MulAdd(s1, Pair(p + 1, k), xk);
+                s2 = math::MulAdd(s2, Pair(p + 2, k), xk);
+                s3 = math::MulAdd(s3, Pair(p + 3, k), xk);
+            }
+            sums[p] = s0;
+            sums[p + 1] = s1;
+            sums[p + 2] = s2;
+            sums[p + 3] = s3;
+        }
+        for (; p < pairCount; ++p)
+        {
+            math::Double2 s = sums[p];
+            for (int k = 0; k < columns; ++k)
+                s = math::MulAdd(s, Pair(p, k), math::Double2::Splat(x[k]));
+            sums[p] = s;
+        }
+    }
+
+private:
+    math::Double2 Pair(int p, int column) const noexcept { return math::Double2::Load(&pairs[p][2 * column]); }
+
+    std::array<std::array<double, 2 * Columns>, kPairs> pairs {};
+};
 
 template <int MaxNodes, int MaxReactive, int MaxInputs, int MaxOutputs>
 class LinearCircuit
@@ -201,10 +253,10 @@ public:
         for (int r = 0; r < reactiveCount; ++r)
         {
             for (int c = 0; c < reactiveCount; ++c)
-                system[r][c] = (r == c ? 1.0 : 0.0) - a[r][c];
+                system[r][c] = (r == c ? 1.0 : 0.0) - a(r, c);
             double rhs = 0.0;
             for (int i = 0; i < inputCount; ++i)
-                rhs += b[r][i] * u[i];
+                rhs += b(r, i) * u[i];
             system[r][reactiveCount] = rhs;
         }
         if (Eliminate<MaxReactive, MaxReactive + 1>(system, reactiveCount, reactiveCount + 1))
@@ -221,9 +273,9 @@ public:
         for (int r = 0; r < reactiveCount; ++r)
         {
             for (int c = 0; c < reactiveCount; ++c)
-                system[r][c] = (r == c ? 1.0 : 0.0) - a[r][c];
+                system[r][c] = (r == c ? 1.0 : 0.0) - a(r, c);
             for (int i = 0; i < inputCount; ++i)
-                system[r][reactiveCount + i] = b[r][i];
+                system[r][reactiveCount + i] = b(r, i);
         }
         const bool solved = Eliminate<MaxReactive, MaxReactive + MaxInputs>(system, reactiveCount, reactiveCount + inputCount);
         for (int o = 0; o < outputCount; ++o)
@@ -232,7 +284,7 @@ public:
                 double sum = d[o][i];
                 if (solved)
                     for (int r = 0; r < reactiveCount; ++r)
-                        sum += c[o][r] * system[r][reactiveCount + i];
+                        sum += c(o, r) * system[r][reactiveCount + i];
                 gains[o][i] = sum;
             }
     }
@@ -242,13 +294,13 @@ public:
     // Computes this sample's offsets C J; call once before reading outputs.
     void Ready() noexcept
     {
+        const int pairs = (outputCount + 1) / 2;
+        math::Double2 sums[kOutputPairs];
+        for (int p = 0; p < pairs; ++p)
+            sums[p] = math::Double2::Splat(0.0);
+        c.Accumulate(history.data(), reactiveCount, sums, pairs);
         for (int o = 0; o < outputCount; ++o)
-        {
-            double sum = 0.0;
-            for (int r = 0; r < reactiveCount; ++r)
-                sum += c[o][r] * history[r];
-            offset[o] = sum;
-        }
+            offset[o] = sums[o / 2][o & 1];
     }
 
     // Output o = Offset(o) + sum over i of D(o, i) u_i.
@@ -266,18 +318,14 @@ public:
     // Moves the history on by one sample with this sample's inputs.
     void Advance(const double* u) noexcept
     {
-        std::array<double, MaxReactive> next {};
+        const int pairs = (reactiveCount + 1) / 2;
+        math::Double2 sums[kReactivePairs];
+        for (int p = 0; p < pairs; ++p)
+            sums[p] = math::Double2::Splat(0.0);
+        a.Accumulate(history.data(), reactiveCount, sums, pairs);
+        b.Accumulate(u, inputCount, sums, pairs);
         for (int r = 0; r < reactiveCount; ++r)
-        {
-            double sum = 0.0;
-            for (int k = 0; k < reactiveCount; ++k)
-                sum += a[r][k] * history[k];
-            for (int i = 0; i < inputCount; ++i)
-                sum += b[r][i] * u[i];
-            next[r] = sum;
-        }
-        for (int r = 0; r < reactiveCount; ++r)
-            history[r] = next[r];
+            history[r] = sums[r / 2][r & 1];
     }
 
     // One whole sample: outputs into y, then the history moves on.
@@ -482,9 +530,9 @@ private:
             const ReactivePart& p = reactive[r];
             const double twoG = 2.0 * conductance[r];
             for (int k = 0; k < reactiveCount; ++k)
-                a[r][k] = twoG * voltage(p.a, p.b, k) + (r == k ? p.sign : 0.0);
+                a(r, k) = twoG * voltage(p.a, p.b, k) + (r == k ? p.sign : 0.0);
             for (int i = 0; i < inputCount; ++i)
-                b[r][i] = twoG * voltage(p.a, p.b, reactiveCount + i);
+                b(r, i) = twoG * voltage(p.a, p.b, reactiveCount + i);
         }
         for (int o = 0; o < outputCount; ++o)
         {
@@ -494,7 +542,7 @@ private:
                 const double value = out.sourceCurrent >= 0 ? -solved(nodeCount + out.sourceCurrent, k)
                                                             : voltage(out.plus, out.minus, k);
                 if (k < reactiveCount)
-                    c[o][k] = value;
+                    c(o, k) = value;
                 else
                     d[o][k - reactiveCount] = value;
             }
@@ -514,10 +562,13 @@ private:
     bool dirty = true;
     int version = 0;
 
+    static constexpr int kReactivePairs = (MaxReactive + 1) / 2;
+    static constexpr int kOutputPairs = (MaxOutputs + 1) / 2;
+
     std::array<double, MaxReactive> conductance {};
-    std::array<std::array<double, MaxReactive>, MaxReactive> a {};
-    std::array<std::array<double, MaxInputs>, MaxReactive> b {};
-    std::array<std::array<double, MaxReactive>, MaxOutputs> c {};
+    PairedRows<MaxReactive, MaxReactive> a;
+    PairedRows<MaxReactive, MaxInputs> b;
+    PairedRows<MaxOutputs, MaxReactive> c;
     std::array<std::array<double, MaxInputs>, MaxOutputs> d {};
     std::array<double, MaxReactive> history {};
     std::array<double, MaxOutputs> offset {};

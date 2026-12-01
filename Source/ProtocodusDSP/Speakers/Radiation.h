@@ -257,15 +257,21 @@ private:
 // the treble; 1 / sqrt(Q) is then 1 / sqrt(2) under a one-pole low-pass at
 // ka = 1.62, which follows it within 1.2 dB from ka = 0.01 to 40 (the corner
 // set to the least worst error). Each part takes its own radius.
+//
+// Cones side by side in one cabinet, moving together: in the bass, where
+// they are close against the wavelength, they radiate as one source of
+// their summed pressure; above the breakup, where their paths to any point
+// differ by wavelengths, their powers add (estimate: the two limits, split
+// where the cone's own parts are).
 class ConePower
 {
 public:
-    // `delay` samples after the cone moves.
-    void Aim(const Cone& cone, double delaySamples) noexcept
+    // `delay` samples after the cone moves, for `cones` of them.
+    void Aim(const Cone& cone, double delaySamples, int cones = 1) noexcept
     {
         delay = delaySamples;
-        low.Design(cone.Radius(), cone.Rate());
-        high.Design(cone.InnerRadius(), cone.Rate());
+        low.Design(cone.Radius(), cone.Rate(), cones);
+        high.Design(cone.InnerRadius(), cone.Rate(), math::Sqrt(static_cast<double>(cones)));
     }
 
     void Clear() noexcept
@@ -284,11 +290,11 @@ private:
     // with the bass's 1 / sqrt(2) in its gain.
     struct OnePole
     {
-        void Design(double radius, double rate) noexcept
+        void Design(double radius, double rate, double scale) noexcept
         {
             const double hertz = 1.62 * kSoundSpeed / (math::kTwoPi * radius);
             const double k = std::tan(math::kPi * math::Min(hertz, 0.45 * rate) / rate);
-            gain = k / (1.0 + k) / math::kSqrt2;
+            gain = scale * k / (1.0 + k) / math::kSqrt2;
             pole = (1.0 - k) / (1.0 + k);
         }
 

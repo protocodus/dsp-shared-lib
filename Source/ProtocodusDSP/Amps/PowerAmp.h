@@ -118,6 +118,17 @@ public:
         Settle();
     }
 
+    // Another cabinet of drivers in place of the one built with, at control
+    // rate, for an amp built with a driver. Its parts keep their history,
+    // so the change makes a transient: the caller fades over it.
+    void SetLoad(const speakers::DriverParameters& driver, const speakers::Cabinet& cabinet) noexcept
+    {
+        const auto load = speakers::Load(driver, cabinet);
+        velocityPerVolt = load.velocityPerVolt;
+        speakers::SetLoudspeaker(amp.Circuit(), speakerParts, load);
+        amp.Update();
+    }
+
     // 0 to 1; the rheostat's resistance falls as presence rises (linear).
     void SetPresence(double position) noexcept
     {
@@ -315,7 +326,8 @@ private:
         {
             const auto load = speakers::Load(*driver, cabinet);
             velocityPerVolt = load.velocityPerVolt;
-            motionalOutput = speakers::AddLoudspeaker(c, nSpeaker, 0, nCoil, nMotional, load);
+            speakerParts = speakers::AddLoudspeaker(c, nSpeaker, 0, nCoil, nMotional, load);
+            motionalOutput = speakerParts.motional;
         }
         else
         {
@@ -475,6 +487,7 @@ private:
     int speakerOutput = 0, motionalOutput = 0, powerPlateA = 0, powerPlateB = 0;
     int rectifierInput = 0, plateLoad = 0, screenLoad = 0, inverterLoad = 0, preampLoad = 0;
     double velocityPerVolt = 0.0;
+    speakers::LoudspeakerParts speakerParts {};
 
     double supplyInputs[5] {};
     std::array<double, 4> supplyVolts {};
