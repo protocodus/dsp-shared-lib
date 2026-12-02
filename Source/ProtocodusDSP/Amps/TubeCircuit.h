@@ -437,9 +437,7 @@ private:
             }
             active[activeCount++] = k;
             double* row = jacobian[k].data();
-            for (int j = 0; j < kCurrentLanes; ++j)
-                row[j] = 0.0;
-            row[k] = 1.0;
+            bool firstTerm = true;
             for (int s = first; s < end; ++s)
             {
                 const double by = slope[k][s];
@@ -448,8 +446,18 @@ private:
                 // row - by D, two columns to an instruction.
                 const math::Double2 minus = math::Double2::Splat(-by);
                 const double* d = gainRows[s].data();
-                for (int j = 0; j < currentCount; j += 2)
-                    math::MulAdd(math::Double2::Load(row + j), minus, math::Double2::Load(d + j)).Store(row + j);
+                if (firstTerm)
+                {
+                    for (int j = 0; j < currentCount; j += 2)
+                        (minus * math::Double2::Load(d + j)).Store(row + j);
+                    row[k] += 1.0;
+                    firstTerm = false;
+                }
+                else
+                {
+                    for (int j = 0; j < currentCount; j += 2)
+                        math::MulAdd(math::Double2::Load(row + j), minus, math::Double2::Load(d + j)).Store(row + j);
+                }
             }
         }
     }
@@ -466,6 +474,39 @@ private:
     void Factor() noexcept
     {
         const int n = activeCount;
+        if (n == 0)
+            return;
+        if (n == 1)
+        {
+            invDiag[0] = 1.0 / jacobian[active[0]][active[0]];
+            return;
+        }
+        if (n == 2)
+        {
+            const int a0 = active[0], a1 = active[1];
+            double m00 = jacobian[a0][a0], m01 = jacobian[a0][a1];
+            double m10 = jacobian[a1][a0], m11 = jacobian[a1][a1];
+            const int piv = math::Abs(m10) > math::Abs(m00) ? 1 : 0;
+            pivots[0] = piv;
+            if (piv != 0)
+            {
+                const double t0 = m00, t1 = m01;
+                m00 = m10;
+                m01 = m11;
+                m10 = t0;
+                m11 = t1;
+            }
+            const double inv0 = 1.0 / m00;
+            const double factor = m10 * inv0;
+            m11 -= factor * m01;
+            lu[0][0] = m00;
+            lu[0][1] = m01;
+            lu[1][0] = factor;
+            lu[1][1] = m11;
+            invDiag[0] = inv0;
+            invDiag[1] = 1.0 / m11;
+            return;
+        }
         for (int r = 0; r < n; ++r)
         {
             const auto& row = jacobian[active[r]];
@@ -491,6 +532,7 @@ private:
             // Two columns to an instruction, from the pair holding col + 1,
             // so that the column before col keeps its multipliers.
             const double inverse = 1.0 / lu[col][col];
+            invDiag[col] = inverse;
             for (int r = col + 1; r < n; ++r)
             {
                 const double factor = lu[r][col] * inverse;
@@ -505,6 +547,44 @@ private:
     void Substitute(std::array<double, kMaxCurrents>& rhs) const noexcept
     {
         const int n = activeCount;
+        if (n == 0)
+            return;
+        if (n == 1)
+        {
+            const int a0 = active[0];
+            const auto& row = jacobian[a0];
+            double sum = rhs[a0];
+            for (int p = 0; p < passiveCount; ++p)
+                sum -= row[passive[p]] * rhs[passive[p]];
+            rhs[a0] = sum * invDiag[0];
+            return;
+        }
+        if (n == 2)
+        {
+            const int a0 = active[0], a1 = active[1];
+            const auto& r0 = jacobian[a0];
+            const auto& r1 = jacobian[a1];
+            double b0 = rhs[a0], b1 = rhs[a1];
+            for (int p = 0; p < passiveCount; ++p)
+            {
+                const int cp = passive[p];
+                const double rp = rhs[cp];
+                b0 -= r0[cp] * rp;
+                b1 -= r1[cp] * rp;
+            }
+            if (pivots[0] != 0)
+            {
+                const double t = b0;
+                b0 = b1;
+                b1 = t;
+            }
+            b1 -= lu[1][0] * b0;
+            b1 *= invDiag[1];
+            b0 = (b0 - lu[0][1] * b1) * invDiag[0];
+            rhs[a0] = b0;
+            rhs[a1] = b1;
+            return;
+        }
         double b[kMaxCurrents];
         for (int r = 0; r < n; ++r)
         {
@@ -531,7 +611,7 @@ private:
             double sum = b[r];
             for (int k = r + 1; k < n; ++k)
                 sum -= lu[r][k] * b[k];
-            b[r] = sum / lu[r][r];
+            b[r] = sum * invDiag[r];
         }
         for (int r = 0; r < n; ++r)
             rhs[active[r]] = b[r];
@@ -844,6 +924,7 @@ private:
     std::array<std::array<double, kCurrentLanes>, kMaxSensed> gainRows {};
     std::array<std::array<double, kMaxSensed>, kMaxCurrents> slope {};
     std::array<std::array<double, kCurrentLanes>, kMaxCurrents> jacobian {}, lu {};
+    std::array<double, kMaxCurrents> invDiag {};
     std::array<int, kMaxCurrents> pivots {};
     std::array<std::array<double, MaxInputs + kMaxCurrents>, MaxOutputs + kMaxSensed> steady {};
 };

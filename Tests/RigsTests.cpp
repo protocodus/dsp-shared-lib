@@ -9,6 +9,7 @@
 
 #include "ProtocodusDSP/Rigs/AmpRig.h"
 
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstdio>
@@ -273,6 +274,34 @@ void OversampledAmpFoldsLittle()
     CHECK(folded < -25.0);
 }
 
+// Development-machine figure, never a pass or fail: room + 2 mics cost.
+void RigRoomCost()
+{
+    for (auto cab : {rigs::Cabinet::OpenCombo, rigs::Cabinet::Modern412})
+    {
+        auto rig = MakeRig();
+        rig->SetCabinet(cab);
+        // Settle past cabinet swap.
+        for (int n = 0; n < static_cast<int>(0.1 * kRoomRate); ++n)
+        {
+            double l, r;
+            rig->Process(0.0, l, r);
+        }
+        const int n = static_cast<int>(kRoomRate);
+        double sink = 0.0;
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < n; ++i)
+        {
+            double l = 0.0, r = 0.0;
+            rig->Process(0.01 * std::sin(2.0 * kPi * 220.0 * i / kRoomRate), l, r);
+            sink += l + r;
+        }
+        const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / n;
+        std::printf("AmpRig::Process (%s) costs %.0f ns a room sample here (%g)\n",
+                    cab == rigs::Cabinet::OpenCombo ? "1x12" : "4x12", ns, sink * 0.0);
+    }
+}
+
 } // namespace
 
 int main()
@@ -282,5 +311,6 @@ int main()
     RoomScalesItsShare();
     SwitchingCabinetsIsQuiet();
     OversampledAmpFoldsLittle();
+    RigRoomCost();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Rigs");
 }

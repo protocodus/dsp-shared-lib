@@ -73,6 +73,10 @@ public:
     void Prepare(const PentodeParameters& p) noexcept
     {
         parameters = p;
+        invMu = 1.0 / p.mu;
+        invKvb = 1.0 / p.kvb;
+        twoOverKg1 = 2.0 / p.kg1;
+        invKg2 = 1.0 / p.kg2;
         // h(t) = softplus(Kp (1/mu + t))/Kp for t = Vg1k / Vg2k, then h^Ex.
         drive.Build([&](double t) {
             const double a = p.kp * (1.0 / p.mu + t);
@@ -94,32 +98,39 @@ public:
     {
         const PentodeParameters& p = parameters;
         const double screenVolts = math::Max(vg2k, 1.0);
-        const double t = vg1k / screenVolts;
+        const double invScreen = 1.0 / screenVolts;
+        const double t = vg1k * invScreen;
         const auto h = drive.Evaluate(t);
-        const double screenPower = math::Exp2(p.ex * math::Log2(screenVolts)); // Vg2k^Ex
-        const double e1Power = math::Max(h.value, 0.0) * screenPower;           // E1^Ex
+        const double screenPower = math::Exp(p.ex * math::Log(screenVolts)); // Vg2k^Ex
+        const double e1Power = math::Max(h.value, 0.0) * screenPower;         // E1^Ex
         // A plate below its cathode collects no electrons. Koren fitted the
         // arctangent to plates above it; below, it would run the current
         // backwards and make the tube a source of power.
-        const double angle = vpk > 0.0 ? math::Atan(vpk / p.kvb) : 0.0;
-        const double angleSlope = vpk > 0.0 ? 1.0 / (p.kvb * (1.0 + (vpk / p.kvb) * (vpk / p.kvb))) : 0.0;
+        double angle = 0.0, angleSlope = 0.0;
+        if (vpk > 0.0)
+        {
+            const double u = vpk * invKvb;
+            angle = math::Atan(u);
+            angleSlope = invKvb / (1.0 + u * u);
+        }
 
         PentodeCurrents out;
-        out.plate = 2.0 * e1Power / p.kg1 * angle;
-        out.plateByPlate = 2.0 * e1Power / p.kg1 * angleSlope;
+        const double scale = twoOverKg1 * e1Power;
+        out.plate = scale * angle;
+        out.plateByPlate = scale * angleSlope;
         // dE1^Ex/dVg1k = Vg2k^Ex h'(t) / Vg2k; dE1^Ex/dVg2k = Ex E1^Ex / Vg2k - Vg2k^Ex h'(t) t / Vg2k
-        const double byGrid = screenPower * h.slope / screenVolts;
-        const double byScreen = p.ex * e1Power / screenVolts - byGrid * t;
-        out.plateByGrid = 2.0 / p.kg1 * angle * byGrid;
-        out.plateByScreen = 2.0 / p.kg1 * angle * byScreen;
+        const double byGrid = screenPower * h.slope * invScreen;
+        const double byScreen = p.ex * e1Power * invScreen - byGrid * t;
+        out.plateByGrid = twoOverKg1 * angle * byGrid;
+        out.plateByScreen = twoOverKg1 * angle * byScreen;
 
-        const double z = screenVolts / p.mu + vg1k;
+        const double z = screenVolts * invMu + vg1k;
         if (z > 0.0)
         {
-            const double zPower = math::Exp2(p.ex * math::Log2(z));
-            out.screen = zPower / p.kg2;
-            out.screenByGrid = p.ex * zPower / (z * p.kg2);
-            out.screenByScreen = out.screenByGrid / p.mu;
+            const double zPower = math::Exp(p.ex * math::Log(z));
+            out.screen = zPower * invKg2;
+            out.screenByGrid = p.ex * out.screen / z;
+            out.screenByScreen = out.screenByGrid * invMu;
         }
 
         const auto g = grid.Evaluate(vg1k);
@@ -137,6 +148,7 @@ private:
     static constexpr double kGridSaturation = 1.0e-9;
     static constexpr double kThermalVoltage = 0.025852;
     PentodeParameters parameters {};
+    double invMu = 1.0 / 8.7, invKvb = 1.0 / 12.0, twoOverKg1 = 2.0 / 1460.0, invKg2 = 1.0 / 4500.0;
     Table drive;
     semiconductors::DiodeModel grid;
 };

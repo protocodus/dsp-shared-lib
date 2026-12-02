@@ -47,14 +47,13 @@
 #include "ProtocodusDSP/Amps/HotRodPreamp.h"
 #include "ProtocodusDSP/Amps/PowerAmp.h"
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Microphones/Microphone.h"
 #include "ProtocodusDSP/Reverbs/StudioRoom.h"
 #include "ProtocodusDSP/Speakers/Loudspeaker.h"
 #include "ProtocodusDSP/Speakers/Radiation.h"
 #include "ProtocodusDSP/Tubes/Pentode.h"
 #include "ProtocodusDSP/Tubes/Triode.h"
-
-#include <cmath>
 
 namespace protocodus::dsp::rigs {
 
@@ -193,14 +192,23 @@ public:
             power -= rear.Process(cone);
         double diffuse[2];
         field.Process(power, diffuse[0], diffuse[1]);
+        const bool roomWaking = roomGain == 0.0 && room > 0.0;
         roomGain = room > roomGain ? math::Min(roomGain + micStep, room) : math::Max(roomGain - micStep, room);
+        if (roomWaking)
+        {
+            for (int side = 0; side < 2; ++side)
+                for (int n = 0; n < count[side]; ++n)
+                    if (arrivals[side][n].reflection)
+                        arrivals[side][n].path.Clear();
+        }
         double mic[2];
         for (int side = 0; side < 2; ++side)
         {
             const double target = placements[side].on ? 1.0 : 0.0;
+            const bool waking = micGain[side] == 0.0 && target > 0.0;
             micGain[side] = target > micGain[side] ? math::Min(micGain[side] + micStep, target)
                                                    : math::Max(micGain[side] - micStep, target);
-            if (micGain[side] == 0.0 && target > 0.0)
+            if (waking)
                 Wake(side);
             mic[side] = micGain[side] > 0.0 ? Hear(side, diffuse[side]) : 0.0;
         }
@@ -365,7 +373,9 @@ private:
         const Point3 m = MicrophonePoint(side);
         const double outwards = side == 0 ? -1.0 : 1.0;
         const double turn = math::Clamp(p.angle, 0.0, math::kHalfPi);
-        const Point3 axis {-outwards * std::sin(turn), -std::cos(turn), 0.0};
+        double sinTurn = 0.0, cosTurn = 0.0;
+        math::SinCos(turn, sinTurn, cosTurn);
+        const Point3 axis {-outwards * sinTurn, -cosTurn, 0.0};
         const double gradient = kMicrophoneList[p.type]->gradient;
         auto& mic = microphones[side];
         const double reflection = reverbs::Reflection(reverbs::kLivingRoom);
@@ -442,6 +452,8 @@ private:
         for (int n = 0; n < count[side]; ++n)
         {
             Arrival& a = arrivals[side][n];
+            if (a.reflection && roomGain == 0.0)
+                continue;
             const double p = a.path.Process(cone);
             const double share = a.reflection ? roomGain : 1.0;
             around += (share * a.pattern) * p;

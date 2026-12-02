@@ -114,6 +114,13 @@ inline Double2 Abs(Double2 x) noexcept
     return {(Double2::Lanes)((Bits)x.v & Bits{0x7fffffffffffffffu, 0x7fffffffffffffffu})};
 }
 
+inline Double2 FlushDenormal(Double2 x) noexcept
+{
+    const Double2 threshold = Double2::Splat(1.0e-100);
+    const Double2 zero = Double2::Splat(0.0);
+    return {Abs(x).v < threshold.v ? zero.v : x.v};
+}
+
 inline Float4 Abs(Float4 x) noexcept
 {
     typedef std::uint32_t Bits __attribute__((vector_size(16)));
@@ -205,6 +212,10 @@ inline Float4 Max(Float4 a, Float4 b) noexcept
     return {{Max(a.v[0], b.v[0]), Max(a.v[1], b.v[1]), Max(a.v[2], b.v[2]), Max(a.v[3], b.v[3])}};
 }
 inline Double2 Abs(Double2 x) noexcept { return {{Abs(x.v[0]), Abs(x.v[1])}}; }
+inline Double2 FlushDenormal(Double2 x) noexcept
+{
+    return {{FlushDenormal(x.v[0]), FlushDenormal(x.v[1])}};
+}
 inline Float4 Abs(Float4 x) noexcept { return {{Abs(x.v[0]), Abs(x.v[1]), Abs(x.v[2]), Abs(x.v[3])}}; }
 inline Double2 Sqrt(Double2 x) noexcept { return {{Sqrt(x.v[0]), Sqrt(x.v[1])}}; }
 inline Float4 Sqrt(Float4 x) noexcept { return {{Sqrt(x.v[0]), Sqrt(x.v[1]), Sqrt(x.v[2]), Sqrt(x.v[3])}}; }

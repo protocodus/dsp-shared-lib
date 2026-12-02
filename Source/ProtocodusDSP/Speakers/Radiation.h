@@ -38,9 +38,9 @@
 
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Speakers/Loudspeaker.h"
-
-#include <cmath>
 
 namespace protocodus::dsp::speakers {
 
@@ -128,12 +128,29 @@ public:
     // Kept samples: 85 ms at 96 kHz, a room's first reflections and more.
     static constexpr int kHistory = 8192;
 
+    // Precomputed integer delay and four-point Lagrange weights for ReadPair.
+    struct DelayTap
+    {
+        int whole = 1;
+        double w0 = 0.0, w1 = 1.0, w2 = 0.0, w3 = 0.0;
+    };
+
+    static DelayTap MakeTap(double delay) noexcept
+    {
+        delay = math::Clamp(delay, 1.0, static_cast<double>(kHistory - 3));
+        const int whole = static_cast<int>(delay);
+        const double d = delay - whole;
+        const double dm1 = d - 1.0, dm2 = d - 2.0, dp1 = d + 1.0;
+        return {whole, -d * dm1 * dm2 * (1.0 / 6.0), dp1 * dm1 * dm2 * 0.5,
+                -dp1 * d * dm2 * 0.5, dp1 * d * dm1 * (1.0 / 6.0)};
+    }
+
     void Prepare(const ConeParameters& cone, const DriverParameters& driver, double sampleRate) noexcept
     {
         parameters = cone;
         rate = sampleRate;
         radius = math::Sqrt(driver.sd / math::kPi);
-        pressurePerAcceleration = kAirDensity * driver.sd / math::kTwoPi;
+        accelScale = (kAirDensity * driver.sd / math::kTwoPi) * rate;
         for (int n = 0; n < cone.sections; ++n)
             breakup[n] = filters::Design(cone.breakup[n], sampleRate);
         split = filters::Design(filters::Shape::LowPass, cone.breakupHz, 0.5, 0.0, sampleRate);
@@ -147,52 +164,52 @@ public:
         split.Clear();
         lastVelocity = 0.0;
         for (int n = 0; n < kHistory; ++n)
-            low[n] = high[n] = 0.0;
+            buffer[n] = math::Double2::Splat(0.0);
         head = 0;
     }
 
     // One sample of the cone's velocity, m/s.
     void Process(double velocity) noexcept
     {
-        double p = pressurePerAcceleration * (velocity - lastVelocity) * rate;
+        double p = accelScale * (velocity - lastVelocity);
         lastVelocity = velocity;
         for (int n = 0; n < parameters.sections; ++n)
             p = breakup[n].Process(p);
         const double whole = split.Process(p);
         head = (head + 1) & (kHistory - 1);
-        low[head] = whole;
-        high[head] = p - whole;
+        buffer[head] = math::Double2::Of(whole, p - whole);
+    }
+
+    // Both parts at a precomputed tap, {low, high}.
+    math::Double2 ReadPair(const DelayTap& tap) const noexcept
+    {
+        const int base = head - tap.whole;
+        const math::Double2 s0 = buffer[(base + 1) & (kHistory - 1)];
+        const math::Double2 s1 = buffer[base & (kHistory - 1)];
+        const math::Double2 s2 = buffer[(base - 1) & (kHistory - 1)];
+        const math::Double2 s3 = buffer[(base - 2) & (kHistory - 1)];
+        math::Double2 sum = s0 * math::Double2::Splat(tap.w0);
+        sum = math::MulAdd(sum, s1, math::Double2::Splat(tap.w1));
+        sum = math::MulAdd(sum, s2, math::Double2::Splat(tap.w2));
+        sum = math::MulAdd(sum, s3, math::Double2::Splat(tap.w3));
+        return sum;
     }
 
     // The two parts `delay` samples ago, by four-point Lagrange; the delay
     // is held between 1 and kHistory - 3.
-    double Low(double delay) const noexcept { return Read(low, delay); }
-    double High(double delay) const noexcept { return Read(high, delay); }
+    double Low(double delay) const noexcept { return ReadPair(MakeTap(delay))[0]; }
+    double High(double delay) const noexcept { return ReadPair(MakeTap(delay))[1]; }
 
     double Radius() const noexcept { return radius; }
     double InnerRadius() const noexcept { return parameters.innerRadius; }
     double Rate() const noexcept { return rate; }
 
 private:
-    double Read(const double* line, double delay) const noexcept
-    {
-        delay = math::Clamp(delay, 1.0, static_cast<double>(kHistory - 3));
-        const int whole = static_cast<int>(delay);
-        const double d = delay - whole;
-        // Taps at delay - 1 .. delay + 2 around the fractional point d.
-        const double a = line[(head - whole + 1) & (kHistory - 1)];
-        const double b = line[(head - whole) & (kHistory - 1)];
-        const double c = line[(head - whole - 1) & (kHistory - 1)];
-        const double e = line[(head - whole - 2) & (kHistory - 1)];
-        const double dm1 = d - 1.0, dm2 = d - 2.0, dp1 = d + 1.0;
-        return -a * d * dm1 * dm2 / 6.0 + b * dp1 * dm1 * dm2 / 2.0 - c * dp1 * d * dm2 / 2.0 + e * dp1 * d * dm1 / 6.0;
-    }
-
     ConeParameters parameters {};
-    double rate = 48000.0, radius = 0.13, pressurePerAcceleration = 0.0, lastVelocity = 0.0;
+    double rate = 48000.0, radius = 0.13, accelScale = 0.0, lastVelocity = 0.0;
     filters::Biquad breakup[7];
     filters::Biquad split;
-    double low[kHistory] {}, high[kHistory] {};
+    math::Double2 buffer[kHistory] {};
     int head = 0;
 };
 
@@ -207,22 +224,19 @@ public:
     void Aim(const Cone& cone, double distance, double sine, double gain) noexcept
     {
         delay = distance / kSoundSpeed * cone.Rate();
-        lowGain = gain * PistonLevel(distance, cone.Radius());
-        highGain = gain * PistonLevel(distance, cone.InnerRadius());
-        Retune(lowAngle, PistonAngle(cone.Radius(), sine), cone.Rate());
-        Retune(highAngle, PistonAngle(cone.InnerRadius(), sine), cone.Rate());
+        tap = Cone::MakeTap(delay);
+        gains = math::Double2::Of(gain * PistonLevel(distance, cone.Radius()),
+                                  gain * PistonLevel(distance, cone.InnerRadius()));
+        Retune(0, PistonAngle(cone.Radius(), sine), cone.Rate());
+        Retune(1, PistonAngle(cone.InnerRadius(), sine), cone.Rate());
     }
 
-    void Clear() noexcept
-    {
-        lowAngle.Clear();
-        highAngle.Clear();
-    }
+    void Clear() noexcept { angle.Clear(); }
 
     // The pressure arriving now, Pa.
     double Process(const Cone& cone) noexcept
     {
-        return lowGain * lowAngle.Process(cone.Low(delay)) + highGain * highAngle.Process(cone.High(delay));
+        return math::Sum(gains * angle.Process(cone.ReadPair(tap)));
     }
 
     double DelaySamples() const noexcept { return delay; }
@@ -230,24 +244,20 @@ public:
 private:
     // A corner past 0.45 of the rate would be designed there and dull the
     // top a little, so it passes everything instead.
-    static void Retune(filters::Biquad& f, const filters::Section& s, double rate) noexcept
+    void Retune(int lane, const filters::Section& s, double rate) noexcept
     {
         if (s.hertz >= 0.45 * rate)
         {
-            f.b0 = 1.0;
-            f.b1 = f.b2 = f.a1 = f.a2 = 0.0;
+            angle.Set(lane, filters::Biquad {});
             return;
         }
-        const filters::Biquad d = filters::Design(s, rate);
-        f.b0 = d.b0;
-        f.b1 = d.b1;
-        f.b2 = d.b2;
-        f.a1 = d.a1;
-        f.a2 = d.a2;
+        angle.Set(lane, filters::Design(s, rate));
     }
 
-    double delay = 1.0, lowGain = 0.0, highGain = 0.0;
-    filters::Biquad lowAngle, highAngle;
+    double delay = 1.0;
+    Cone::DelayTap tap {};
+    math::Double2 gains = math::Double2::Splat(0.0);
+    filters::BiquadPair angle;
 };
 
 // What the cone radiates in every direction, for a room's diffuse field: the
@@ -269,50 +279,42 @@ public:
     // `delay` samples after the cone moves, for `cones` of them.
     void Aim(const Cone& cone, double delaySamples, int cones = 1) noexcept
     {
-        delay = delaySamples;
-        low.Design(cone.Radius(), cone.Rate(), cones);
-        high.Design(cone.InnerRadius(), cone.Rate(), math::Sqrt(static_cast<double>(cones)));
+        tap = Cone::MakeTap(delaySamples);
+        DesignLane(0, cone.Radius(), cone.Rate(), cones);
+        DesignLane(1, cone.InnerRadius(), cone.Rate(), math::Sqrt(static_cast<double>(cones)));
     }
 
     void Clear() noexcept
     {
-        low.Clear();
-        high.Clear();
+        last = math::Double2::Splat(0.0);
+        state = math::Double2::Splat(0.0);
     }
 
     double Process(const Cone& cone) noexcept
     {
-        return low.Process(cone.Low(delay)) + high.Process(cone.High(delay));
+        const math::Double2 x = cone.ReadPair(tap);
+        const math::Double2 y = math::MulAdd(gain * (x + last), pole, state);
+        last = x;
+        state = y;
+        return math::Sum(y);
     }
 
 private:
     // A one-pole low-pass by the trapezoidal rule, its corner prewarped,
     // with the bass's 1 / sqrt(2) in its gain.
-    struct OnePole
+    void DesignLane(int lane, double radius, double rate, double scale) noexcept
     {
-        void Design(double radius, double rate, double scale) noexcept
-        {
-            const double hertz = 1.62 * kSoundSpeed / (math::kTwoPi * radius);
-            const double k = std::tan(math::kPi * math::Min(hertz, 0.45 * rate) / rate);
-            gain = scale * k / (1.0 + k) / math::kSqrt2;
-            pole = (1.0 - k) / (1.0 + k);
-        }
+        const double hertz = 1.62 * kSoundSpeed / (math::kTwoPi * radius);
+        const double k = math::Tan(math::kPi * math::Min(hertz, 0.45 * rate) / rate);
+        gain.v[lane] = scale * k / (1.0 + k) / math::kSqrt2;
+        pole.v[lane] = (1.0 - k) / (1.0 + k);
+    }
 
-        void Clear() noexcept { last = state = 0.0; }
-
-        double Process(double x) noexcept
-        {
-            const double y = gain * (x + last) + pole * state;
-            last = x;
-            state = y;
-            return y;
-        }
-
-        double gain = 0.0, pole = 0.0, last = 0.0, state = 0.0;
-    };
-
-    double delay = 1.0;
-    OnePole low, high;
+    Cone::DelayTap tap {};
+    math::Double2 gain = math::Double2::Splat(0.0);
+    math::Double2 pole = math::Double2::Splat(0.0);
+    math::Double2 last = math::Double2::Splat(0.0);
+    math::Double2 state = math::Double2::Splat(0.0);
 };
 
 } // namespace protocodus::dsp::speakers

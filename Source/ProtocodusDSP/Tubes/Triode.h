@@ -61,6 +61,7 @@ public:
     void Prepare(const TriodeParameters& p) noexcept
     {
         parameters = p;
+        invMu = 1.0 / p.mu;
         // (softplus(C x)/C)^gamma and its slope, for x = Vpk/mu + Vgk. Below
         // -20/C the softplus is under 2e-9 and a 12AX7's currents under
         // 1e-14 A, so the table's straight-line start, clamped at zero, is
@@ -73,7 +74,7 @@ public:
     TriodeCurrents Evaluate(double vgk, double vpk) const noexcept
     {
         const TriodeParameters& p = parameters;
-        const double x = vpk / p.mu + vgk;
+        const double x = vpk * invMu + vgk;
         const auto k = x < kCathodeTop ? cathode.Evaluate(x) : Direct(x, p.c, p.gamma);
         const auto g = vgk < kGridTop ? grid.Evaluate(vgk) : Direct(vgk, p.cg, p.xi);
         const double ik = math::Max(p.g * k.value, 0.0);
@@ -85,7 +86,7 @@ public:
         out.gridByGrid = dig;
         out.plate = ik - ig;
         out.plateByGrid = dik - dig;
-        out.plateByPlate = dik / p.mu;
+        out.plateByPlate = dik * invMu;
         return out;
     }
 
@@ -118,6 +119,7 @@ private:
     }
 
     TriodeParameters parameters {};
+    double invMu = 1.0 / 103.2;
     Table cathode, grid;
 };
 

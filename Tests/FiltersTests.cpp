@@ -98,11 +98,42 @@ void ProcessFollowsItsTransferFunction()
     CHECK(worst < 1.0e-9);
 }
 
+void BiquadPairMatchesScalarAndFlushesDenormals()
+{
+    const Biquad f0 = filters::Design(Shape::LowPass, 1200.0, 0.8, 0.0, kRate);
+    const Biquad f1 = filters::Design(Shape::HighShelf, 4500.0, 0.7, -6.0, kRate);
+    Biquad s0 = f0, s1 = f1;
+    filters::BiquadPair pair;
+    pair.Set(0, f0);
+    pair.Set(1, f1);
+    double worst = 0.0;
+    for (int n = 0; n < 4096; ++n)
+    {
+        const double x0 = n < 512 ? std::sin(2.0 * kPi * 330.0 * n / kRate) : 0.0;
+        const double x1 = n < 512 ? std::cos(2.0 * kPi * 1700.0 * n / kRate) : 0.0;
+        const auto y = pair.Process(math::Double2::Of(x0, x1));
+        worst = std::fmax(worst, std::fabs(y[0] - s0.Process(x0)));
+        worst = std::fmax(worst, std::fabs(y[1] - s1.Process(x1)));
+    }
+    // FMA pairing between scalar and Double2 can differ by 1 ULP in z2,
+    // accumulating ~1e-15 over 512 samples of resonant feedback (-290 dB).
+    CHECK(worst < 1.0e-13);
+    // Decaying tail snaps cleanly to zero before reaching subnormal range.
+    for (int n = 0; n < 48000; ++n)
+    {
+        const auto y = pair.Process(math::Double2::Splat(0.0));
+        CHECK(std::fpclassify(y[0]) != FP_SUBNORMAL);
+        CHECK(std::fpclassify(y[1]) != FP_SUBNORMAL);
+    }
+    std::printf("BiquadPair: worst %.3g from two scalar Biquads\n", worst);
+}
+
 } // namespace
 
 int main()
 {
     DesignsKeepTheirPrototypes();
     ProcessFollowsItsTransferFunction();
+    BiquadPairMatchesScalarAndFlushesDenormals();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");
 }

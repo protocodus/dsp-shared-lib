@@ -43,9 +43,9 @@
 // complementary one-pole pair, which keeps the power.
 
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Speakers/Loudspeaker.h"
-
-#include <cmath>
 
 namespace protocodus::dsp::reverbs {
 
@@ -119,20 +119,30 @@ public:
     {
         rate = sampleRate;
         constexpr double kSpread[kLines] = {0.77, 0.89, 1.0, 1.12, 1.26, 1.4, 1.56, 1.73};
+        constexpr double kLog2_10 = 3.32192809488736234787;
         const double meanFree = room.MeanFreePath() / speakers::kSoundSpeed * sampleRate;
         const double treble = 24.0 * 2.302585092994046 * room.Volume() /
                               (speakers::kSoundSpeed * (room.Absorption() + 4.0 * kAirLossAt8k * room.Volume()));
         const double w = math::kTwoPi * 8000.0 / sampleRate;
+        const double cosW = math::Cos(w);
+        double lowArr[kLines], poleArr[kLines], gainArr[kLines];
         for (int i = 0; i < kLines; ++i)
         {
             length[i] = math::Min(NextPrime(static_cast<int>(kSpread[i] * meanFree + 0.5)), kLength - 1);
-            const double low = std::pow(10.0, -3.0 * length[i] / (room.reverberation * sampleRate));
-            const double r = std::pow(10.0, -3.0 * length[i] / (treble * sampleRate)) / low;
+            const double low = math::Exp2((-3.0 * length[i] / (room.reverberation * sampleRate)) * kLog2_10);
+            const double r = math::Exp2((-3.0 * length[i] / (treble * sampleRate)) * kLog2_10) / low;
             // |k (1 - p) / (1 - p e^-jw)| = r k at 8 kHz.
-            const double a = 1.0 - r * r, b = 1.0 - r * r * std::cos(w);
-            pole[i] = (b - math::Sqrt(b * b - a * a)) / a;
-            gain[i] = low * (1.0 - pole[i]);
-            bass[i] = low;
+            const double a = 1.0 - r * r, b = 1.0 - r * r * cosW;
+            poleArr[i] = (b - math::Sqrt(b * b - a * a)) / a;
+            gainArr[i] = low * (1.0 - poleArr[i]);
+            lowArr[i] = low;
+        }
+        // Pack (m, m + 4) pairs so the 8-point Hadamard runs in 4 Double2s.
+        for (int m = 0; m < 4; ++m)
+        {
+            pole[m] = math::Double2::Of(poleArr[m], poleArr[m + 4]);
+            gain[m] = math::Double2::Of(gainArr[m], gainArr[m + 4]);
+            bass[m] = math::Double2::Of(lowArr[m], lowArr[m + 4]);
         }
         inputGain = 1.0;
         const double target = math::Sqrt((1.0 - room.MeanAbsorption()) * 16.0 * math::kPi / room.Constant());
@@ -148,18 +158,19 @@ public:
         shared = hertz >= 0.45 * rate;
         if (shared)
             return;
-        const double k = std::tan(math::kPi * hertz / rate);
+        const double k = math::Tan(math::kPi * hertz / rate);
         shareGain = k / (1.0 + k);
         sharePole = (1.0 - k) / (1.0 + k);
     }
 
     void Clear() noexcept
     {
-        for (auto& line : lines)
-            for (double& x : line)
-                x = 0.0;
-        for (double& s : state)
-            s = 0.0;
+        const math::Double2 zero = math::Double2::Splat(0.0);
+        for (int n = 0; n < kLength; ++n)
+            for (int m = 0; m < 4; ++m)
+                lines[n][m] = zero;
+        for (int m = 0; m < 4; ++m)
+            state[m] = zero;
         head = 0;
         shareIn = shareOut = 0.0;
     }
@@ -169,14 +180,13 @@ public:
     void Process(double input, double& first, double& second) noexcept
     {
         head = (head + 1) & (kLength - 1);
-        double v[kLines];
-        for (int i = 0; i < kLines; ++i)
+        for (int m = 0; m < 4; ++m)
         {
-            const double x = lines[i][(head - length[i]) & (kLength - 1)];
-            state[i] = gain[i] * x + pole[i] * state[i];
-            v[i] = state[i];
+            const double x0 = lines[(head - length[m]) & (kLength - 1)][m][0];
+            const double x1 = lines[(head - length[m + 4]) & (kLength - 1)][m][1];
+            state[m] = math::FlushDenormal(math::MulAdd(gain[m] * math::Double2::Of(x0, x1), pole[m], state[m]));
         }
-        Mix(v, input * inputGain, first, second);
+        Mix(state, input * inputGain, first, second);
         if (shared)
         {
             second = first;
@@ -185,7 +195,7 @@ public:
         // second + low-pass(first - second): the first's field below the
         // corner, its own above.
         const double d = first - second;
-        shareOut = shareGain * (d + shareIn) + sharePole * shareOut;
+        shareOut = math::FlushDenormal(shareGain * (d + shareIn) + sharePole * shareOut);
         shareIn = d;
         second += shareOut;
     }
@@ -206,30 +216,28 @@ private:
     // Mixes the lines' outputs back into them with the input, and reads the
     // two outputs: rows 1 and 2 of the 8 by 8 Hadamard matrix, the input
     // along row 7.
-    void Mix(double (&v)[kLines], double input, double& first, double& second) noexcept
+    void Mix(const math::Double2 (&p)[4], double input, double& first, double& second) noexcept
     {
         constexpr double kScale = 0.35355339059327376; // 1 / sqrt(8)
-        constexpr double kFirst[kLines] = {1, -1, 1, -1, 1, -1, 1, -1};
-        constexpr double kSecond[kLines] = {1, 1, -1, -1, 1, 1, -1, -1};
-        constexpr double kInput[kLines] = {1, -1, -1, 1, -1, 1, 1, -1};
-        first = second = 0.0;
-        for (int i = 0; i < kLines; ++i)
-        {
-            first += kFirst[i] * v[i];
-            second += kSecond[i] * v[i];
-        }
-        first *= kScale;
-        second *= kScale;
-        for (int span = 1; span < kLines; span *= 2)
-            for (int i = 0; i < kLines; i += 2 * span)
-                for (int j = i; j < i + span; ++j)
-                {
-                    const double a = v[j], b = v[j + span];
-                    v[j] = a + b;
-                    v[j + span] = a - b;
-                }
-        for (int i = 0; i < kLines; ++i)
-            lines[i][head] = kScale * (v[i] + kInput[i] * input);
+        const math::Double2 a0 = p[0] + p[1], a1 = p[0] - p[1];
+        const math::Double2 a2 = p[2] + p[3], a3 = p[2] - p[3];
+        const math::Double2 b0 = a0 + a2, b2 = a0 - a2;
+        const math::Double2 b1 = a1 + a3, b3 = a1 - a3;
+        const double o0 = b0[0] + b0[1], o4 = b0[0] - b0[1];
+        const double o1 = b1[0] + b1[1], o5 = b1[0] - b1[1];
+        const double o2 = b2[0] + b2[1], o6 = b2[0] - b2[1];
+        const double o3 = b3[0] + b3[1], o7 = b3[0] - b3[1];
+        first = o1 * kScale;
+        second = o2 * kScale;
+        const math::Double2 s = math::Double2::Splat(kScale);
+        const math::Double2 in = math::Double2::Splat(input);
+        // kInput = {1, -1, -1, 1, -1, 1, 1, -1} -> pairs (0,4)=(1,-1), (1,5)=(-1,1), (2,6)=(-1,1), (3,7)=(1,-1)
+        const math::Double2 posNeg = math::Double2::Of(1.0, -1.0);
+        const math::Double2 negPos = math::Double2::Of(-1.0, 1.0);
+        lines[head][0] = s * math::MulAdd(math::Double2::Of(o0, o4), posNeg, in);
+        lines[head][1] = s * math::MulAdd(math::Double2::Of(o1, o5), negPos, in);
+        lines[head][2] = s * math::MulAdd(math::Double2::Of(o2, o6), negPos, in);
+        lines[head][3] = s * math::MulAdd(math::Double2::Of(o3, o7), posNeg, in);
     }
 
     // The energy of the network's impulse response with each line losing
@@ -242,9 +250,14 @@ private:
         for (int n = 0; n < samples; ++n)
         {
             head = (head + 1) & (kLength - 1);
-            double v[kLines], first, second;
-            for (int i = 0; i < kLines; ++i)
-                v[i] = bass[i] * lines[i][(head - length[i]) & (kLength - 1)];
+            math::Double2 v[4];
+            for (int m = 0; m < 4; ++m)
+            {
+                const double x0 = lines[(head - length[m]) & (kLength - 1)][m][0];
+                const double x1 = lines[(head - length[m + 4]) & (kLength - 1)][m][1];
+                v[m] = bass[m] * math::Double2::Of(x0, x1);
+            }
+            double first = 0.0, second = 0.0;
             Mix(v, n == 0 ? 1.0 : 0.0, first, second);
             energy += 0.5 * (first * first + second * second);
         }
@@ -253,8 +266,8 @@ private:
 
     double rate = 48000.0;
     int length[kLines] {};
-    double gain[kLines] {}, pole[kLines] {}, bass[kLines] {}, state[kLines] {};
-    double lines[kLines][kLength] {};
+    math::Double2 gain[4] {}, pole[4] {}, bass[4] {}, state[4] {};
+    math::Double2 lines[kLength][4] {};
     int head = 0;
     double inputGain = 1.0;
     bool shared = true;

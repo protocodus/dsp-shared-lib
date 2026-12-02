@@ -103,6 +103,8 @@ public:
                const speakers::Cabinet& cabinet) noexcept
     {
         d = design;
+        invRectifierPeak = 1.0 / d.rectifierPeak;
+        rectifierScale = 2.0 * d.rectifierPeak / (math::kPi * d.windingResistance);
         // The output transformer's primary makes the currents a poor
         // unknown (TubeCircuit::SolveForVoltages).
         amp.SolveForVoltages();
@@ -423,10 +425,10 @@ private:
     // What the bridge delivers with the reservoir's top at `top` volts.
     double RectifierCurrent(double top) const noexcept
     {
-        const double x = math::Clamp(top / d.rectifierPeak, 0.0, 1.0);
+        const double x = math::Clamp(top * invRectifierPeak, 0.0, 1.0);
         const double s = math::Sqrt(1.0 - x * x);
         const double angle = x > 0.0 ? math::Atan(s / x) : math::kHalfPi;
-        return 2.0 * d.rectifierPeak / (math::kPi * d.windingResistance) * (s - x * angle);
+        return rectifierScale * (s - x * angle);
     }
 
     // The top at which the bridge delivers `amps`: Newton from no top at
@@ -495,6 +497,7 @@ private:
     double supplyInputs[5] {};
     std::array<double, 4> supplyVolts {};
     double bias = 0.0, rectifierVolts = 0.0, rectifierTop = 0.0, preampCurrent = 0.0;
+    double invRectifierPeak = 1.0, rectifierScale = 0.0;
 };
 
 // ---- Amplifiers ---------------------------------------------------------

@@ -25,8 +25,8 @@ struct Biquad
     double Process(double x) noexcept
     {
         const double y = b0 * x + z1;
-        z1 = b1 * x - a1 * y + z2;
-        z2 = b2 * x - a2 * y;
+        z1 = math::FlushDenormal((b1 * x + z2) - a1 * y);
+        z2 = math::FlushDenormal(b2 * x - a2 * y);
         return y;
     }
 
@@ -64,8 +64,8 @@ struct BiquadPair
     math::Double2 Process(math::Double2 x) noexcept
     {
         const math::Double2 y = math::MulAdd(z1, b0, x);
-        z1 = math::MulSub(b1 * x, a1, y) + z2;
-        z2 = math::MulSub(b2 * x, a2, y);
+        z1 = math::FlushDenormal(math::MulSub(math::MulAdd(z2, b1, x), a1, y));
+        z2 = math::FlushDenormal(math::MulSub(b2 * x, a2, y));
         return y;
     }
 

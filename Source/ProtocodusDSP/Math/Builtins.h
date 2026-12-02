@@ -120,6 +120,11 @@ inline double Round(double x) noexcept
     return Copysign(t, x);
 }
 
+// Flush tiny magnitudes well before IEEE-754 subnormals (< 2.225e-308) to
+// avoid denormal slowdowns on silent tails. 1e-100 is -2000 dBFS.
+inline double FlushDenormal(double x) noexcept { return Abs(x) < 1.0e-100 ? 0.0 : x; }
+inline float FlushDenormal(float x) noexcept { return Abs(x) < 1.0e-20f ? 0.0f : x; }
+
 // 2^n exactly, for -1022 <= n <= 1023 (the normal range).
 inline double PowerOfTwo(int n) noexcept
 {

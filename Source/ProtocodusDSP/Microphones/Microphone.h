@@ -40,8 +40,7 @@
 
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Math/Builtins.h"
-
-#include <cmath>
+#include "ProtocodusDSP/Math/FastMath.h"
 
 namespace protocodus::dsp::microphones {
 
@@ -228,7 +227,7 @@ public:
         tilted = p.offAxis.decibels != 0.0;
         // A sine of amplitude A gives curvature * A / 2 of the second
         // harmonic: `distortion` of it at `atDecibels`.
-        curvature = 2.0 * p.distortion / (20e-6 * std::pow(10.0, p.atDecibels / 20.0) * math::Sqrt(2.0));
+        curvature = 2.0 * p.distortion / (20e-6 * math::DecibelsToGain(p.atDecibels) * math::kSqrt2);
         bend = curvature;
         const double twice = 2.0 * sampleRate;
         leakPole = (twice - kLeak) / (twice + kLeak);
@@ -236,7 +235,7 @@ public:
         nearLift = 0.0;
         aroundLift = p.gradient / kLeak;
         // Nothing under 10 Hz is sound, and the curvature leaves a little DC.
-        lowCut = std::exp(-2.0 * math::kPi * 10.0 / sampleRate);
+        lowCut = math::Exp(-2.0 * math::kPi * 10.0 / sampleRate);
         Clear();
         SetAngle(1.0);
     }
@@ -286,18 +285,19 @@ public:
     // reflections are weaker than the source and spread round the capsule).
     double Process(double x, double around = 0.0, double aroundNear = 0.0) noexcept
     {
-        leaked = leakPole * leaked + leakGain * (x + lastIn);
+        leaked = math::FlushDenormal(leakPole * leaked + leakGain * (x + lastIn));
         lastIn = x;
         x = axis * x + lift * leaked;
         if (tilted)
             x = tilt.Process(x);
-        leakedAround = leakPole * leakedAround + leakGain * (aroundNear + lastAround);
+        leakedAround = math::FlushDenormal(leakPole * leakedAround + leakGain * (aroundNear + lastAround));
         lastAround = aroundNear;
         x += around + aroundLift * leakedAround;
         for (int n = 0; n < sections; ++n)
             x = curve[n].Process(x);
-        x += bend * x * x;
-        const double y = lowCut * (lowCutOut + x - lowCutIn);
+        if (bend != 0.0)
+            x += bend * x * x;
+        const double y = math::FlushDenormal(lowCut * (lowCutOut + x - lowCutIn));
         lowCutIn = x;
         lowCutOut = y;
         return y;
