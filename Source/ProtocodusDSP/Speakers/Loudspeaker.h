@@ -157,4 +157,23 @@ constexpr DriverParameters kCelestionAType {75.0, 6.2, kSiblingLe, kSiblingBl,
                                             50.19e-3 * (5.91 / 6.2) * 0.89125093813374556, kSiblingQms,
                                             kTwelveInchArea};
 
+// ---- Bass Drivers ------------------------------------------------------
+//
+// Neutral bass drivers scaled from typical ceramic 15-inch and 10-inch bass
+// speakers (estimate: typical Fs, Re, voice-coil inductance, force factor,
+// moving mass, and mechanical Q for 1x15, sealed 8x10, and modern 4x10
+// bass enclosures; effective piston radii 16.5 cm and 10.5 cm).
+
+constexpr double kFifteenInchArea = math::kPi * 0.165 * 0.165;
+constexpr double kTenInchArea = math::kPi * 0.105 * 0.105;
+
+// 15-inch warm studio bass driver, 8 ohms (estimate).
+constexpr DriverParameters kBass15Driver {42.0, 6.2, 1.40e-3, 16.5, 0.088, 4.8, kFifteenInchArea};
+
+// 10-inch classic sealed rock bass driver, 8 ohms (estimate).
+constexpr DriverParameters kBass10SealedDriver {58.0, 5.8, 0.90e-3, 12.8, 0.036, 4.2, kTenInchArea};
+
+// 10-inch modern studio bass driver, 8 ohms (estimate).
+constexpr DriverParameters kBass10StudioDriver {48.0, 6.0, 0.85e-3, 13.5, 0.038, 4.5, kTenInchArea};
+
 } // namespace protocodus::dsp::speakers

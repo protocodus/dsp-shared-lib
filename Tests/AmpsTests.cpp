@@ -7,6 +7,7 @@
 
 #include "Check.h"
 
+#include "ProtocodusDSP/Amps/BassAmp.h"
 #include "ProtocodusDSP/Amps/HotRodPreamp.h"
 #include "ProtocodusDSP/Amps/PowerAmp.h"
 #include "ProtocodusDSP/Amps/TubeCircuit.h"
@@ -593,6 +594,57 @@ void PreampCost()
     std::printf("The Hot Rod Deluxe's preamp costs %.0f ns a sample here (%g)\n", ns, sink * 0.0);
 }
 
+void BassAmplifierModelsAndChannels()
+{
+    static_assert(alignof(amps::BassAmplifier) <= 8, "Rack heap alignment");
+    for (auto model : {amps::BassModel::TubeStudio, amps::BassModel::RockStack, amps::BassModel::SolidPunch})
+    {
+        amps::BassAmplifier amp;
+        amp.Build(speakers::kBass15Driver, {1, 1, 0.14});
+        amp.Prepare(96000.0);
+        amp.SetModel(model);
+        double cleanRms = 0.0, odRms = 0.0, distRms = 0.0;
+        const int n = 9600;
+        auto runChannel = [&](amps::BassChannel ch, double gain) {
+            amp.Reset();
+            amp.SetChannel(ch);
+            amp.SetControls({gain, 0.5, 0.5, 0.5, 0.5, 0.5});
+            double sum = 0.0;
+            bool finite = true;
+            for (int i = 0; i < n; ++i)
+            {
+                const double v = amp.Process(0.32 * std::sin(2.0 * kPi * 82.4 * i / 96000.0));
+                finite = finite && std::isfinite(v);
+                if (i >= n / 2)
+                    sum += v * v;
+            }
+            CHECK(finite);
+            return std::sqrt(sum / (n / 2));
+        };
+        cleanRms = runChannel(amps::BassChannel::Clean, 0.5);
+        odRms = runChannel(amps::BassChannel::Overdrive, 0.7);
+        distRms = runChannel(amps::BassChannel::Distortion, 0.8);
+        CHECK(cleanRms > 1.0e-4 && odRms > 1.0e-4 && distRms > 1.0e-4);
+
+        // Contour scoops ~400 Hz when turned up.
+        auto run400 = [&](double contour) {
+            amp.Reset();
+            amp.SetChannel(amps::BassChannel::Clean);
+            amp.SetControls({0.3, 0.5, 0.5, 0.5, contour, 0.5});
+            double sum = 0.0;
+            for (int i = 0; i < n; ++i)
+            {
+                const double v = amp.Process(0.1 * std::sin(2.0 * kPi * 400.0 * i / 96000.0));
+                if (i >= n / 2)
+                    sum += v * v;
+            }
+            return std::sqrt(sum / (n / 2));
+        };
+        CHECK(run400(1.0) < run400(0.0));
+    }
+    std::printf("BassAmplifier: TubeStudio/RockStack/SolidPunch Clean/OD/Dist and Contour verified\n");
+}
+
 } // namespace
 
 int main()
@@ -610,5 +662,6 @@ int main()
     PreampMeetsNote4();
     PreampChannelsAndZeners();
     PreampCost();
+    BassAmplifierModelsAndChannels();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Amps");
 }

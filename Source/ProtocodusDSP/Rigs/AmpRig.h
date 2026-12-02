@@ -44,6 +44,7 @@
 // is (ours: the owner's Room control, 2026-12-01). The cabinet's own paths,
 // its other cones and an open back's rear wave, stay as they are.
 
+#include "ProtocodusDSP/Amps/BassAmp.h"
 #include "ProtocodusDSP/Amps/HotRodPreamp.h"
 #include "ProtocodusDSP/Amps/PowerAmp.h"
 #include "ProtocodusDSP/Math/Builtins.h"
@@ -60,6 +61,9 @@ namespace protocodus::dsp::rigs {
 enum class Amp
 {
     HotRod,
+    BassTubeStudio,
+    BassRockStack,
+    BassSolidPunch,
 };
 
 enum class Cabinet
@@ -67,12 +71,16 @@ enum class Cabinet
     OpenCombo,  // 1x12 open back, A-Type
     Classic412, // closed 4x12, G12T-75s
     Modern412,  // closed 4x12, Vintage 30s
+    Bass115,    // 1x15 warm studio bass cab
+    Bass810,    // 8x10 sealed classic rock bass cab
+    Bass410,    // 4x10 modern studio bass cab
 };
 
 struct AmpControls
 {
     int channel = 0; // clean, overdrive, distortion
     double gain = 0.5, bass = 0.5, middle = 0.5, treble = 0.5, presence = 0.5, master = 0.5;
+    double contour = 0.5;
 };
 
 // The microphones in the order their selector lists them.
@@ -106,12 +114,14 @@ public:
             powerTubes.Prepare(tubes::k6L6GC);
             hotRodPreamp.Build(preampTube);
             hotRodPower.Build(inverterTube, powerTubes, amps::HotRodDeluxe(), &Driver(ampCabinet), Box(ampCabinet));
+            bassAmp.Build(Driver(ampCabinet), Box(ampCabinet));
             built = true;
         }
         // The preamp's draw at idle, as the drawing gives it (47 V across
         // R75's 10 k): close enough to start from, the supply finds the rest.
         hotRodPower.Prepare(ampRate, (392.0 - 345.0) / 10e3);
         hotRodPreamp.Prepare(ampRate, hotRodPower.PreampSupply());
+        bassAmp.Prepare(ampRate);
         ampRateHz = ampRate;
         roomRateHz = roomRate;
         ApplyControls();
@@ -130,11 +140,26 @@ public:
         roomGain = room;
     }
 
+    // Clears room, microphones, cone history, and bass amp state without
+    // reallocating or upsetting the settled tube operating point.
+    void Reset() noexcept
+    {
+        SnapState(nextAmp, controls, nextCabinet);
+        bassAmp.Reset();
+        cone.Clear();
+        front.Clear();
+        rear.Clear();
+        field.Clear();
+        Wake(0);
+        Wake(1);
+    }
+
     // Control rate. A change of amp or channel fades the speakers out and
     // back in over it, as a change of cabinet does.
     void SetAmp(Amp a, const AmpControls& c) noexcept
     {
-        const bool switched = a != amp || c.channel != controls.channel;
+        const bool switched = switching ? (a != nextAmp || c.channel != controls.channel)
+                                        : (a != amp || c.channel != controls.channel);
         controls = c;
         nextAmp = a;
         if (switched)
@@ -151,6 +176,47 @@ public:
         switching = true;
     }
 
+    // Immediate configuration when the rig is muted/bypassed (zero fade/hold).
+    void SnapState(Amp a, const AmpControls& c, Cabinet cab) noexcept
+    {
+        const bool cabChanged = cab != ampCabinet || cab != roomCabinet;
+        const bool ampChanged = a != amp;
+        amp = nextAmp = a;
+        controls = c;
+        ampCabinet = nextCabinet = cab;
+        if (cabChanged)
+        {
+            roomCabinet = cab;
+            hotRodPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
+            bassAmp.SetLoad(Driver(ampCabinet), Box(ampCabinet));
+            PrepareRoom();
+        }
+        if (ampChanged && amp != Amp::HotRod)
+            bassAmp.Reset();
+        ApplyControls();
+        switching = false;
+        fade = 1.0;
+        hold = 0;
+    }
+
+    Amp ActiveAmp() const noexcept { return amp; }
+    Cabinet ActiveCabinet() const noexcept { return ampCabinet; }
+
+    // Per-cabinet calibration multiplier to align bass cabinet output levels
+    // to nominal DI (-11 VU); 1.0 for HotRod guitar rigs.
+    static constexpr double NominalCabinetScale(Amp a, Cabinet c) noexcept
+    {
+        if (a == Amp::HotRod)
+            return 1.0;
+        switch (c)
+        {
+            case Cabinet::Bass115: return 5.6;
+            case Cabinet::Bass810: return 9.4;
+            case Cabinet::Bass410: return 10.6;
+            default: return 5.6;
+        }
+    }
+
     // Control rate: the room's share, 0 to 1, reached over kFadeSeconds.
     void SetRoom(double share) noexcept { room = math::Clamp(share, 0.0, 1.0); }
 
@@ -165,15 +231,24 @@ public:
         field.SetSeparation(Separation());
     }
 
-    // One sample at the amp's rate: the guitar's volts at the amp's input.
+    // One sample at the amp's rate: the instrument's volts at the amp's input.
     // Returns the cone's velocity, m/s.
-    double ProcessAmp(double guitar) noexcept
+    double ProcessAmp(double input) noexcept
     {
-        hotRodPreamp.SetSupply(hotRodPower.PreampSupply());
-        const double drive = hotRodPreamp.Process(guitar);
-        hotRodPower.Process(drive, hotRodPreamp.SupplyCurrent());
+        double velocity = 0.0;
+        if (amp == Amp::HotRod)
+        {
+            hotRodPreamp.SetSupply(hotRodPower.PreampSupply());
+            const double drive = hotRodPreamp.Process(input);
+            hotRodPower.Process(drive, hotRodPreamp.SupplyCurrent());
+            velocity = hotRodPower.ConeVelocity();
+        }
+        else
+        {
+            velocity = bassAmp.Process(input);
+        }
         Fade();
-        return fade * hotRodPower.ConeVelocity();
+        return fade * velocity;
     }
 
     // One sample at the room's rate: ProcessAmp's velocity taken down to
@@ -190,17 +265,19 @@ public:
         double power = front.Process(cone);
         if (Geometry().openBack)
             power -= rear.Process(cone);
-        double diffuse[2];
-        field.Process(power, diffuse[0], diffuse[1]);
+        double diffuse[2] {0.0, 0.0};
         const bool roomWaking = roomGain == 0.0 && room > 0.0;
         roomGain = room > roomGain ? math::Min(roomGain + micStep, room) : math::Max(roomGain - micStep, room);
         if (roomWaking)
         {
+            field.Clear();
             for (int side = 0; side < 2; ++side)
                 for (int n = 0; n < count[side]; ++n)
                     if (arrivals[side][n].reflection)
                         arrivals[side][n].path.Clear();
         }
+        if (roomGain > 0.0)
+            field.Process(power, diffuse[0], diffuse[1]);
         double mic[2];
         for (int side = 0; side < 2; ++side)
         {
@@ -223,9 +300,9 @@ private:
     // the speaker's and the transformer's transients die away in it.
     static constexpr double kHoldSeconds = 0.05;
     static constexpr double kGrille = 0.03;
-    static constexpr int kMaxCones = 4;
-    // Each cone's own path, its rear's, and their six images.
-    static constexpr int kMaxArrivals = kMaxCones * 7 + 7;
+    static constexpr int kMaxCones = 8;
+    // Guitar 4x12: 4 * 7 - 1 = 27 arrivals; bass 8x10 centroid: 4 + 6 = 10.
+    static constexpr int kMaxArrivals = 35;
 
     struct Point3
     {
@@ -234,10 +311,13 @@ private:
 
     struct CabinetGeometry
     {
-        int cones;
-        Point3 cone[kMaxCones]; // the dust caps' centres, cone 0 the one miked
-        double depth;           // m, the box front to back
+        int totalCones;
+        int arrivalCones;
+        Point3 cone[kMaxCones];     // the dust caps' centres, cone 0 the one miked
+        double coneGain[kMaxCones]; // acoustic weight per arrival entry
+        double depth;               // m, the box front to back
         bool openBack;
+        bool centroidReflections;   // true: 6 room reflections from centroid scaled by sqrt(totalCones)
     };
 
     // The cabinets as they stand: the baffle faces +y, its back on the line
@@ -246,9 +326,36 @@ private:
     // casters, its cones 0.34 m apart in each direction, their centres 0.22
     // and 0.56 m up, miked on the upper left one (estimates, from the
     // cabinets' outside sizes).
-    static constexpr CabinetGeometry kCombo {1, {{2.1, 1.24, 0.28}}, 0.24, true};
+    static constexpr CabinetGeometry kCombo {
+        1, 1, {{2.1, 1.24, 0.28}}, {1.0}, 0.24, true, false};
     static constexpr CabinetGeometry kFourTwelve {
-        4, {{1.93, 1.36, 0.56}, {2.27, 1.36, 0.56}, {1.93, 1.36, 0.22}, {2.27, 1.36, 0.22}}, 0.36, false};
+        4,
+        4,
+        {{1.93, 1.36, 0.56}, {2.27, 1.36, 0.56}, {1.93, 1.36, 0.22}, {2.27, 1.36, 0.22}},
+        {1.0, 1.0, 1.0, 1.0},
+        0.36,
+        false,
+        false};
+    // Bass cabinets (estimate): 1x15 studio cab, 8x10 fridge (miked top-left +
+    // top-right + 3 paired lower rows), and 4x10 studio cab.
+    static constexpr CabinetGeometry kBass115 {
+        1, 1, {{2.10, 1.42, 0.38}}, {1.0}, 0.42, false, true};
+    static constexpr CabinetGeometry kBass810 {
+        8,
+        5,
+        {{1.96, 1.40, 0.98}, {2.24, 1.40, 0.98}, {2.10, 1.40, 0.72}, {2.10, 1.40, 0.46}, {2.10, 1.40, 0.20}},
+        {1.0, 1.0, 2.0, 2.0, 2.0},
+        0.40,
+        false,
+        true};
+    static constexpr CabinetGeometry kBass410 {
+        4,
+        4,
+        {{1.96, 1.42, 0.58}, {2.24, 1.42, 0.58}, {1.96, 1.42, 0.30}, {2.24, 1.42, 0.30}},
+        {1.0, 1.0, 1.0, 1.0},
+        0.42,
+        false,
+        true};
 
     struct Arrival
     {
@@ -263,7 +370,10 @@ private:
         {
             case Cabinet::OpenCombo: return speakers::kCelestionAType;
             case Cabinet::Classic412: return speakers::kCelestionG12T75;
-            default: return speakers::kCelestionVintage30;
+            case Cabinet::Modern412: return speakers::kCelestionVintage30;
+            case Cabinet::Bass115: return speakers::kBass15Driver;
+            case Cabinet::Bass810: return speakers::kBass10SealedDriver;
+            default: return speakers::kBass10StudioDriver;
         }
     }
 
@@ -273,7 +383,10 @@ private:
         {
             case Cabinet::OpenCombo: return speakers::kATypeCone;
             case Cabinet::Classic412: return speakers::kG12T75Cone;
-            default: return speakers::kVintage30Cone;
+            case Cabinet::Modern412: return speakers::kVintage30Cone;
+            case Cabinet::Bass115: return speakers::kBass115Cone;
+            case Cabinet::Bass810: return speakers::kBass810Cone;
+            default: return speakers::kBass410Cone;
         }
     }
 
@@ -282,14 +395,28 @@ private:
     // m^3 inside a 4x12). The combo's open back holds no air.
     static speakers::Cabinet Box(Cabinet c) noexcept
     {
-        if (c == Cabinet::OpenCombo)
-            return {};
-        return {2, 2, 0.03};
+        switch (c)
+        {
+            case Cabinet::OpenCombo: return {};
+            case Cabinet::Classic412:
+            case Cabinet::Modern412: return {2, 2, 0.03};
+            case Cabinet::Bass115: return {1, 1, 0.14};
+            case Cabinet::Bass810: return {2, 4, 0.025};
+            default: return {2, 2, 0.035};
+        }
     }
 
     const CabinetGeometry& Geometry() const noexcept
     {
-        return roomCabinet == Cabinet::OpenCombo ? kCombo : kFourTwelve;
+        switch (roomCabinet)
+        {
+            case Cabinet::OpenCombo: return kCombo;
+            case Cabinet::Classic412:
+            case Cabinet::Modern412: return kFourTwelve;
+            case Cabinet::Bass115: return kBass115;
+            case Cabinet::Bass810: return kBass810;
+            default: return kBass410;
+        }
     }
 
     // The speakers' fade, and the switch while they are silent: whatever
@@ -305,7 +432,10 @@ private:
             {
                 ampCabinet = nextCabinet;
                 hotRodPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
+                bassAmp.SetLoad(Driver(ampCabinet), Box(ampCabinet));
             }
+            if (nextAmp != amp && nextAmp != Amp::HotRod)
+                bassAmp.Reset();
             amp = nextAmp;
             ApplyControls();
             switching = false;
@@ -322,20 +452,32 @@ private:
 
     void ApplyControls() noexcept
     {
-        amps::HotRodPreamp::Controls h;
         const int channel = math::Clamp(controls.channel, 0, 2);
-        // Gain is the Volume on Normal and the Drive on the two drive
-        // channels, whose Volume the relay leaves out; Master acts on the
-        // drive channels only, as on the amp.
-        h.volume = channel == 0 ? controls.gain : 0.5;
-        h.drive = controls.gain;
-        h.bass = controls.bass;
-        h.middle = controls.middle;
-        h.treble = controls.treble;
-        h.master = controls.master;
-        hotRodPreamp.SetChannel(static_cast<amps::HotRodPreamp::Channel>(channel));
-        hotRodPreamp.SetControls(h);
-        hotRodPower.SetPresence(controls.presence);
+        if (amp == Amp::HotRod)
+        {
+            amps::HotRodPreamp::Controls h;
+            // Gain is the Volume on Normal and the Drive on the two drive
+            // channels, whose Volume the relay leaves out; Master acts on the
+            // drive channels only, as on the amp.
+            h.volume = channel == 0 ? controls.gain : 0.5;
+            h.drive = controls.gain;
+            h.bass = controls.bass;
+            h.middle = controls.middle;
+            h.treble = controls.treble;
+            h.master = controls.master;
+            hotRodPreamp.SetChannel(static_cast<amps::HotRodPreamp::Channel>(channel));
+            hotRodPreamp.SetControls(h);
+            hotRodPower.SetPresence(controls.presence);
+            return;
+        }
+        amps::BassModel m = amps::BassModel::TubeStudio;
+        if (amp == Amp::BassRockStack)
+            m = amps::BassModel::RockStack;
+        else if (amp == Amp::BassSolidPunch)
+            m = amps::BassModel::SolidPunch;
+        bassAmp.SetModel(m);
+        bassAmp.SetChannel(static_cast<amps::BassChannel>(channel));
+        bassAmp.SetControls({controls.gain, controls.bass, controls.middle, controls.treble, controls.contour, controls.master});
     }
 
     // The cone, the diffuse field's sources and both microphones' paths for
@@ -386,42 +528,60 @@ private:
             const Point3 to {c.x - m.x, c.y - m.y, c.z - m.z};
             const double r = Length(to);
             const double lateral = math::Sqrt(to.x * to.x + to.z * to.z);
-            direct[side].Aim(cone, r, lateral / r, 1.0);
+            direct[side].Aim(cone, r, lateral / r, g.coneGain[0]);
             mic.SetAngle(Dot(axis, to) / r);
             mic.SetNearField(math::Sqrt(r * r + cone.Radius() * cone.Radius()), speakers::kSoundSpeed);
             makeup[side] = 1.0 / speakers::PistonLevel(r, cone.Radius());
         }
-        // Everything else: each cone, its rear where the back is open, and
-        // their images in the six surfaces.
+        const auto addArrival = [&](const reverbs::Point& source, const reverbs::Point& facing, double extraPath,
+                                    double gain, bool isReflection) {
+            const Point3 out {m.x - source.x, m.y - source.y, m.z - source.z};
+            const double straight = Length(out);
+            const double r = straight + extraPath;
+            // Behind a cone its pattern is held at 90 degrees
+            // (estimate: no plot shows a cone's back).
+            const double along = (facing.x * out.x + facing.y * out.y + facing.z * out.z) / straight;
+            const double sine = along > 0.0 ? math::Sqrt(math::Max(1.0 - along * along, 0.0)) : 1.0;
+            Arrival& a = arrivals[side][count[side]++];
+            a.path.Aim(cone, r, sine, gain);
+            const double cosine = -Dot(axis, out) / straight;
+            a.pattern = microphones::Microphone::Pattern(gradient, cosine);
+            a.near = cosine * speakers::kSoundSpeed / r;
+            a.reflection = isReflection;
+        };
         const double rearPath = 2.0 * g.depth;
-        for (int n = 0; n < g.cones; ++n)
-            for (int rearSide = 0; rearSide < (g.openBack ? 2 : 1); ++rearSide)
-                for (int surface = -1; surface < 6; ++surface)
-                {
-                    if (n == 0 && rearSide == 0 && surface < 0)
-                        continue;
-                    const reverbs::Point c {g.cone[n].x, g.cone[n].y, g.cone[n].z};
-                    reverbs::Point s = c, facing {0.0, rearSide == 0 ? 1.0 : -1.0, 0.0};
-                    if (surface >= 0)
+        if (g.centroidReflections)
+        {
+            // Sibling cones on the baffle, then 6 first reflections of the cabinet centroid.
+            for (int n = 1; n < g.arrivalCones; ++n)
+                addArrival({g.cone[n].x, g.cone[n].y, g.cone[n].z}, {0.0, 1.0, 0.0}, 0.0, g.coneGain[n], false);
+            const reverbs::Point centroid {2.10, g.cone[0].y, g.cone[0].z};
+            const double reflGain = reflection * math::Sqrt(static_cast<double>(g.totalCones));
+            for (int surface = 0; surface < 6; ++surface)
+                addArrival(reverbs::Image(reverbs::kLivingRoom, centroid, surface),
+                           reverbs::Turn({0.0, 1.0, 0.0}, surface), 0.0, reflGain, true);
+        }
+        else
+        {
+            // Everything else: each cone, its rear where the back is open, and
+            // their images in the six surfaces.
+            for (int n = 0; n < g.arrivalCones; ++n)
+                for (int rearSide = 0; rearSide < (g.openBack ? 2 : 1); ++rearSide)
+                    for (int surface = -1; surface < 6; ++surface)
                     {
-                        s = reverbs::Image(reverbs::kLivingRoom, c, surface);
-                        facing = reverbs::Turn(facing, surface);
+                        if (n == 0 && rearSide == 0 && surface < 0)
+                            continue;
+                        const reverbs::Point c {g.cone[n].x, g.cone[n].y, g.cone[n].z};
+                        reverbs::Point s = c, facing {0.0, rearSide == 0 ? 1.0 : -1.0, 0.0};
+                        if (surface >= 0)
+                        {
+                            s = reverbs::Image(reverbs::kLivingRoom, c, surface);
+                            facing = reverbs::Turn(facing, surface);
+                        }
+                        const double gain = (surface >= 0 ? reflection : 1.0) * (rearSide == 1 ? -1.0 : 1.0);
+                        addArrival(s, facing, rearSide == 1 ? rearPath : 0.0, gain, surface >= 0);
                     }
-                    const Point3 out {m.x - s.x, m.y - s.y, m.z - s.z};
-                    const double straight = Length(out);
-                    const double r = straight + (rearSide == 1 ? rearPath : 0.0);
-                    // Behind a cone its pattern is held at 90 degrees
-                    // (estimate: no plot shows a cone's back).
-                    const double along = (facing.x * out.x + facing.y * out.y + facing.z * out.z) / straight;
-                    const double sine = along > 0.0 ? math::Sqrt(math::Max(1.0 - along * along, 0.0)) : 1.0;
-                    const double gain = (surface >= 0 ? reflection : 1.0) * (rearSide == 1 ? -1.0 : 1.0);
-                    Arrival& a = arrivals[side][count[side]++];
-                    a.path.Aim(cone, r, sine, gain);
-                    const double cosine = -Dot(axis, out) / straight;
-                    a.pattern = microphones::Microphone::Pattern(gradient, cosine);
-                    a.near = cosine * speakers::kSoundSpeed / r;
-                    a.reflection = surface >= 0;
-                }
+        }
         diffuseShare[side] = microphones::Microphone::Diffuse(gradient);
         // The later field starts a mean free path after the direct sound.
         const double delay = (Length({g.cone[0].x - m.x, g.cone[0].y - m.y, g.cone[0].z - m.z}) +
@@ -429,8 +589,8 @@ private:
                              speakers::kSoundSpeed * roomRateHz;
         if (side == 0)
         {
-            front.Aim(cone, delay, g.cones);
-            rear.Aim(cone, delay + rearPath / speakers::kSoundSpeed * roomRateHz, g.cones);
+            front.Aim(cone, delay, g.totalCones);
+            rear.Aim(cone, delay + rearPath / speakers::kSoundSpeed * roomRateHz, g.totalCones);
         }
     }
 
@@ -467,6 +627,7 @@ private:
     tubes::PentodeModel powerTubes;
     amps::HotRodPreamp hotRodPreamp;
     amps::PushPullAmp hotRodPower;
+    amps::BassAmplifier bassAmp;
     Amp amp = Amp::HotRod, nextAmp = Amp::HotRod;
     AmpControls controls {};
     Cabinet ampCabinet = Cabinet::OpenCombo, nextCabinet = Cabinet::OpenCombo;

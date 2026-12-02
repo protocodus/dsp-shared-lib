@@ -104,6 +104,38 @@ constexpr ConeParameters kG12T75Cone {{{filters::Shape::Peak, 90.0, 2.87, -2.53}
                                       kInnerRadius,
                                       kBreakupHz};
 
+// Bass cone breakup and inner-radiator profiles (estimate: 15-inch warm studio,
+// 10-inch sealed rock, and 10-inch modern studio cones).
+constexpr ConeParameters kBass115Cone {{{filters::Shape::Peak, 75.0, 1.1, 1.8},
+                                        {filters::Shape::Peak, 260.0, 0.9, -1.2},
+                                        {filters::Shape::Peak, 1150.0, 1.4, 3.2},
+                                        {filters::Shape::Peak, 2400.0, 1.8, 4.5},
+                                        {filters::Shape::Peak, 3600.0, 1.2, -4.0},
+                                        {filters::Shape::LowPass, 4400.0, 0.85, 0.0}},
+                                       6,
+                                       0.055,
+                                       1100.0};
+
+constexpr ConeParameters kBass810Cone {{{filters::Shape::Peak, 115.0, 1.2, 2.2},
+                                        {filters::Shape::Peak, 520.0, 0.8, 1.4},
+                                        {filters::Shape::Peak, 1650.0, 1.6, 4.8},
+                                        {filters::Shape::Peak, 2900.0, 1.4, 5.2},
+                                        {filters::Shape::Peak, 4200.0, 1.1, -3.5},
+                                        {filters::Shape::LowPass, 5000.0, 0.85, 0.0}},
+                                       6,
+                                       0.040,
+                                       1400.0};
+
+constexpr ConeParameters kBass410Cone {{{filters::Shape::Peak, 90.0, 1.0, 1.2},
+                                        {filters::Shape::Peak, 380.0, 0.9, -1.6},
+                                        {filters::Shape::Peak, 1400.0, 1.2, 2.5},
+                                        {filters::Shape::Peak, 3200.0, 1.5, 4.2},
+                                        {filters::Shape::Peak, 5200.0, 1.0, 2.0},
+                                        {filters::Shape::LowPass, 6800.0, 0.78, 0.0}},
+                                       6,
+                                       0.035,
+                                       1500.0};
+
 // The level a piston of radius a gives R from its centre, against what it
 // gives 1 m along its axis: (sqrt(R^2 + a^2) - R) / (sqrt(1 + a^2) - 1),
 // with both differences written as a^2 over sums, which do not cancel.

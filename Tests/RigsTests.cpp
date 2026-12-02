@@ -8,11 +8,14 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Rigs/AmpRig.h"
+#include "ProtocodusDSP/Rigs/AmpStage.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -277,7 +280,7 @@ void OversampledAmpFoldsLittle()
 // Development-machine figure, never a pass or fail: room + 2 mics cost.
 void RigRoomCost()
 {
-    for (auto cab : {rigs::Cabinet::OpenCombo, rigs::Cabinet::Modern412})
+    for (auto cab : {rigs::Cabinet::OpenCombo, rigs::Cabinet::Modern412, rigs::Cabinet::Bass810})
     {
         auto rig = MakeRig();
         rig->SetCabinet(cab);
@@ -297,8 +300,153 @@ void RigRoomCost()
             sink += l + r;
         }
         const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / n;
-        std::printf("AmpRig::Process (%s) costs %.0f ns a room sample here (%g)\n",
-                    cab == rigs::Cabinet::OpenCombo ? "1x12" : "4x12", ns, sink * 0.0);
+        const char* label = cab == rigs::Cabinet::OpenCombo ? "1x12"
+                          : cab == rigs::Cabinet::Modern412 ? "4x12"
+                                                            : "8x10";
+        std::printf("AmpRig::Process (%s) costs %.0f ns a room sample here (%g)\n", label, ns, sink * 0.0);
+    }
+}
+
+void AmpStageGuitarAndBass()
+{
+    static_assert(alignof(rigs::AmpStage) <= 8, "Rack heap alignment");
+
+    // 1. Guitar AmpStage: bypass bit-exact, NaN-safe, smooth 48k (2x) and 96k (1x), in-place.
+    {
+        auto stage = std::make_unique<rigs::AmpStage>();
+        const rigs::AmpStageConfig cfg {0.234, 0.0216, false, 0.08, 0.01, 0.01};
+        stage->Prepare(48000.0, cfg);
+        rigs::AmpStageSettings s;
+        s.on = false;
+        s.amp = rigs::Amp::HotRod;
+        s.cabinet = rigs::Cabinet::OpenCombo;
+        stage->SetSettings(s);
+        std::vector<float> in(256), outL(256), outR(256);
+        for (int i = 0; i < 256; ++i)
+            in[i] = static_cast<float>(0.3 * std::sin(2.0 * kPi * 110.0 * i / 48000.0));
+        in[5] = std::numeric_limits<float>::quiet_NaN();
+        stage->Process(in.data(), outL.data(), outR.data(), 256);
+        CHECK(outL[5] == 0.0f && outR[5] == 0.0f);
+        CHECK(outL[10] == in[10] && outR[10] == in[10]);
+
+        s.on = true;
+        stage->SetSettings(s);
+        std::vector<float> bufL(4800), bufR(4800);
+        for (int i = 0; i < 4800; ++i)
+            bufL[i] = static_cast<float>(0.3 * std::sin(2.0 * kPi * 110.0 * i / 48000.0));
+        stage->Process(bufL.data(), bufL.data(), bufR.data(), 4800); // in-place input == left
+        double rms = 0.0;
+        for (int i = 4000; i < 4800; ++i)
+        {
+            CHECK(std::isfinite(bufL[i]) && std::isfinite(bufR[i]));
+            rms += bufL[i] * bufL[i];
+        }
+        rms = std::sqrt(rms / 800);
+        CHECK(rms > 0.05 && rms < 1.0);
+    }
+
+    // 2. Bass AmpStage: all 3 bass amps & 3 cabinets track nominal level across cabinets,
+    // click-free EQ/contour automation, 8 kHz sample-rate safety, and silent room wake.
+    {
+        auto stage = std::make_unique<rigs::AmpStage>();
+        const rigs::AmpStageConfig cfg {1.0, 1.0, true, 0.0, 0.01, 0.015};
+        stage->Prepare(48000.0, cfg);
+        const double inputRms = 0.708; // -23 dBFS of 10 V FS (-11 VU) at E1 (41.2 Hz)
+        double minOutRms = 1e9, maxOutRms = 0.0;
+        for (auto amp : {rigs::Amp::BassTubeStudio, rigs::Amp::BassRockStack, rigs::Amp::BassSolidPunch})
+            for (auto cab : {rigs::Cabinet::Bass115, rigs::Cabinet::Bass810, rigs::Cabinet::Bass410})
+            {
+                rigs::AmpStageSettings s;
+                s.on = true;
+                s.amp = amp;
+                s.cabinet = cab;
+                s.controls = {0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+                s.mics = {{{true, 5, 0.0, 0.03, 0.0}, {false, 6, 0.04, 0.12, 0.0}}};
+                s.room = 0.25;
+                stage->SetSettings(s);
+                stage->Reset();
+                const int total = 9600;
+                std::vector<float> in(total), outL(total), outR(total);
+                for (int i = 0; i < total; ++i)
+                    in[i] = static_cast<float>(inputRms * std::sqrt(2.0) * std::sin(2.0 * kPi * 41.2 * i / 48000.0));
+                stage->Process(in.data(), outL.data(), outR.data(), total);
+                double sum = 0.0;
+                for (int i = total / 2; i < total; ++i)
+                {
+                    CHECK(std::isfinite(outL[i]) && std::isfinite(outR[i]));
+                    CHECK(outL[i] == outR[i]); // mic 1 off -> identical stereo
+                    sum += outL[i] * outL[i];
+                }
+                const double outRms = std::sqrt(sum / (total / 2));
+                minOutRms = std::min(minOutRms, outRms);
+                maxOutRms = std::max(maxOutRms, outRms);
+                const double diffDb = 20.0 * std::log10(outRms / inputRms);
+                CHECK(std::fabs(diffDb) < 9.0);
+            }
+        CHECK(20.0 * std::log10(maxOutRms / minOutRms) < 5.0);
+
+        // Abrupt EQ & contour automation during sustained note must stay click-free.
+        rigs::AmpStageSettings eqS;
+        eqS.on = true;
+        eqS.amp = rigs::Amp::BassTubeStudio;
+        eqS.cabinet = rigs::Cabinet::Bass115;
+        eqS.controls = {0, 0.5, 0.0, 1.0, 0.0, 0.5, 0.5, 0.0};
+        stage->SetSettings(eqS);
+        stage->Reset();
+        std::vector<float> eqIn(4800), eqL(4800), eqR(4800);
+        for (int i = 0; i < 4800; ++i)
+            eqIn[i] = static_cast<float>(0.3 * std::sin(2.0 * kPi * 98.0 * i / 48000.0));
+        stage->Process(eqIn.data(), eqL.data(), eqR.data(), 4800);
+        float eqPrev2 = eqL[4798];
+        float eqPrev = eqL[4799];
+        eqS.controls = {0, 0.5, 1.0, 0.0, 1.0, 0.5, 0.5, 1.0};
+        stage->SetSettings(eqS);
+        float eqMaxJump = 0.0f, eqMaxSecondDiff = 0.0f;
+        for (int i = 0; i < 4800; ++i)
+        {
+            const float sampleIn = static_cast<float>(0.3 * std::sin(2.0 * kPi * 98.0 * (4800 + i) / 48000.0));
+            float l = 0.0f, r = 0.0f;
+            stage->Process(&sampleIn, &l, &r, 1);
+            eqMaxJump = std::fmax(eqMaxJump, std::fabs(l - eqPrev));
+            eqMaxSecondDiff = std::fmax(eqMaxSecondDiff, std::fabs(l - 2.0f * eqPrev + eqPrev2));
+            eqPrev2 = eqPrev;
+            eqPrev = l;
+        }
+        CHECK(eqMaxJump < 0.18f && eqMaxSecondDiff < 0.015f);
+
+        // Silent room wake check: excite room, zero room, silence, wake room -> must stay 0.
+        rigs::AmpStageSettings s;
+        s.on = true;
+        s.amp = rigs::Amp::BassTubeStudio;
+        s.cabinet = rigs::Cabinet::Bass115;
+        s.room = 1.0;
+        stage->SetSettings(s);
+        std::vector<float> buf(4800, 0.2f), outL(4800), outR(4800);
+        stage->Process(buf.data(), outL.data(), outR.data(), 4800);
+        s.room = 0.0;
+        stage->SetSettings(s);
+        std::fill(buf.begin(), buf.end(), 0.0f);
+        for (int b = 0; b < 20; ++b)
+            stage->Process(buf.data(), outL.data(), outR.data(), 4800);
+        s.room = 1.0;
+        stage->SetSettings(s);
+        stage->Process(buf.data(), outL.data(), outR.data(), 4800);
+        float wakePeak = 0.0f;
+        for (float v : outL)
+            wakePeak = std::fmax(wakePeak, std::fabs(v));
+        CHECK(wakePeak < 1.0e-6f);
+
+        // Low sample-rate fuzz check (8 kHz) must stay strictly finite with room active.
+        stage->Prepare(8000.0, cfg);
+        s.room = 0.75;
+        stage->SetSettings(s);
+        std::vector<float> lowIn(800), lowL(800), lowR(800);
+        for (int i = 0; i < 800; ++i)
+            lowIn[i] = static_cast<float>(0.2 * std::sin(2.0 * kPi * 110.0 * i / 8000.0));
+        stage->Process(lowIn.data(), lowL.data(), lowR.data(), 800);
+        for (int i = 0; i < 800; ++i)
+            CHECK(std::isfinite(lowL[i]) && std::isfinite(lowR[i]));
+        std::printf("AmpStage: guitar + bass amps/cabs, EQ slew, 8 kHz safety, bypass, NaNs, silent wake verified\n");
     }
 }
 
@@ -311,6 +459,7 @@ int main()
     RoomScalesItsShare();
     SwitchingCabinetsIsQuiet();
     OversampledAmpFoldsLittle();
+    AmpStageGuitarAndBass();
     RigRoomCost();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Rigs");
 }

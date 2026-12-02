@@ -123,7 +123,10 @@ public:
         const double meanFree = room.MeanFreePath() / speakers::kSoundSpeed * sampleRate;
         const double treble = 24.0 * 2.302585092994046 * room.Volume() /
                               (speakers::kSoundSpeed * (room.Absorption() + 4.0 * kAirLossAt8k * room.Volume()));
-        const double w = math::kTwoPi * 8000.0 / sampleRate;
+        // Clamp the 8 kHz reference below Nyquist so low sample rates (e.g. 8 kHz fuzz)
+        // never hit cos(2*pi) == 1 with negative discriminant in Sqrt.
+        const double freqRef = math::Min(8000.0, 0.45 * sampleRate);
+        const double w = math::kTwoPi * freqRef / sampleRate;
         const double cosW = math::Cos(w);
         double lowArr[kLines], poleArr[kLines], gainArr[kLines];
         for (int i = 0; i < kLines; ++i)
@@ -131,9 +134,9 @@ public:
             length[i] = math::Min(NextPrime(static_cast<int>(kSpread[i] * meanFree + 0.5)), kLength - 1);
             const double low = math::Exp2((-3.0 * length[i] / (room.reverberation * sampleRate)) * kLog2_10);
             const double r = math::Exp2((-3.0 * length[i] / (treble * sampleRate)) * kLog2_10) / low;
-            // |k (1 - p) / (1 - p e^-jw)| = r k at 8 kHz.
-            const double a = 1.0 - r * r, b = 1.0 - r * r * cosW;
-            poleArr[i] = (b - math::Sqrt(b * b - a * a)) / a;
+            // |k (1 - p) / (1 - p e^-jw)| = r k at freqRef.
+            const double a = math::Max(1.0 - r * r, 1.0e-12), b = 1.0 - r * r * cosW;
+            poleArr[i] = (b - math::Sqrt(math::Max(0.0, b * b - a * a))) / a;
             gainArr[i] = low * (1.0 - poleArr[i]);
             lowArr[i] = low;
         }
