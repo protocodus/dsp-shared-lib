@@ -210,10 +210,10 @@ public:
             return 1.0;
         switch (c)
         {
-            case Cabinet::Bass115: return 5.6;
-            case Cabinet::Bass810: return 9.4;
-            case Cabinet::Bass410: return 10.6;
-            default: return 5.6;
+            case Cabinet::Bass115: return 4.2;
+            case Cabinet::Bass810: return 10.2;
+            case Cabinet::Bass410: return 9.2;
+            default: return 4.2;
         }
     }
 
@@ -400,9 +400,9 @@ private:
             case Cabinet::OpenCombo: return {};
             case Cabinet::Classic412:
             case Cabinet::Modern412: return {2, 2, 0.03};
-            case Cabinet::Bass115: return {1, 1, 0.14};
-            case Cabinet::Bass810: return {2, 4, 0.025};
-            default: return {2, 2, 0.035};
+            case Cabinet::Bass115: return {1, 1, 0.16};
+            case Cabinet::Bass810: return {2, 4, 0.028};
+            default: return {2, 2, 0.042};
         }
     }
 

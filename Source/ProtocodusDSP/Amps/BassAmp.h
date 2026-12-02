@@ -146,14 +146,15 @@ public:
         }
         pre *= chLevel;
 
-        // Power-amp stage nonlinearity with dynamic B+ sag.
+        // Power-amp stage nonlinearity with dynamic B+ sag and warm even-harmonic transformer flux.
         const double pwrIn = pre * masterDrive;
         const double absPwrIn = math::Abs(pwrIn);
         const double sagCoeff = absPwrIn > sagEnv ? sagAttack : sagRelease;
         sagEnv = math::FlushDenormal(sagEnv + sagCoeff * (absPwrIn - sagEnv));
         const double sagDrop = 1.0 / (1.0 + chSagCoeffScale * sagEnv);
+        const double pwrDrive = pwrIn / (1.0 + 0.12 * sagEnv) * 0.25;
         // 14 V peak nominal power-stage swing (estimate: 50-300 W into 4/8 ohm bass load).
-        const double vAmp = 14.0 * sagDrop * math::TanhFast(pwrIn / (1.0 + 0.12 * sagEnv) * 0.25);
+        const double vAmp = 14.0 * sagDrop * math::TanhFast(pwrDrive + 0.04 * pwrDrive * pwrDrive / (1.0 + math::Abs(pwrDrive)));
 
         double eq = bassFilter.Process(vAmp);
         eq = midFilter.Process(eq);
@@ -196,7 +197,7 @@ private:
             chDriveBase = 1.0;
             chDriveSpan = 2.8;
             chSubShare = 0.0;
-            chAsym = 0.08;
+            chAsym = 0.13;
             chS2Drive = 0.9;
             chLevel = 1.0;
         }
@@ -204,8 +205,8 @@ private:
         {
             chDriveBase = 2.6;
             chDriveSpan = 8.5;
-            chSubShare = 0.25;
-            chAsym = 0.16;
+            chSubShare = 0.28;
+            chAsym = 0.20;
             chS2Drive = 1.4;
             chLevel = 0.38;
         }
@@ -213,8 +214,8 @@ private:
         {
             chDriveBase = 5.0;
             chDriveSpan = 18.0;
-            chSubShare = 0.35;
-            chAsym = 0.22;
+            chSubShare = 0.38;
+            chAsym = 0.24;
             chS2Drive = 1.4;
             chLevel = 0.26;
         }
@@ -238,25 +239,25 @@ private:
 
     void UpdateTopologyFilters() noexcept
     {
-        // Sub-rumble tightened at 26 Hz (preserves 30.9 Hz low B); sub split at 115 Hz (estimate).
-        inputHpf = filters::Design(filters::Shape::HighPass, 26.0, 0.707, 0.0, rate);
+        // Sub-rumble safety at 18 Hz (preserves 30.9 Hz low B0 & 41.2 Hz E1); sub split at 125 Hz (estimate).
+        inputHpf = filters::Design(filters::Shape::HighPass, 18.0, 0.707, 0.0, rate);
         dcBlock = filters::Design(filters::Shape::HighPass, 10.0, 0.707, 0.0, rate);
-        subSplitLp = filters::Design(filters::Shape::LowPass, 115.0, 0.707, 0.0, rate);
+        subSplitLp = filters::Design(filters::Shape::LowPass, 125.0, 0.707, 0.0, rate);
 
         if (model == BassModel::TubeStudio)
         {
-            preEmphasis = filters::Design(filters::Shape::Peak, 180.0, 0.7, 1.5, rate);
+            preEmphasis = filters::Design(filters::Shape::Peak, 125.0, 0.65, 2.0, rate);
             ampOutGain = 1.0;
         }
         else if (model == BassModel::RockStack)
         {
-            preEmphasis = filters::Design(filters::Shape::Peak, 680.0, 0.9, 2.5, rate);
-            ampOutGain = 1.08;
+            preEmphasis = filters::Design(filters::Shape::Peak, 420.0, 0.75, 1.8, rate);
+            ampOutGain = 1.06;
         }
         else
         {
-            preEmphasis = filters::Design(filters::Shape::HighShelf, 1400.0, 0.7, 1.0, rate);
-            ampOutGain = 0.95;
+            preEmphasis = filters::Design(filters::Shape::Peak, 115.0, 0.70, 1.8, rate);
+            ampOutGain = 0.96;
         }
         UpdateChannelParams();
     }
@@ -271,23 +272,23 @@ private:
         if (model == BassModel::TubeStudio)
         {
             bassFilter = filters::Design(filters::Shape::Peak, 65.0, 0.55, bDb, rate);
-            midFilter = filters::Design(filters::Shape::Peak, 420.0, 0.85, mDb, rate);
-            trebleFilter = filters::Design(filters::Shape::HighShelf, 1200.0, 0.65, tDb, rate);
+            midFilter = filters::Design(filters::Shape::Peak, 340.0, 0.75, mDb, rate);
+            trebleFilter = filters::Design(filters::Shape::HighShelf, 1500.0, 0.65, tDb, rate);
         }
         else if (model == BassModel::RockStack)
         {
-            bassFilter = filters::Design(filters::Shape::Peak, 80.0, 0.6, bDb, rate);
-            midFilter = filters::Design(filters::Shape::Peak, 540.0, 1.0, mDb + 1.2, rate);
-            trebleFilter = filters::Design(filters::Shape::HighShelf, 1500.0, 0.7, tDb, rate);
+            bassFilter = filters::Design(filters::Shape::Peak, 75.0, 0.60, bDb, rate);
+            midFilter = filters::Design(filters::Shape::Peak, 420.0, 0.85, mDb + 0.8, rate);
+            trebleFilter = filters::Design(filters::Shape::HighShelf, 1800.0, 0.70, tDb, rate);
         }
         else
         {
             bassFilter = filters::Design(filters::Shape::Peak, 75.0, 0.65, bDb, rate);
-            midFilter = filters::Design(filters::Shape::Peak, 500.0, 0.9, mDb, rate);
-            trebleFilter = filters::Design(filters::Shape::HighShelf, 1800.0, 0.7, tDb, rate);
+            midFilter = filters::Design(filters::Shape::Peak, 400.0, 0.85, mDb, rate);
+            trebleFilter = filters::Design(filters::Shape::HighShelf, 2000.0, 0.70, tDb, rate);
         }
-        contourMid = filters::Design(filters::Shape::Peak, 400.0, 0.75, -10.0 * c, rate);
-        contourHigh = filters::Design(filters::Shape::HighShelf, 2200.0, 0.7, 6.0 * c, rate);
+        contourMid = filters::Design(filters::Shape::Peak, 420.0, 0.70, -7.5 * c, rate);
+        contourHigh = filters::Design(filters::Shape::HighShelf, 2400.0, 0.70, 4.0 * c, rate);
     }
 
     double rate = 96000.0;

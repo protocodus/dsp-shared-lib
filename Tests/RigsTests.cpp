@@ -383,7 +383,39 @@ void AmpStageGuitarAndBass()
                 const double diffDb = 20.0 * std::log10(outRms / inputRms);
                 CHECK(std::fabs(diffDb) < 9.0);
             }
-        CHECK(20.0 * std::log10(maxOutRms / minOutRms) < 5.0);
+        CHECK(20.0 * std::log10(maxOutRms / minOutRms) < 4.0);
+
+        // Spectral balance check on clean BassTubeStudio + Bass115 + close SM57:
+        // body (55 Hz & 220 Hz) stays authoritative relative to 2.2 kHz and 5 kHz drops smoothly.
+        auto gainAtHz = [&](rigs::Amp amp, rigs::Cabinet cab, double hz) {
+            rigs::AmpStageSettings ts;
+            ts.on = true;
+            ts.amp = amp;
+            ts.cabinet = cab;
+            ts.controls = {0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+            ts.mics = {{{true, 5, 0.0, 0.03, 0.0}, {false, 6, 0.04, 0.12, 0.0}}};
+            ts.room = 0.0;
+            stage->SetSettings(ts);
+            stage->Reset();
+            const int total = 9600;
+            std::vector<float> tIn(total), tL(total), tR(total);
+            for (int i = 0; i < total; ++i)
+                tIn[i] = static_cast<float>(0.15 * std::sqrt(2.0) * std::sin(2.0 * kPi * hz * i / 48000.0));
+            stage->Process(tIn.data(), tL.data(), tR.data(), total);
+            double s2 = 0.0;
+            for (int i = total / 2; i < total; ++i)
+                s2 += tL[i] * tL[i];
+            return 20.0 * std::log10(std::sqrt(s2 / (total / 2)) / 0.15 + 1e-12);
+        };
+        const double g55 = gainAtHz(rigs::Amp::BassTubeStudio, rigs::Cabinet::Bass115, 55.0);
+        const double g220 = gainAtHz(rigs::Amp::BassTubeStudio, rigs::Cabinet::Bass115, 220.0);
+        const double g2200 = gainAtHz(rigs::Amp::BassTubeStudio, rigs::Cabinet::Bass115, 2200.0);
+        const double g5000 = gainAtHz(rigs::Amp::BassTubeStudio, rigs::Cabinet::Bass115, 5000.0);
+        std::printf("  Bass115/TubeStudio+SM57 response: 55Hz=%.1f, 220Hz=%.1f, 2.2k=%.1f, 5k=%.1f dB\n",
+                    g55, g220, g2200, g5000);
+        CHECK(g55 > g2200 - 3.0);
+        CHECK(g220 > g2200 - 2.0);
+        CHECK(g5000 < g2200 - 4.0);
 
         // Abrupt EQ & contour automation during sustained note must stay click-free.
         rigs::AmpStageSettings eqS;

@@ -167,13 +167,13 @@ constexpr DriverParameters kCelestionAType {75.0, 6.2, kSiblingLe, kSiblingBl,
 constexpr double kFifteenInchArea = math::kPi * 0.165 * 0.165;
 constexpr double kTenInchArea = math::kPi * 0.105 * 0.105;
 
-// 15-inch warm studio bass driver, 8 ohms (estimate).
-constexpr DriverParameters kBass15Driver {42.0, 6.2, 1.40e-3, 16.5, 0.088, 4.8, kFifteenInchArea};
+// 15-inch warm studio bass driver, 8 ohms (estimate: low Fs 38 Hz for E1/B0 sub authority).
+constexpr DriverParameters kBass15Driver {38.0, 6.2, 1.40e-3, 16.5, 0.088, 4.8, kFifteenInchArea};
 
 // 10-inch classic sealed rock bass driver, 8 ohms (estimate).
-constexpr DriverParameters kBass10SealedDriver {58.0, 5.8, 0.90e-3, 12.8, 0.036, 4.2, kTenInchArea};
+constexpr DriverParameters kBass10SealedDriver {50.0, 5.8, 0.90e-3, 12.8, 0.036, 4.2, kTenInchArea};
 
-// 10-inch modern studio bass driver, 8 ohms (estimate).
-constexpr DriverParameters kBass10StudioDriver {48.0, 6.0, 0.85e-3, 13.5, 0.038, 4.5, kTenInchArea};
+// 10-inch modern studio bass driver, 8 ohms (estimate: low Fs 42 Hz for deep fundamental).
+constexpr DriverParameters kBass10StudioDriver {42.0, 6.0, 0.85e-3, 13.5, 0.038, 4.5, kTenInchArea};
 
 } // namespace protocodus::dsp::speakers
