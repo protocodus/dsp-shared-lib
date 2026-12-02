@@ -63,9 +63,34 @@ double LibPow15(double x) { return std::pow(x, 1.5); }
 double LibSin(double x) { return std::sin(x); }
 double LibCos(double x) { return std::cos(x); }
 double LibTan(double x) { return std::tan(x); }
-// In long double, so that 2 pi p's rounding stays below the bounds.
-double LibSinTurns(double p) { return static_cast<double>(std::sin(6.283185307179586476925286766559L * p)); }
-double LibCosTurns(double p) { return static_cast<double>(std::cos(6.283185307179586476925286766559L * p)); }
+// In long double, with exact quarter-turn reduction first so 2 pi p's rounding
+// stays below the bounds even on platforms where long double is 64-bit.
+double LibSinTurns(double p)
+{
+    const long long q = std::llround(4.0 * p);
+    const double f = 4.0 * p - static_cast<double>(q);
+    const long double x = 1.5707963267948966192313216916398L * f;
+    switch (q & 3)
+    {
+        case 0: return static_cast<double>(std::sin(x));
+        case 1: return static_cast<double>(std::cos(x));
+        case 2: return static_cast<double>(-std::sin(x));
+        default: return static_cast<double>(-std::cos(x));
+    }
+}
+double LibCosTurns(double p)
+{
+    const long long q = std::llround(4.0 * p);
+    const double f = 4.0 * p - static_cast<double>(q);
+    const long double x = 1.5707963267948966192313216916398L * f;
+    switch (q & 3)
+    {
+        case 0: return static_cast<double>(std::cos(x));
+        case 1: return static_cast<double>(-std::sin(x));
+        case 2: return static_cast<double>(-std::cos(x));
+        default: return static_cast<double>(std::sin(x));
+    }
+}
 double SinCosSine(double x) { double s, c; m::SinCos(x, s, c); return s; }
 double SinCosCosine(double x) { double s, c; m::SinCos(x, s, c); return c; }
 double FastPow15(double x) { return m::Pow(x, 1.5); }

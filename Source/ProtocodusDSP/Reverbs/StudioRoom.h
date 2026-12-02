@@ -1,0 +1,264 @@
+#pragma once
+
+// The amp's room: a furnished living room with the cab on its floor. Three
+// things reach a microphone in it: the cone, its first reflection off each
+// of the six surfaces, and the diffuse field the later reflections build.
+// This header gives the room, the image sources that stand for the first
+// reflections (a caller aims a speakers::ConePath at each, at Reflection of
+// the pressure), and the diffuse field.
+//
+// The room. 5 by 4 m and 2.5 m high, 50 m^3 inside 85 m^2 of surface: a
+// typical living room (estimate). It rings for 0.5 s, the time ISO 16283-1
+// takes for a dwelling's furnished rooms and the mean of British living
+// rooms since Perkin et al. measured them (reported: M. Burgess, "The
+// effects of current reverberation times in British living rooms", Proc.
+// IoA). By Sabine's formula that is A = 24 ln 10 V / (c T) = 16.1 m^2 of
+// absorption, a mean coefficient of 0.19, taken as the same on every
+// surface (estimate), so each reflects sqrt(1 - 0.19) = 0.90 of the
+// pressure. The air takes the treble beside it: 0.105 dB/m at 8 kHz (spec:
+// ISO 9613-1, 20 C and 50 % humidity) adds 4 m V = 4.85 m^2 there and
+// shortens the time to 0.384 s.
+//
+// The diffuse field. A source of power W holds p^2 = 4 rho c W / R in the
+// room, R = S a / (1 - a) its room constant (Sabine's steady state), and
+// the first reflections carry a of it, so the later ones (1 - a). Given the
+// pressure p_w an omni of the same power gives 1 m away
+// (speakers::ConePower), p_w^2 = rho c W / (4 pi m^2), they hold
+// p^2 = (1 - a) 16 pi p_w^2 / R: 1.43 p_w here.
+//
+// They are a feedback delay network: eight lines spread about the room's
+// mean free path 4 V / S (2.35 m, 6.9 ms), from 0.77 to 1.73 of it, each
+// rounded up to a prime number of samples so no two share a factor
+// (estimate), mixed by an orthogonal Hadamard matrix, which loses nothing.
+// Each line loses what the reverberation asks of its length through a
+// one-pole low-pass holding the bass's time and 8 kHz's. Prepare sets its
+// level from its own impulse response with the bass's losses alone, so
+// the bass meets Sabine's level and the treble falls with its shorter time.
+//
+// Two outputs read different rows of the matrix, so they are uncorrelated.
+// Two microphones d apart hear one diffuse field where its coherence
+// sin(kd) / (kd) is high and two above (reported: Cook et al., JASA 27,
+// 1955): the second takes the first's field below the frequency where the
+// coherence falls to a half, kd = 1.8955, and its own above, through a
+// complementary one-pole pair, which keeps the power.
+
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Speakers/Loudspeaker.h"
+
+#include <cmath>
+
+namespace protocodus::dsp::reverbs {
+
+struct Point
+{
+    double x, y, z; // m
+};
+
+struct Room
+{
+    double length, width, height; // m
+    double reverberation;          // s, in the bass
+
+    constexpr double Volume() const noexcept { return length * width * height; }
+    constexpr double Surface() const noexcept { return 2.0 * (length * width + length * height + width * height); }
+    // Sabine's absorption, m^2: 24 ln 10 V / (c T).
+    constexpr double Absorption() const noexcept
+    {
+        return 24.0 * 2.302585092994046 * Volume() / (speakers::kSoundSpeed * reverberation);
+    }
+    constexpr double MeanAbsorption() const noexcept { return Absorption() / Surface(); }
+    constexpr double Constant() const noexcept { return Absorption() / (1.0 - MeanAbsorption()); }
+    constexpr double MeanFreePath() const noexcept { return 4.0 * Volume() / Surface(); }
+};
+
+constexpr Room kLivingRoom {5.0, 4.0, 2.5, 0.5};
+
+// The air's energy loss at 8 kHz, per metre: 0.105 dB/m (ISO 9613-1).
+constexpr double kAirLossAt8k = 0.1053 / 4.3429448190325182;
+
+// Of the pressure, at each surface.
+inline double Reflection(const Room& room) noexcept { return math::Sqrt(1.0 - room.MeanAbsorption()); }
+
+// The image of a point in surface 0 to 5: the walls at x = 0 and x =
+// length, y = 0 and y = width, the floor and the ceiling.
+constexpr Point Image(const Room& room, Point p, int surface) noexcept
+{
+    switch (surface)
+    {
+        case 0: p.x = -p.x; break;
+        case 1: p.x = 2.0 * room.length - p.x; break;
+        case 2: p.y = -p.y; break;
+        case 3: p.y = 2.0 * room.width - p.y; break;
+        case 4: p.z = -p.z; break;
+        default: p.z = 2.0 * room.height - p.z; break;
+    }
+    return p;
+}
+
+// A direction seen in surface 0 to 5.
+constexpr Point Turn(Point d, int surface) noexcept
+{
+    if (surface < 2)
+        d.x = -d.x;
+    else if (surface < 4)
+        d.y = -d.y;
+    else
+        d.z = -d.z;
+    return d;
+}
+
+class DiffuseField
+{
+public:
+    static constexpr int kLines = 8;
+    // The longest line, 1.73 mean free paths, is 2287 samples at 192 kHz.
+    static constexpr int kLength = 4096;
+
+    // Not real time: it runs the network for twice the reverberation time.
+    void Prepare(const Room& room, double sampleRate) noexcept
+    {
+        rate = sampleRate;
+        constexpr double kSpread[kLines] = {0.77, 0.89, 1.0, 1.12, 1.26, 1.4, 1.56, 1.73};
+        const double meanFree = room.MeanFreePath() / speakers::kSoundSpeed * sampleRate;
+        const double treble = 24.0 * 2.302585092994046 * room.Volume() /
+                              (speakers::kSoundSpeed * (room.Absorption() + 4.0 * kAirLossAt8k * room.Volume()));
+        const double w = math::kTwoPi * 8000.0 / sampleRate;
+        for (int i = 0; i < kLines; ++i)
+        {
+            length[i] = math::Min(NextPrime(static_cast<int>(kSpread[i] * meanFree + 0.5)), kLength - 1);
+            const double low = std::pow(10.0, -3.0 * length[i] / (room.reverberation * sampleRate));
+            const double r = std::pow(10.0, -3.0 * length[i] / (treble * sampleRate)) / low;
+            // |k (1 - p) / (1 - p e^-jw)| = r k at 8 kHz.
+            const double a = 1.0 - r * r, b = 1.0 - r * r * std::cos(w);
+            pole[i] = (b - math::Sqrt(b * b - a * a)) / a;
+            gain[i] = low * (1.0 - pole[i]);
+            bass[i] = low;
+        }
+        inputGain = 1.0;
+        const double target = math::Sqrt((1.0 - room.MeanAbsorption()) * 16.0 * math::kPi / room.Constant());
+        inputGain = target / math::Sqrt(BassEnergy(2.0 * room.reverberation));
+        SetSeparation(0.0);
+        Clear();
+    }
+
+    // How far apart the two microphones stand, m.
+    void SetSeparation(double metres) noexcept
+    {
+        const double hertz = metres > 0.0 ? 1.8955 * speakers::kSoundSpeed / (math::kTwoPi * metres) : rate;
+        shared = hertz >= 0.45 * rate;
+        if (shared)
+            return;
+        const double k = std::tan(math::kPi * hertz / rate);
+        shareGain = k / (1.0 + k);
+        sharePole = (1.0 - k) / (1.0 + k);
+    }
+
+    void Clear() noexcept
+    {
+        for (auto& line : lines)
+            for (double& x : line)
+                x = 0.0;
+        for (double& s : state)
+            s = 0.0;
+        head = 0;
+        shareIn = shareOut = 0.0;
+    }
+
+    // `input`: the pressure an omni of the source's power gives 1 m away,
+    // from when the later reflections start.
+    void Process(double input, double& first, double& second) noexcept
+    {
+        head = (head + 1) & (kLength - 1);
+        double v[kLines];
+        for (int i = 0; i < kLines; ++i)
+        {
+            const double x = lines[i][(head - length[i]) & (kLength - 1)];
+            state[i] = gain[i] * x + pole[i] * state[i];
+            v[i] = state[i];
+        }
+        Mix(v, input * inputGain, first, second);
+        if (shared)
+        {
+            second = first;
+            return;
+        }
+        // second + low-pass(first - second): the first's field below the
+        // corner, its own above.
+        const double d = first - second;
+        shareOut = shareGain * (d + shareIn) + sharePole * shareOut;
+        shareIn = d;
+        second += shareOut;
+    }
+
+private:
+    static int NextPrime(int n) noexcept
+    {
+        for (n = math::Max(n, 2);; ++n)
+        {
+            bool prime = true;
+            for (int d = 2; d * d <= n && prime; ++d)
+                prime = n % d != 0;
+            if (prime)
+                return n;
+        }
+    }
+
+    // Mixes the lines' outputs back into them with the input, and reads the
+    // two outputs: rows 1 and 2 of the 8 by 8 Hadamard matrix, the input
+    // along row 7.
+    void Mix(double (&v)[kLines], double input, double& first, double& second) noexcept
+    {
+        constexpr double kScale = 0.35355339059327376; // 1 / sqrt(8)
+        constexpr double kFirst[kLines] = {1, -1, 1, -1, 1, -1, 1, -1};
+        constexpr double kSecond[kLines] = {1, 1, -1, -1, 1, 1, -1, -1};
+        constexpr double kInput[kLines] = {1, -1, -1, 1, -1, 1, 1, -1};
+        first = second = 0.0;
+        for (int i = 0; i < kLines; ++i)
+        {
+            first += kFirst[i] * v[i];
+            second += kSecond[i] * v[i];
+        }
+        first *= kScale;
+        second *= kScale;
+        for (int span = 1; span < kLines; span *= 2)
+            for (int i = 0; i < kLines; i += 2 * span)
+                for (int j = i; j < i + span; ++j)
+                {
+                    const double a = v[j], b = v[j + span];
+                    v[j] = a + b;
+                    v[j + span] = a - b;
+                }
+        for (int i = 0; i < kLines; ++i)
+            lines[i][head] = kScale * (v[i] + kInput[i] * input);
+    }
+
+    // The energy of the network's impulse response with each line losing
+    // only its bass's share: its power gain in the bass.
+    double BassEnergy(double seconds) noexcept
+    {
+        Clear();
+        double energy = 0.0;
+        const int samples = static_cast<int>(seconds * rate);
+        for (int n = 0; n < samples; ++n)
+        {
+            head = (head + 1) & (kLength - 1);
+            double v[kLines], first, second;
+            for (int i = 0; i < kLines; ++i)
+                v[i] = bass[i] * lines[i][(head - length[i]) & (kLength - 1)];
+            Mix(v, n == 0 ? 1.0 : 0.0, first, second);
+            energy += 0.5 * (first * first + second * second);
+        }
+        return energy;
+    }
+
+    double rate = 48000.0;
+    int length[kLines] {};
+    double gain[kLines] {}, pole[kLines] {}, bass[kLines] {}, state[kLines] {};
+    double lines[kLines][kLength] {};
+    int head = 0;
+    double inputGain = 1.0;
+    bool shared = true;
+    double shareGain = 0.0, sharePole = 0.0, shareIn = 0.0, shareOut = 0.0;
+};
+
+} // namespace protocodus::dsp::reverbs

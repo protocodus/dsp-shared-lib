@@ -38,6 +38,15 @@ struct TriodeParameters
 constexpr TriodeParameters k12AX7 {2.242e-3, 103.2, 1.26, 3.40, 6.177e-4, 1.314, 9.901, 8.025e-8,
                                    2.3e-12, 2.4e-12, 0.9e-12};
 
+// 12AX7 from another maker: reported, the same paper's fit to an
+// Electro-Harmonix 12AX7 (Table 1, EHX-1), with the same capacitances. Tubes
+// of one type differ: at 1.1 mA this one's transconductance is 1.7 mA/V
+// against RSD-1's 2.1 and the RCA sheet's 1.6, and its mu 87 against 103
+// and 100. An amplifier takes for each socket the fit its drawing's own
+// readings bear out.
+constexpr TriodeParameters k12AX7EHX {1.371e-3, 86.9, 1.349, 4.56, 3.263e-4, 1.156, 11.99, 3.917e-8,
+                                      2.3e-12, 2.4e-12, 0.9e-12};
+
 struct TriodeCurrents
 {
     double plate = 0.0, grid = 0.0;

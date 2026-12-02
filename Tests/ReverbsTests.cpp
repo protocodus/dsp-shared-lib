@@ -1,0 +1,220 @@
+// ProtocodusDSP.Reverbs: the studio room's image sources against the
+// reflected path's geometry, and its diffuse field against Sabine: the
+// reverberation time in the bass and at 8 kHz, the steady level in the
+// bass, and two microphones' fields against the diffuse field's coherence.
+
+#include "Check.h"
+
+#include "ProtocodusDSP/Filters/Biquad.h"
+#include "ProtocodusDSP/Math/Random.h"
+#include "ProtocodusDSP/Reverbs/StudioRoom.h"
+
+#include <cmath>
+#include <cstdio>
+#include <memory>
+#include <vector>
+
+using namespace protocodus::dsp;
+using reverbs::Point;
+
+namespace {
+
+constexpr double kRate = 48000.0;
+constexpr double kPi = 3.14159265358979323846;
+
+double Distance(const Point& a, const Point& b)
+{
+    return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
+}
+
+// The reflected path from a source to a listener by way of the point on the
+// surface where the angles of incidence and reflection meet, found by
+// similar triangles, against the straight line from the source's image.
+void ImagesAreTheReflectedPaths()
+{
+    const reverbs::Room& room = reverbs::kLivingRoom;
+    const Point source {1.4, 1.7, 0.35}, listener {2.1, 1.9, 0.4};
+    double worst = 0.0;
+    for (int surface = 0; surface < 6; ++surface)
+    {
+        // Each point's distance from the surface's plane, along its normal.
+        auto depth = [&](const Point& p) {
+            switch (surface)
+            {
+                case 0: return p.x;
+                case 1: return room.length - p.x;
+                case 2: return p.y;
+                case 3: return room.width - p.y;
+                case 4: return p.z;
+                default: return room.height - p.z;
+            }
+        };
+        const double t = depth(source) / (depth(source) + depth(listener));
+        Point hit {source.x + t * (listener.x - source.x), source.y + t * (listener.y - source.y),
+                   source.z + t * (listener.z - source.z)};
+        if (surface == 0) hit.x = 0.0;
+        if (surface == 1) hit.x = room.length;
+        if (surface == 2) hit.y = 0.0;
+        if (surface == 3) hit.y = room.width;
+        if (surface == 4) hit.z = 0.0;
+        if (surface == 5) hit.z = room.height;
+        const double reflected = Distance(source, hit) + Distance(hit, listener);
+        const Point image = reverbs::Image(room, source, surface);
+        worst = std::fmax(worst, std::fabs(Distance(image, listener) - reflected));
+        // The image's axis turned in the same surface points along the
+        // reflected ray: from the image towards the hit point.
+        const Point axis = reverbs::Turn({hit.x - source.x, hit.y - source.y, hit.z - source.z}, surface);
+        const Point ray {hit.x - image.x, hit.y - image.y, hit.z - image.z};
+        worst = std::fmax(worst, Distance(axis, ray));
+    }
+    std::printf("Image sources: within %.2g m of the reflected paths\n", worst);
+    CHECK(worst < 1e-12);
+}
+
+// The time a band's energy takes to fall 60 dB, from Schroeder's backward
+// integral of the impulse response, fitted from -5 to -25 dB.
+double ReverberationTime(const std::vector<double>& energy)
+{
+    std::vector<double> remaining(energy.size() + 1, 0.0);
+    for (size_t n = energy.size(); n-- > 0;)
+        remaining[n] = remaining[n + 1] + energy[n];
+    double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+    int count = 0;
+    for (size_t n = 0; n < energy.size(); ++n)
+    {
+        const double level = 10.0 * std::log10(remaining[n] / remaining[0]);
+        if (level <= -5.0 && level >= -25.0)
+        {
+            const double x = n / kRate;
+            sx += x;
+            sy += level;
+            sxx += x * x;
+            sxy += x * level;
+            ++count;
+        }
+    }
+    const double slope = (count * sxy - sx * sy) / (count * sxx - sx * sx);
+    return -60.0 / slope;
+}
+
+// The diffuse field's decay in the bass (below 300 Hz) and in the octave
+// about 8 kHz, against the room's 0.5 s and Sabine's 0.384 s with the air.
+void DecayMeetsTheReverberationTime()
+{
+    auto field = std::make_unique<reverbs::DiffuseField>();
+    field->Prepare(reverbs::kLivingRoom, kRate);
+    filters::Biquad bassA = filters::Design(filters::Shape::LowPass, 300.0, 0.7071, 0.0, kRate), bassB = bassA;
+    filters::Biquad trebleA = filters::Design(filters::Shape::BandPass, 8000.0, 1.41, 0.0, kRate), trebleB = trebleA;
+    std::vector<double> bass, treble;
+    for (int n = 0; n < static_cast<int>(1.5 * kRate); ++n)
+    {
+        double first, second;
+        field->Process(n == 0 ? 1.0 : 0.0, first, second);
+        const double b = bassA.Process(first), b2 = bassB.Process(second);
+        const double t = trebleA.Process(first), t2 = trebleB.Process(second);
+        bass.push_back(b * b + b2 * b2);
+        treble.push_back(t * t + t2 * t2);
+    }
+    const double low = ReverberationTime(bass), high = ReverberationTime(treble);
+    const reverbs::Room& room = reverbs::kLivingRoom;
+    const double sabine = 24.0 * std::log(10.0) * room.Volume() /
+                          (speakers::kSoundSpeed * (room.Absorption() + 4.0 * reverbs::kAirLossAt8k * room.Volume()));
+    std::printf("Diffuse field decay: %.3f s in the bass (room 0.5), %.3f s at 8 kHz (Sabine with the air %.3f)\n", low,
+                high, sabine);
+    CHECK(std::fabs(low / 0.5 - 1.0) < 0.05);
+    CHECK(std::fabs(high / sabine - 1.0) < 0.05);
+}
+
+// Noise below 300 Hz, the pressure an omni of the source's power gives 1 m
+// away, against the later field's level by Sabine: (1 - a) 16 pi / R of its
+// square.
+void LevelMeetsSabine()
+{
+    auto field = std::make_unique<reverbs::DiffuseField>();
+    field->Prepare(reverbs::kLivingRoom, kRate);
+    filters::Biquad shape = filters::Design(filters::Shape::LowPass, 300.0, 0.7071, 0.0, kRate);
+    math::Random noise(11);
+    double in = 0.0, out = 0.0;
+    const int settle = static_cast<int>(kRate), measured = static_cast<int>(20.0 * kRate);
+    for (int n = 0; n < settle + measured; ++n)
+    {
+        const double x = shape.Process(noise.Bipolar());
+        double first, second;
+        field->Process(x, first, second);
+        if (n >= settle)
+        {
+            in += x * x;
+            out += 0.5 * (first * first + second * second);
+        }
+    }
+    const reverbs::Room& room = reverbs::kLivingRoom;
+    const double a = room.Absorption() / room.Surface();
+    const double want = 10.0 * std::log10((1.0 - a) * 16.0 * kPi * (1.0 - a) / (room.Surface() * a));
+    const double got = 10.0 * std::log10(out / in);
+    std::printf("Diffuse field level in the bass: %.2f dB over the omni's 1 m, Sabine %.2f\n", got, want);
+    CHECK(std::fabs(got - want) < 0.5);
+}
+
+// The correlation of the two outputs in a band, for white noise in.
+double Correlation(reverbs::DiffuseField& field, filters::Shape shape, double hertz)
+{
+    field.Clear();
+    filters::Biquad a = filters::Design(shape, hertz, 0.7071, 0.0, kRate), b = a;
+    math::Random noise(3);
+    double ab = 0.0, aa = 0.0, bb = 0.0;
+    for (int n = 0; n < static_cast<int>(10.0 * kRate); ++n)
+    {
+        double first, second;
+        field.Process(noise.Bipolar(), first, second);
+        const double x = a.Process(first), y = b.Process(second);
+        if (n >= static_cast<int>(kRate))
+        {
+            ab += x * y;
+            aa += x * x;
+            bb += y * y;
+        }
+    }
+    return ab / std::sqrt(aa * bb);
+}
+
+// Microphones together hear one field; 50 cm apart (the coherence falls to
+// a half at 207 Hz) they hear one under 60 Hz and two over 2 kHz, each as
+// strong as the other.
+void SeparationSharesTheBass()
+{
+    auto field = std::make_unique<reverbs::DiffuseField>();
+    field->Prepare(reverbs::kLivingRoom, kRate);
+    const double together = Correlation(*field, filters::Shape::HighPass, 2000.0);
+    field->SetSeparation(0.5);
+    const double bass = Correlation(*field, filters::Shape::LowPass, 60.0);
+    const double treble = Correlation(*field, filters::Shape::HighPass, 2000.0);
+    field->Clear();
+    math::Random noise(5);
+    double firstEnergy = 0.0, secondEnergy = 0.0;
+    for (int n = 0; n < static_cast<int>(10.0 * kRate); ++n)
+    {
+        double first, second;
+        field->Process(noise.Bipolar(), first, second);
+        firstEnergy += first * first;
+        secondEnergy += second * second;
+    }
+    const double balance = 10.0 * std::log10(secondEnergy / firstEnergy);
+    std::printf("Two microphones: correlation %.3f together, 50 cm apart %.3f under 60 Hz and %.3f over 2 kHz; "
+                "levels within %.2f dB\n",
+                together, bass, treble, balance);
+    CHECK(together > 0.999999);
+    CHECK(bass > 0.9);
+    CHECK(std::fabs(treble) < 0.1);
+    CHECK(std::fabs(balance) < 0.5);
+}
+
+} // namespace
+
+int main()
+{
+    ImagesAreTheReflectedPaths();
+    DecayMeetsTheReverberationTime();
+    LevelMeetsSabine();
+    SeparationSharesTheBass();
+    return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");
+}

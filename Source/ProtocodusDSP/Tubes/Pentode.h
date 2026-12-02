@@ -21,6 +21,7 @@
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/HermiteTable.h"
+#include "ProtocodusDSP/Semiconductors/Diode.h"
 
 #include <cmath>
 
@@ -34,12 +35,29 @@ struct PentodeParameters
 };
 
 // Reported: Koren's tube library, as it is widely reproduced (the 6550 is
-// also on his page). Capacitances: the 6550's are Koren's; the 6L6GC takes
-// them as sibling values (the same beam construction, one size smaller);
-// the EL34's are Philips' data sheet (spec).
-constexpr PentodeParameters k6L6GC {8.7, 1.35, 1460.0, 4500.0, 48.0, 12.0, 1000.0, 14e-12, 0.85e-12, 12e-12};
+// also on his page). Capacitances: the 6L6GC's are SED's (Svetlana's) data
+// sheet, grid No. 1 to the other electrodes 10 pF, to the plate 0.6 pF, and
+// plate to the others 6.5 pF (spec); the EL34's are Philips' data sheet
+// (spec); the 6550's are Koren's (reported).
+constexpr PentodeParameters k6L6GC {8.7, 1.35, 1460.0, 4500.0, 48.0, 12.0, 1000.0, 10e-12, 0.6e-12, 6.5e-12};
 constexpr PentodeParameters kEL34 {11.0, 1.35, 650.0, 4200.0, 60.0, 24.0, 1000.0, 15.2e-12, 1.1e-12, 8.4e-12};
 constexpr PentodeParameters k6550 {7.9, 1.35, 890.0, 4200.0, 60.0, 24.0, 1000.0, 14e-12, 0.85e-12, 12e-12};
+
+// `count` identical tubes wired in parallel, as one: the plate and screen
+// currents scale with the count (Kg1 and Kg2 fall by it), the grid
+// resistance falls by it and the capacitances add. Their grid diodes'
+// saturation currents would add too, which moves the knee by Vt ln(count),
+// 18 mV for a pair: left out.
+constexpr PentodeParameters InParallel(PentodeParameters p, int count) noexcept
+{
+    p.kg1 /= count;
+    p.kg2 /= count;
+    p.gridResistance /= count;
+    p.cg1k *= count;
+    p.cpg1 *= count;
+    p.cpk *= count;
+    return p;
+}
 
 struct PentodeCurrents
 {
@@ -65,22 +83,10 @@ public:
             const double value = std::pow(h, p.ex);
             return Table::Sample {value, p.ex * value / h * sigmoid};
         }, -0.6, 0.3);
-        // The grid diode, I R + Vt log(1 + I / Is) = V, solved for I by
-        // bisection (the left side rises with I). Below -1 V the current is
-        // -Is; above 16 V, more than a power stage's grid reaches through its
-        // stopper, it is a straight line of slope 1/R to within 1e-4. The
-        // knee is a few Vt wide, hence the finer table.
-        grid.Build([&](double v) {
-            const double r = p.gridResistance;
-            double lo = v < 0.0 ? -kGridSaturation : 0.0, hi = v < 0.0 ? 0.0 : v / r;
-            for (int n = 0; n < 100; ++n)
-            {
-                const double mid = 0.5 * (lo + hi);
-                (mid * r + kThermalVoltage * std::log1p(mid / kGridSaturation) > v ? hi : lo) = mid;
-            }
-            const double i = 0.5 * (lo + hi);
-            return GridTable::Sample {i, 1.0 / (r + kThermalVoltage / (kGridSaturation + i))};
-        }, -1.0, 16.0);
+        // The grid diode: below -1 V the current is -Is; above 16 V, more
+        // than a power stage's grid reaches through its stopper, it is a
+        // straight line of slope 1/R to within 1e-4.
+        grid.Prepare({kGridSaturation, kThermalVoltage, p.gridResistance}, -1.0, 16.0);
     }
 
     // Vg2k is the screen's voltage over the cathode, at least a few volts.
@@ -92,8 +98,11 @@ public:
         const auto h = drive.Evaluate(t);
         const double screenPower = math::Exp2(p.ex * math::Log2(screenVolts)); // Vg2k^Ex
         const double e1Power = math::Max(h.value, 0.0) * screenPower;           // E1^Ex
-        const double angle = math::Atan(vpk / p.kvb);
-        const double angleSlope = 1.0 / (p.kvb * (1.0 + (vpk / p.kvb) * (vpk / p.kvb)));
+        // A plate below its cathode collects no electrons. Koren fitted the
+        // arctangent to plates above it; below, it would run the current
+        // backwards and make the tube a source of power.
+        const double angle = vpk > 0.0 ? math::Atan(vpk / p.kvb) : 0.0;
+        const double angleSlope = vpk > 0.0 ? 1.0 / (p.kvb * (1.0 + (vpk / p.kvb) * (vpk / p.kvb))) : 0.0;
 
         PentodeCurrents out;
         out.plate = 2.0 * e1Power / p.kg1 * angle;
@@ -114,7 +123,7 @@ public:
         }
 
         const auto g = grid.Evaluate(vg1k);
-        out.grid = g.value;
+        out.grid = g.current;
         out.gridByGrid = g.slope;
         return out;
     }
@@ -123,14 +132,13 @@ public:
 
 private:
     using Table = math::HermiteTable<1024>;
-    using GridTable = math::HermiteTable<4096>;
     // Koren's grid diode: Is 1 nA (reported, his DX model), at room
     // temperature (kT/q at 300 K).
     static constexpr double kGridSaturation = 1.0e-9;
     static constexpr double kThermalVoltage = 0.025852;
     PentodeParameters parameters {};
     Table drive;
-    GridTable grid;
+    semiconductors::DiodeModel grid;
 };
 
 } // namespace protocodus::dsp::tubes
