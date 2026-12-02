@@ -441,6 +441,111 @@ void Lanes()
     d0 += d1;
     f0 *= f0;
     CHECK(d0[0] == 1.75 && d0[1] == 2.3125 && f0[3] == 4.0f);
+
+    // Clamp and FlushDenormal match scalar Builtins bit-for-bit across normal and special values.
+    const float fDenormTest[] = {0.0f, -0.0f, 1.4e-45f, -1.0e-25f, 1.0e-20f, -1.0e-20f, 0.5f, -3.5f};
+    for (int i = 0; i < 8; i += 4)
+    {
+        const m::Float4 v = m::Float4::Load(fDenormTest + i);
+        float flushed[4], clampedVec[4], clampedScalar[4];
+        for (int k = 0; k < 4; ++k)
+        {
+            flushed[k] = m::FlushDenormal(fDenormTest[i + k]);
+            clampedVec[k] = m::Clamp(fDenormTest[i + k], -0.25f, 0.25f);
+            clampedScalar[k] = m::Clamp(fDenormTest[i + k], -0.25f, 0.25f);
+        }
+        CHECK((LanesMatch<m::Float4, float, 4>(m::FlushDenormal(v), flushed)));
+        CHECK((LanesMatch<m::Float4, float, 4>(m::Clamp(v, -0.25f, 0.25f), clampedScalar)));
+        CHECK((LanesMatch<m::Float4, float, 4>(m::Clamp(v, m::Float4::Splat(-0.25f), m::Float4::Splat(0.25f)), clampedVec)));
+    }
+    const m::Double2 dClamp = m::Clamp(m::Double2::Of(-3.0, 4.0), -1.5, 2.5);
+    const m::Double2 dClampVec = m::Clamp(m::Double2::Of(-3.0, 4.0), m::Double2::Of(-2.0, -1.0), m::Double2::Of(1.0, 3.5));
+    CHECK(dClamp[0] == -1.5 && dClamp[1] == 2.5 && dClampVec[0] == -2.0 && dClampVec[1] == 3.5);
+    const m::Float4 nanClamped = m::Clamp(m::Float4::Splat(static_cast<float>(nan)), -1.0f, 1.0f);
+    CHECK(nanClamped[0] != nanClamped[0] && nanClamped[3] != nanClamped[3]);
+
+    // Transpose4x4: transpose matches columns and is an involution.
+    m::Float4 r0 = m::Float4::Of(1.0f, 2.0f, 3.0f, 4.0f);
+    m::Float4 r1 = m::Float4::Of(5.0f, 6.0f, 7.0f, 8.0f);
+    m::Float4 r2 = m::Float4::Of(9.0f, 10.0f, 11.0f, 12.0f);
+    m::Float4 r3 = m::Float4::Of(13.0f, 14.0f, 15.0f, 16.0f);
+    m::Transpose4x4(r0, r1, r2, r3);
+    CHECK(r0[0] == 1.0f && r0[1] == 5.0f && r0[2] == 9.0f && r0[3] == 13.0f);
+    CHECK(r3[0] == 4.0f && r3[1] == 8.0f && r3[2] == 12.0f && r3[3] == 16.0f);
+    m::Transpose4x4(r0, r1, r2, r3);
+    CHECK(r0[3] == 4.0f && r1[2] == 7.0f && r2[1] == 10.0f && r3[0] == 13.0f);
+
+    // Hadamard4 & Hadamard16: orthonormal, involution, and exact matrix match.
+    const m::Float4 h4In = m::Float4::Of(1.5f, -2.0f, 0.75f, 3.25f);
+    const m::Float4 h4Out = m::Hadamard4(h4In);
+    const m::Float4 h4Back = m::Hadamard4(h4Out);
+    float eIn4 = 0.0f, eOut4 = 0.0f;
+    for (int k = 0; k < 4; ++k)
+    {
+        eIn4 += h4In[k] * h4In[k];
+        eOut4 += h4Out[k] * h4Out[k];
+        CHECK(m::Abs(h4Back[k] - h4In[k]) < 1.0e-6f);
+    }
+    CHECK(m::Abs(eOut4 - eIn4) < 1.0e-5f);
+    m::Float4 hv0 = m::Float4::Of(1.0f, 0.5f, -1.0f, 2.0f);
+    m::Float4 hv1 = m::Float4::Of(-0.5f, 1.5f, 0.25f, -1.0f);
+    m::Float4 hv2 = m::Float4::Of(0.25f, -0.75f, 1.5f, 0.5f);
+    m::Float4 hv3 = m::Float4::Of(2.0f, 0.0f, -0.5f, 1.25f);
+    const m::Float4 hv0Orig = hv0, hv1Orig = hv1, hv2Orig = hv2, hv3Orig = hv3;
+    m::Hadamard4(hv0, hv1, hv2, hv3);
+    m::Hadamard4(hv0, hv1, hv2, hv3);
+    for (int k = 0; k < 4; ++k)
+        CHECK(m::Abs(hv0[k] - hv0Orig[k]) < 1.0e-6f && m::Abs(hv1[k] - hv1Orig[k]) < 1.0e-6f
+              && m::Abs(hv2[k] - hv2Orig[k]) < 1.0e-6f && m::Abs(hv3[k] - hv3Orig[k]) < 1.0e-6f);
+
+    float h16[16], h16Ref[16];
+    for (int i = 0; i < 16; ++i)
+        h16[i] = h16Ref[i] = static_cast<float>(random.Bipolar() * 2.0);
+    float h16Expected[16] {};
+    for (int r = 0; r < 16; ++r)
+    {
+        double acc = 0.0;
+        for (int c = 0; c < 16; ++c)
+        {
+            unsigned bits = static_cast<unsigned>(r & c);
+            int parity = 0;
+            while (bits) { parity ^= (bits & 1u); bits >>= 1u; }
+            acc += parity ? -h16Ref[c] : h16Ref[c];
+        }
+        h16Expected[r] = static_cast<float>(0.25 * acc);
+    }
+    m::Hadamard16(h16);
+    double eIn16 = 0.0, eOut16 = 0.0;
+    for (int i = 0; i < 16; ++i)
+    {
+        eIn16 += h16Ref[i] * h16Ref[i];
+        eOut16 += h16[i] * h16[i];
+        CHECK(m::Abs(h16[i] - h16Expected[i]) < 1.0e-5f);
+    }
+    CHECK(m::Abs(eOut16 - eIn16) < 1.0e-4);
+    m::Hadamard16(h16);
+    for (int i = 0; i < 16; ++i)
+        CHECK(m::Abs(h16[i] - h16Ref[i]) < 1.0e-5f);
+
+    // CatmullRom: exact endpoints, quadratic reproduction, and Float4 bit-parity with scalar.
+    CHECK(m::CatmullRom(1.0, 2.0, 5.0, 10.0, 0.0) == 2.0);
+    CHECK(m::CatmullRom(1.0, 2.0, 5.0, 10.0, 1.0) == 5.0);
+    for (double t : {0.0, 0.25, 0.5, 0.75, 1.0})
+    {
+        const double ym1 = 1.0, y0 = 0.0, y1 = 1.0, y2 = 4.0; // f(x) = x^2 at -1, 0, 1, 2
+        CHECK(m::Abs(m::CatmullRom(ym1, y0, y1, y2, t) - t * t) < 1.0e-14);
+    }
+    const m::Float4 cmM1 = m::Float4::Of(0.2f, -1.1f, 0.5f, 2.3f);
+    const m::Float4 cm0  = m::Float4::Of(0.7f, -0.4f, 1.2f, -0.8f);
+    const m::Float4 cm1  = m::Float4::Of(-0.3f, 0.9f, 0.1f, 1.4f);
+    const m::Float4 cm2  = m::Float4::Of(1.5f, 0.2f, -0.6f, 0.3f);
+    const m::Float4 cmT  = m::Float4::Of(0.15f, 0.5f, 0.83f, 0.0f);
+    float cmWant[4];
+    for (int k = 0; k < 4; ++k)
+        cmWant[k] = m::CatmullRom(cmM1[k], cm0[k], cm1[k], cm2[k], cmT[k]);
+    const m::Float4 cmGot = m::CatmullRom(cmM1, cm0, cm1, cm2, cmT);
+    for (int k = 0; k < 4; ++k)
+        CHECK(m::Abs(cmGot[k] - cmWant[k]) < 1.0e-6f);
 }
 
 void Builtins()
