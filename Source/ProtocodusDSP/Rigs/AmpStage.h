@@ -42,14 +42,15 @@ struct AmpStageSettings
     Amp amp = Amp::HotRod;
     AmpControls controls {};
     Cabinet cabinet = Cabinet::OpenCombo;
-    std::array<MicPlacement, 2> mics {{{true, 5, 0.03, 0.03, 0.0}, {true, 6, 0.0, 0.15, 0.0}}};
+    std::array<MicPlacement, 2> mics {
+        {{true, 5, 0.03, 0.03, 0.0, 1.0, -1.0, false}, {true, 6, 0.0, 0.15, 0.0, 1.0, 1.0, false}}};
     double room = 1.0;
 
     bool operator==(const AmpStageSettings& o) const noexcept
     {
         auto sameMic = [](const MicPlacement& a, const MicPlacement& b) noexcept {
             return a.on == b.on && a.type == b.type && a.position == b.position && a.distance == b.distance
-                && a.angle == b.angle;
+                && a.angle == b.angle && a.volume == b.volume && a.pan == b.pan && a.phaseInvert == b.phaseInvert;
         };
         return on == o.on && amp == o.amp && controls.channel == o.controls.channel && controls.gain == o.controls.gain
             && controls.bass == o.controls.bass && controls.middle == o.controls.middle
@@ -292,6 +293,8 @@ private:
             m.position = math::IsFinite(m.position) ? math::Clamp(m.position, 0.0, 0.15) : 0.0;
             m.distance = math::IsFinite(m.distance) ? math::Clamp(m.distance, 0.01, 1.0) : 0.03;
             m.angle = math::IsFinite(m.angle) ? math::Clamp(m.angle, 0.0, math::kHalfPi) : 0.0;
+            m.volume = math::IsFinite(m.volume) ? math::Clamp(m.volume, 0.0, 2.0) : 1.0;
+            m.pan = math::IsFinite(m.pan) ? math::Clamp(m.pan, -1.0, 1.0) : 0.0;
         }
         return out;
     }
@@ -310,7 +313,7 @@ private:
     static bool SameMic(const MicPlacement& a, const MicPlacement& b) noexcept
     {
         return a.on == b.on && a.type == b.type && a.position == b.position && a.distance == b.distance
-            && a.angle == b.angle;
+            && a.angle == b.angle && a.volume == b.volume && a.pan == b.pan && a.phaseInvert == b.phaseInvert;
     }
 
     void SyncControls() noexcept
@@ -366,6 +369,7 @@ private:
             }
             if (fresh || current.room != applied.room)
                 rig.SetRoom(current.room);
+            rig.SnapMicrophones();
             applied = current;
             fresh = false;
             return;

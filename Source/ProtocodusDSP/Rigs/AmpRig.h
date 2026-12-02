@@ -93,10 +93,13 @@ constexpr const microphones::MicrophoneParameters* kMicrophoneList[kMicrophoneTy
 struct MicPlacement
 {
     bool on = true;
-    int type = 5;          // in kMicrophoneList
-    double position = 0.0; // m from the cone's centre, 0 to 0.15
-    double distance = 0.03; // m from the grille, 0.01 to 1
-    double angle = 0.0;    // radians towards the cone's centre line, 0 to pi / 2
+    int type = 5;             // in kMicrophoneList
+    double position = 0.0;    // m from the cone's centre, 0 to 0.15
+    double distance = 0.03;   // m from the grille, 0.01 to 1
+    double angle = 0.0;       // radians towards the cone's centre line, 0 to pi / 2
+    double volume = 1.0;      // linear gain, 0 to 2 (1.0 = 0 dB unity)
+    double pan = 0.0;         // stereo pan, -1 (hard L) to 0 (centre) to +1 (hard R)
+    bool phaseInvert = false; // true inverts polarity (-1x)
 };
 
 class AmpRig
@@ -135,8 +138,7 @@ public:
             microphones[side].Prepare(*kMicrophoneList[placements[side].type], roomRate);
         PrepareRoom();
         micStep = 1.0 / (kFadeSeconds * roomRate);
-        for (int side = 0; side < 2; ++side)
-            micGain[side] = placements[side].on ? 1.0 : 0.0;
+        SnapMicrophones();
         roomGain = room;
     }
 
@@ -152,6 +154,7 @@ public:
         field.Clear();
         Wake(0);
         Wake(1);
+        SnapMicrophones();
     }
 
     // Control rate. A change of amp or channel fades the speakers out and
@@ -220,15 +223,42 @@ public:
     // Control rate: the room's share, 0 to 1, reached over kFadeSeconds.
     void SetRoom(double share) noexcept { room = math::Clamp(share, 0.0, 1.0); }
 
+    // Snaps microphone mute, level, pan, and polarity smoothing to targets.
+    void SnapMicrophones() noexcept
+    {
+        for (int side = 0; side < 2; ++side)
+        {
+            const MicPlacement& p = placements[side];
+            micGain[side] = p.on ? 1.0 : 0.0;
+            micLevel[side] = p.volume * (p.phaseInvert ? -1.0 : 1.0);
+            micPan[side] = p.pan;
+            PanGains(micPan[side], panL[side], panR[side]);
+        }
+    }
+
     // Control rate; side 0 is the left microphone.
     void SetMicrophone(int side, const MicPlacement& p) noexcept
     {
-        const bool retype = p.type != placements[side].type;
-        placements[side] = p;
+        MicPlacement clean = p;
+        clean.type = math::Clamp(clean.type, 0, kMicrophoneTypes - 1);
+        clean.position = math::IsFinite(clean.position) ? math::Clamp(clean.position, 0.0, 0.15) : 0.0;
+        clean.distance = math::IsFinite(clean.distance) ? math::Clamp(clean.distance, 0.01, 1.0) : 0.03;
+        clean.angle = math::IsFinite(clean.angle) ? math::Clamp(clean.angle, 0.0, math::kHalfPi) : 0.0;
+        clean.volume = math::IsFinite(clean.volume) ? math::Clamp(clean.volume, 0.0, 2.0) : 1.0;
+        clean.pan = math::IsFinite(clean.pan) ? math::Clamp(clean.pan, -1.0, 1.0) : 0.0;
+
+        const MicPlacement& prev = placements[side];
+        const bool retype = clean.type != prev.type;
+        const bool reaim = retype || clean.position != prev.position || clean.distance != prev.distance
+            || clean.angle != prev.angle;
+        placements[side] = clean;
         if (retype)
-            microphones[side].Prepare(*kMicrophoneList[p.type], roomRateHz);
-        AimMicrophone(side);
-        field.SetSeparation(Separation());
+            microphones[side].Prepare(*kMicrophoneList[clean.type], roomRateHz);
+        if (reaim)
+        {
+            AimMicrophone(side);
+            field.SetSeparation(Separation());
+        }
     }
 
     // One sample at the amp's rate: the instrument's volts at the amp's input.
@@ -278,20 +308,36 @@ public:
         }
         if (roomGain > 0.0)
             field.Process(power, diffuse[0], diffuse[1]);
-        double mic[2];
+        left = 0.0;
+        right = 0.0;
+        const double levelStep = 2.0 * micStep;
         for (int side = 0; side < 2; ++side)
         {
-            const double target = placements[side].on ? 1.0 : 0.0;
+            const MicPlacement& p = placements[side];
+            const double target = p.on ? 1.0 : 0.0;
             const bool waking = micGain[side] == 0.0 && target > 0.0;
             micGain[side] = target > micGain[side] ? math::Min(micGain[side] + micStep, target)
                                                    : math::Max(micGain[side] - micStep, target);
+            const double levelTarget = p.volume * (p.phaseInvert ? -1.0 : 1.0);
+            if (levelTarget != micLevel[side])
+                micLevel[side] = levelTarget > micLevel[side] ? math::Min(micLevel[side] + levelStep, levelTarget)
+                                                              : math::Max(micLevel[side] - levelStep, levelTarget);
+            const double panTarget = p.pan;
+            if (panTarget != micPan[side])
+            {
+                micPan[side] = panTarget > micPan[side] ? math::Min(micPan[side] + levelStep, panTarget)
+                                                        : math::Max(micPan[side] - levelStep, panTarget);
+                PanGains(micPan[side], panL[side], panR[side]);
+            }
             if (waking)
                 Wake(side);
-            mic[side] = micGain[side] > 0.0 ? Hear(side, diffuse[side]) : 0.0;
+            if (micGain[side] > 0.0)
+            {
+                const double signal = micGain[side] * micLevel[side] * Hear(side, diffuse[side]);
+                left += panL[side] * signal;
+                right += panR[side] * signal;
+            }
         }
-        // With one off, the other takes its place on its side.
-        left = micGain[0] * mic[0] + (1.0 - micGain[0]) * micGain[1] * mic[1];
-        right = micGain[1] * mic[1] + (1.0 - micGain[1]) * micGain[0] * mic[0];
     }
 
 private:
@@ -635,18 +681,43 @@ private:
     double fade = 1.0, fadeStep = 0.0;
     int hold = 0;
 
+    static void PanGains(double pan, double& gL, double& gR) noexcept
+    {
+        if (pan <= -1.0)
+        {
+            gL = 1.0;
+            gR = 0.0;
+            return;
+        }
+        if (pan >= 1.0)
+        {
+            gL = 0.0;
+            gR = 1.0;
+            return;
+        }
+        if (pan == 0.0)
+        {
+            gL = gR = 0.70710678118654752440;
+            return;
+        }
+        const double theta = (pan + 1.0) * (0.25 * math::kPi);
+        math::SinCos(theta, gR, gL);
+    }
+
     // The room.
     Cabinet roomCabinet = Cabinet::OpenCombo;
     double ampRateHz = 96000.0, roomRateHz = 48000.0;
     speakers::Cone cone;
     speakers::ConePower front, rear;
     reverbs::DiffuseField field;
-    MicPlacement placements[2] {{true, 5, 0.03, 0.03, 0.0}, {true, 6, 0.0, 0.15, 0.0}};
+    MicPlacement placements[2] {{true, 5, 0.03, 0.03, 0.0, 1.0, -1.0, false},
+                                  {true, 6, 0.0, 0.15, 0.0, 1.0, 1.0, false}};
     microphones::Microphone microphones[2];
     speakers::ConePath direct[2];
     Arrival arrivals[2][kMaxArrivals];
     int count[2] {};
     double makeup[2] {1.0, 1.0}, diffuseShare[2] {1.0, 1.0}, micGain[2] {1.0, 1.0}, micStep = 0.0;
+    double micLevel[2] {1.0, 1.0}, micPan[2] {-1.0, 1.0}, panL[2] {1.0, 0.0}, panR[2] {0.0, 1.0};
     double room = 1.0, roomGain = 1.0;
 };
 

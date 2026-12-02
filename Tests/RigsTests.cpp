@@ -38,13 +38,16 @@ std::unique_ptr<AmpRig> MakeRig()
 // A cone moving at 1 cm/s, `hertz`, straight into the room.
 double Velocity(int n, double hertz) { return 0.01 * std::sin(2.0 * kPi * hertz * n / kRoomRate); }
 
-// With one microphone off, both sides carry the other one's signal, sample
-// for sample; with both off, nothing.
+// A single microphone respects its stereo pan: centered feeds both sides equally,
+// hard-left/hard-right isolate to one channel, and with both off, nothing.
 void OneMicrophoneFeedsBothSides()
 {
     auto rig = MakeRig();
     MicPlacement off;
     off.on = false;
+    MicPlacement centered;
+    centered.pan = 0.0;
+    rig->SetMicrophone(0, centered);
     rig->SetMicrophone(1, off);
     double worst = 0.0, level = 0.0;
     for (int n = 0; n < static_cast<int>(0.5 * kRoomRate); ++n)
@@ -57,7 +60,39 @@ void OneMicrophoneFeedsBothSides()
             level = std::fmax(level, std::fabs(left));
         }
     }
+
+    MicPlacement hardLeft = centered;
+    hardLeft.pan = -1.0;
+    rig->SetMicrophone(0, hardLeft);
+    double hardLeftBleed = 0.0, hardLeftPeak = 0.0;
+    for (int n = 0; n < static_cast<int>(0.2 * kRoomRate); ++n)
+    {
+        double left, right;
+        rig->Process(Velocity(n, 220.0), left, right);
+        if (n > static_cast<int>(0.05 * kRoomRate))
+        {
+            hardLeftPeak = std::fmax(hardLeftPeak, std::fabs(left));
+            hardLeftBleed = std::fmax(hardLeftBleed, std::fabs(right));
+        }
+    }
+
+    MicPlacement hardRight = centered;
+    hardRight.pan = 1.0;
     rig->SetMicrophone(0, off);
+    rig->SetMicrophone(1, hardRight);
+    double hardRightBleed = 0.0, hardRightPeak = 0.0;
+    for (int n = 0; n < static_cast<int>(0.2 * kRoomRate); ++n)
+    {
+        double left, right;
+        rig->Process(Velocity(n, 220.0), left, right);
+        if (n > static_cast<int>(0.05 * kRoomRate))
+        {
+            hardRightPeak = std::fmax(hardRightPeak, std::fabs(right));
+            hardRightBleed = std::fmax(hardRightBleed, std::fabs(left));
+        }
+    }
+
+    rig->SetMicrophone(1, off);
     double silent = 0.0;
     for (int n = 0; n < static_cast<int>(0.2 * kRoomRate); ++n)
     {
@@ -66,9 +101,12 @@ void OneMicrophoneFeedsBothSides()
         if (n > static_cast<int>(0.05 * kRoomRate))
             silent = std::fmax(silent, std::fmax(std::fabs(left), std::fabs(right)));
     }
-    std::printf("One microphone off: sides differ by %g Pa at a %.2f Pa peak; both off: %g Pa\n", worst, level, silent);
+    std::printf("Single mic: centered diff=%g (pk %.2f), hardL bleed=%g (pk %.2f), hardR bleed=%g (pk %.2f), both off=%g\n",
+                worst, level, hardLeftBleed, hardLeftPeak, hardRightBleed, hardRightPeak, silent);
     CHECK(level > 0.01);
     CHECK(worst == 0.0);
+    CHECK(hardLeftPeak > 0.01 && hardLeftBleed == 0.0);
+    CHECK(hardRightPeak > 0.01 && hardRightBleed == 0.0);
     CHECK(silent == 0.0);
 }
 
@@ -482,6 +520,117 @@ void AmpStageGuitarAndBass()
     }
 }
 
+// Per-mic volume (0 / 0.5 / 2.0 + click-free automation), constant-power pan
+// (-1 / 0 / +1 + sweep), and polarity invert (-1x flip & null cancellation).
+void MicVolumePanAndPhase()
+{
+    const auto renderRms = [&](const MicPlacement& m0, const MicPlacement& m1, double roomShare,
+                               double& rmsL, double& rmsR, std::vector<double>* samplesL = nullptr) {
+        auto rig = MakeRig();
+        rig->SetRoom(roomShare);
+        rig->SetMicrophone(0, m0);
+        rig->SetMicrophone(1, m1);
+        rig->Reset();
+        const int settle = static_cast<int>(0.1 * kRoomRate), measure = static_cast<int>(0.2 * kRoomRate);
+        double sumL = 0.0, sumR = 0.0;
+        if (samplesL)
+            samplesL->clear();
+        for (int n = 0; n < settle + measure; ++n)
+        {
+            double l = 0.0, r = 0.0;
+            rig->Process(Velocity(n, 220.0), l, r);
+            if (n >= settle)
+            {
+                sumL += l * l;
+                sumR += r * r;
+                if (samplesL)
+                    samplesL->push_back(l);
+            }
+        }
+        rmsL = std::sqrt(sumL / measure);
+        rmsR = std::sqrt(sumR / measure);
+    };
+
+    MicPlacement off;
+    off.on = false;
+    MicPlacement base {true, 5, 0.0, 0.03, 0.0, 1.0, -1.0, false};
+
+    double l1 = 0.0, r1 = 0.0, lHalf = 0.0, rHalf = 0.0, lDouble = 0.0, rDouble = 0.0, lZero = 0.0, rZero = 0.0;
+    renderRms(base, off, 0.0, l1, r1);
+    MicPlacement half = base;
+    half.volume = 0.5;
+    renderRms(half, off, 0.0, lHalf, rHalf);
+    MicPlacement dbl = base;
+    dbl.volume = 2.0;
+    renderRms(dbl, off, 0.0, lDouble, rDouble);
+    MicPlacement zero = base;
+    zero.volume = 0.0;
+    renderRms(zero, off, 0.0, lZero, rZero);
+    const double dbHalf = 20.0 * std::log10(lHalf / l1);
+    const double dbDouble = 20.0 * std::log10(lDouble / l1);
+    CHECK(l1 > 0.01 && r1 == 0.0);
+    CHECK(std::fabs(dbHalf - (-6.0206)) < 0.01);
+    CHECK(std::fabs(dbDouble - 6.0206) < 0.01);
+    CHECK(lZero == 0.0 && rZero == 0.0);
+
+    // Constant-power pan: centered gives -3.01 dB on each side and L^2 + R^2 == 1.
+    MicPlacement center = base;
+    center.pan = 0.0;
+    double lc = 0.0, rc = 0.0;
+    renderRms(center, off, 0.0, lc, rc);
+    const double dbCenter = 20.0 * std::log10(lc / l1);
+    CHECK(std::fabs(lc - rc) < 1e-12);
+    CHECK(std::fabs(dbCenter - (-3.0103)) < 0.01);
+    CHECK(std::fabs((lc * lc + rc * rc) - (l1 * l1)) < 1e-10);
+
+    // Phase invert: exact -1x polarity and cancellation of two identical centered mics.
+    MicPlacement inv = base;
+    inv.phaseInvert = true;
+    std::vector<double> normWave, invWave;
+    double li = 0.0, ri = 0.0;
+    renderRms(base, off, 0.0, l1, r1, &normWave);
+    renderRms(inv, off, 0.0, li, ri, &invWave);
+    double maxSum = 0.0;
+    for (std::size_t i = 0; i < normWave.size(); ++i)
+        maxSum = std::fmax(maxSum, std::fabs(normWave[i] + invWave[i]));
+    CHECK(maxSum < 1e-12);
+
+    MicPlacement invCenter = center;
+    invCenter.phaseInvert = true;
+    double cancelL = 0.0, cancelR = 0.0, dryL = 0.0, dryR = 0.0;
+    renderRms(center, center, 0.0, dryL, dryR);
+    renderRms(center, invCenter, 0.0, cancelL, cancelR);
+    const double cancelDb = 20.0 * std::log10(cancelL / dryL + 1e-15);
+    CHECK(cancelDb < -80.0);
+
+    // Click-free automation for abrupt volume/pan/phase step.
+    auto rig = MakeRig();
+    rig->SetRoom(0.0);
+    rig->SetMicrophone(0, base);
+    rig->SetMicrophone(1, off);
+    rig->Reset();
+    double prev = 0.0, maxDiff = 0.0;
+    for (int n = 0; n < static_cast<int>(0.2 * kRoomRate); ++n)
+    {
+        if (n == static_cast<int>(0.05 * kRoomRate))
+        {
+            MicPlacement stepped = base;
+            stepped.volume = 2.0;
+            stepped.pan = 1.0;
+            stepped.phaseInvert = true;
+            rig->SetMicrophone(0, stepped);
+        }
+        double l = 0.0, r = 0.0;
+        rig->Process(Velocity(n, 220.0), l, r);
+        if (n > static_cast<int>(0.04 * kRoomRate))
+            maxDiff = std::fmax(maxDiff, std::fabs((l + r) - prev));
+        prev = l + r;
+    }
+    CHECK(maxDiff < 0.05);
+    std::printf("Mic volume/pan/phase: 0.5=%.2f dB, 2.0=+%.2f dB, center=%.2f dB, phase cancel=%.1f dB, step maxDiff=%.4f\n",
+                dbHalf, dbDouble, dbCenter, cancelDb, maxDiff);
+}
+
 } // namespace
 
 int main()
@@ -492,6 +641,7 @@ int main()
     SwitchingCabinetsIsQuiet();
     OversampledAmpFoldsLittle();
     AmpStageGuitarAndBass();
+    MicVolumePanAndPhase();
     RigRoomCost();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Rigs");
 }
