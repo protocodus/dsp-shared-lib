@@ -118,6 +118,12 @@ public:
             hotRodPreamp.Build(preampTube);
             hotRodPower.Build(inverterTube, powerTubes, amps::HotRodDeluxe(), &Driver(ampCabinet), Box(ampCabinet));
             bassAmp.Build(Driver(ampCabinet), Box(ampCabinet));
+            directLoad = {};
+            directLoad.AddVoltageInput(1, 0);
+            directLoad.AddResistor(1, 2, 0.25);
+            const auto directSpec = speakers::Load(Driver(ampCabinet), Box(ampCabinet));
+            directVelocityPerVolt = directSpec.velocityPerVolt;
+            directParts = speakers::AddLoudspeaker(directLoad, 2, 0, 3, 4, directSpec);
             built = true;
         }
         // The preamp's draw at idle, as the drawing gives it (47 V across
@@ -125,10 +131,13 @@ public:
         hotRodPower.Prepare(ampRate, (392.0 - 345.0) / 10e3);
         hotRodPreamp.Prepare(ampRate, hotRodPower.PreampSupply());
         bassAmp.Prepare(ampRate);
+        directLoad.Prepare(roomRate);
+        directLoad.Update();
         ampRateHz = ampRate;
         roomRateHz = roomRate;
         ApplyControls();
         fadeStep = 1.0 / (kFadeSeconds * ampRate);
+        roomFadeStep = 1.0 / (kFadeSeconds * roomRate);
         fade = 1.0;
         switching = false;
         hold = 0;
@@ -148,13 +157,21 @@ public:
     {
         SnapState(nextAmp, controls, nextCabinet);
         bassAmp.Reset();
+        ClearRoom();
+        SnapMicrophones();
+    }
+
+    void ResetAmp() noexcept { bassAmp.Reset(); }
+
+    void ClearRoom() noexcept
+    {
+        directLoad.Reset();
         cone.Clear();
         front.Clear();
         rear.Clear();
         field.Clear();
         Wake(0);
         Wake(1);
-        SnapMicrophones();
     }
 
     // Control rate. A change of amp or channel fades the speakers out and
@@ -192,6 +209,7 @@ public:
             roomCabinet = cab;
             hotRodPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
             bassAmp.SetLoad(Driver(ampCabinet), Box(ampCabinet));
+            SetDirectLoad(ampCabinet);
             PrepareRoom();
         }
         if (ampChanged && amp != Amp::HotRod)
@@ -262,23 +280,38 @@ public:
     }
 
     // One sample at the amp's rate: the instrument's volts at the amp's input.
-    // Returns the cone's velocity, m/s.
-    double ProcessAmp(double input) noexcept
+    // Returns the cone's velocity, m/s, and optionally the speaker's voltage.
+    double ProcessAmp(double input, double* speakerVoltage = nullptr) noexcept
     {
         double velocity = 0.0;
+        double vSpk = 0.0;
         if (amp == Amp::HotRod)
         {
             hotRodPreamp.SetSupply(hotRodPower.PreampSupply());
             const double drive = hotRodPreamp.Process(input);
-            hotRodPower.Process(drive, hotRodPreamp.SupplyCurrent());
+            vSpk = hotRodPower.Process(drive, hotRodPreamp.SupplyCurrent());
             velocity = hotRodPower.ConeVelocity();
         }
         else
         {
-            velocity = bassAmp.Process(input);
+            velocity = bassAmp.Process(input, &vSpk);
         }
-        Fade();
+        Fade(false);
+        if (speakerVoltage)
+            *speakerVoltage = fade * vSpk;
         return fade * velocity;
+    }
+
+    // One sample at the room's rate when the amp is bypassed and the cabinet is
+    // driven directly from an ideal low-impedance voltage source: returns cone velocity (m/s).
+    double ProcessDirectCabinet(double inputVolts, bool advanceFade = true) noexcept
+    {
+        directLoad.Ready();
+        const double vMotional = directLoad.Output(directParts.motional, &inputVolts);
+        directLoad.Advance(&inputVolts);
+        if (advanceFade)
+            Fade(true);
+        return fade * vMotional * directVelocityPerVolt;
     }
 
     // One sample at the room's rate: ProcessAmp's velocity taken down to
@@ -465,13 +498,22 @@ private:
         }
     }
 
+    void SetDirectLoad(Cabinet c) noexcept
+    {
+        const auto load = speakers::Load(Driver(c), Box(c));
+        directVelocityPerVolt = load.velocityPerVolt;
+        speakers::SetLoudspeaker(directLoad, directParts, load);
+        directLoad.Update();
+    }
+
     // The speakers' fade, and the switch while they are silent: whatever
     // was asked for during the fade is applied together.
-    void Fade() noexcept
+    void Fade(bool atRoomRate) noexcept
     {
+        const double step = atRoomRate ? roomFadeStep : fadeStep;
         if (switching)
         {
-            fade = math::Max(fade - fadeStep, 0.0);
+            fade = math::Max(fade - step, 0.0);
             if (fade > 0.0)
                 return;
             if (nextCabinet != ampCabinet)
@@ -479,13 +521,14 @@ private:
                 ampCabinet = nextCabinet;
                 hotRodPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
                 bassAmp.SetLoad(Driver(ampCabinet), Box(ampCabinet));
+                SetDirectLoad(ampCabinet);
             }
             if (nextAmp != amp && nextAmp != Amp::HotRod)
                 bassAmp.Reset();
             amp = nextAmp;
             ApplyControls();
             switching = false;
-            hold = static_cast<int>(kHoldSeconds * ampRateHz);
+            hold = static_cast<int>(kHoldSeconds * (atRoomRate ? roomRateHz : ampRateHz));
             return;
         }
         if (hold > 0)
@@ -493,7 +536,7 @@ private:
             --hold;
             return;
         }
-        fade = math::Min(fade + fadeStep, 1.0);
+        fade = math::Min(fade + step, 1.0);
     }
 
     void ApplyControls() noexcept
@@ -678,7 +721,7 @@ private:
     AmpControls controls {};
     Cabinet ampCabinet = Cabinet::OpenCombo, nextCabinet = Cabinet::OpenCombo;
     bool built = false, switching = false;
-    double fade = 1.0, fadeStep = 0.0;
+    double fade = 1.0, fadeStep = 0.0, roomFadeStep = 0.0;
     int hold = 0;
 
     static void PanGains(double pan, double& gL, double& gR) noexcept
@@ -707,6 +750,9 @@ private:
     // The room.
     Cabinet roomCabinet = Cabinet::OpenCombo;
     double ampRateHz = 96000.0, roomRateHz = 48000.0;
+    circuits::LinearCircuit<4, 3, 1, 1> directLoad {};
+    speakers::LoudspeakerParts directParts {};
+    double directVelocityPerVolt = 0.0;
     speakers::Cone cone;
     speakers::ConePower front, rear;
     reverbs::DiffuseField field;

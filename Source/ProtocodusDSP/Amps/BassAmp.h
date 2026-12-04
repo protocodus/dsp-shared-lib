@@ -129,7 +129,7 @@ public:
     }
 
     // One sample at `rate`: input volts into amp, returns cone velocity (m/s).
-    double Process(double inputVolts) noexcept
+    double Process(double inputVolts, double* speakerVoltage = nullptr) noexcept
     {
         const double clean = inputHpf.Process(inputVolts);
         const double emphasized = preEmphasis.Process(clean);
@@ -162,6 +162,8 @@ public:
         eq = contourMid.Process(eq);
         eq = contourHigh.Process(eq);
         eq = dcBlock.Process(eq);
+        if (speakerVoltage)
+            *speakerVoltage = eq;
 
         speakerLoad.Ready();
         const double vMotional = speakerLoad.Output(loadParts.motional, &eq);

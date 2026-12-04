@@ -34,11 +34,14 @@ struct AmpStageConfig
     double warmSeconds = 0.08;
     double fadeSeconds = 0.01;
     double controlSmoothSeconds = 0.010;
+    double directOutPerSpeakerVolt = 0.08;
+    double directCabinetVoltsPerInput = 2.0;
 };
 
 struct AmpStageSettings
 {
     bool on = false;
+    bool cabinetOn = false;
     Amp amp = Amp::HotRod;
     AmpControls controls {};
     Cabinet cabinet = Cabinet::OpenCombo;
@@ -52,8 +55,8 @@ struct AmpStageSettings
             return a.on == b.on && a.type == b.type && a.position == b.position && a.distance == b.distance
                 && a.angle == b.angle && a.volume == b.volume && a.pan == b.pan && a.phaseInvert == b.phaseInvert;
         };
-        return on == o.on && amp == o.amp && controls.channel == o.controls.channel && controls.gain == o.controls.gain
-            && controls.bass == o.controls.bass && controls.middle == o.controls.middle
+        return on == o.on && cabinetOn == o.cabinetOn && amp == o.amp && controls.channel == o.controls.channel
+            && controls.gain == o.controls.gain && controls.bass == o.controls.bass && controls.middle == o.controls.middle
             && controls.treble == o.controls.treble && controls.presence == o.controls.presence
             && controls.master == o.controls.master && controls.contour == o.controls.contour
             && cabinet == o.cabinet && sameMic(mics[0], o.mics[0]) && sameMic(mics[1], o.mics[1]) && room == o.room;
@@ -71,6 +74,7 @@ public:
         rig.Prepare(factor * rate, rate);
         up.Design();
         down.Design();
+        downDirect.Design();
         mixStep = 1.0 / (math::Max(config.fadeSeconds, 1.0e-4) * rate);
         warmSamples = static_cast<int>(math::Max(config.warmSeconds, 0.0) * rate);
         const double tauSamples = math::Max(config.controlSmoothSeconds, 1.0e-4) * rate;
@@ -87,8 +91,10 @@ public:
     {
         up.Clear();
         down.Clear();
+        downDirect.Clear();
         rig.Reset();
-        mix = 0.0;
+        ampMix = 0.0;
+        cabMix = 0.0;
         warm = current.on ? warmSamples : 0;
         SyncControls();
     }
@@ -97,19 +103,25 @@ public:
     {
         const bool wasBypassed = !Engaged();
         const AmpStageSettings clean = Sanitize(s);
-        const bool switchedOn = clean.on && !current.on;
+        const bool ampWaking = clean.on && !current.on && ampMix == 0.0;
+        const bool cabWaking = clean.cabinetOn && !current.cabinetOn && cabMix == 0.0;
         current = clean;
-        if (switchedOn && mix == 0.0)
+        if (ampWaking)
         {
             warm = warmSamples;
+            up.Clear();
+            down.Clear();
+            downDirect.Clear();
             if (current.amp != Amp::HotRod)
-                rig.Reset();
+                rig.ResetAmp();
         }
+        if (cabWaking)
+            rig.ClearRoom();
         Apply(wasBypassed);
     }
 
     const AmpStageSettings& Settings() const noexcept { return current; }
-    bool Engaged() const noexcept { return current.on || mix > 0.0; }
+    bool Engaged() const noexcept { return current.on || current.cabinetOn || ampMix > 0.0 || cabMix > 0.0; }
 
     AmpRig& Rig() noexcept { return rig; }
     const AmpRig& Rig() const noexcept { return rig; }
@@ -133,7 +145,9 @@ public:
         }
         for (int i = 0; i < samples; ++i)
         {
-            if (controlsMoving)
+            const bool runAmp = current.on || ampMix > 0.0;
+            const bool runCab = current.cabinetOn || cabMix > 0.0;
+            if (runAmp && controlsMoving)
             {
                 if (current.amp == Amp::HotRod)
                 {
@@ -151,35 +165,73 @@ public:
             }
             const float dryF = math::IsFinite(input[i]) ? input[i] : 0.0f;
             const double dry = static_cast<double>(dryF);
-            const double ampIn = config.ampVoltsPerInput * dry;
-            double velocity = 0.0;
-            if (factor == 2)
+            double ampVelocity = 0.0;
+            double ampDirect = 0.0;
+            if (runAmp)
             {
-                double first = 0.0, second = 0.0;
-                up.Upsample(ampIn, first, second);
-                const double a = rig.ProcessAmp(first);
-                velocity = down.Decimate(a, rig.ProcessAmp(second));
+                const double ampIn = config.ampVoltsPerInput * dry;
+                if (factor == 2)
+                {
+                    double first = 0.0, second = 0.0;
+                    up.Upsample(ampIn, first, second);
+                    double d0 = 0.0, d1 = 0.0;
+                    const double v0 = rig.ProcessAmp(first, &d0);
+                    const double v1 = rig.ProcessAmp(second, &d1);
+                    ampVelocity = down.Decimate(v0, v1);
+                    ampDirect = downDirect.Decimate(d0, d1);
+                }
+                else
+                {
+                    ampVelocity = rig.ProcessAmp(ampIn, &ampDirect);
+                }
             }
-            else
-            {
-                velocity = rig.ProcessAmp(ampIn);
-            }
-            double l = 0.0, r = 0.0;
-            rig.Process(velocity, l, r);
-            if (warm > 0)
-            {
+
+            if (warm > 0 && current.on)
                 --warm;
+            else
+                ampMix = current.on ? math::Min(ampMix + mixStep, 1.0) : math::Max(ampMix - mixStep, 0.0);
+
+            cabMix = current.cabinetOn ? math::Min(cabMix + mixStep, 1.0) : math::Max(cabMix - mixStep, 0.0);
+
+            double wetL = 0.0, wetR = 0.0;
+            if (runCab)
+            {
+                double velocity = ampVelocity;
+                if (ampMix < 1.0)
+                {
+                    const double directVel =
+                        rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * dry, !runAmp);
+                    velocity = directVel + ampMix * (ampVelocity - directVel);
+                }
+                double l = 0.0, r = 0.0;
+                rig.Process(velocity, l, r);
+                const double cabScale = config.useCabinetNormalization
+                                            ? AmpRig::NominalCabinetScale(rig.ActiveAmp(), rig.ActiveCabinet())
+                                            : 1.0;
+                const double scale = config.outputVoltsPerPascal * cabScale;
+                wetL = scale * l;
+                wetR = scale * r;
+            }
+
+            if (cabMix >= 1.0 && ampMix >= 1.0)
+            {
+                left[i] = static_cast<float>(wetL);
+                right[i] = static_cast<float>(wetR);
             }
             else
             {
-                mix = current.on ? math::Min(mix + mixStep, 1.0) : math::Max(mix - mixStep, 0.0);
+                const double directSig = dry + ampMix * (config.directOutPerSpeakerVolt * ampDirect - dry);
+                if (!runCab)
+                {
+                    left[i] = static_cast<float>(directSig);
+                    right[i] = static_cast<float>(directSig);
+                }
+                else
+                {
+                    left[i] = static_cast<float>(directSig + cabMix * (wetL - directSig));
+                    right[i] = static_cast<float>(directSig + cabMix * (wetR - directSig));
+                }
             }
-            const double cabScale = config.useCabinetNormalization
-                                        ? AmpRig::NominalCabinetScale(rig.ActiveAmp(), rig.ActiveCabinet())
-                                        : 1.0;
-            const double scale = config.outputVoltsPerPascal * cabScale;
-            left[i] = static_cast<float>(dry + mix * (scale * l - dry));
-            right[i] = static_cast<float>(dry + mix * (scale * r - dry));
         }
     }
 
@@ -414,11 +466,11 @@ private:
     AmpControls slewedControls {};
     bool fresh = true;
     bool controlsMoving = false;
-    KaiserHalfband2x up, down;
+    KaiserHalfband2x up, down, downDirect;
     int factor = 2;
     int controlCountdown = 0;
     double controlCoeff1 = 1.0, controlCoeff16 = 1.0;
-    double mix = 0.0, mixStep = 0.0;
+    double ampMix = 0.0, cabMix = 0.0, mixStep = 0.0;
     int warm = 0, warmSamples = 0;
 };
 

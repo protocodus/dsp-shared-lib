@@ -356,6 +356,7 @@ void AmpStageGuitarAndBass()
         stage->Prepare(48000.0, cfg);
         rigs::AmpStageSettings s;
         s.on = false;
+        s.cabinetOn = false;
         s.amp = rigs::Amp::HotRod;
         s.cabinet = rigs::Cabinet::OpenCombo;
         stage->SetSettings(s);
@@ -368,6 +369,7 @@ void AmpStageGuitarAndBass()
         CHECK(outL[10] == in[10] && outR[10] == in[10]);
 
         s.on = true;
+        s.cabinetOn = true;
         stage->SetSettings(s);
         std::vector<float> bufL(4800), bufR(4800);
         for (int i = 0; i < 4800; ++i)
@@ -396,6 +398,7 @@ void AmpStageGuitarAndBass()
             {
                 rigs::AmpStageSettings s;
                 s.on = true;
+                s.cabinetOn = true;
                 s.amp = amp;
                 s.cabinet = cab;
                 s.controls = {0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
@@ -428,6 +431,7 @@ void AmpStageGuitarAndBass()
         auto gainAtHz = [&](rigs::Amp amp, rigs::Cabinet cab, double hz) {
             rigs::AmpStageSettings ts;
             ts.on = true;
+            ts.cabinetOn = true;
             ts.amp = amp;
             ts.cabinet = cab;
             ts.controls = {0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
@@ -458,6 +462,7 @@ void AmpStageGuitarAndBass()
         // Abrupt EQ & contour automation during sustained note must stay click-free.
         rigs::AmpStageSettings eqS;
         eqS.on = true;
+        eqS.cabinetOn = true;
         eqS.amp = rigs::Amp::BassTubeStudio;
         eqS.cabinet = rigs::Cabinet::Bass115;
         eqS.controls = {0, 0.5, 0.0, 1.0, 0.0, 0.5, 0.5, 0.0};
@@ -487,6 +492,7 @@ void AmpStageGuitarAndBass()
         // Silent room wake check: excite room, zero room, silence, wake room -> must stay 0.
         rigs::AmpStageSettings s;
         s.on = true;
+        s.cabinetOn = true;
         s.amp = rigs::Amp::BassTubeStudio;
         s.cabinet = rigs::Cabinet::Bass115;
         s.room = 1.0;
@@ -631,6 +637,125 @@ void MicVolumePanAndPhase()
                 dbHalf, dbDouble, dbCenter, cancelDb, maxDiff);
 }
 
+// Independent Amp & Cabinet routing modes:
+//   1. Amp ON + Cab OFF  -> Amp Direct Out (mono, nonlinear, independent of mic/room/cab changes)
+//   2. Amp OFF + Cab ON  -> DI -> Speaker -> Room -> Mics (responds to cabinet/mics, independent of amp gain)
+//   3. All transitions (0,0)->(1,0)->(1,1)->(0,1)->(0,0) stay click-free and finite.
+void IndependentAmpAndCabinetModes()
+{
+    auto stage = std::make_unique<rigs::AmpStage>();
+    const rigs::AmpStageConfig cfg {0.72, 0.288, true, 0.0, 0.01, 0.015, 0.08, 2.0};
+    stage->Prepare(48000.0, cfg);
+
+    const int n = 9600;
+    std::vector<float> in(n), lA(n), rA(n), lB(n), rB(n);
+    for (int i = 0; i < n; ++i)
+        in[i] = static_cast<float>(0.32 * std::sqrt(2.0) * std::sin(2.0 * kPi * 55.0 * i / 48000.0));
+
+    // Mode 1: Amp ON, Cabinet OFF
+    rigs::AmpStageSettings ampOnly;
+    ampOnly.on = true;
+    ampOnly.cabinetOn = false;
+    ampOnly.amp = rigs::Amp::BassTubeStudio;
+    ampOnly.cabinet = rigs::Cabinet::Bass115;
+    ampOnly.controls = {1, 0.65, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+    stage->SetSettings(ampOnly);
+    stage->Reset();
+    stage->Process(in.data(), lA.data(), rA.data(), n);
+    double rmsAmpOnly = 0.0;
+    for (int i = n / 2; i < n; ++i)
+    {
+        CHECK(std::isfinite(lA[i]) && std::isfinite(rA[i]));
+        CHECK(lA[i] == rA[i]);
+        rmsAmpOnly += lA[i] * lA[i];
+    }
+    rmsAmpOnly = std::sqrt(rmsAmpOnly / (n / 2));
+    CHECK(rmsAmpOnly > 0.05 && rmsAmpOnly < 1.5);
+
+    // Changing mics must not alter Amp-only output.
+    ampOnly.mics[0].on = false;
+    ampOnly.mics[1].on = false;
+    stage->SetSettings(ampOnly);
+    stage->Reset();
+    stage->Process(in.data(), lB.data(), rB.data(), n);
+    for (int i = n / 2; i < n; ++i)
+        CHECK(lA[i] == lB[i]);
+
+    // Mode 2: Amp OFF, Cabinet ON (stereo mics + cabinet selection active)
+    rigs::AmpStageSettings cabOnly;
+    cabOnly.on = false;
+    cabOnly.cabinetOn = true;
+    cabOnly.amp = rigs::Amp::BassTubeStudio;
+    cabOnly.cabinet = rigs::Cabinet::Bass810;
+    cabOnly.mics = {{{true, 5, 0.0, 0.03, 0.0, 1.0, -1.0, false},
+                     {true, 6, 0.08, 0.25, 0.4, 1.0, 1.0, false}}};
+    cabOnly.room = 0.35;
+    stage->SetSettings(cabOnly);
+    stage->Reset();
+    stage->Process(in.data(), lA.data(), rA.data(), n);
+    double rmsCabOnly = 0.0, stereoDiff = 0.0;
+    for (int i = n / 2; i < n; ++i)
+    {
+        CHECK(std::isfinite(lA[i]) && std::isfinite(rA[i]));
+        rmsCabOnly += lA[i] * lA[i];
+        stereoDiff += (lA[i] - rA[i]) * (lA[i] - rA[i]);
+    }
+    rmsCabOnly = std::sqrt(rmsCabOnly / (n / 2));
+    CHECK(rmsCabOnly > 0.05 && rmsCabOnly < 1.5);
+    CHECK(std::sqrt(stereoDiff / (n / 2)) > 0.005);
+
+    // Guitar DI -> Cab at 44.1 kHz (80 ms HotRod warmup matching StratAmpConfig)
+    const rigs::AmpStageConfig gtrCfg {0.234, 0.0216, false, 0.08, 0.01, 0.01, 0.04, 40.0};
+    stage->Prepare(44100.0, gtrCfg);
+    std::vector<float> gtrIn(n);
+    for (int i = 0; i < n; ++i)
+        gtrIn[i] = static_cast<float>(0.3 * std::sin(2.0 * kPi * 220.0 * i / 44100.0));
+    rigs::AmpStageSettings gtrCab;
+    gtrCab.on = false;
+    gtrCab.cabinetOn = true;
+    gtrCab.amp = rigs::Amp::HotRod;
+    gtrCab.cabinet = rigs::Cabinet::Modern412;
+    stage->SetSettings(gtrCab);
+    stage->Reset();
+    stage->Process(gtrIn.data(), lA.data(), rA.data(), n);
+    double gtrRms = 0.0;
+    for (int i = n / 2; i < n; ++i)
+        gtrRms += lA[i] * lA[i];
+    gtrRms = std::sqrt(gtrRms / (n / 2));
+    CHECK(gtrRms > 0.01 && gtrRms < 1.0);
+
+    // Mode transitions stay glitch-free (switching step <= 1.5x steady playing step)
+    rigs::AmpStageSettings s;
+    s.amp = rigs::Amp::HotRod;
+    s.cabinet = rigs::Cabinet::OpenCombo;
+    stage->SetSettings(s);
+    stage->Reset();
+    float prev = 0.0f, switchJump = 0.0f, steadyJump = 0.0f;
+    const std::array<std::pair<bool, bool>, 5> seq {{{false, false}, {true, false}, {true, true}, {false, true}, {false, false}}};
+    for (std::size_t step = 0; step < seq.size(); ++step)
+    {
+        s.on = seq[step].first;
+        s.cabinetOn = seq[step].second;
+        stage->SetSettings(s);
+        for (int i = 0; i < 6400; ++i)
+        {
+            const float x = static_cast<float>(0.2 * std::sin(2.0 * kPi * 220.0 * (step * 6400 + i) / 44100.0));
+            float l = 0.0f, r = 0.0f;
+            stage->Process(&x, &l, &r, 1);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+            const float diff = std::fabs(l - prev);
+            if (i < 4200)
+                switchJump = std::fmax(switchJump, diff);
+            else
+                steadyJump = std::fmax(steadyJump, diff);
+            prev = l;
+        }
+    }
+    CHECK(switchJump < 0.12f && steadyJump > 0.01f);
+    std::printf("Independent Amp/Cab modes: ampOnly=%.3f, cabOnly=%.3f, gtrCab=%.3f, switchJump=%.4f (steady=%.4f)\n",
+                rmsAmpOnly, rmsCabOnly, gtrRms, switchJump, steadyJump);
+}
+
 } // namespace
 
 int main()
@@ -642,6 +767,7 @@ int main()
     OversampledAmpFoldsLittle();
     AmpStageGuitarAndBass();
     MicVolumePanAndPhase();
+    IndependentAmpAndCabinetModes();
     RigRoomCost();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Rigs");
 }
