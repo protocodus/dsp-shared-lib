@@ -26,3 +26,7 @@ equations that the code uses, and is credited beside the code that uses it.
   5(8), 2000) in Jurgen A. Doornik's layout ("An Improved Ziggurat Method to
   Generate Normal Random Samples", 2005): the 128-layer constants of
   `Random::Gaussian`, in the same header.
+- Rod Elliott, ESP Project 202 Figure 1, and Texas Instruments, OPA2134
+  datasheet SBOS058B, supply the preamp topology and component limits in
+  `Circuits/PiezoPreamp.h`. Manfred Zollner, *Physics of the Electric Guitar*,
+  chapter 6, supplies the measured Ovation piezo element characteristics.

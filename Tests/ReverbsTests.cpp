@@ -7,12 +7,34 @@
 
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Math/Random.h"
+#include "ProtocodusDSP/Reverbs/AcousticCaptureRoom.h"
+#include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
+#include "ProtocodusDSP/Reverbs/Church.h"
+#include "ProtocodusDSP/Reverbs/HouseholderRoom.h"
 #include "ProtocodusDSP/Reverbs/StudioRoom.h"
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <vector>
+
+namespace protocodus::dsp::reverbs {
+
+struct HouseholderRoomTestAccess
+{
+    static bool StoredTailIsZero(const HouseholderRoom& room)
+    {
+        for (double state : room.filterStates) if (state != 0.0) return false;
+        for (const auto& line : room.lines)
+            for (float sample : line) if (sample != 0.0f) return false;
+        for (const auto& line : room.diffusers)
+            for (float sample : line) if (sample != 0.0f) return false;
+        return true;
+    }
+};
+
+} // namespace protocodus::dsp::reverbs
 
 using namespace protocodus::dsp;
 using reverbs::Point;
@@ -208,6 +230,312 @@ void SeparationSharesTheBass()
     CHECK(std::fabs(balance) < 0.5);
 }
 
+// More time to lose 60 dB must leave more energy in the late field;
+// clearing a ringing church must silence both its early paths and its tail.
+void ChurchDecayControlsTheTail()
+{
+    auto church = std::make_unique<reverbs::Church>();
+    church->SetSampleRate(kRate);
+    church->SetArchitecture(reverbs::Church::kArchChurch);
+    church->StandPair(0, 3.0, 18.0, 4.0);
+    auto tailEnergy = [&](double decaySeconds) {
+        church->Set(decaySeconds, 1.0, 0.3, 1.0, 0.8);
+        church->Clear();
+        double energy = 0.0;
+        for (int n = 0; n < 72000; ++n)
+        {
+            float left, right;
+            const float impulse = n == 0 ? 1.0f : 0.0f;
+            church->Process(impulse, impulse, left, right);
+            if (n >= 48000)
+                energy += static_cast<double>(left) * left + static_cast<double>(right) * right;
+        }
+        return energy;
+    };
+    const double shortTail = tailEnergy(1.0);
+    const double longTail = tailEnergy(4.0);
+    CHECK(std::isfinite(longTail) && shortTail > 0.0 && longTail > shortTail);
+    church->Clear();
+    float left, right;
+    church->Process(0.0f, 0.0f, left, right);
+    CHECK(left == 0.0f && right == 0.0f && church->IsResting());
+}
+
+// Isolate the late network: its first line is 2017 samples at 48 kHz.
+void ChurchLateArrivalsFollowTheRate()
+{
+    auto church = std::make_unique<reverbs::Church>();
+    church->SetArchitecture(reverbs::Church::kArchChurch);
+    for (int rate : { 48000, 96000, 192000, 44100 })
+    {
+        church->SetSampleRate(rate);
+        church->SetCharacter(0.0, 0.0, 1.0, 0.0, false);
+        for (double size : { 1.0, 2.0 })
+        {
+            church->Set(2.0, 1.0, 0.3, size, 0.8);
+            church->Clear();
+            const int expected = static_cast<int>(2017.0 * (rate / 48000.0) * std::pow(size, 0.65));
+            int first = -1;
+            for (int n = 0; n <= expected + 1; ++n)
+            {
+                float left, right;
+                const float impulse = n == 0 ? 1.0f : 0.0f;
+                church->Process(impulse, impulse, left, right);
+                if (std::fmax(std::abs(left), std::abs(right)) > 1e-8f) { first = n; break; }
+            }
+            CHECK(std::abs(first - expected) <= 1);
+        }
+    }
+}
+
+void CancellingSourcesWakeTheChurch()
+{
+    auto church = std::make_unique<reverbs::Church48k>();
+    church->SetArchitecture(reverbs::Church48k::kArchChurch);
+    church->StandPair(1, 7.0, 18.0, 4.0);
+    church->SetCharacter(0.0, 1.0, 0.0, 0.0, false);
+    church->Set(2.0, 1.0, 0.3, 1.0, 0.8);
+    for (bool difference : { false, true })
+    {
+        church->Clear();
+        if (difference)
+        {
+            // Cue a side-only source exactly when a previously active room
+            // would go back to sleep. Its reflected output arrives later.
+            float left, right;
+            const float seed = std::numeric_limits<float>::min();
+            church->Process(seed, seed, left, right);
+            for (int n = 1; n < reverbs::Church48k::kLongCap; ++n)
+                church->Process(0.0f, 0.0f, left, right);
+            CHECK(!church->IsResting());
+        }
+        float sources[reverbs::Church48k::kSources - 1] {};
+        double energy = 0.0;
+        for (int n = 0; n < 4096; ++n)
+        {
+            sources[0] = n == 0 ? 1.0f : 0.0f;
+            float left, right;
+            church->Process(0.0f, 0.0f, left, right, difference ? nullptr : sources, difference ? sources : nullptr);
+            if (n == 0) CHECK(!church->IsResting());
+            energy += static_cast<double>(left) * left + static_cast<double>(right) * right;
+        }
+        CHECK(energy > 1.0e-5);
+    }
+}
+
+void HouseholderTailReachesDigitalSilence()
+{
+    auto room = std::make_unique<reverbs::HouseholderRoom>();
+    room->Prepare(48000.0);
+    double left, right;
+    for (int n = 0; n < 480000; ++n) room->Process(n == 0 ? 1.0 : 0.0, left, right);
+    CHECK(left == 0.0 && right == 0.0);
+    CHECK(reverbs::HouseholderRoomTestAccess::StoredTailIsZero(*room));
+
+    auto fresh = std::make_unique<reverbs::HouseholderRoom>();
+    fresh->Prepare(48000.0);
+    for (int n = 0; n < 16384; ++n)
+    {
+        const double impulse = n == 0 ? 1.0 : 0.0;
+        double expectedLeft, expectedRight;
+        fresh->Process(impulse, expectedLeft, expectedRight);
+        room->Process(impulse, left, right);
+        CHECK(left == expectedLeft && right == expectedRight);
+    }
+}
+
+// Before the 9 ms predelay and shortest 23.1 ms feedback line can return,
+// a unit impulse contains only the six early taps per side.
+void HouseholderEarlyReflectionsAndReset()
+{
+    auto room = std::make_unique<reverbs::HouseholderRoom>();
+    const double ms[] = {7.3, 11.9, 14.6, 19.2, 23.8, 27.1};
+    const double gain[] = {0.42, -0.33, 0.29, -0.24, 0.20, -0.16};
+    for (double rate : {22050.0, 44100.0, 48000.0, 96000.0, 192000.0})
+    {
+        room->Prepare(rate);
+        const int earlyFrames = static_cast<int>(0.032 * rate);
+        std::vector<std::array<double, 2>> early(earlyFrames);
+        for (int i = 0; i < 6; ++i)
+        {
+            early[static_cast<int>(ms[i] * 1.0e-3 * rate)][0] = gain[i];
+            early[static_cast<int>((ms[i] * 1.13 + 1.1) * 1.0e-3 * rate)][1] = -gain[5 - i];
+        }
+        bool exact = true;
+        double tailEnergy = 0.0;
+        for (int n = 0; n < static_cast<int>(0.12 * rate); ++n)
+        {
+            double left, right;
+            room->Process(n == 0 ? 1.0 : 0.0, left, right);
+            if (n < earlyFrames)
+                exact = exact && left == early[n][0] && right == early[n][1];
+            else
+                tailEnergy += left * left + right * right;
+        }
+        CHECK(exact);
+        CHECK(tailEnergy > 0.0);
+        room->Reset();
+        bool silent = true;
+        for (int n = 0; n < static_cast<int>(0.20 * rate); ++n)
+        {
+            double left, right;
+            room->Process(0.0, left, right);
+            silent = silent && left == 0.0 && right == 0.0;
+        }
+        CHECK(silent);
+    }
+}
+
+// Energy and left/right cross-products from the original Aculyre and Acukoto
+// impulse responses. The windows span the initial diffusion and the late tail.
+void HouseholderStereoTail()
+{
+    auto room = std::make_unique<reverbs::HouseholderRoom>();
+    room->Prepare(48000.0);
+    constexpr int first[] = {4800, 14400, 24000, 48000};
+    constexpr double reference[4][3] = {
+        {0.0140026552552, 0.0144103457632, -0.000260868632382},
+        {0.000328734298982, 0.000300534254014, 2.02868338596e-6},
+        {2.30120247990e-5, 2.08106014777e-5, -7.59044035720e-8},
+        {2.22259483748e-8, 2.94113105115e-8, 1.33063727406e-9}};
+    int frame = 0;
+    for (int window = 0; window < 4; ++window)
+    {
+        double energy[3]{};
+        for (; frame < first[window] + 2400; ++frame)
+        {
+            double left, right;
+            room->Process(frame == 0 ? 1.0 : 0.0, left, right);
+            if (frame >= first[window])
+            {
+                energy[0] += left * left;
+                energy[1] += right * right;
+                energy[2] += left * right;
+            }
+        }
+        // Some hosts contract multiply/adds. Allow a few float ULPs in the
+        // line memories, with the energy as the scale for the cross-product.
+        for (int k = 0; k < 3; ++k)
+            CHECK(std::abs(energy[k] - reference[window][k]) < 3e-6 * reference[window][0]);
+    }
+}
+
+// The four interpolation weights reproduce the exact receiver delay of a floor
+// reflection. A full circulation at DC gives the specified 0.45 s decay.
+void AcousticCaptureGeometryAndDecay()
+{
+    using Design = reverbs::AcousticCaptureRoomDesign;
+    for (double hostRate : {44100.0, 48000.0, 96000.0, 192000.0})
+    {
+        const int factor = static_cast<int>(std::ceil(hostRate / Design::kMaximumRate));
+        const double rate = hostRate / factor;
+        const int latency = factor > 1 ? 64 : 0;
+        const Design design(hostRate, rate, latency, true, true);
+        const double direct = std::hypot(0.10, 0.32);
+        const double floorPath = std::hypot(direct, 1.90);
+        const double expected = (floorPath - direct) * rate / 343.0;
+        for (const auto& arrival : {design.arrivalsLeft[0], design.arrivalsRight[0]})
+        {
+            double gain = 0.0, delay = 0.0;
+            for (std::size_t tap = 0; tap < arrival.weights.size(); ++tap)
+            {
+                const double weight = arrival.weights[tap];
+                gain += weight;
+                delay += weight * static_cast<double>(tap);
+            }
+            CHECK(std::fabs(gain - 1.0) < 1.0e-7);
+            CHECK(std::fabs(arrival.firstDelay + delay + latency - expected) < 1.0e-6);
+        }
+        for (std::size_t i = 0; i < design.lengths.size(); ++i)
+        {
+            const double loopGain = design.absorptionGain[i] / (1.0 - design.absorptionPole[i]);
+            const double rt60 = -3.0 * design.lengths[i] / (rate * std::log10(loopGain));
+            CHECK(std::fabs(rt60 - 0.45) < 1.0e-5);
+        }
+        const Design legacy(hostRate, rate, 0, false, false);
+        CHECK(legacy.tapDelays[0] == std::lround(0.00497 * rate));
+        CHECK(legacy.tapLeft[0] == 0.0973f && legacy.tapRight[0] == 0.0973f);
+    }
+}
+
+// Causality at the floor image, mono symmetry of that reflection, physical
+// decay, and clearing the post-reconstruction side filter on a reset.
+void AcousticCaptureRendersTheRoom()
+{
+    auto room = std::make_unique<reverbs::AcousticCaptureRoom>();
+    for (bool directional : {false, true})
+    {
+        constexpr double rate = 48000.0;
+        room->prepareWet(rate, rate, 0, directional, true);
+        const reverbs::AcousticCaptureRoomDesign design(rate, rate, 0, directional, true);
+        const int first = directional ? design.arrivalsLeft[0].firstDelay : design.tapDelays[0];
+        double earlyEnergy = 0.0, tailEnergy = 0.0;
+        for (int frame = 0; frame < 48000; ++frame)
+        {
+            room->step(room->filterInput(frame == 0 ? 1.0f : 0.0f));
+            const float left = room->currentLeft, right = room->currentRight;
+            if (frame < first)
+                CHECK(left == 0.0f && right == 0.0f);
+            if (frame == first)
+                CHECK(left != 0.0f && left == right);
+            const double power = static_cast<double>(left) * left + static_cast<double>(right) * right;
+            if (frame < 24000)
+                earlyEnergy += power;
+            else
+                tailEnergy += power;
+        }
+        CHECK(earlyEnergy > 0.01 && tailEnergy > 0.0 && tailEnergy < 1e-4 * earlyEnergy);
+        CHECK(room->coherentSide(1.0f) > 0.9f);
+        room->resetWet();
+        CHECK(room->currentLeft == 0.0f && room->currentRight == 0.0f);
+        CHECK(room->coherentSide(0.0f) == 0.0f && !room->active);
+    }
+}
+
+// Each real, prime-length feedback line meets both time/frequency
+// constraints on the instrument's native grid, including at 4x oversampling.
+void LongRoomDecayAndLifecycle()
+{
+    using Design = reverbs::AcousticCaptureRoomDesign;
+    auto first = std::make_unique<reverbs::LongCaptureRoom>();
+    auto sibling = std::make_unique<reverbs::LongCaptureRoom>();
+    for (double rate : {22050.0, 44100.0, 48000.0, 64001.0, 96000.0, 192000.0})
+    {
+        const Design d(rate, rate, 0, true, true, Design::Decay::Long);
+        for (std::size_t line = 0; line < d.lengths.size(); ++line)
+        {
+            const double pole = d.absorptionPole[line];
+            const double gain = d.absorptionGain[line];
+            const auto time = [&](double frequency) {
+                const double magnitude = gain / std::sqrt(1.0 - 2.0 * pole
+                    * std::cos(2.0 * Design::kPi * frequency / rate) + pole * pole);
+                return -3.0 * d.lengths[line] / (rate * std::log10(magnitude));
+            };
+            CHECK(std::abs(time(0.0) - 1.1) < 3e-5);
+            CHECK(std::abs(time(4000.0) - 0.45) < 1e-5);
+        }
+        // A shorter grid must never clip the longest 41.3 ms line at 192 kHz.
+        CHECK(std::abs(d.lengths.back() / rate - 0.0413) < 0.0003);
+        first->Prepare(rate);
+        sibling->Prepare(rate, first.get());
+        double energy = 0.0;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            if (pass) { first->Reset(); sibling->Prepare(rate); }
+            for (int i = 0; i < static_cast<int>(0.12 * rate); ++i)
+            {
+                double left, right, otherLeft, otherRight;
+                const double input = i == 0 ? 1.0 : 0.0;
+                first->Process(input, left, right);
+                sibling->Process(input, otherLeft, otherRight);
+                CHECK(left == otherLeft && right == otherRight);
+                energy += left * left + right * right;
+            }
+        }
+        CHECK(energy > 0.01 && std::isfinite(energy));
+    }
+}
+
 } // namespace
 
 int main()
@@ -216,5 +544,14 @@ int main()
     DecayMeetsTheReverberationTime();
     LevelMeetsSabine();
     SeparationSharesTheBass();
+    ChurchDecayControlsTheTail();
+    ChurchLateArrivalsFollowTheRate();
+    CancellingSourcesWakeTheChurch();
+    HouseholderTailReachesDigitalSilence();
+    AcousticCaptureGeometryAndDecay();
+    AcousticCaptureRendersTheRoom();
+    LongRoomDecayAndLifecycle();
+    HouseholderEarlyReflectionsAndReset();
+    HouseholderStereoTail();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");
 }

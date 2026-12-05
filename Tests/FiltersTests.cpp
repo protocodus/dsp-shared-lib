@@ -6,6 +6,7 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Filters/Biquad.h"
+#include "ProtocodusDSP/Filters/TptStateVariable.h"
 
 #include <cmath>
 #include <complex>
@@ -128,10 +129,86 @@ void BiquadPairMatchesScalarAndFlushesDenormals()
     std::printf("BiquadPair: worst %.3g from two scalar Biquads\n", worst);
 }
 
+// At the prewarped corner all three outputs have magnitude Q. Band is in
+// phase with the drive, and low and high are in opposite quadrature.
+template <typename T>
+void TptCornerAndState()
+{
+    constexpr int period = 32;
+    const T g = static_cast<T>(std::tan(kPi / period));
+    const auto retain = [](T state) { return state; };
+    for (const T damping : {T(0.5), T(1.4142135623730951), T(2.0)})
+    {
+        const auto coefficients = filters::TptSvfCoefficients<T>::FromPrewarped(g, damping);
+        T ic1 {}, ic2 {};
+        std::complex<double> high {}, band {}, low {};
+        double worstStateError = 0.0;
+        for (int i = 0; i < 256 * period; ++i)
+        {
+            const double phase = 2.0 * kPi * (i % period) / period;
+            const auto output = coefficients.Process(static_cast<T>(std::cos(phase)), ic1, ic2, retain);
+            T restored1 {}, restored2 {};
+            output.RestoreIntegrators(g, restored1, restored2);
+            worstStateError = std::fmax(worstStateError, std::fabs(double(ic1 - restored1)));
+            worstStateError = std::fmax(worstStateError, std::fabs(double(ic2 - restored2)));
+            if (i >= 128 * period)
+            {
+                const auto probe = std::polar(2.0 / (128 * period), -phase);
+                high += double(output.high) * probe;
+                band += double(output.band) * probe;
+                low += double(output.low) * probe;
+            }
+        }
+        const double q = 1.0 / damping;
+        const double tolerance = sizeof(T) == sizeof(float) ? 4.0e-6 : 1.0e-12;
+        CHECK(std::abs(high - std::complex<double>(0.0, q)) < tolerance);
+        CHECK(std::abs(band - std::complex<double>(q, 0.0)) < tolerance);
+        CHECK(std::abs(low - std::complex<double>(0.0, -q)) < tolerance);
+        CHECK(worstStateError < tolerance);
+    }
+}
+
+void TptStateUpdatesKeepTheirRounding()
+{
+    // At 1, adding a half-ULP rounds back to 1; doubling that half-ULP
+    // before adding it must advance the band detector's second integrator.
+    constexpr float g = 0x1p-24f;
+    float ic1 = 1.0f, ic2 = 1.0f;
+    const auto outputs = filters::TptSvfStep(1.0f, 1.0f, g, g*g, ic1, ic2);
+    CHECK(outputs.band == 1.0f && outputs.low == 1.0f && ic2 == 1.0f);
+    ic1 = ic2 = 1.0f;
+    const float band = filters::TptBandpassStep(1.0f, 1.0f, g, g*g, ic1, ic2);
+    CHECK(band == 1.0f && ic2 == 1.0f + 2.0f*g);
+
+    const auto c = filters::TptSvfCoefficients<float>::FromPrewarped(0.1f, 1.4f);
+    ic1 = ic2 = 0.0f;
+    const auto start = c.Process(1.0f, ic1, ic2, [](float) { return 0.0f; });
+    CHECK(start.band > 0.0f && start.low > 0.0f && ic1 == 0.0f && ic2 == 0.0f);
+}
+
+void TptLaneProducts()
+{
+    using math::Double2;
+    const auto a1 = Double2::Of(0.5, 0.75), a2 = Double2::Of(0.25, 0.125);
+    const auto a3 = Double2::Of(0.125, 0.0625), two = Double2::Splat(2.0);
+    auto ic1 = Double2::Of(0.25, -0.5), ic2 = Double2::Of(0.75, -0.25);
+    const auto addProduct = [](Double2 sum, Double2 a, Double2 b) { return sum + a*b; };
+    const auto out = filters::TptSvfStep(Double2::Of(1.0, -0.5), a1, a2, a3,
+                                          ic1, ic2, two, addProduct);
+    CHECK(out.band[0] == 0.1875 && out.band[1] == -0.40625);
+    CHECK(out.low[0] == 0.84375 && out.low[1] == -0.328125);
+    CHECK(ic1[0] == 0.125 && ic1[1] == -0.3125);
+    CHECK(ic2[0] == 0.9375 && ic2[1] == -0.40625);
+}
+
 } // namespace
 
 int main()
 {
+    TptCornerAndState<float>();
+    TptCornerAndState<double>();
+    TptStateUpdatesKeepTheirRounding();
+    TptLaneProducts();
     DesignsKeepTheirPrototypes();
     ProcessFollowsItsTransferFunction();
     BiquadPairMatchesScalarAndFlushesDenormals();
