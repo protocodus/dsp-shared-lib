@@ -80,6 +80,7 @@ Every header, what it gives you, where it came from and who uses it.
 | `Amps/PowerAmp.h` | a push-pull power amp from its phase inverter to the speaker, solved as one circuit with its feedback, presence and grid blocking, the output transformer and a speaker or resistive load, on a supply that sags by the rectifier's own law, biased as a technician biases it; Fender's Hot Rod Deluxe from its schematic and Hammond's replacement transformers | new | — |
 | `Amps/BassAmp.h` | `BassAmplifier`: `TubeStudio`, `RockStack` and `SolidPunch` electric bass heads with Clean/Overdrive/Distortion channels (parallel sub retention), 3-band EQ + Contour, dynamic B+ sag, and `LinearCircuit` loudspeaker coupling | Basstra's `BassAmp` | — |
 | `Filters/Biquad.h` | `Biquad` and `BiquadPair` second-order sections with denormal-safe tails and cookbook high-pass, low-pass, peak, high-shelf and band-pass designs, prewarped at their corner | Keyra's `PianoModel.cpp` (Binaurel `Filters.h`, Retra `Filters.h` and Reboot `Render/Filters.h` are the others to compare) | — |
+| `Filters/TptStateVariable.h` | Prewarped topology-preserving state-variable filter, integrator reconstruction on retune, and scalar or SIMD updates for low/band/high audio and band detectors | Convretor and Lamer’s two-pole sections, Recut’s detector banks | Binaurel, Convretor, Lamer, Recut, Retra, Unrest |
 | `Dynamics/OutputStage.h` | `OutputStage<Channels>` with linked look-ahead peak limiting, optional soft-knee compression and the `kVuGuard` preset. Exposes the original `protocodus` names and their `dsp::dynamics` aliases | the Rack portfolio's shared output stage | — |
 | `Microphones/Microphone.h` | a microphone after its capsule: the first-order pattern, the gradient's lift near a source, its loss off axis, its maker's on-axis curve and its amplifier's second harmonic; the DPA 4006A, Schoeps MK 4 and MK 2S, Neumann M 150, Telefunken ELA M 251E, Shure SM57, Royer R-121 and Neumann U 87 Ai | Keyra's microphones in `PianoModel.cpp`, with the lift's leak made trapezoidal | — |
 | `Reverbs/AcousticCaptureRoom.h` | `AcousticCaptureRoom` renders the 5.2 × 4.1 × 2.7 m stereo room, including fractional image paths, four input diffusers, eight damped feedback lines, weighted-energy calibration and the host-rate wet-side high-pass. `AcousticCaptureRoomDesign` exposes the underlying acoustic coefficients | Acustra and Aculele | Acustra and Aculele |
@@ -172,6 +173,7 @@ C library on this machine.
 | 0.12.0 | Extracted Aculyre and Acukoto’s small stereo room with its existing delays, damping and bounded history reset. |
 | 0.13.0 | Shared the acoustic capture room design used by Acustra and Aculele. Each engine retains its delay storage, converter and render path. |
 | 0.14.0 | Shared the complete wet processor and its SIMD kernels for Acustra and Aculele. Each host adapter retains its rate converter. |
+| 0.15.0 | Added scalar and SIMD topology-preserving state-variable sections and the band-detector state update used by the Rack effects. |
 
 ## Licensing
 
