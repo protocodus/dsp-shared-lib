@@ -82,6 +82,7 @@ Every header, what it gives you, where it came from and who uses it.
 | `Filters/Biquad.h` | `Biquad` and `BiquadPair` second-order sections with denormal-safe tails and cookbook high-pass, low-pass, peak, high-shelf and band-pass designs, prewarped at their corner | Keyra's `PianoModel.cpp` (Binaurel `Filters.h`, Retra `Filters.h` and Reboot `Render/Filters.h` are the others to compare) | — |
 | `Dynamics/OutputStage.h` | `OutputStage<Channels>` with linked look-ahead peak limiting, optional soft-knee compression and the `kVuGuard` preset. Exposes the original `protocodus` names and their `dsp::dynamics` aliases | the Rack portfolio's shared output stage | — |
 | `Microphones/Microphone.h` | a microphone after its capsule: the first-order pattern, the gradient's lift near a source, its loss off axis, its maker's on-axis curve and its amplifier's second harmonic; the DPA 4006A, Schoeps MK 4 and MK 2S, Neumann M 150, Telefunken ELA M 251E, Shure SM57, Royer R-121 and Neumann U 87 Ai | Keyra's microphones in `PianoModel.cpp`, with the lift's leak made trapezoidal | — |
+| `Reverbs/Church.h` | `Church`: stereo early reflections, four source positions and coupled 16-line nave and transept feedback networks, with independent architecture, modulation and freeze controls | Oregana and Churech’s two-volume church | Oregana and Churech |
 | `Reverbs/StudioRoom.h` | the amp's living room (5 by 4 by 2.5 m, 0.5 s, the air's treble loss): image sources for each surface's first reflection, and the later reflections' diffuse field at Sabine's level, heard by two microphones as one field below the frequency their spacing parts it and two above | new | — |
 | `Speakers/Loudspeaker.h` | a speaker cabinet as the electrical load an amp drives (Small's equivalent circuit, closed or open back, any series and parallel wiring) and its cones' velocity; Celestion's Vintage 30, G12T-75 and A-Type from their published specifications, plus 15-inch and 10-inch bass drivers | new | — |
 | `Speakers/Radiation.h` | what a cone sends 1 m along its axis (a rigid piston, with sections fitted to the maker's chart for the breakup and the coil's real inductance), split at its breakup into the whole cone's part and the inner cone's, each reaching a point at any distance and angle as a baffled piston of its radius does; the Vintage 30, G12T-75, A-Type and 1x15/8x10/4x10 bass cones | new | — |
@@ -111,7 +112,6 @@ when the better copy changes its sound), and delete the product's copy.
 | `Amps/` | the other two preamps and power amps, and three guitar amp models with clean, overdrive and distortion channels | new, for Electry; Basstra adds its bass amps |
 | `Speakers/` | ported cabinets | new (Retra's `Speaker.h` is earlier work) |
 | `Microphones/` | the ELA M 251E's loss off axis, once a polar plot of it is published | new |
-| `Reverbs/Church.h` | the church the organ stands in | Oregana `Nave.h`, used by the organ and by Churech |
 | `Reverbs/Room.h` | a room's diffuse field, a feedback delay network | Keyra's room in `PianoModel.cpp`; Respira `Room.h`, Binaurel `LateReverb`, Maremba's rooms are the others to compare |
 | `Testing/` | `ParameterMatrix.h`, `FuzzHarness.h`, `PresetDemoRenderer.h` | the Rack repo's `Tools/portfolio/`, copied into every product |
 | `Scripts/` | `update_readme_blocks.py`, `validate-plugins.sh` | the Rack repo's `Tools/portfolio/`, copied into every product |
@@ -166,6 +166,7 @@ C library on this machine.
 | 0.8.0 | Per-microphone volume, constant-power pan, and phase invert (`Microphones/Microphone.h`, `Rigs/AmpRig.h`). |
 | 0.8.1 | Added `FlushDenormal(Float4)`, `Clamp` (`Double2`, `Float4`, scalar bounds), `Transpose4x4`, orthonormal `Hadamard4`/`Hadamard16`, and `CatmullRom` (`float`, `double`, `Float4`) to `Math/Simd.h`, with full vector/scalar lane parity tests. |
 | 0.10.0 | Added the portfolio output guard and its existing contract to `Dynamics/OutputStage.h`, preserving the original arithmetic, channel linking and latency. |
+| 0.11.0 | Extracted the church model used by Oregana and Churech. The organ loft and four selectable buildings retain their geometry, reflection paths and decay laws. |
 
 ## Licensing
 

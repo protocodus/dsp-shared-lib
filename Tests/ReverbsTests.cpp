@@ -7,6 +7,7 @@
 
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Math/Random.h"
+#include "ProtocodusDSP/Reverbs/Church.h"
 #include "ProtocodusDSP/Reverbs/StudioRoom.h"
 
 #include <cmath>
@@ -208,6 +209,37 @@ void SeparationSharesTheBass()
     CHECK(std::fabs(balance) < 0.5);
 }
 
+// More time to lose 60 dB must leave more energy in the late field;
+// clearing a ringing church must silence both its early paths and its tail.
+void ChurchDecayControlsTheTail()
+{
+    auto church = std::make_unique<reverbs::Church>();
+    church->SetSampleRate(kRate);
+    church->SetArchitecture(reverbs::Church::kArchChurch);
+    church->StandPair(0, 3.0, 18.0, 4.0);
+    auto tailEnergy = [&](double decaySeconds) {
+        church->Set(decaySeconds, 1.0, 0.3, 1.0, 0.8);
+        church->Clear();
+        double energy = 0.0;
+        for (int n = 0; n < 72000; ++n)
+        {
+            float left, right;
+            const float impulse = n == 0 ? 1.0f : 0.0f;
+            church->Process(impulse, impulse, left, right);
+            if (n >= 48000)
+                energy += static_cast<double>(left) * left + static_cast<double>(right) * right;
+        }
+        return energy;
+    };
+    const double shortTail = tailEnergy(1.0);
+    const double longTail = tailEnergy(4.0);
+    CHECK(std::isfinite(longTail) && shortTail > 0.0 && longTail > shortTail);
+    church->Clear();
+    float left, right;
+    church->Process(0.0f, 0.0f, left, right);
+    CHECK(left == 0.0f && right == 0.0f && church->IsResting());
+}
+
 } // namespace
 
 int main()
@@ -216,5 +248,6 @@ int main()
     DecayMeetsTheReverberationTime();
     LevelMeetsSabine();
     SeparationSharesTheBass();
+    ChurchDecayControlsTheTail();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");
 }
