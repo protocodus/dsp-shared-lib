@@ -356,6 +356,40 @@ void AcousticCaptureGeometryAndDecay()
     }
 }
 
+// Causality at the floor image, mono symmetry of that reflection, physical
+// decay, and clearing the post-reconstruction side filter on a reset.
+void AcousticCaptureRendersTheRoom()
+{
+    auto room = std::make_unique<reverbs::AcousticCaptureRoom>();
+    for (bool directional : {false, true})
+    {
+        constexpr double rate = 48000.0;
+        room->prepareWet(rate, rate, 0, directional, true);
+        const reverbs::AcousticCaptureRoomDesign design(rate, rate, 0, directional, true);
+        const int first = directional ? design.arrivalsLeft[0].firstDelay : design.tapDelays[0];
+        double earlyEnergy = 0.0, tailEnergy = 0.0;
+        for (int frame = 0; frame < 48000; ++frame)
+        {
+            room->step(room->filterInput(frame == 0 ? 1.0f : 0.0f));
+            const float left = room->currentLeft, right = room->currentRight;
+            if (frame < first)
+                CHECK(left == 0.0f && right == 0.0f);
+            if (frame == first)
+                CHECK(left != 0.0f && left == right);
+            const double power = static_cast<double>(left) * left + static_cast<double>(right) * right;
+            if (frame < 24000)
+                earlyEnergy += power;
+            else
+                tailEnergy += power;
+        }
+        CHECK(earlyEnergy > 0.01 && tailEnergy > 0.0 && tailEnergy < 1e-4 * earlyEnergy);
+        CHECK(room->coherentSide(1.0f) > 0.9f);
+        room->resetWet();
+        CHECK(room->currentLeft == 0.0f && room->currentRight == 0.0f);
+        CHECK(room->coherentSide(0.0f) == 0.0f && !room->active);
+    }
+}
+
 } // namespace
 
 int main()
@@ -366,6 +400,7 @@ int main()
     SeparationSharesTheBass();
     ChurchDecayControlsTheTail();
     AcousticCaptureGeometryAndDecay();
+    AcousticCaptureRendersTheRoom();
     HouseholderEarlyReflectionsAndReset();
     HouseholderStereoTail();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");

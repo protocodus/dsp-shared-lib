@@ -2,17 +2,19 @@
 
 // The control-rate design of the 5.2 x 4.1 x 2.7 m room shared by Acustra and
 // Aculele. Ten image paths reach a spaced cardioid pair. Eight prime-length
-// feedback lines and four allpasses describe the diffuse field. Each engine
-// packs this design into its existing delay-line, SIMD and converter layout.
+// feedback lines and four allpasses describe the diffuse field. The host adapters
+// convert rates around one shared, energy-normalised wet processor.
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 
 namespace protocodus::dsp::reverbs {
 
 struct AcousticCaptureRoomDesign
 {
+    static constexpr double kPi = 3.141592653589793238462643383279502884;
     static constexpr int kTapCount = 10;
     static constexpr int kLineCount = 8;
     static constexpr int kLineCapacity = 4096;
@@ -188,7 +190,6 @@ struct AcousticCaptureRoomDesign
     }
 
 private:
-    static constexpr double kPi = 3.141592653589793238462643383279502884;
     struct RoomTap
     {
         float milliseconds;
@@ -230,5 +231,446 @@ private:
     }
 
 };
+
+// Runs on the room grid (at most 64 kHz). An outer converter supplies the
+// input pole at its original rate and the stereo side filter at the host rate.
+class AcousticCaptureRoom
+{
+public:
+    using RoomDesign = AcousticCaptureRoomDesign;
+
+    bool active { false };
+    float currentLeft { 0.0f }, currentRight { 0.0f };
+
+    void prepareWet(double hostRate, double rate, int conversionDelay,
+                    bool directionalReflections, bool correctedRateConversion) noexcept;
+    void resetWet() noexcept;
+    float filterInput(float input) noexcept
+    {
+        inputState += inputCoefficient * (input - inputState);
+        if (magnitude(inputState) < 1.0e-20f)
+            inputState = 0.0f;
+        return inputState;
+    }
+    void step(float input) noexcept;
+    float coherentSide(float side) noexcept;
+
+protected:
+    bool directional { false };
+
+private:
+    friend struct AcousticCaptureRoomTestAccess; // Inspect internal delay state in low-rate regressions.
+
+    static constexpr int tapCount = RoomDesign::kTapCount;
+    static constexpr int earlyCapacity = RoomDesign::kEarlyCapacity;
+    static constexpr int arrivalCount = 2 * tapCount;
+    static_assert(arrivalCount % 4 == 0, "arrivals are read four at a time");
+    using Arrival = RoomDesign::Arrival;
+
+    // The converter can stop driving only once the longest path is empty.
+    int quietSamples { 0 }, longest { 1 };
+    int earlyHead { 0 }, lateDelay { 1 };
+    float inputCoefficient { 1.0f }, inputState { 0.0f };
+    float earlyCoefficient { 1.0f }, earlyLeft { 0.0f }, earlyRight { 0.0f };
+    float lateInput { 1.0f }, outputScale { 1.0f };
+    std::array<double, 5> sideHighpassCoefficients {};
+    std::array<double, 2> sideHighpassState {};
+    std::array<int, RoomDesign::kLineCount> lengths {}, heads {};
+    std::array<float, RoomDesign::kLineCount> absorptionGain {}, absorptionPole {}, absorptionState {};
+    std::array<int, 4> diffuserLengths {}, diffuserHeads {};
+    std::array<int, tapCount> tapDelays {};
+    std::array<float, tapCount> tapLeft {}, tapRight {};
+    std::array<Arrival, tapCount> arrivalsLeft {}, arrivalsRight {};
+    std::array<int, arrivalCount> arrivalOldest {};
+    std::array<float, 4 * arrivalCount> arrivalWeightLanes {};
+    // The first three samples repeat after the ring for contiguous cubic reads.
+    std::array<float, earlyCapacity + 3> early {};
+    std::array<std::array<float, RoomDesign::kDiffuserCapacity>, 4> diffusers {};
+    std::array<std::array<float, RoomDesign::kLineCapacity>, RoomDesign::kLineCount> lines {};
+
+    template<typename T>
+    static T magnitude(T value) noexcept
+    {
+#if defined(__clang__) || defined(__GNUC__)
+        if constexpr (sizeof(T) == sizeof(float))
+            return __builtin_fabsf(value);
+        else
+            return __builtin_fabs(value);
+#else
+        return std::abs(value);
+#endif
+    }
+
+    static void roomHadamard(std::array<float, RoomDesign::kLineCount>& values) noexcept;
+};
+
+inline void AcousticCaptureRoom::roomHadamard(std::array<float, RoomDesign::kLineCount>& values) noexcept
+{
+    for (std::size_t span = 1; span < values.size(); span *= 2)
+        for (std::size_t start = 0; start < values.size(); start += 2 * span)
+            for (std::size_t index = start; index < start + span; ++index)
+            {
+                const float a = values[index];
+                const float b = values[index + span];
+                values[index] = a + b;
+                values[index + span] = a - b;
+            }
+    for (auto& value : values)
+        value *= 0.35355339f;
+}
+
+inline void AcousticCaptureRoom::prepareWet(double hostRate, double rate, int conversionDelay,
+                                            bool directionalReflections, bool correctedRateConversion) noexcept
+{
+    directional = directionalReflections;
+    const RoomDesign design(hostRate, rate, conversionDelay, directional, correctedRateConversion);
+    sideHighpassCoefficients = design.sideHighpassCoefficients;
+    tapDelays = design.tapDelays;
+    tapLeft = design.tapLeft;
+    tapRight = design.tapRight;
+    if (directional)
+    {
+        arrivalsLeft = design.arrivalsLeft;
+        arrivalsRight = design.arrivalsRight;
+        for (int index = 0; index < arrivalCount; ++index)
+        {
+            const auto& arrival = index < tapCount
+                ? arrivalsLeft[static_cast<std::size_t>(index)]
+                : arrivalsRight[static_cast<std::size_t>(index - tapCount)];
+            arrivalOldest[static_cast<std::size_t>(index)] = arrival.firstDelay + 3;
+            for (int weight = 0; weight < 4; ++weight)
+                arrivalWeightLanes[static_cast<std::size_t>(
+                    (index / 4 * 4 + weight) * 4 + index % 4)]
+                    = arrival.weights[static_cast<std::size_t>(weight)];
+        }
+    }
+    lateDelay = design.lateDelay;
+    longest = design.longest;
+    diffuserLengths = design.diffuserLengths;
+    lengths = design.lengths;
+    absorptionPole = design.absorptionPole;
+    absorptionGain = design.absorptionGain;
+    inputCoefficient = design.inputCoefficient;
+    earlyCoefficient = design.earlyCoefficient;
+    // Normalise: the reflections and the late field at their share, then
+    // the whole room to unit energy gain for a signal weighted as a guitar's
+    // is, its power falling above 1 kHz (a one-pole's): the room keeps its
+    // longest decay where that power is, so a white signal's gain would read
+    // the room 6 dB quieter than a guitar hears it. The gain is a ratio of
+    // energies at the room's own rate, which a host-rate signal keeps too.
+    outputScale = 1.0f;
+    const int length = static_cast<int>(1.4 * rate);
+    const double weighting = -std::expm1(-2.0 * RoomDesign::kPi * 1000.0 / rate);
+    double weightedEnergy = 0.0;
+    {
+        double value = weighting;
+        for (int index = 0; index < length; ++index)
+        {
+            weightedEnergy += value * value;
+            value *= 1.0 - weighting;
+        }
+    }
+    double earlyEnergy = 0.0, lateEnergy = 0.0;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        resetWet();
+        double energy = 0.0;
+        double drive = weighting;
+        // Pass 0 measures the reflections alone (no late input), pass 1 the
+        // late field alone.
+        const auto savedLeft = tapLeft;
+        const auto savedRight = tapRight;
+        if (pass == 1)
+        {
+            tapLeft.fill(0.0f);
+            tapRight.fill(0.0f);
+        }
+        lateInput = pass == 1 ? 1.0f : 0.0f;
+        for (int index = 0; index < length; ++index)
+        {
+            step(static_cast<float>(drive));
+            drive *= 1.0 - weighting;
+            if (drive < 1.0e-12)
+                drive = 0.0;
+            energy += 0.5 * (static_cast<double>(currentLeft) * currentLeft
+                             + static_cast<double>(currentRight) * currentRight);
+        }
+        tapLeft = savedLeft;
+        tapRight = savedRight;
+        (pass == 0 ? earlyEnergy : lateEnergy) = energy;
+    }
+    lateInput = static_cast<float>(std::sqrt(RoomDesign::kLateShare * earlyEnergy
+                                             / std::max(lateEnergy, 1.0e-30)));
+    outputScale = static_cast<float>(std::sqrt(weightedEnergy / std::max(
+        earlyEnergy * (1.0 + RoomDesign::kLateShare), 1.0e-30)));
+    resetWet();
+}
+
+inline void AcousticCaptureRoom::resetWet() noexcept
+{
+    for (auto& line : lines)
+        line.fill(0.0f);
+    heads.fill(0);
+    absorptionState.fill(0.0f);
+    early.fill(0.0f);
+    earlyHead = 0;
+    for (auto& diffuser : diffusers)
+        diffuser.fill(0.0f);
+    diffuserHeads.fill(0);
+    inputState = 0.0f;
+    earlyLeft = earlyRight = 0.0f;
+    currentLeft = currentRight = 0.0f;
+    sideHighpassState.fill(0.0);
+    quietSamples = 0;
+    active = false;
+}
+
+// The Rack compiler accepts these register shuffles even on targets without
+// its automatic vectorizer. Other compilers take the same scalar butterflies.
+#if defined(__has_builtin) && !defined(PROTOCODUSDSP_SCALAR_LANES)
+#if __has_builtin(__builtin_shufflevector)
+#define PROTOCODUSDSP_CAPTURE_SHUFFLE 1
+#endif
+#endif
+inline void AcousticCaptureRoom::step(float input) noexcept
+{
+    early[static_cast<std::size_t>(earlyHead)] = input;
+    if (earlyHead < 3)
+        early[static_cast<std::size_t>(earlyHead + earlyCapacity)] = input;
+    const auto delayed = [this] (int delay)
+    {
+        // The power-of-two ring maps the same signed difference without a
+        // conditional wrap for each receiver interpolation tap.
+        static_assert((earlyCapacity & (earlyCapacity - 1)) == 0,
+                      "early reflection ring must be a power of two");
+        const auto index = static_cast<unsigned>(earlyHead - delay)
+            & static_cast<unsigned>(earlyCapacity - 1);
+        return early[static_cast<std::size_t>(index)];
+    };
+    float reflectedLeft = 0.0f;
+    float reflectedRight = 0.0f;
+    if (directional)
+    {
+#if (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUSDSP_SCALAR_LANES)
+        // Four arrivals at a time, one per lane: each lane is its arrival's
+        // own scalar sum below, the same products added to zero in the same
+        // order, so every value is the scalar one bit for bit. Its four taps
+        // are one read, oldest first, turned into the four weights' columns.
+        typedef float Vector __attribute__((vector_size(16), aligned(4), may_alias));
+        std::array<float, arrivalCount> values;
+        for (int group = 0; group < arrivalCount; group += 4)
+        {
+            Vector rows[4];
+            for (int lane = 0; lane < 4; ++lane)
+            {
+                const auto index = static_cast<unsigned>(earlyHead
+                    - arrivalOldest[static_cast<std::size_t>(group + lane)])
+                    & static_cast<unsigned>(earlyCapacity - 1);
+                __builtin_memcpy(&rows[lane], early.data() + index, sizeof(Vector));
+            }
+#if defined(PROTOCODUSDSP_CAPTURE_SHUFFLE)
+            // The 4x4 transpose in eight shuffles rather than sixteen
+            // element moves; columns[k] holds each row's lane k.
+            const Vector low01 = __builtin_shufflevector(rows[0], rows[1], 0, 4, 1, 5);
+            const Vector low23 = __builtin_shufflevector(rows[2], rows[3], 0, 4, 1, 5);
+            const Vector high01 = __builtin_shufflevector(rows[0], rows[1], 2, 6, 3, 7);
+            const Vector high23 = __builtin_shufflevector(rows[2], rows[3], 2, 6, 3, 7);
+            const Vector columns[4] {
+                __builtin_shufflevector(low01, low23, 0, 1, 4, 5),
+                __builtin_shufflevector(low01, low23, 2, 3, 6, 7),
+                __builtin_shufflevector(high01, high23, 0, 1, 4, 5),
+                __builtin_shufflevector(high01, high23, 2, 3, 6, 7) };
+            const auto column = [&columns] (int age) { return columns[3 - age]; };
+#else
+            const auto column = [&rows] (int age)
+            {
+                return Vector { rows[0][3 - age], rows[1][3 - age],
+                                rows[2][3 - age], rows[3][3 - age] };
+            };
+#endif
+            const auto weights = [this, group] (int age)
+            {
+                Vector value;
+                __builtin_memcpy(&value, arrivalWeightLanes.data() + (group + age) * 4,
+                                 sizeof(value));
+                return value;
+            };
+            Vector value = 0.0f + weights(0) * column(0);
+            value += weights(1) * column(1);
+            value += weights(2) * column(2);
+            value += weights(3) * column(3);
+            __builtin_memcpy(values.data() + group, &value, sizeof(value));
+        }
+        for (std::size_t tap = 0; tap < tapDelays.size(); ++tap)
+        {
+            reflectedLeft += tapLeft[tap] * values[tap];
+            reflectedRight += tapRight[tap] * values[tap + tapCount];
+        }
+#else
+        const auto arrivalValue = [&delayed] (const Arrival& arrival)
+        {
+            float value = 0.0f;
+            for (std::size_t index = 0; index < arrival.weights.size(); ++index)
+                value += arrival.weights[index]
+                    * delayed(arrival.firstDelay + static_cast<int>(index));
+            return value;
+        };
+        for (std::size_t tap = 0; tap < tapDelays.size(); ++tap)
+        {
+            reflectedLeft += tapLeft[tap] * arrivalValue(arrivalsLeft[tap]);
+            reflectedRight += tapRight[tap] * arrivalValue(arrivalsRight[tap]);
+        }
+#endif
+    }
+    else
+        for (std::size_t tap = 0; tap < tapDelays.size(); ++tap)
+        {
+            const float value = delayed(tapDelays[tap]);
+            reflectedLeft += tapLeft[tap] * value;
+            reflectedRight += tapRight[tap] * value;
+        }
+    float late = lateInput * delayed(lateDelay);
+    earlyHead = earlyHead + 1 == earlyCapacity ? 0 : earlyHead + 1;
+    earlyLeft += earlyCoefficient * (reflectedLeft - earlyLeft);
+    earlyRight += earlyCoefficient * (reflectedRight - earlyRight);
+
+    for (std::size_t diffuser = 0; diffuser < diffusers.size(); ++diffuser)
+    {
+        auto& line = diffusers[diffuser];
+        int& head = diffuserHeads[diffuser];
+        const float stored = line[static_cast<std::size_t>(head)];
+        float written = late + RoomDesign::kDiffusion * stored;
+        if (magnitude(written) < 1.0e-20f)
+            written = 0.0f;
+        line[static_cast<std::size_t>(head)] = written;
+        head = head + 1 == diffuserLengths[diffuser] ? 0 : head + 1;
+        late = stored - RoomDesign::kDiffusion * written;
+    }
+    float lateLeft = 0.0f, lateRight = 0.0f;
+    bool silent;
+#if defined(PROTOCODUSDSP_CAPTURE_SHUFFLE)
+    typedef float Vector __attribute__((vector_size(16), aligned(4), may_alias));
+    typedef std::int32_t Mask __attribute__((vector_size(16), aligned(4), may_alias));
+    constexpr std::int32_t floorBits = 0x1e3ce508; // 1.0e-20f
+    const auto flush20 = [] (Vector v) noexcept
+    {
+        const Mask bits = reinterpret_cast<Mask>(v);
+        return reinterpret_cast<Vector>(bits & ~((bits & 0x7fffffff) < floorBits));
+    };
+    const auto load4 = [] (const float* p) noexcept
+    {
+        Vector v;
+        __builtin_memcpy(&v, p, sizeof(v));
+        return v;
+    };
+    const auto store4 = [] (float* p, Vector v) noexcept
+    {
+        __builtin_memcpy(p, &v, sizeof(v));
+    };
+    const Vector stored0 = { lines[0][static_cast<std::size_t>(heads[0])],
+                             lines[1][static_cast<std::size_t>(heads[1])],
+                             lines[2][static_cast<std::size_t>(heads[2])],
+                             lines[3][static_cast<std::size_t>(heads[3])] };
+    const Vector stored1 = { lines[4][static_cast<std::size_t>(heads[4])],
+                             lines[5][static_cast<std::size_t>(heads[5])],
+                             lines[6][static_cast<std::size_t>(heads[6])],
+                             lines[7][static_cast<std::size_t>(heads[7])] };
+    silent = input == 0.0f && late == 0.0f
+        && stored0[0] == 0.0f && stored0[1] == 0.0f
+        && stored0[2] == 0.0f && stored0[3] == 0.0f
+        && stored1[0] == 0.0f && stored1[1] == 0.0f
+        && stored1[2] == 0.0f && stored1[3] == 0.0f;
+    const Vector s0 = flush20(load4(absorptionGain.data()) * stored0
+        + load4(absorptionPole.data()) * load4(absorptionState.data()));
+    const Vector s1 = flush20(load4(absorptionGain.data() + 4) * stored1
+        + load4(absorptionPole.data() + 4) * load4(absorptionState.data() + 4));
+    store4(absorptionState.data(), s0);
+    store4(absorptionState.data() + 4, s1);
+    lateLeft += s0[0]; lateLeft += s0[1]; lateLeft += s0[2]; lateLeft += s0[3];
+    lateLeft -= s1[0]; lateLeft -= s1[1]; lateLeft -= s1[2]; lateLeft -= s1[3];
+    lateRight += s0[0]; lateRight -= s0[1]; lateRight += s0[2]; lateRight -= s0[3];
+    lateRight += s1[0]; lateRight -= s1[1]; lateRight += s1[2]; lateRight -= s1[3];
+
+    const auto hadamard4 = [] (Vector v) noexcept
+    {
+        const Vector u = __builtin_shufflevector(v, v, 0, 0, 2, 2)
+                       + __builtin_shufflevector(v, -v, 1, 5, 3, 7);
+        return __builtin_shufflevector(u, u, 0, 1, 0, 1)
+             + __builtin_shufflevector(u, -u, 2, 3, 6, 7);
+    };
+    const Vector w0 = hadamard4(s0);
+    const Vector w1 = hadamard4(s1);
+    const Vector h0 = (w0 + w1) * 0.35355339f;
+    const Vector h1 = (w0 - w1) * 0.35355339f;
+    const Vector signScale = { 0.35355339f, 0.35355339f, -0.35355339f, -0.35355339f };
+    const Vector lateV = { late, late, late, late };
+    const Vector written0 = flush20(h0 + signScale * lateV);
+    const Vector written1 = flush20(h1 + signScale * lateV);
+    lines[0][static_cast<std::size_t>(heads[0])] = written0[0];
+    lines[1][static_cast<std::size_t>(heads[1])] = written0[1];
+    lines[2][static_cast<std::size_t>(heads[2])] = written0[2];
+    lines[3][static_cast<std::size_t>(heads[3])] = written0[3];
+    lines[4][static_cast<std::size_t>(heads[4])] = written1[0];
+    lines[5][static_cast<std::size_t>(heads[5])] = written1[1];
+    lines[6][static_cast<std::size_t>(heads[6])] = written1[2];
+    lines[7][static_cast<std::size_t>(heads[7])] = written1[3];
+    for (std::size_t line = 0; line < RoomDesign::kLineCount; ++line)
+        heads[line] = heads[line] + 1 == lengths[line] ? 0 : heads[line] + 1;
+#else
+    std::array<float, RoomDesign::kLineCount> outputs {};
+    silent = input == 0.0f && late == 0.0f;
+    for (std::size_t line = 0; line < outputs.size(); ++line)
+    {
+        const float stored = lines[line][static_cast<std::size_t>(heads[line])];
+        silent = silent && stored == 0.0f;
+        float& state = absorptionState[line];
+        state = absorptionGain[line] * stored + absorptionPole[line] * state;
+        if (magnitude(state) < 1.0e-20f)
+            state = 0.0f;
+        outputs[line] = state;
+        // Two orthogonal sign patterns, so left and right decorrelate.
+        lateLeft += line < 4 ? state : -state;
+        lateRight += (line & 1u) == 0u ? state : -state;
+    }
+    roomHadamard(outputs);
+    for (std::size_t line = 0; line < outputs.size(); ++line)
+    {
+        // The input enters every line with its own sign (a third pattern).
+        const float sign = ((line >> 1u) & 1u) == 0u ? 1.0f : -1.0f;
+        float written = outputs[line] + sign * 0.35355339f * late;
+        if (magnitude(written) < 1.0e-20f)
+            written = 0.0f;
+        lines[line][static_cast<std::size_t>(heads[line])] = written;
+        heads[line] = heads[line] + 1 == lengths[line] ? 0 : heads[line] + 1;
+    }
+#endif
+    if (magnitude(earlyLeft) < 1.0e-20f)
+        earlyLeft = 0.0f;
+    if (magnitude(earlyRight) < 1.0e-20f)
+        earlyRight = 0.0f;
+    currentLeft = outputScale * (earlyLeft + 0.35355339f * lateLeft);
+    currentRight = outputScale * (earlyRight + 0.35355339f * lateRight);
+    silent = silent && earlyLeft == 0.0f && earlyRight == 0.0f;
+    quietSamples = silent ? quietSamples + 1 : 0;
+    // Past the longest path with nothing in or out, every state is zero.
+    if (quietSamples > longest + earlyCapacity)
+        active = false;
+}
+#undef PROTOCODUSDSP_CAPTURE_SHUFFLE
+
+inline float AcousticCaptureRoom::coherentSide(float side) noexcept
+{
+    const auto& c = sideHighpassCoefficients;
+    const double result = c[0] * side + sideHighpassState[0];
+    const double first = c[1] * side - c[3] * result + sideHighpassState[1];
+    const double second = c[2] * side - c[4] * result;
+    sideHighpassState[0] = magnitude(first) < 1.0e-20 ? 0.0 : first;
+    sideHighpassState[1] = magnitude(second) < 1.0e-20 ? 0.0 : second;
+    // The room's source can become silent before this output filter does.
+    // Keep advancing its finite tail until the same room floor clears it.
+    if (sideHighpassState[0] != 0.0 || sideHighpassState[1] != 0.0)
+        active = true;
+    return static_cast<float>(result);
+}
 
 } // namespace protocodus::dsp::reverbs
