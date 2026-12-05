@@ -8,6 +8,7 @@
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Reverbs/Church.h"
+#include "ProtocodusDSP/Reverbs/HouseholderRoom.h"
 #include "ProtocodusDSP/Reverbs/StudioRoom.h"
 
 #include <cmath>
@@ -240,6 +241,82 @@ void ChurchDecayControlsTheTail()
     CHECK(left == 0.0f && right == 0.0f && church->IsResting());
 }
 
+// Before the 9 ms predelay and shortest 23.1 ms feedback line can return,
+// a unit impulse contains only the six early taps per side.
+void HouseholderEarlyReflectionsAndReset()
+{
+    auto room = std::make_unique<reverbs::HouseholderRoom>();
+    const double ms[] = {7.3, 11.9, 14.6, 19.2, 23.8, 27.1};
+    const double gain[] = {0.42, -0.33, 0.29, -0.24, 0.20, -0.16};
+    for (double rate : {22050.0, 44100.0, 48000.0, 96000.0, 192000.0})
+    {
+        room->Prepare(rate);
+        const int earlyFrames = static_cast<int>(0.032 * rate);
+        std::vector<std::array<double, 2>> early(earlyFrames);
+        for (int i = 0; i < 6; ++i)
+        {
+            early[static_cast<int>(ms[i] * 1.0e-3 * rate)][0] = gain[i];
+            early[static_cast<int>((ms[i] * 1.13 + 1.1) * 1.0e-3 * rate)][1] = -gain[5 - i];
+        }
+        bool exact = true;
+        double tailEnergy = 0.0;
+        for (int n = 0; n < static_cast<int>(0.12 * rate); ++n)
+        {
+            double left, right;
+            room->Process(n == 0 ? 1.0 : 0.0, left, right);
+            if (n < earlyFrames)
+                exact = exact && left == early[n][0] && right == early[n][1];
+            else
+                tailEnergy += left * left + right * right;
+        }
+        CHECK(exact);
+        CHECK(tailEnergy > 0.0);
+        room->Reset();
+        bool silent = true;
+        for (int n = 0; n < static_cast<int>(0.20 * rate); ++n)
+        {
+            double left, right;
+            room->Process(0.0, left, right);
+            silent = silent && left == 0.0 && right == 0.0;
+        }
+        CHECK(silent);
+    }
+}
+
+// Energy and left/right cross-products from the original Aculyre and Acukoto
+// impulse responses. The windows span the initial diffusion and the late tail.
+void HouseholderStereoTail()
+{
+    auto room = std::make_unique<reverbs::HouseholderRoom>();
+    room->Prepare(48000.0);
+    constexpr int first[] = {4800, 14400, 24000, 48000};
+    constexpr double reference[4][3] = {
+        {0.0140026552552, 0.0144103457632, -0.000260868632382},
+        {0.000328734298982, 0.000300534254014, 2.02868338596e-6},
+        {2.30120247990e-5, 2.08106014777e-5, -7.59044035720e-8},
+        {2.22259483748e-8, 2.94113105115e-8, 1.33063727406e-9}};
+    int frame = 0;
+    for (int window = 0; window < 4; ++window)
+    {
+        double energy[3]{};
+        for (; frame < first[window] + 2400; ++frame)
+        {
+            double left, right;
+            room->Process(frame == 0 ? 1.0 : 0.0, left, right);
+            if (frame >= first[window])
+            {
+                energy[0] += left * left;
+                energy[1] += right * right;
+                energy[2] += left * right;
+            }
+        }
+        // Some hosts contract multiply/adds. Allow a few float ULPs in the
+        // line memories, with the energy as the scale for the cross-product.
+        for (int k = 0; k < 3; ++k)
+            CHECK(std::abs(energy[k] - reference[window][k]) < 3e-6 * reference[window][0]);
+    }
+}
+
 } // namespace
 
 int main()
@@ -249,5 +326,7 @@ int main()
     LevelMeetsSabine();
     SeparationSharesTheBass();
     ChurchDecayControlsTheTail();
+    HouseholderEarlyReflectionsAndReset();
+    HouseholderStereoTail();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");
 }

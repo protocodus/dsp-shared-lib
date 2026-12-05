@@ -83,6 +83,7 @@ Every header, what it gives you, where it came from and who uses it.
 | `Dynamics/OutputStage.h` | `OutputStage<Channels>` with linked look-ahead peak limiting, optional soft-knee compression and the `kVuGuard` preset. Exposes the original `protocodus` names and their `dsp::dynamics` aliases | the Rack portfolio's shared output stage | — |
 | `Microphones/Microphone.h` | a microphone after its capsule: the first-order pattern, the gradient's lift near a source, its loss off axis, its maker's on-axis curve and its amplifier's second harmonic; the DPA 4006A, Schoeps MK 4 and MK 2S, Neumann M 150, Telefunken ELA M 251E, Shure SM57, Royer R-121 and Neumann U 87 Ai | Keyra's microphones in `PianoModel.cpp`, with the lift's leak made trapezoidal | — |
 | `Reverbs/Church.h` | `Church`: stereo early reflections, four source positions and coupled 16-line nave and transept feedback networks, with independent architecture, modulation and freeze controls | Oregana and Churech’s two-volume church | Oregana and Churech |
+| `Reverbs/HouseholderRoom.h` | Six early taps per side, four input diffusers and an eight-line Householder feedback network with 1.1 s bass and 0.45 s treble decay | Aculyre and Acukoto's shared stereo room response | Aculyre and Acukoto |
 | `Reverbs/StudioRoom.h` | the amp's living room (5 by 4 by 2.5 m, 0.5 s, the air's treble loss): image sources for each surface's first reflection, and the later reflections' diffuse field at Sabine's level, heard by two microphones as one field below the frequency their spacing parts it and two above | new | — |
 | `Speakers/Loudspeaker.h` | a speaker cabinet as the electrical load an amp drives (Small's equivalent circuit, closed or open back, any series and parallel wiring) and its cones' velocity; Celestion's Vintage 30, G12T-75 and A-Type from their published specifications, plus 15-inch and 10-inch bass drivers | new | — |
 | `Speakers/Radiation.h` | what a cone sends 1 m along its axis (a rigid piston, with sections fitted to the maker's chart for the breakup and the coil's real inductance), split at its breakup into the whole cone's part and the inner cone's, each reaching a point at any distance and angle as a baffled piston of its radius does; the Vintage 30, G12T-75, A-Type and 1x15/8x10/4x10 bass cones | new | — |
@@ -167,6 +168,7 @@ C library on this machine.
 | 0.8.1 | Added `FlushDenormal(Float4)`, `Clamp` (`Double2`, `Float4`, scalar bounds), `Transpose4x4`, orthonormal `Hadamard4`/`Hadamard16`, and `CatmullRom` (`float`, `double`, `Float4`) to `Math/Simd.h`, with full vector/scalar lane parity tests. |
 | 0.10.0 | Added the portfolio output guard and its existing contract to `Dynamics/OutputStage.h`, preserving the original arithmetic, channel linking and latency. |
 | 0.11.0 | Extracted the church model used by Oregana and Churech. The organ loft and four selectable buildings retain their geometry, reflection paths and decay laws. |
+| 0.12.0 | Extracted Aculyre and Acukoto’s small stereo room with its existing delays, damping and bounded history reset. |
 
 ## Licensing
 
