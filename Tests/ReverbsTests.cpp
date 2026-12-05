@@ -8,6 +8,7 @@
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Reverbs/AcousticCaptureRoom.h"
+#include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "ProtocodusDSP/Reverbs/Church.h"
 #include "ProtocodusDSP/Reverbs/HouseholderRoom.h"
 #include "ProtocodusDSP/Reverbs/StudioRoom.h"
@@ -390,6 +391,50 @@ void AcousticCaptureRendersTheRoom()
     }
 }
 
+// Each real, prime-length feedback line meets both time/frequency
+// constraints on the instrument's native grid, including at 4x oversampling.
+void LongRoomDecayAndLifecycle()
+{
+    using Design = reverbs::AcousticCaptureRoomDesign;
+    auto first = std::make_unique<reverbs::LongCaptureRoom>();
+    auto sibling = std::make_unique<reverbs::LongCaptureRoom>();
+    for (double rate : {22050.0, 44100.0, 48000.0, 64001.0, 96000.0, 192000.0})
+    {
+        const Design d(rate, rate, 0, true, true, Design::Decay::Long);
+        for (std::size_t line = 0; line < d.lengths.size(); ++line)
+        {
+            const double pole = d.absorptionPole[line];
+            const double gain = d.absorptionGain[line];
+            const auto time = [&](double frequency) {
+                const double magnitude = gain / std::sqrt(1.0 - 2.0 * pole
+                    * std::cos(2.0 * Design::kPi * frequency / rate) + pole * pole);
+                return -3.0 * d.lengths[line] / (rate * std::log10(magnitude));
+            };
+            CHECK(std::abs(time(0.0) - 1.1) < 3e-5);
+            CHECK(std::abs(time(4000.0) - 0.45) < 1e-5);
+        }
+        // A shorter grid must never clip the longest 41.3 ms line at 192 kHz.
+        CHECK(std::abs(d.lengths.back() / rate - 0.0413) < 0.0003);
+        first->Prepare(rate);
+        sibling->Prepare(rate, first.get());
+        double energy = 0.0;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            if (pass) { first->Reset(); sibling->Prepare(rate); }
+            for (int i = 0; i < static_cast<int>(0.12 * rate); ++i)
+            {
+                double left, right, otherLeft, otherRight;
+                const double input = i == 0 ? 1.0 : 0.0;
+                first->Process(input, left, right);
+                sibling->Process(input, otherLeft, otherRight);
+                CHECK(left == otherLeft && right == otherRight);
+                energy += left * left + right * right;
+            }
+        }
+        CHECK(energy > 0.01 && std::isfinite(energy));
+    }
+}
+
 } // namespace
 
 int main()
@@ -401,6 +446,7 @@ int main()
     ChurchDecayControlsTheTail();
     AcousticCaptureGeometryAndDecay();
     AcousticCaptureRendersTheRoom();
+    LongRoomDecayAndLifecycle();
     HouseholderEarlyReflectionsAndReset();
     HouseholderStereoTail();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");

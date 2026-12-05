@@ -15,9 +15,12 @@ namespace protocodus::dsp::reverbs {
 struct AcousticCaptureRoomDesign
 {
     static constexpr double kPi = 3.141592653589793238462643383279502884;
+    enum class Decay { Capture, Long };
     static constexpr int kTapCount = 10;
     static constexpr int kLineCount = 8;
     static constexpr int kLineCapacity = 4096;
+    // At 192 kHz the longest FDN delay is 41.3 ms (7930 samples).
+    static constexpr int kLongCapacityScale = 2;
     static constexpr int kEarlyCapacity = 2048;
     static constexpr int kDiffuserCapacity = 512;
     static constexpr double kMaximumRate = 64000.0;
@@ -40,11 +43,15 @@ struct AcousticCaptureRoomDesign
     int lateDelay {}, longest {};
     float inputCoefficient {}, earlyCoefficient {};
 
-    // rate is the internal rate after integer decimation (at most kMaximumRate).
+    // rate is the room grid, up to 64 kHz for capture or 192 kHz for the long room.
     // conversionDelay is the round-trip converter latency in internal samples.
     AcousticCaptureRoomDesign(double hostRate, double rate, int conversionDelay,
-                              bool directionalReflections, bool correctedRateConversion) noexcept
+                              bool directionalReflections, bool correctedRateConversion,
+                              Decay decay = Decay::Capture) noexcept
     {
+        const int lineCapacity = decay == Decay::Long ? kLongCapacityScale * kLineCapacity : kLineCapacity;
+        const int earlyCapacity = decay == Decay::Long ? kLongCapacityScale * kEarlyCapacity : kEarlyCapacity;
+        const int diffuserCapacity = decay == Decay::Long ? kLongCapacityScale * kDiffuserCapacity : kDiffuserCapacity;
         // A fixed, gentle narrowing of the room below 150 Hz. Design at the
         // host rate because the side is observed after reconstruction. This
         // leaves the accepted room's feedback, diffusion and arrivals intact.
@@ -61,7 +68,7 @@ struct AcousticCaptureRoomDesign
         for (std::size_t tap = 0; tap < roomTaps.size(); ++tap)
         {
             tapDelays[tap] = std::clamp(samples(roomTaps[tap].milliseconds)
-                                          - conversionDelay, 1, kEarlyCapacity - 1);
+                                          - conversionDelay, 1, earlyCapacity - 1);
             tapLeft[tap] = roomTaps[tap].left;
             tapRight[tap] = roomTaps[tap].right;
         }
@@ -96,7 +103,7 @@ struct AcousticCaptureRoomDesign
                     const double dz = source.z - 0.95;
                     const double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
                     const double delay = std::clamp((distance - directDistance) / 343.0
-                        * rate - conversionDelay, 2.0, static_cast<double>(kEarlyCapacity - 3));
+                        * rate - conversionDelay, 2.0, static_cast<double>(earlyCapacity - 3));
                     auto& arrival = channel == 0 ? arrivalsLeft[tap] : arrivalsRight[tap];
                     const int integral = static_cast<int>(std::floor(delay));
                     const double fraction = delay - integral;
@@ -113,13 +120,13 @@ struct AcousticCaptureRoomDesign
                 }
         }
         lateDelay = std::clamp(samples(roomLateMilliseconds) - conversionDelay,
-                               1, kEarlyCapacity - 1);
+                               1, earlyCapacity - 1);
         longest = lateDelay;
         for (std::size_t diffuser = 0; diffuser < diffuserLengths.size(); ++diffuser)
         {
             int length = std::clamp(samples(roomDiffuserMilliseconds[diffuser]), 2,
-                                    kDiffuserCapacity - 1);
-            while (!roomPrime(length) && length < kDiffuserCapacity - 1)
+                                    diffuserCapacity - 1);
+            while (!roomPrime(length) && length < diffuserCapacity - 1)
                 ++length;
             diffuserLengths[diffuser] = length;
             longest += length;
@@ -128,15 +135,25 @@ struct AcousticCaptureRoomDesign
         {
             // Each line a prime number of samples, so no two share a period.
             int length = std::clamp(samples(roomLineMilliseconds[line]), 2,
-                                    kLineCapacity - 1);
-            while (!roomPrime(length) && length < kLineCapacity - 1)
+                                    lineCapacity - 1);
+            while (!roomPrime(length) && length < lineCapacity - 1)
                 ++length;
             lengths[line] = length;
             longest = std::max(longest, length + lateDelay + diffuserLengths[0]
                                + diffuserLengths[1] + diffuserLengths[2] + diffuserLengths[3]);
-            const double perLow = std::pow(10.0, -3.0 * length / (roomLowSeconds * rate));
+            // The lyre and koto specify their treble decay at 4 kHz.
+            const double lowSeconds = decay == Decay::Long ? 1.1 : roomLowSeconds;
+            const double perLow = std::pow(10.0, -3.0 * length / (lowSeconds * rate));
             double pole;
-            if (rate == roomReferenceRate)
+            if (decay == Decay::Long)
+            {
+                const double high = std::pow(10.0, -3.0 * length / (0.45 * rate));
+                const double ratio = (high / perLow) * (high / perLow);
+                const double a = 1.0 - ratio * std::cos(2.0 * kPi * 4000.0 / rate);
+                const double b = 1.0 - ratio;
+                pole = b / (a + std::sqrt(std::max(0.0, a * a - b * b)));
+            }
+            else if (rate == roomReferenceRate)
             {
                 // Keep the chosen reference room bit for bit, including its
                 // per-line decay spread and the normalisation measured below.
@@ -234,7 +251,8 @@ private:
 
 // Runs on the room grid (at most 64 kHz). An outer converter supplies the
 // input pole at its original rate and the stereo side filter at the host rate.
-class AcousticCaptureRoom
+template<bool LongDecay>
+class AcousticCaptureRoomCore
 {
 public:
     using RoomDesign = AcousticCaptureRoomDesign;
@@ -243,7 +261,10 @@ public:
     float currentLeft { 0.0f }, currentRight { 0.0f };
 
     void prepareWet(double hostRate, double rate, int conversionDelay,
-                    bool directionalReflections, bool correctedRateConversion) noexcept;
+                    bool directionalReflections, bool correctedRateConversion) noexcept
+    {
+        prepareWetCalibrated(hostRate, rate, conversionDelay, directionalReflections, correctedRateConversion, nullptr);
+    }
     void resetWet() noexcept;
     float filterInput(float input) noexcept
     {
@@ -256,13 +277,20 @@ public:
     float coherentSide(float side) noexcept;
 
 protected:
+    // The full-rate long room has one fixed geometry, filtering mode and
+    // conversion delay. Every preset engine at the same rate shares its
+    // energy calibration; never share filter histories between engines.
+    struct Calibration { double rate {}; float lateInput {}, outputScale {}; };
+    void prepareWetCalibrated(double hostRate, double rate, int conversionDelay,
+                              bool directionalReflections, bool correctedRateConversion, Calibration* calibration) noexcept;
     bool directional { false };
 
 private:
     friend struct AcousticCaptureRoomTestAccess; // Inspect internal delay state in low-rate regressions.
 
     static constexpr int tapCount = RoomDesign::kTapCount;
-    static constexpr int earlyCapacity = RoomDesign::kEarlyCapacity;
+    static constexpr int capacityScale = LongDecay ? RoomDesign::kLongCapacityScale : 1;
+    static constexpr int earlyCapacity = capacityScale * RoomDesign::kEarlyCapacity;
     static constexpr int arrivalCount = 2 * tapCount;
     static_assert(arrivalCount % 4 == 0, "arrivals are read four at a time");
     using Arrival = RoomDesign::Arrival;
@@ -285,8 +313,8 @@ private:
     std::array<float, 4 * arrivalCount> arrivalWeightLanes {};
     // The first three samples repeat after the ring for contiguous cubic reads.
     std::array<float, earlyCapacity + 3> early {};
-    std::array<std::array<float, RoomDesign::kDiffuserCapacity>, 4> diffusers {};
-    std::array<std::array<float, RoomDesign::kLineCapacity>, RoomDesign::kLineCount> lines {};
+    std::array<std::array<float, capacityScale * RoomDesign::kDiffuserCapacity>, 4> diffusers {};
+    std::array<std::array<float, capacityScale * RoomDesign::kLineCapacity>, RoomDesign::kLineCount> lines {};
 
     template<typename T>
     static T magnitude(T value) noexcept
@@ -304,7 +332,8 @@ private:
     static void roomHadamard(std::array<float, RoomDesign::kLineCount>& values) noexcept;
 };
 
-inline void AcousticCaptureRoom::roomHadamard(std::array<float, RoomDesign::kLineCount>& values) noexcept
+template<bool LongDecay>
+inline void AcousticCaptureRoomCore<LongDecay>::roomHadamard(std::array<float, RoomDesign::kLineCount>& values) noexcept
 {
     for (std::size_t span = 1; span < values.size(); span *= 2)
         for (std::size_t start = 0; start < values.size(); start += 2 * span)
@@ -319,11 +348,14 @@ inline void AcousticCaptureRoom::roomHadamard(std::array<float, RoomDesign::kLin
         value *= 0.35355339f;
 }
 
-inline void AcousticCaptureRoom::prepareWet(double hostRate, double rate, int conversionDelay,
-                                            bool directionalReflections, bool correctedRateConversion) noexcept
+template<bool LongDecay>
+inline void AcousticCaptureRoomCore<LongDecay>::prepareWetCalibrated(double hostRate, double rate, int conversionDelay,
+                                            bool directionalReflections, bool correctedRateConversion,
+                                            Calibration* calibration) noexcept
 {
     directional = directionalReflections;
-    const RoomDesign design(hostRate, rate, conversionDelay, directional, correctedRateConversion);
+    const RoomDesign design(hostRate, rate, conversionDelay, directional, correctedRateConversion,
+                            LongDecay ? RoomDesign::Decay::Long : RoomDesign::Decay::Capture);
     sideHighpassCoefficients = design.sideHighpassCoefficients;
     tapDelays = design.tapDelays;
     tapLeft = design.tapLeft;
@@ -352,6 +384,16 @@ inline void AcousticCaptureRoom::prepareWet(double hostRate, double rate, int co
     absorptionGain = design.absorptionGain;
     inputCoefficient = design.inputCoefficient;
     earlyCoefficient = design.earlyCoefficient;
+    if constexpr (LongDecay)
+    {
+        if (calibration && calibration->rate == rate)
+        {
+            lateInput = calibration->lateInput;
+            outputScale = calibration->outputScale;
+            resetWet();
+            return;
+        }
+    }
     // Normalise: the reflections and the late field at their share, then
     // the whole room to unit energy gain for a signal weighted as a guitar's
     // is, its power falling above 1 kHz (a one-pole's): the room keeps its
@@ -403,19 +445,33 @@ inline void AcousticCaptureRoom::prepareWet(double hostRate, double rate, int co
                                              / std::max(lateEnergy, 1.0e-30)));
     outputScale = static_cast<float>(std::sqrt(weightedEnergy / std::max(
         earlyEnergy * (1.0 + RoomDesign::kLateShare), 1.0e-30)));
+    if constexpr (LongDecay)
+        if (calibration)
+            *calibration = { rate, lateInput, outputScale };
     resetWet();
 }
 
-inline void AcousticCaptureRoom::resetWet() noexcept
+template<bool LongDecay>
+inline void AcousticCaptureRoomCore<LongDecay>::resetWet() noexcept
 {
-    for (auto& line : lines)
-        line.fill(0.0f);
+    for (std::size_t i = 0; i < lines.size(); ++i)
+    {
+        if constexpr (LongDecay)
+            std::fill_n(lines[i].begin(), lengths[i], 0.0f);
+        else
+            lines[i].fill(0.0f);
+    }
     heads.fill(0);
     absorptionState.fill(0.0f);
     early.fill(0.0f);
     earlyHead = 0;
-    for (auto& diffuser : diffusers)
-        diffuser.fill(0.0f);
+    for (std::size_t i = 0; i < diffusers.size(); ++i)
+    {
+        if constexpr (LongDecay)
+            std::fill_n(diffusers[i].begin(), diffuserLengths[i], 0.0f);
+        else
+            diffusers[i].fill(0.0f);
+    }
     diffuserHeads.fill(0);
     inputState = 0.0f;
     earlyLeft = earlyRight = 0.0f;
@@ -432,7 +488,8 @@ inline void AcousticCaptureRoom::resetWet() noexcept
 #define PROTOCODUSDSP_CAPTURE_SHUFFLE 1
 #endif
 #endif
-inline void AcousticCaptureRoom::step(float input) noexcept
+template<bool LongDecay>
+inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
 {
     early[static_cast<std::size_t>(earlyHead)] = input;
     if (earlyHead < 3)
@@ -658,7 +715,8 @@ inline void AcousticCaptureRoom::step(float input) noexcept
 }
 #undef PROTOCODUSDSP_CAPTURE_SHUFFLE
 
-inline float AcousticCaptureRoom::coherentSide(float side) noexcept
+template<bool LongDecay>
+inline float AcousticCaptureRoomCore<LongDecay>::coherentSide(float side) noexcept
 {
     const auto& c = sideHighpassCoefficients;
     const double result = c[0] * side + sideHighpassState[0];
@@ -672,5 +730,8 @@ inline float AcousticCaptureRoom::coherentSide(float side) noexcept
         active = true;
     return static_cast<float>(result);
 }
+
+// The guitar/ukulele converter supplies a grid at or below 64 kHz.
+class AcousticCaptureRoom : public AcousticCaptureRoomCore<false> {};
 
 } // namespace protocodus::dsp::reverbs
