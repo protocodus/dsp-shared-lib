@@ -82,6 +82,7 @@ Every header, what it gives you, where it came from and who uses it.
 | `Filters/Biquad.h` | `Biquad` and `BiquadPair` second-order sections with denormal-safe tails and cookbook high-pass, low-pass, peak, high-shelf and band-pass designs, prewarped at their corner | Keyra's `PianoModel.cpp` (Binaurel `Filters.h`, Retra `Filters.h` and Reboot `Render/Filters.h` are the others to compare) | — |
 | `Dynamics/OutputStage.h` | `OutputStage<Channels>` with linked look-ahead peak limiting, optional soft-knee compression and the `kVuGuard` preset. Exposes the original `protocodus` names and their `dsp::dynamics` aliases | the Rack portfolio's shared output stage | — |
 | `Microphones/Microphone.h` | a microphone after its capsule: the first-order pattern, the gradient's lift near a source, its loss off axis, its maker's on-axis curve and its amplifier's second harmonic; the DPA 4006A, Schoeps MK 4 and MK 2S, Neumann M 150, Telefunken ELA M 251E, Shure SM57, Royer R-121 and Neumann U 87 Ai | Keyra's microphones in `PianoModel.cpp`, with the lift's leak made trapezoidal | — |
+| `Reverbs/AcousticCaptureRoom.h` | `AcousticCaptureRoomDesign` computes the legacy and image-source stereo reflection taps, cubic interpolation weights, prime diffuser and feedback delays, and rate-compensated absorption of the 5.2 × 4.1 × 2.7 m capture room | Acustra and Aculele | Acustra and Aculele |
 | `Reverbs/Church.h` | `Church`: stereo early reflections, four source positions and coupled 16-line nave and transept feedback networks, with independent architecture, modulation and freeze controls | Oregana and Churech’s two-volume church | Oregana and Churech |
 | `Reverbs/HouseholderRoom.h` | Six early taps per side, four input diffusers and an eight-line Householder feedback network with 1.1 s bass and 0.45 s treble decay | Aculyre and Acukoto's shared stereo room response | Aculyre and Acukoto |
 | `Reverbs/StudioRoom.h` | the amp's living room (5 by 4 by 2.5 m, 0.5 s, the air's treble loss): image sources for each surface's first reflection, and the later reflections' diffuse field at Sabine's level, heard by two microphones as one field below the frequency their spacing parts it and two above | new | — |
@@ -169,6 +170,7 @@ C library on this machine.
 | 0.10.0 | Added the portfolio output guard and its existing contract to `Dynamics/OutputStage.h`, preserving the original arithmetic, channel linking and latency. |
 | 0.11.0 | Extracted the church model used by Oregana and Churech. The organ loft and four selectable buildings retain their geometry, reflection paths and decay laws. |
 | 0.12.0 | Extracted Aculyre and Acukoto’s small stereo room with its existing delays, damping and bounded history reset. |
+| 0.13.0 | Shared the acoustic capture room design used by Acustra and Aculele. Each engine retains its delay storage, converter and render path. |
 
 ## Licensing
 

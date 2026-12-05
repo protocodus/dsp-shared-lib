@@ -7,6 +7,7 @@
 
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Math/Random.h"
+#include "ProtocodusDSP/Reverbs/AcousticCaptureRoom.h"
 #include "ProtocodusDSP/Reverbs/Church.h"
 #include "ProtocodusDSP/Reverbs/HouseholderRoom.h"
 #include "ProtocodusDSP/Reverbs/StudioRoom.h"
@@ -317,6 +318,44 @@ void HouseholderStereoTail()
     }
 }
 
+// The four interpolation weights reproduce the exact receiver delay of a floor
+// reflection. A full circulation at DC gives the specified 0.45 s decay.
+void AcousticCaptureGeometryAndDecay()
+{
+    using Design = reverbs::AcousticCaptureRoomDesign;
+    for (double hostRate : {44100.0, 48000.0, 96000.0, 192000.0})
+    {
+        const int factor = static_cast<int>(std::ceil(hostRate / Design::kMaximumRate));
+        const double rate = hostRate / factor;
+        const int latency = factor > 1 ? 64 : 0;
+        const Design design(hostRate, rate, latency, true, true);
+        const double direct = std::hypot(0.10, 0.32);
+        const double floorPath = std::hypot(direct, 1.90);
+        const double expected = (floorPath - direct) * rate / 343.0;
+        for (const auto& arrival : {design.arrivalsLeft[0], design.arrivalsRight[0]})
+        {
+            double gain = 0.0, delay = 0.0;
+            for (std::size_t tap = 0; tap < arrival.weights.size(); ++tap)
+            {
+                const double weight = arrival.weights[tap];
+                gain += weight;
+                delay += weight * static_cast<double>(tap);
+            }
+            CHECK(std::fabs(gain - 1.0) < 1.0e-7);
+            CHECK(std::fabs(arrival.firstDelay + delay + latency - expected) < 1.0e-6);
+        }
+        for (std::size_t i = 0; i < design.lengths.size(); ++i)
+        {
+            const double loopGain = design.absorptionGain[i] / (1.0 - design.absorptionPole[i]);
+            const double rt60 = -3.0 * design.lengths[i] / (rate * std::log10(loopGain));
+            CHECK(std::fabs(rt60 - 0.45) < 1.0e-5);
+        }
+        const Design legacy(hostRate, rate, 0, false, false);
+        CHECK(legacy.tapDelays[0] == std::lround(0.00497 * rate));
+        CHECK(legacy.tapLeft[0] == 0.0973f && legacy.tapRight[0] == 0.0973f);
+    }
+}
+
 } // namespace
 
 int main()
@@ -326,6 +365,7 @@ int main()
     LevelMeetsSabine();
     SeparationSharesTheBass();
     ChurchDecayControlsTheTail();
+    AcousticCaptureGeometryAndDecay();
     HouseholderEarlyReflectionsAndReset();
     HouseholderStereoTail();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");
