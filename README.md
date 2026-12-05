@@ -72,6 +72,8 @@ Every header, what it gives you, where it came from and who uses it.
 | `Math/Random.h` | `Random`: SplitMix64 noise with `Uniform` and `Bipolar` on open ranges, a ziggurat `Gaussian` from one draw, and `Skip(n)` that jumps n draws exactly in one addition, for catching up and for a fixed value at any index | Ceres's SplitMix64 with skip, YouKnow's ziggurat; the xorshift and LCG noise of Acukoto, Aculyre, Aculele, Acustra, Electry, Keyra, Oregana, Respira, Binaurel, Remit and Retra | — |
 | `Math/Simd.h` | `Double2` and `Float4`: two doubles or four floats to an instruction under the Rack's toolchain, each lane bit for bit the scalar arithmetic; packed and aligned as their lane, so they can be members on the Rack's 8-byte heap; `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `FlushDenormal`, `Sqrt`, `Sum`, `Low`, `High`, `Transpose4x4`, `Hadamard4`, `Hadamard16`, `CatmullRom`; arrays with the same results elsewhere | Keyra's `Four.h`, Maremba's `SimdLanes.h`, Aculyre's `Pair.h`, Oregana's `DspMath.h`, YouKnow's `Double2`, Binaurel's, Remit's and Unrest's `Simd.h` | — |
 | `Circuits/LinearCircuit.h` | any circuit of resistors, capacitors, inductors and pots, driven by voltage and current inputs, as a discrete state space (trapezoidal, the bilinear transform); re-discretised when a pot moves, keeping its charge; the steady state for constant inputs | new | — |
+| `Circuits/PiezoPreamp.h` | physical DI voltage from an open-circuit piezo element, including the loaded cable, diode protection, bootstrapped preamp and seven-sample band-limited rail clipping | Acustra, Aculele, Aculyre | Acustra, Aculele, Aculyre |
+| `Circuits/PiezoBlampTable.h` | 129 fractional positions of the twelve-sample integrated sinc correction for the preamp’s rail crossings | the three instruments’ identical generated tables | `PiezoPreamp` |
 | `Semiconductors/Diode.h` | a junction diode's current and its slope for a Newton solver: Shockley's law behind the bulk's series resistance, tabulated, continuing as straight lines beyond the table; the R3000 rectifier from MCC's curve | new | — |
 | `Tubes/Triode.h` | a triode's plate and grid currents and their slopes for a Newton solver (Dempwolf and Zölzer's law); two measured 12AX7s | new (Retra's 12AX7 and Electry's tube tables are earlier work) | — |
 | `Tubes/Pentode.h` | a pentode's or beam tetrode's plate, screen and grid currents and their slopes (Koren's law and grid diode), a plate below its cathode drawing nothing; tubes in parallel as one; the 6L6GC, EL34 and 6550 | new | — |
@@ -110,7 +112,6 @@ when the better copy changes its sound), and delete the product's copy.
 | `Oversampling/RateBridge.h` | a fixed-rate engine at any host rate | Oregana `RateBridge.h`, Trancera `Resampler.h` |
 | `Spectral/Fft.h` | real and complex FFTs with no allocation | Binaurel, Reform and Unrest `Fft.h` (three different ones) |
 | `Circuits/PassiveCircuit.h` | the ramp-invariant pickup, pot and cable circuit | Electry `StratCircuit`, Basstra's copy |
-| `Pickups/PiezoCircuit.h` | a piezo element, its cable and preamp | Acustra, copied into Aculyre and Aculele |
 | `Pickups/MagneticPickup.h` | a magnetic pickup reading a string by the flux law | Electry, Basstra's copy |
 | `Amps/` | the other two preamps and power amps, and three guitar amp models with clean, overdrive and distortion channels | new, for Electry; Basstra adds its bass amps |
 | `Speakers/` | ported cabinets | new (Retra's `Speaker.h` is earlier work) |
@@ -174,6 +175,7 @@ C library on this machine.
 | 0.13.0 | Shared the acoustic capture room design used by Acustra and Aculele. Each engine retains its delay storage, converter and render path. |
 | 0.14.0 | Shared the complete wet processor and its SIMD kernels for Acustra and Aculele. Each host adapter retains its rate converter. |
 | 0.15.0 | Added scalar and SIMD topology-preserving state-variable sections and the band-detector state update used by the Rack effects. |
+| 0.16.0 | Shared the piezo pickup’s electrical circuit and its rail-clipping correction across Acustra, Aculele and Aculyre. |
 
 ## Licensing
 

@@ -5,9 +5,11 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Circuits/LinearCircuit.h"
+#include "PiezoPreampTestAccess.h"
 
 #include <array>
 #include <cmath>
+#include <complex>
 #include <cstdio>
 #include <random>
 
@@ -260,6 +262,81 @@ void ReactanceChanges()
     CHECK(std::fabs(second[0] - first[0] * (1.0 - k) / (1.0 + k)) < 1e-12);
 }
 
+void PiezoLoadedFrequencyResponse()
+{
+    using protocodus::dsp::circuits::PiezoPreamp;
+    // Independent component/node solver in Aculyre's piezo-reference-ac.csv.
+    // The source impulse is the 0.2 V open-circuit output of a one-newton force.
+    struct Point { double hz; std::complex<double> output; };
+    const Point points[] = {
+        {90.98495834, {0.223094735142, 0.0829214499658}},
+        {983.4305766, {0.251014718630, 0.00843027942622}},
+    };
+    constexpr int rate = 48000;
+    constexpr double pi = 3.14159265358979323846;
+    for (const Point& point : points)
+    {
+        PiezoPreamp circuit;
+        circuit.Prepare(rate);
+        const double omega = 2.0 * pi * point.hz / rate;
+        const auto rotation = std::polar(1.0, -omega);
+        auto phase = std::polar(1.0, PiezoPreamp::latencySamples * omega);
+        std::complex<double> response {};
+        for (int n = 0; n < 4 * rate; ++n)
+        {
+            response += circuit.Process(n == 0 ? 0.2 : 0.0) * phase;
+            phase *= rotation;
+        }
+        const auto ratio = response / point.output;
+        CHECK(std::fabs(20.0 * std::log10(std::abs(ratio))) < 0.05);
+        CHECK(std::fabs(std::arg(ratio)) < 0.5 * pi / 180.0);
+    }
+}
+
+void PiezoOverloadAndRecovery()
+{
+    using protocodus::dsp::circuits::PiezoPreamp;
+    using protocodus::dsp::circuits::PiezoPreampTestAccess;
+    PiezoPreamp circuit;
+    circuit.Prepare(48000.0);
+    CHECK(circuit.IsQuiet());
+    CHECK(PiezoPreamp::latencySamples == 7);
+    // Measured at DI, jack and gain-stage input on Aculyre before extraction.
+    // The asymmetric overloads cross both rails and the diode table's 8 V limit.
+    struct Point { int sample; double output, jack, drive; };
+    constexpr Point reference[] = {
+        {7, 0.31344921298464523, 0.1960316039488581, 0.30757636290726303},
+        {15, 3.9866809796804703, 5.952636410707669, 3.919632364228967},
+        {22, 3.2135095459281033, -6.950322857352014, -4.241101362122453},
+        {28, -4.4366087338118705, -6.839932177020708, -4.140251415184105},
+        {35, -1.5021174747374932, 1.9701676632044796, 3.866101443989095},
+        {44, 3.2128990172566136, 1.923356712745377, 3.727879267110080},
+    };
+    std::size_t index = 0;
+    for (int n = 0; n <= 44; ++n)
+    {
+        const double open = n < 8 ? 0.25 : n < 21 ? 18.0 : n < 29 ? -22.0 : 0.0;
+        const double output = circuit.Process(open);
+        if (n < PiezoPreamp::latencySamples)
+            CHECK(output == 0.0);
+        if (n == reference[index].sample)
+        {
+            const auto probe = circuit.GetProbe();
+            CHECK(std::fabs(output - reference[index].output) < 1e-10);
+            CHECK(std::fabs(probe.jack - reference[index].jack) < 1e-10);
+            CHECK(std::fabs(probe.gainStageDrive - reference[index].drive) < 1e-10);
+            ++index;
+        }
+    }
+    CHECK(!circuit.IsQuiet());
+    circuit.Reset();
+    for (double voltage : PiezoPreampTestAccess::States(circuit))
+        CHECK(voltage == 0.0);
+    circuit.AddRestingVoltage(0.5);
+    for (int n = 0; n < 256; ++n)
+        CHECK(std::fabs(circuit.Process(0.5)) < 1e-12);
+}
+
 } // namespace
 
 int main()
@@ -272,5 +349,7 @@ int main()
     TransformerReflectsItsLoad();
     SteadyGainsAreDc();
     ReactanceChanges();
+    PiezoLoadedFrequencyResponse();
+    PiezoOverloadAndRecovery();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Circuits");
 }
