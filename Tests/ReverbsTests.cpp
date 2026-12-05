@@ -15,8 +15,26 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <vector>
+
+namespace protocodus::dsp::reverbs {
+
+struct HouseholderRoomTestAccess
+{
+    static bool StoredTailIsZero(const HouseholderRoom& room)
+    {
+        for (double state : room.filterStates) if (state != 0.0) return false;
+        for (const auto& line : room.lines)
+            for (float sample : line) if (sample != 0.0f) return false;
+        for (const auto& line : room.diffusers)
+            for (float sample : line) if (sample != 0.0f) return false;
+        return true;
+    }
+};
+
+} // namespace protocodus::dsp::reverbs
 
 using namespace protocodus::dsp;
 using reverbs::Point;
@@ -243,6 +261,78 @@ void ChurchDecayControlsTheTail()
     CHECK(left == 0.0f && right == 0.0f && church->IsResting());
 }
 
+// Isolate the late network: its first line is 2017 samples at 48 kHz.
+void ChurchLateArrivalsFollowTheRate()
+{
+    auto church = std::make_unique<reverbs::Church>();
+    church->SetArchitecture(reverbs::Church::kArchChurch);
+    for (int rate : { 48000, 96000, 192000, 44100 })
+    {
+        church->SetSampleRate(rate);
+        church->SetCharacter(0.0, 0.0, 1.0, 0.0, false);
+        for (double size : { 1.0, 2.0 })
+        {
+            church->Set(2.0, 1.0, 0.3, size, 0.8);
+            church->Clear();
+            const int expected = static_cast<int>(2017.0 * (rate / 48000.0) * std::pow(size, 0.65));
+            int first = -1;
+            for (int n = 0; n <= expected + 1; ++n)
+            {
+                float left, right;
+                const float impulse = n == 0 ? 1.0f : 0.0f;
+                church->Process(impulse, impulse, left, right);
+                if (std::fmax(std::abs(left), std::abs(right)) > 1e-8f) { first = n; break; }
+            }
+            CHECK(std::abs(first - expected) <= 1);
+        }
+    }
+}
+
+void CancellingSourcesWakeTheChurch()
+{
+    auto church = std::make_unique<reverbs::Church48k>();
+    church->SetArchitecture(reverbs::Church48k::kArchChurch);
+    church->StandPair(1, 7.0, 18.0, 4.0);
+    church->SetCharacter(0.0, 1.0, 0.0, 0.0, false);
+    church->Set(2.0, 1.0, 0.3, 1.0, 0.8);
+    for (bool difference : { false, true })
+    {
+        church->Clear();
+        if (difference)
+        {
+            // Cue a side-only source exactly when a previously active room
+            // would go back to sleep. Its reflected output arrives later.
+            float left, right;
+            const float seed = std::numeric_limits<float>::min();
+            church->Process(seed, seed, left, right);
+            for (int n = 1; n < reverbs::Church48k::kLongCap; ++n)
+                church->Process(0.0f, 0.0f, left, right);
+            CHECK(!church->IsResting());
+        }
+        float sources[reverbs::Church48k::kSources - 1] {};
+        double energy = 0.0;
+        for (int n = 0; n < 4096; ++n)
+        {
+            sources[0] = n == 0 ? 1.0f : 0.0f;
+            float left, right;
+            church->Process(0.0f, 0.0f, left, right, difference ? nullptr : sources, difference ? sources : nullptr);
+            if (n == 0) CHECK(!church->IsResting());
+            energy += static_cast<double>(left) * left + static_cast<double>(right) * right;
+        }
+        CHECK(energy > 1.0e-5);
+    }
+}
+
+void HouseholderTailReachesDigitalSilence()
+{
+    auto room = std::make_unique<reverbs::HouseholderRoom>();
+    room->Prepare(48000.0);
+    double left, right;
+    for (int n = 0; n < 480000; ++n) room->Process(n == 0 ? 1.0 : 0.0, left, right);
+    CHECK(left == 0.0 && right == 0.0);
+    CHECK(reverbs::HouseholderRoomTestAccess::StoredTailIsZero(*room));
+}
+
 // Before the 9 ms predelay and shortest 23.1 ms feedback line can return,
 // a unit impulse contains only the six early taps per side.
 void HouseholderEarlyReflectionsAndReset()
@@ -444,6 +534,9 @@ int main()
     LevelMeetsSabine();
     SeparationSharesTheBass();
     ChurchDecayControlsTheTail();
+    ChurchLateArrivalsFollowTheRate();
+    CancellingSourcesWakeTheChurch();
+    HouseholderTailReachesDigitalSilence();
     AcousticCaptureGeometryAndDecay();
     AcousticCaptureRendersTheRoom();
     LongRoomDecayAndLifecycle();

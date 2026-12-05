@@ -46,7 +46,10 @@ namespace protocodus::dsp::reverbs {
 // The default geometry seats the listener opposite an organ loft. SetArchitecture
 // selects a chapel, church, basilica or cathedral for a movable source/listener.
 // The delay lines are stored in the instance; construct it off the audio stack.
-class Church {
+template <int MaximumRateMultiple>
+class ChurchNetwork {
+    static_assert(MaximumRateMultiple == 1 || MaximumRateMultiple == 4);
+
 public:
     enum Architecture { kArchChapel, kArchChurch, kArchBasilica, kArchCathedral, kArchitectures };
 
@@ -69,7 +72,7 @@ public:
 
     // 32 lines split across Nave (0..15) and Transept/Crossing (16..31) with
     // golden-ratio interleaved primes. Tiered power-of-2 buffers keep Size 2
-    // dense (size^0.65 above Size 1) while halving RAM below 1.9 MiB.
+    // dense (size^0.65 above Size 1). The capacities below are for the 48 kHz grid.
     static constexpr int kBoxLines = 16, kLines = 32;
     static constexpr std::array<int, kLines> kLineSamples { {
         2017, 2239, 2477, 2741, 3037, 3361, 3727, 4129,
@@ -121,11 +124,18 @@ public:
     bool IsResting() const { return resting; }
 
     void SetSampleRate(double hz) {
-        const double safeHz = math::Clamp(hz, 22050.0, 192000.0);
+        const double safeHz = math::Clamp(hz, 22050.0, kReferenceRate * MaximumRateMultiple);
         if (math::Abs(safeHz - sampleRate) < 0.1) return;
         sampleRate = safeHz;
         rateRatio = sampleRate / kReferenceRate;
         designValid = false;
+        const int nextScale = StorageScale(rateRatio);
+        if (nextScale != storageScale) {
+            // Previous sample history belongs to different ring lengths and time steps.
+            storageScale = nextScale;
+            asked.rateRatio = rateRatio;
+            Clear();
+        }
     }
 
     void SetArchitecture(int arch) {
@@ -219,7 +229,6 @@ public:
             fadeStep = static_cast<float>(1.0 / (0.05 * sr));
             freezeStep = static_cast<float>(1.0 / (0.04 * sr));
             freezeCaptureLimit = static_cast<int>((useArchScale ? 0.16 * math::Sqrt(math::Max(1.0, lineScale)) : 0.16) * sr);
-            quietLimit = static_cast<int>(kLongCap);
 
             earlySidePreDelayLag = math::Max(1, static_cast<int>(kEarlySidePreDelay * rateRatio + 0.5));
             for (std::size_t kStage = 0; kStage < kEarlyCommonSamples.size(); ++kStage)
@@ -228,8 +237,8 @@ public:
                 earlySideLag[kStage] = math::Max(1, static_cast<int>(kEarlySideSamples[kStage] * rateRatio + 0.5));
             const double diffScale = useArchScale ? math::Sqrt(lineScale) : 1.0;
             for (std::size_t kStage = 0; kStage < 4; ++kStage) {
-                diffuserLagL[kStage] = math::Clamp(static_cast<int>(kDiffuserSamplesL[kStage] * diffScale * rateRatio + 0.5), 1, kDiffuserSize - 1);
-                diffuserLagR[kStage] = math::Clamp(static_cast<int>(kDiffuserSamplesR[kStage] * diffScale * rateRatio + 0.5), 1, kDiffuserSize - 1);
+                diffuserLagL[kStage] = math::Clamp(static_cast<int>(kDiffuserSamplesL[kStage] * diffScale * rateRatio + 0.5), 1, RingSize(kDiffuserSize) - 1);
+                diffuserLagR[kStage] = math::Clamp(static_cast<int>(kDiffuserSamplesR[kStage] * diffScale * rateRatio + 0.5), 1, RingSize(kDiffuserSize) - 1);
             }
 
             lastDesignArch = architecture;
@@ -350,8 +359,8 @@ public:
         earlySidePreBuf.fill(0.0f);
         for (auto& b : earlyBuffer) b.fill(0.0f);
         for (auto& b : earlyDiffBuffer) b.fill(0.0f);
-        earlyQuiet.fill(kEarlySize);
-        earlyDiffQuiet.fill(kEarlySize);
+        earlyQuiet.fill(RingSize(kEarlySize));
+        earlyDiffQuiet.fill(RingSize(kEarlySize));
         reflected = {};
         reflectedWarm = {};
         overhead = {};
@@ -391,8 +400,9 @@ public:
 
     void Process(float left, float right, float& roomLeft, float& roomRight,
                  const float* others = nullptr, const float* othersDiff = nullptr) {
+        const bool hasInput = left != 0.0f || right != 0.0f || HasSourceInput(others) || HasSourceInput(othersDiff);
         if (resting) {
-            if (left == 0.0f && right == 0.0f) {
+            if (!hasInput) {
                 roomLeft = roomRight = 0.0f;
                 return;
             }
@@ -602,15 +612,15 @@ public:
             const float gEarly = (archMode && (st & 1u)) ? -earlyScat : earlyScat;
             const int lag = earlyCommonLag[st];
             auto& bL = earlyCommonBuf[0][st];
-            const float dL = bL[static_cast<std::size_t>((write - lag) & (kEarlyDiffSize - 1))];
+            const float dL = bL[static_cast<std::size_t>((write - lag) & (RingSize(kEarlyDiffSize) - 1))];
             const float vL = cL - gEarly * dL;
-            bL[static_cast<std::size_t>(write & (kEarlyDiffSize - 1))] = Settled(vL);
+            bL[static_cast<std::size_t>(write & (RingSize(kEarlyDiffSize) - 1))] = Settled(vL);
             cL = dL + gEarly * vL;
 
             auto& bR = earlyCommonBuf[1][st];
-            const float dR = bR[static_cast<std::size_t>((write - lag) & (kEarlyDiffSize - 1))];
+            const float dR = bR[static_cast<std::size_t>((write - lag) & (RingSize(kEarlyDiffSize) - 1))];
             const float vR = cR - gEarly * dR;
-            bR[static_cast<std::size_t>(write & (kEarlyDiffSize - 1))] = Settled(vR);
+            bR[static_cast<std::size_t>(write & (RingSize(kEarlyDiffSize) - 1))] = Settled(vR);
             cR = dR + gEarly * vR;
         }
 
@@ -618,14 +628,14 @@ public:
         const float eMid = 0.5f * (cL + cR), eSide = 0.5f * (cL - cR);
         stMidLow = Settled(eMid + sideScatPole * (stMidLow - eMid));
         const float eMidHi = eMid - stMidLow;
-        earlySidePreBuf[static_cast<std::size_t>(write & (kEarlyDiffSize - 1))] = Settled(eMidHi);
-        float scatSide = earlySidePreBuf[static_cast<std::size_t>((write - earlySidePreDelayLag) & (kEarlyDiffSize - 1))];
+        earlySidePreBuf[static_cast<std::size_t>(write & (RingSize(kEarlyDiffSize) - 1))] = Settled(eMidHi);
+        float scatSide = earlySidePreBuf[static_cast<std::size_t>((write - earlySidePreDelayLag) & (RingSize(kEarlyDiffSize) - 1))];
         for (std::size_t st = 0; st < kEarlySideSamples.size(); ++st) {
             auto& bS = earlySideBuf[st];
             const float gS = kEarlySideGains[st];
-            const float dS = bS[static_cast<std::size_t>((write - earlySideLag[st]) & (kEarlyDiffSize - 1))];
+            const float dS = bS[static_cast<std::size_t>((write - earlySideLag[st]) & (RingSize(kEarlyDiffSize) - 1))];
             const float vS = scatSide - gS * dS;
-            bS[static_cast<std::size_t>(write & (kEarlyDiffSize - 1))] = Settled(vS);
+            bS[static_cast<std::size_t>(write & (RingSize(kEarlyDiffSize) - 1))] = Settled(vS);
             scatSide = dS + gS * vS;
         }
 
@@ -649,15 +659,15 @@ public:
         for (std::size_t st = 0; st < 4; ++st) {
             const float gDiff = archMode ? kArchDiffGains[st] : kDiffuserGain;
             auto& bL = diffuserBuffer[0][st];
-            const float dL = bL[static_cast<std::size_t>((write - diffuserLagL[st]) & (kDiffuserSize - 1))];
+            const float dL = bL[static_cast<std::size_t>((write - diffuserLagL[st]) & (RingSize(kDiffuserSize) - 1))];
             const float vL = spreadL + gDiff * dL;
-            bL[static_cast<std::size_t>(write & (kDiffuserSize - 1))] = Settled(vL);
+            bL[static_cast<std::size_t>(write & (RingSize(kDiffuserSize) - 1))] = Settled(vL);
             spreadL = dL - gDiff * vL;
 
             auto& bR = diffuserBuffer[1][st];
-            const float dR = bR[static_cast<std::size_t>((write - diffuserLagR[st]) & (kDiffuserSize - 1))];
+            const float dR = bR[static_cast<std::size_t>((write - diffuserLagR[st]) & (RingSize(kDiffuserSize) - 1))];
             const float vR = spreadR + gDiff * dR;
-            bR[static_cast<std::size_t>(write & (kDiffuserSize - 1))] = Settled(vR);
+            bR[static_cast<std::size_t>(write & (RingSize(kDiffuserSize) - 1))] = Settled(vR);
             spreadR = dR - gDiff * vR;
         }
 
@@ -711,7 +721,7 @@ public:
             }
         }
 
-        bool quiet = inL == 0.0f && inR == 0.0f && freezeKeep == 0.0f;
+        bool quiet = !hasInput && freezeKeep == 0.0f;
         Int4 sounding = { 0, 0, 0, 0 };
         Float4 spNave, spTran;
         if (archMode) {
@@ -724,8 +734,8 @@ public:
             spTran = 0.90f * Float4 { spreadL, spreadR, spreadL, spreadR };
         }
         const Float4 zero4 = Four(0.0f);
-        const std::size_t wShort = static_cast<std::size_t>(write & (kShortCap - 1));
-        const std::size_t wLong = static_cast<std::size_t>(write & (kLongCap - 1));
+        const std::size_t wShort = static_cast<std::size_t>(write & (RingSize(kShortCap) - 1));
+        const std::size_t wLong = static_cast<std::size_t>(write & (RingSize(kLongCap) - 1));
 
         auto writeGroup = [&](auto& tierArr, std::size_t g, std::size_t laneOff, std::size_t wAt, const Float4& sp) PROTOCODUSDSP_CHURCH_ALWAYS_INLINE {
             const Float4 mixed = fb[g] + (Float4)((UInt4)sp ^ SignMask4(kInputSigns, g << 2));
@@ -746,14 +756,14 @@ public:
         writeGroup(tranLong,  7, 4, wLong,  spTran);
         if (wShort == 0) {
             for (std::size_t l = 0; l < 8; ++l) {
-                naveShort[l][kShortCap] = naveShort[l][0];
-                tranShort[l][kShortCap] = tranShort[l][0];
+                naveShort[l][RingSize(kShortCap)] = naveShort[l][0];
+                tranShort[l][RingSize(kShortCap)] = tranShort[l][0];
             }
         }
         if (wLong == 0) {
             for (std::size_t l = 0; l < 8; ++l) {
-                naveLong[l][kLongCap] = naveLong[l][0];
-                tranLong[l][kLongCap] = tranLong[l][0];
+                naveLong[l][RingSize(kLongCap)] = naveLong[l][0];
+                tranLong[l][RingSize(kLongCap)] = tranLong[l][0];
             }
         }
         quiet = quiet && (sounding[0] | sounding[1] | sounding[2] | sounding[3]) == 0;
@@ -788,7 +798,7 @@ public:
             }
         }
 
-        bool quiet = inL == 0.0f && inR == 0.0f && freezeKeep == 0.0f;
+        bool quiet = !hasInput && freezeKeep == 0.0f;
         const float trL = 0.85f * spreadL + 0.15f * spreadR;
         const float trR = 0.85f * spreadR + 0.15f * spreadL;
         for (std::size_t i = 0; i < kLines; ++i) {
@@ -808,8 +818,8 @@ public:
 #endif
 
         ++write;
-        if (write >= kShortCap) shortFilled = true;
-        if (write >= kLongCap) {
+        if (write >= RingSize(kShortCap)) shortFilled = true;
+        if (write >= RingSize(kLongCap)) {
             write = 0;
             longFilled = true;
         }
@@ -841,7 +851,7 @@ public:
                       && math::Abs(stOverL) < 1.1754944e-38f && math::Abs(stOverR) < 1.1754944e-38f
                       && math::Abs(stMidLow) < 1.1754944e-38f && math::Abs(scatSide) < 1.1754944e-38f;
         quietFor = quiet ? quietFor + 1 : 0;
-        if (quietFor >= quietLimit) {
+        if (quietFor >= RingSize(kLongCap)) {
             resting = true;
             quietFor = 0;
             airIn.fill(0.0f);
@@ -900,6 +910,23 @@ private:
     static Float4 Load4(const float* p) { return math::Float4::Load(p).v; }
     static void Store4(float* p, Float4 v) { math::Float4 { v }.Store(p); }
 #endif
+    static int StorageScale(double ratio) {
+        if constexpr (MaximumRateMultiple == 1) return 1;
+        return ratio <= 1.0 ? 1 : ratio <= 2.0 ? 2 : 4;
+    }
+
+    int RingSize(int referenceCapacity) const {
+        if constexpr (MaximumRateMultiple == 1) return referenceCapacity;
+        return referenceCapacity * storageScale;
+    }
+
+    static bool HasSourceInput(const float* sources) {
+        if (sources == nullptr) return false;
+        for (int i = 0; i < kSources - 1; ++i)
+            if (sources[i] != 0.0f) return true;
+        return false;
+    }
+
     static constexpr int kDirectSize = 128;
     // Balanced double-bent sign masks: Nave (0x1BE4 / 0x03CF) and Transept (0xA3CA / 0x1BD8).
     static constexpr std::uint32_t kInputSigns    = 0xA3C596E1u;
@@ -938,7 +965,7 @@ private:
     enum : std::size_t { kB0, kB1, kA1, kT0, kT1, kTa, kLossTerms };
 
     static float Settled(float x) { return math::FlushDenormal(x); }
-    static constexpr int LineCap(std::size_t i) { return (i & 8u) ? kLongCap : kShortCap; }
+    int LineCap(std::size_t i) const { return (i & 8u) ? RingSize(kLongCap) : RingSize(kShortCap); }
 #if defined(PROTOCODUSDSP_VECTOR_LANES)
     static constexpr UInt4 SignMask4(std::uint32_t bits, std::size_t base) {
         return UInt4 {
@@ -1007,8 +1034,8 @@ private:
         for (std::size_t i = 0; i < kLines; ++i) shape.length[i] = static_cast<float>(lineScale * kLineSamples[i]);
     }
 
-    static void BuildSource(std::array<Reflection, kMostReflections>& reflections, int& count, const Place& place,
-                            const Asked& asked, const BuildingSpec& spec) {
+    void BuildSource(std::array<Reflection, kMostReflections>& reflections, int& count, const Place& place,
+                            const Asked& asked, const BuildingSpec& spec) const {
         count = 0;
         const double sr = kReferenceRate * asked.rateRatio;
         const double hSpan = kHeadSamples * asked.rateRatio;
@@ -1039,7 +1066,7 @@ private:
                 const double aside = asked.width * across / path, far = aside < 0.0 ? -aside : aside;
                 const int near = math::Max(kAhead, static_cast<int>(samples + 0.5));
                 const int late = math::Max(kAhead, static_cast<int>(samples + hSpan * far + 0.5));
-                if (late >= kEarlySize - kAhead) return;
+                if (late >= RingSize(kEarlySize) - kAhead) return;
                 const double level = (spec.refDist + kNearSoft) / (path + kNearSoft) * atten;
                 const auto strong = static_cast<float>(level), weak = static_cast<float>(level * (1.0 - far));
                 reflections[static_cast<std::size_t>(count++)] =
@@ -1118,7 +1145,7 @@ private:
             const double aside = asked.width * across / path, far = aside < 0.0 ? -aside : aside;
             const int near = math::Max(kAhead, static_cast<int>(samples + 0.5));
             const int late = math::Max(kAhead, static_cast<int>(samples + hSpan * far + 0.5));
-            if (late >= kEarlySize - kAhead) return;
+            if (late >= RingSize(kEarlySize) - kAhead) return;
             double lateTaper = 1.0;
             const double tMs = samples * 1000.0 / sr;
             if (tMs > 160.0) {
@@ -1220,15 +1247,15 @@ private:
     }
 
     void Hear(std::size_t source, float sound, float diff) {
-        const auto at = static_cast<std::size_t>(write & (kEarlySize - 1));
+        const auto at = static_cast<std::size_t>(write & (RingSize(kEarlySize) - 1));
         earlyBuffer[source][at] = sound;
         earlyDiffBuffer[source][at] = diff;
         if (at < kAhead) {
-            earlyBuffer[source][at + kEarlySize] = sound;
-            earlyDiffBuffer[source][at + kEarlySize] = diff;
+            earlyBuffer[source][at + RingSize(kEarlySize)] = sound;
+            earlyDiffBuffer[source][at + RingSize(kEarlySize)] = diff;
         }
-        earlyQuiet[source] = sound != 0.0f ? 0 : math::Min(earlyQuiet[source] + 1, kEarlySize);
-        earlyDiffQuiet[source] = diff != 0.0f ? 0 : math::Min(earlyDiffQuiet[source] + 1, kEarlySize);
+        earlyQuiet[source] = sound != 0.0f ? 0 : math::Min(earlyQuiet[source] + 1, RingSize(kEarlySize));
+        earlyDiffQuiet[source] = diff != 0.0f ? 0 : math::Min(earlyDiffQuiet[source] + 1, RingSize(kEarlySize));
     }
 
 #if defined(PROTOCODUSDSP_VECTOR_LANES)
@@ -1242,7 +1269,7 @@ private:
     template <typename TagFilled, typename TagCubic>
     PROTOCODUSDSP_CHURCH_FORCE_INLINE Float4 LinesGroup(std::size_t g, Float4 drifted, const std::array<float, kLines>& length, float freezeKeep) const {
         const std::size_t i = g << 2;
-        const int cap = (g & 2u) ? kLongCap : kShortCap;
+        const int cap = (g & 2u) ? RingSize(kLongCap) : RingSize(kShortCap);
         const int mask = cap - 1;
         const int wAt = write & mask;
         const Float4 len = Lanes(length, i);
@@ -1315,7 +1342,7 @@ private:
         const int cap = LineCap(i);
         const int mask = cap - 1;
         const int wAt = write & mask;
-        const bool filled = cap == kShortCap ? shortFilled : longFilled;
+        const bool filled = cap == RingSize(kShortCap) ? shortFilled : longFilled;
         float read;
         if (freezeKeep <= 0.0f) {
             read = static_cast<float>(wAt) - length - offset[i];
@@ -1356,13 +1383,13 @@ private:
             const int wEnd = shape.wallCount[source];
             const int tEnd = shape.tapCount[source];
             const Reflection* const taps = shape.reflections[source].data();
-            if (earlyQuiet[source] < kEarlySize) {
+            if (earlyQuiet[source] < RingSize(kEarlySize)) {
                 const float* const buffer = earlyBuffer[source].data();
                 if (splitWarm) {
                     for (int i = 0; i < wEnd; ++i) {
                         const Reflection& r = taps[i];
-                        const float* const fl = buffer + ((write - r.left) & (kEarlySize - 1));
-                        const float* const fr = buffer + ((write - r.right) & (kEarlySize - 1));
+                        const float* const fl = buffer + ((write - r.left) & (RingSize(kEarlySize) - 1));
+                        const float* const fr = buffer + ((write - r.right) & (RingSize(kEarlySize) - 1));
                         const float w = r.warmth, b = 1.0f - w;
                         const float bl = b * r.leftGain, br = b * r.rightGain;
                         const float wl = w * r.leftGain, wr = w * r.rightGain;
@@ -1376,8 +1403,8 @@ private:
                 } else {
                     for (int i = 0; i < wEnd; ++i) {
                         const Reflection& r = taps[i];
-                        const float* const fl = buffer + ((write - r.left) & (kEarlySize - 1));
-                        const float* const fr = buffer + ((write - r.right) & (kEarlySize - 1));
+                        const float* const fl = buffer + ((write - r.left) & (RingSize(kEarlySize) - 1));
+                        const float* const fr = buffer + ((write - r.right) & (RingSize(kEarlySize) - 1));
                         l0 += r.leftGain * Load4(fl);   l1 += r.leftGain * Load4(fl + 4);
                         l2 += r.leftGain * Load4(fl + 8); l3 += r.leftGain * Load4(fl + 12);
                         r0 += r.rightGain * Load4(fr);  r1 += r.rightGain * Load4(fr + 4);
@@ -1386,22 +1413,22 @@ private:
                 }
                 for (int i = wEnd; i < tEnd; ++i) {
                     const Reflection& r = taps[i];
-                    const float* const fl = buffer + ((write - r.left) & (kEarlySize - 1));
-                    const float* const fr = buffer + ((write - r.right) & (kEarlySize - 1));
+                    const float* const fl = buffer + ((write - r.left) & (RingSize(kEarlySize) - 1));
+                    const float* const fr = buffer + ((write - r.right) & (RingSize(kEarlySize) - 1));
                     ol0 += r.leftGain * Load4(fl);      ol1 += r.leftGain * Load4(fl + 4);
                     ol2 += r.leftGain * Load4(fl + 8);  ol3 += r.leftGain * Load4(fl + 12);
                     or0 += r.rightGain * Load4(fr);     or1 += r.rightGain * Load4(fr + 4);
                     or2 += r.rightGain * Load4(fr + 8); or3 += r.rightGain * Load4(fr + 12);
                 }
             }
-            if (earlyDiffQuiet[source] < kEarlySize) {
+            if (earlyDiffQuiet[source] < RingSize(kEarlySize)) {
                 const float* const dbuf = earlyDiffBuffer[source].data();
                 const float sideScale = static_cast<float>(0.65 * shape.width);
                 if (splitWarm) {
                     for (int i = 0; i < wEnd; ++i) {
                         const Reflection& r = taps[i];
-                        const float* const fl = dbuf + ((write - r.left) & (kEarlySize - 1));
-                        const float* const fr = dbuf + ((write - r.right) & (kEarlySize - 1));
+                        const float* const fl = dbuf + ((write - r.left) & (RingSize(kEarlySize) - 1));
+                        const float* const fr = dbuf + ((write - r.right) & (RingSize(kEarlySize) - 1));
                         const float w = r.warmth, b = 1.0f - w;
                         const float gl = sideScale * r.leftGain, gr = -sideScale * r.rightGain;
                         const float bl = b * gl, br = b * gr, wl = w * gl, wr = w * gr;
@@ -1415,8 +1442,8 @@ private:
                 } else {
                     for (int i = 0; i < wEnd; ++i) {
                         const Reflection& r = taps[i];
-                        const float* const fl = dbuf + ((write - r.left) & (kEarlySize - 1));
-                        const float* const fr = dbuf + ((write - r.right) & (kEarlySize - 1));
+                        const float* const fl = dbuf + ((write - r.left) & (RingSize(kEarlySize) - 1));
+                        const float* const fr = dbuf + ((write - r.right) & (RingSize(kEarlySize) - 1));
                         const float gl = sideScale * r.leftGain, gr = -sideScale * r.rightGain;
                         l0 += gl * Load4(fl);   l1 += gl * Load4(fl + 4);
                         l2 += gl * Load4(fl + 8); l3 += gl * Load4(fl + 12);
@@ -1426,8 +1453,8 @@ private:
                 }
                 for (int i = wEnd; i < tEnd; ++i) {
                     const Reflection& r = taps[i];
-                    const float* const fl = dbuf + ((write - r.left) & (kEarlySize - 1));
-                    const float* const fr = dbuf + ((write - r.right) & (kEarlySize - 1));
+                    const float* const fl = dbuf + ((write - r.left) & (RingSize(kEarlySize) - 1));
+                    const float* const fr = dbuf + ((write - r.right) & (RingSize(kEarlySize) - 1));
                     const float gl = sideScale * r.leftGain, gr = -sideScale * r.rightGain;
                     ol0 += gl * Load4(fl);     ol1 += gl * Load4(fl + 4);
                     ol2 += gl * Load4(fl + 8); ol3 += gl * Load4(fl + 12);
@@ -1456,13 +1483,13 @@ private:
             const int wEnd = shape.wallCount[source];
             const int tEnd = shape.tapCount[source];
             const Reflection* const taps = shape.reflections[source].data();
-            if (earlyQuiet[source] < kEarlySize) {
+            if (earlyQuiet[source] < RingSize(kEarlySize)) {
                 const float* const buffer = earlyBuffer[source].data();
                 for (int i = 0; i < wEnd; ++i) {
                     const Reflection& r = taps[i];
                     const float w = r.warmth, b = 1.0f - w;
-                    const float* const fl = buffer + ((write - r.left) & (kEarlySize - 1));
-                    const float* const fr = buffer + ((write - r.right) & (kEarlySize - 1));
+                    const float* const fl = buffer + ((write - r.left) & (RingSize(kEarlySize) - 1));
+                    const float* const fr = buffer + ((write - r.right) & (RingSize(kEarlySize) - 1));
                     Add(walls[0].data(), b * r.leftGain, fl);
                     Add(walls[1].data(), b * r.rightGain, fr);
                     if (w != 0.0f) {
@@ -1472,19 +1499,19 @@ private:
                 }
                 for (int i = wEnd; i < tEnd; ++i) {
                     const Reflection& r = taps[i];
-                    Add(over[0].data(), r.leftGain, buffer + ((write - r.left) & (kEarlySize - 1)));
-                    Add(over[1].data(), r.rightGain, buffer + ((write - r.right) & (kEarlySize - 1)));
+                    Add(over[0].data(), r.leftGain, buffer + ((write - r.left) & (RingSize(kEarlySize) - 1)));
+                    Add(over[1].data(), r.rightGain, buffer + ((write - r.right) & (RingSize(kEarlySize) - 1)));
                 }
             }
-            if (earlyDiffQuiet[source] < kEarlySize) {
+            if (earlyDiffQuiet[source] < RingSize(kEarlySize)) {
                 const float* const dbuf = earlyDiffBuffer[source].data();
                 const float sideScale = static_cast<float>(0.65 * shape.width);
                 for (int i = 0; i < wEnd; ++i) {
                     const Reflection& r = taps[i];
                     const float w = r.warmth, b = 1.0f - w;
                     const float gl = sideScale * r.leftGain, gr = -sideScale * r.rightGain;
-                    const float* const fl = dbuf + ((write - r.left) & (kEarlySize - 1));
-                    const float* const fr = dbuf + ((write - r.right) & (kEarlySize - 1));
+                    const float* const fl = dbuf + ((write - r.left) & (RingSize(kEarlySize) - 1));
+                    const float* const fr = dbuf + ((write - r.right) & (RingSize(kEarlySize) - 1));
                     Add(walls[0].data(), b * gl, fl);
                     Add(walls[1].data(), b * gr, fr);
                     if (w != 0.0f) {
@@ -1494,8 +1521,8 @@ private:
                 }
                 for (int i = wEnd; i < tEnd; ++i) {
                     const Reflection& r = taps[i];
-                    Add(over[0].data(), sideScale * r.leftGain, dbuf + ((write - r.left) & (kEarlySize - 1)));
-                    Add(over[1].data(), -sideScale * r.rightGain, dbuf + ((write - r.right) & (kEarlySize - 1)));
+                    Add(over[0].data(), sideScale * r.leftGain, dbuf + ((write - r.left) & (RingSize(kEarlySize) - 1)));
+                    Add(over[1].data(), -sideScale * r.rightGain, dbuf + ((write - r.right) & (RingSize(kEarlySize) - 1)));
                 }
             }
         }
@@ -1559,7 +1586,7 @@ private:
     }
 
     // Hot scalar state FIRST so offsets fit in small ARM64/x86 immediate displacements.
-    int write = 0, untilTurn = 0, quietFor = 0, quietLimit = kLongCap;
+    int write = 0, untilTurn = 0, quietFor = 0, storageScale = 1;
     int directAt = 0, glidesLeft = 0, lossStepsLeft = 0, freezeCaptureLimit = 7680;
     std::size_t activeShape = 1;
     bool shortFilled = false, longFilled = false, resting = true;
@@ -1599,10 +1626,10 @@ private:
     std::array<double, kLines> driftCos {}, driftSin {}, turnCos {}, turnSin {};
 
     std::array<std::array<std::array<float, kAhead>, 2>, 2> reflected {}, reflectedWarm {}, overhead {};
-    std::array<std::array<std::array<float, kEarlyDiffSize>, 3>, 2> earlyCommonBuf {};
-    std::array<std::array<float, kEarlyDiffSize>, 2> earlySideBuf {};
-    std::array<float, kEarlyDiffSize> earlySidePreBuf {};
-    std::array<std::array<std::array<float, kDiffuserSize>, 4>, 2> diffuserBuffer {};
+    std::array<std::array<std::array<float, kEarlyDiffSize * MaximumRateMultiple>, 3>, 2> earlyCommonBuf {};
+    std::array<std::array<float, kEarlyDiffSize * MaximumRateMultiple>, 2> earlySideBuf {};
+    std::array<float, kEarlyDiffSize * MaximumRateMultiple> earlySidePreBuf {};
+    std::array<std::array<std::array<float, kDiffuserSize * MaximumRateMultiple>, 4>, 2> diffuserBuffer {};
     std::array<std::array<float, kDirectSize>, 2> directBuffer {};
 
     double lateM0Asked = 0.7071067811865476, lateS0Asked = 0.7071067811865476;
@@ -1618,11 +1645,16 @@ private:
     std::uint32_t placesRev = 0;
     double sampleRate = kReferenceRate, rateRatio = 1.0, modDepth = 0.25, headSpan = kHeadSamples;
 
-    // Large delay buffers placed LAST (1.50 MiB FDN + 0.50 MiB early buffers).
-    std::array<std::array<float, kShortCap + 1>, 8> naveShort {}, tranShort {};
-    std::array<std::array<float, kLongCap + 1>, 8> naveLong {}, tranLong {};
-    std::array<std::array<float, kEarlySize + kAhead>, kSources> earlyBuffer {}, earlyDiffBuffer {};
+    // Large delay buffers placed last. The 48 kHz FDN uses 1.50 MiB; the 192 kHz grid uses 6 MiB.
+    std::array<std::array<float, kShortCap * MaximumRateMultiple + 1>, 8> naveShort {}, tranShort {};
+    std::array<std::array<float, kLongCap * MaximumRateMultiple + 1>, 8> naveLong {}, tranLong {};
+    std::array<std::array<float, kEarlySize * MaximumRateMultiple + kAhead>, kSources> earlyBuffer {}, earlyDiffBuffer {};
 };
+
+// Full host-rate processor, or the compact specialization for engines that
+// convert their input to a grid at or below 48 kHz before reverberation.
+using Church = ChurchNetwork<4>;
+using Church48k = ChurchNetwork<1>;
 
 } // namespace protocodus::dsp::reverbs
 

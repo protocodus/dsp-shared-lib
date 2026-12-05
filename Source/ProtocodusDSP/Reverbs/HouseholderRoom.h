@@ -120,7 +120,7 @@ public:
     }
     void Process(double input, double& left, double& right) noexcept
     {
-        early[static_cast<std::size_t>(earlyPosition)] = static_cast<float>(input);
+        early[static_cast<std::size_t>(earlyPosition)] = math::FlushDenormal(static_cast<float>(input));
         const auto earlyAt = [&] (int delay)
         {
             return static_cast<double>(early[static_cast<std::size_t>(
@@ -147,7 +147,7 @@ public:
             const double past = line[static_cast<std::size_t>(
                 (diffuserPosition - diffuserLengths[index]) & (diffuserCapacity - 1))];
             const double fed = delayed + diffuserGains[index] * past;
-            line[static_cast<std::size_t>(diffuserPosition)] = static_cast<float>(fed);
+            line[static_cast<std::size_t>(diffuserPosition)] = math::FlushDenormal(static_cast<float>(fed));
             delayed = past - diffuserGains[index] * fed;
         }
         diffuserPosition = (diffuserPosition + 1) & (diffuserCapacity - 1);
@@ -180,8 +180,9 @@ public:
                 (1.0 - p[0]) * v[0] + p[0] * past[0],
                 (1.0 - p[1]) * v[1] + p[1] * past[1]);
 #endif
-            filtered.Store(&filterStates[index]);
-            (math::Double2::Load(&gains[index]) * filtered).Store(&outputs[index]);
+            const auto state = math::FlushDenormal(filtered);
+            state.Store(&filterStates[index]);
+            (math::Double2::Load(&gains[index]) * state).Store(&outputs[index]);
         }
         double sum = 0.0;
 #if defined(__clang__)
@@ -196,7 +197,7 @@ public:
 #pragma unroll
 #endif
         for (std::size_t index = 0; index < lineCount; ++index)
-            lines[index][writePos] = static_cast<float>((outputs[index] - householder) + inputShare);
+            lines[index][writePos] = math::FlushDenormal(static_cast<float>((outputs[index] - householder) + inputShare));
         position = (pos + 1) & (capacity - 1);
         double lateLeft = 0.0, lateRight = 0.0;
 #if defined(__clang__)
