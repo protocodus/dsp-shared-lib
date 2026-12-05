@@ -331,6 +331,17 @@ void HouseholderTailReachesDigitalSilence()
     for (int n = 0; n < 480000; ++n) room->Process(n == 0 ? 1.0 : 0.0, left, right);
     CHECK(left == 0.0 && right == 0.0);
     CHECK(reverbs::HouseholderRoomTestAccess::StoredTailIsZero(*room));
+
+    auto fresh = std::make_unique<reverbs::HouseholderRoom>();
+    fresh->Prepare(48000.0);
+    for (int n = 0; n < 16384; ++n)
+    {
+        const double impulse = n == 0 ? 1.0 : 0.0;
+        double expectedLeft, expectedRight;
+        fresh->Process(impulse, expectedLeft, expectedRight);
+        room->Process(impulse, left, right);
+        CHECK(left == expectedLeft && right == expectedRight);
+    }
 }
 
 // Before the 9 ms predelay and shortest 23.1 ms feedback line can return,

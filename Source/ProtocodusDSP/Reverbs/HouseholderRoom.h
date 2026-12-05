@@ -31,6 +31,7 @@ class HouseholderRoom
     std::array<std::array<float, capacity>, lineCount> lines {};
     std::array<int, lineCount> lengths {};
     int position { 0 };
+    int silentWrites { capacity };
     std::array<double, lineCount> gains {};
     std::array<double, lineCount> poles {};
     std::array<double, lineCount> filterStates {};
@@ -111,6 +112,7 @@ public:
         for (std::size_t index = 0; index < lineCount; ++index)
             clearBefore(lines[index].data(), capacity, lengths[index]);
         position = 0;
+        silentWrites = capacity;
         filterStates.fill(0.0);
         clearBefore(early.data(), earlyCapacity, earlyReach);
         earlyPosition = 0;
@@ -120,7 +122,24 @@ public:
     }
     void Process(double input, double& left, double& right) noexcept
     {
-        early[static_cast<std::size_t>(earlyPosition)] = math::FlushDenormal(static_cast<float>(input));
+        if (std::abs(input) < 1.0e-20)
+        {
+            if (silentWrites >= capacity) { left = right = 0.0; return; }
+            ProcessSample<true>(0.0, left, right);
+        }
+        else
+        {
+            silentWrites = 0;
+            ProcessSample<false>(input, left, right);
+        }
+    }
+
+private:
+    template <bool Decaying>
+    void ProcessSample(double input, double& left, double& right) noexcept
+    {
+        early[static_cast<std::size_t>(earlyPosition)] = static_cast<float>(input);
+        bool hasDiffuserState = false;
         const auto earlyAt = [&] (int delay)
         {
             return static_cast<double>(early[static_cast<std::size_t>(
@@ -147,7 +166,13 @@ public:
             const double past = line[static_cast<std::size_t>(
                 (diffuserPosition - diffuserLengths[index]) & (diffuserCapacity - 1))];
             const double fed = delayed + diffuserGains[index] * past;
-            line[static_cast<std::size_t>(diffuserPosition)] = math::FlushDenormal(static_cast<float>(fed));
+            float stored = static_cast<float>(fed);
+            if constexpr (Decaying)
+            {
+                stored = math::FlushDenormal(stored);
+                hasDiffuserState |= stored != 0.0f;
+            }
+            line[static_cast<std::size_t>(diffuserPosition)] = stored;
             delayed = past - diffuserGains[index] * fed;
         }
         diffuserPosition = (diffuserPosition + 1) & (diffuserCapacity - 1);
@@ -180,7 +205,7 @@ public:
                 (1.0 - p[0]) * v[0] + p[0] * past[0],
                 (1.0 - p[1]) * v[1] + p[1] * past[1]);
 #endif
-            const auto state = math::FlushDenormal(filtered);
+            const auto state = Decaying ? math::FlushDenormal(filtered) : filtered;
             state.Store(&filterStates[index]);
             (math::Double2::Load(&gains[index]) * state).Store(&outputs[index]);
         }
@@ -197,7 +222,18 @@ public:
 #pragma unroll
 #endif
         for (std::size_t index = 0; index < lineCount; ++index)
-            lines[index][writePos] = math::FlushDenormal(static_cast<float>((outputs[index] - householder) + inputShare));
+        {
+            const float stored = static_cast<float>((outputs[index] - householder) + inputShare);
+            lines[index][writePos] = Decaying ? math::FlushDenormal(stored) : stored;
+        }
+        if constexpr (Decaying)
+        {
+            // A full ring of zero writes drains every feedback line, diffuser
+            // and early tap. No hidden tail can wake a sleeping network.
+            const bool quiet = !hasDiffuserState && delayed == 0.0
+                && std::all_of(outputs.begin(), outputs.end(), [](double sample) { return sample == 0.0; });
+            silentWrites = quiet ? silentWrites + 1 : 0;
+        }
         position = (pos + 1) & (capacity - 1);
         double lateLeft = 0.0, lateRight = 0.0;
 #if defined(__clang__)
