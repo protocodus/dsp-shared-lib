@@ -80,6 +80,7 @@ Every header, what it gives you, where it came from and who uses it.
 | `Amps/PowerAmp.h` | a push-pull power amp from its phase inverter to the speaker, solved as one circuit with its feedback, presence and grid blocking, the output transformer and a speaker or resistive load, on a supply that sags by the rectifier's own law, biased as a technician biases it; Fender's Hot Rod Deluxe from its schematic and Hammond's replacement transformers | new | — |
 | `Amps/BassAmp.h` | `BassAmplifier`: `TubeStudio`, `RockStack` and `SolidPunch` electric bass heads with Clean/Overdrive/Distortion channels (parallel sub retention), 3-band EQ + Contour, dynamic B+ sag, and `LinearCircuit` loudspeaker coupling | Basstra's `BassAmp` | — |
 | `Filters/Biquad.h` | `Biquad` and `BiquadPair` second-order sections with denormal-safe tails and cookbook high-pass, low-pass, peak, high-shelf and band-pass designs, prewarped at their corner | Keyra's `PianoModel.cpp` (Binaurel `Filters.h`, Retra `Filters.h` and Reboot `Render/Filters.h` are the others to compare) | — |
+| `Dynamics/OutputStage.h` | `OutputStage<Channels>` with linked look-ahead peak limiting, optional soft-knee compression and the `kVuGuard` preset. Exposes the original `protocodus` names and their `dsp::dynamics` aliases | the Rack portfolio's shared output stage | — |
 | `Microphones/Microphone.h` | a microphone after its capsule: the first-order pattern, the gradient's lift near a source, its loss off axis, its maker's on-axis curve and its amplifier's second harmonic; the DPA 4006A, Schoeps MK 4 and MK 2S, Neumann M 150, Telefunken ELA M 251E, Shure SM57, Royer R-121 and Neumann U 87 Ai | Keyra's microphones in `PianoModel.cpp`, with the lift's leak made trapezoidal | — |
 | `Reverbs/StudioRoom.h` | the amp's living room (5 by 4 by 2.5 m, 0.5 s, the air's treble loss): image sources for each surface's first reflection, and the later reflections' diffuse field at Sabine's level, heard by two microphones as one field below the frequency their spacing parts it and two above | new | — |
 | `Speakers/Loudspeaker.h` | a speaker cabinet as the electrical load an amp drives (Small's equivalent circuit, closed or open back, any series and parallel wiring) and its cones' velocity; Celestion's Vintage 30, G12T-75 and A-Type from their published specifications, plus 15-inch and 10-inch bass drivers | new | — |
@@ -104,7 +105,6 @@ when the better copy changes its sound), and delete the product's copy.
 | `Oversampling/LinearPhaseHalfband.h` | linear-phase FIR halfband stages with a whole-sample delay | Unrest `Oversampler.h`, Retra and Lamer `Halfband.h`, Reboot `HalfbandKernel.h`, Trancera `Oversampling.h` |
 | `Oversampling/RateBridge.h` | a fixed-rate engine at any host rate | Oregana `RateBridge.h`, Trancera `Resampler.h` |
 | `Spectral/Fft.h` | real and complex FFTs with no allocation | Binaurel, Reform and Unrest `Fft.h` (three different ones) |
-| `Dynamics/OutputStage.h` | the output compressor and transparent peak limiter | the Rack repo's portfolio master, carried by Acukoto, Aculele, Aculyre, Acustra, Electry, Keyra, Oregana, Reboot and Respira |
 | `Circuits/PassiveCircuit.h` | the ramp-invariant pickup, pot and cable circuit | Electry `StratCircuit`, Basstra's copy |
 | `Pickups/PiezoCircuit.h` | a piezo element, its cable and preamp | Acustra, copied into Aculyre and Aculele |
 | `Pickups/MagneticPickup.h` | a magnetic pickup reading a string by the flux law | Electry, Basstra's copy |
@@ -165,6 +165,7 @@ C library on this machine.
 | 0.7.1 | Bass realism & cabinet voicing overhaul (`Speakers/Loudspeaker.h`, `Speakers/Radiation.h`, `Amps/BassAmp.h`, `Rigs/AmpRig.h`): deepened 15-inch/10-inch bass driver Fs and enclosure air compliance, added ported/body weight and tamed 1.5–4 kHz cone breakup peaks on `kBass115Cone`/`kBass810Cone`/`kBass410Cone`, lowered `BassAmplifier` rumble cutoff to 18 Hz, moved `preEmphasis` and tone-stack mids to warmer bass/low-mid centers, and added subtle even-harmonic preamp/transformer warmth. |
 | 0.8.0 | Per-microphone volume, constant-power pan, and phase invert (`Microphones/Microphone.h`, `Rigs/AmpRig.h`). |
 | 0.8.1 | Added `FlushDenormal(Float4)`, `Clamp` (`Double2`, `Float4`, scalar bounds), `Transpose4x4`, orthonormal `Hadamard4`/`Hadamard16`, and `CatmullRom` (`float`, `double`, `Float4`) to `Math/Simd.h`, with full vector/scalar lane parity tests. |
+| 0.10.0 | Added the portfolio output guard and its existing contract to `Dynamics/OutputStage.h`, preserving the original arithmetic, channel linking and latency. |
 
 ## Licensing
 
