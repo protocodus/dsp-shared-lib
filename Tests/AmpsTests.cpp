@@ -597,23 +597,80 @@ void PreampCost()
 void BassAmplifierModelsAndChannels()
 {
     static_assert(alignof(amps::BassAmplifier) <= 8, "Rack heap alignment");
+    tubes::TriodeModel preampTube, inverterTube;
+    tubes::PentodeModel tube6L6, tube6550;
+    preampTube.Prepare(tubes::k12AX7EHX);
+    inverterTube.Prepare(tubes::k12AX7);
+    tube6L6.Prepare(tubes::k6L6GC);
+    tube6550.Prepare(tubes::InParallel(tubes::k6550, 3));
+
+    double studioIdleBPlus = 0.0, rockIdleBPlus = 0.0;
+    double studioIdleScreen = 0.0, rockIdleScreen = 0.0;
+    {
+        auto amp = std::make_unique<amps::BassAmplifier>();
+        amp->Build(preampTube, inverterTube, tube6L6, tube6550, speakers::kBass15Driver, {1, 1, 0.14});
+        amp->Prepare(96000.0);
+
+        amp->SetModel(amps::BassModel::TubeStudio);
+        const auto& studioPwr = amp->ActivePowerAmp();
+        studioIdleBPlus = studioPwr.BPlus();
+        studioIdleScreen = studioPwr.ScreenSupply();
+        const double studioCathode = studioPwr.PlateCurrent(0) + studioPwr.ScreenCurrent(0);
+        CHECK(std::fabs(studioCathode - 0.035) < 1.0e-9);
+        CHECK(std::isfinite(studioPwr.BiasVolts()) && studioIdleBPlus > 350.0 && studioIdleBPlus < 450.0);
+
+        amp->SetModel(amps::BassModel::RockStack);
+        const auto& rockPwr = amp->ActivePowerAmp();
+        rockIdleBPlus = rockPwr.BPlus();
+        rockIdleScreen = rockPwr.ScreenSupply();
+        const double rockPerTubeCathode = (rockPwr.PlateCurrent(0) + rockPwr.ScreenCurrent(0)) / 3.0;
+        CHECK(std::fabs(rockPerTubeCathode - 0.035) < 1.0e-9);
+        CHECK(std::isfinite(rockPwr.BiasVolts()) && rockIdleBPlus > 500.0 && rockIdleBPlus < 600.0);
+        std::printf("Bass power idle: TubeStudio B+ %.1f V (35 mA/tube, bias %.2f V); "
+                    "RockStack B+ %.1f V (35 mA/tube x6, bias %.2f V)\n",
+                    studioIdleBPlus, studioPwr.BiasVolts(), rockIdleBPlus, rockPwr.BiasVolts());
+    }
+
+    auto measureThd = [](amps::BassAmplifier& amp, double driveVolts) {
+        const int period = 960; // 100 Hz at 96 kHz
+        const int settle = 10 * period, measure = 8 * period;
+        std::complex<double> fund = 0.0;
+        double sum = 0.0, squares = 0.0;
+        for (int n = 0; n < settle + measure; ++n)
+        {
+            const double phase = 2.0 * kPi * n / period;
+            const double v = amp.Process(driveVolts * std::sin(phase));
+            CHECK(std::isfinite(v));
+            if (n < settle)
+                continue;
+            fund += v * std::polar(1.0, -phase);
+            sum += v;
+            squares += v * v;
+        }
+        const double mean = sum / measure;
+        const double totalRms = std::sqrt(std::fmax(squares / measure - mean * mean, 0.0));
+        const double fundRms = std::abs(fund) * 2.0 / measure / std::sqrt(2.0);
+        return std::sqrt(std::fmax(totalRms * totalRms - fundRms * fundRms, 0.0)) / std::fmax(fundRms, 1.0e-12);
+    };
+
+    double studioSagDrop = 0.0, rockSagDrop = 0.0;
     for (auto model : {amps::BassModel::TubeStudio, amps::BassModel::RockStack, amps::BassModel::SolidPunch})
     {
-        amps::BassAmplifier amp;
-        amp.Build(speakers::kBass15Driver, {1, 1, 0.14});
-        amp.Prepare(96000.0);
-        amp.SetModel(model);
+        auto amp = std::make_unique<amps::BassAmplifier>();
+        amp->Build(preampTube, inverterTube, tube6L6, tube6550, speakers::kBass15Driver, {1, 1, 0.14});
+        amp->Prepare(96000.0);
+        amp->SetModel(model);
         double cleanRms = 0.0, odRms = 0.0, distRms = 0.0;
         const int n = 9600;
         auto runChannel = [&](amps::BassChannel ch, double gain) {
-            amp.Reset();
-            amp.SetChannel(ch);
-            amp.SetControls({gain, 0.5, 0.5, 0.5, 0.5, 0.5});
+            amp->Reset();
+            amp->SetChannel(ch);
+            amp->SetControls({gain, 0.5, 0.5, 0.5, 0.5, 0.5});
             double sum = 0.0;
             bool finite = true;
             for (int i = 0; i < n; ++i)
             {
-                const double v = amp.Process(0.32 * std::sin(2.0 * kPi * 82.4 * i / 96000.0));
+                const double v = amp->Process(0.32 * std::sin(2.0 * kPi * 82.4 * i / 96000.0));
                 finite = finite && std::isfinite(v);
                 if (i >= n / 2)
                     sum += v * v;
@@ -626,22 +683,60 @@ void BassAmplifierModelsAndChannels()
         distRms = runChannel(amps::BassChannel::Distortion, 0.8);
         CHECK(cleanRms > 1.0e-4 && odRms > 1.0e-4 && distRms > 1.0e-4);
 
+        // Harmonic distortion progression: Clean < Overdrive < Distortion.
+        amp->Reset();
+        amp->SetChannel(amps::BassChannel::Clean);
+        amp->SetControls({0.5, 0.5, 0.5, 0.5, 0.5, 0.5});
+        const double thdClean = measureThd(*amp, 0.35);
+        amp->SetChannel(amps::BassChannel::Overdrive);
+        amp->SetControls({0.7, 0.5, 0.5, 0.5, 0.5, 0.5});
+        const double thdOd = measureThd(*amp, 0.35);
+        amp->SetChannel(amps::BassChannel::Distortion);
+        amp->SetControls({0.9, 0.5, 0.5, 0.5, 0.5, 0.65});
+        const double thdDist = measureThd(*amp, 0.55);
+        std::printf("  BassAmp THD (model %d): Clean %.2f%%, OD %.2f%%, Dist %.2f%%\n",
+                    static_cast<int>(model), 100.0 * thdClean, 100.0 * thdOd, 100.0 * thdDist);
+        CHECK(thdClean < thdOd && thdOd < thdDist);
+
+        if (model == amps::BassModel::TubeStudio)
+            studioSagDrop = studioIdleScreen - amp->ActivePowerAmp().ScreenSupply();
+        else if (model == amps::BassModel::RockStack)
+            rockSagDrop = rockIdleScreen - amp->ActivePowerAmp().ScreenSupply();
+
         // Contour scoops ~400 Hz when turned up.
         auto run400 = [&](double contour) {
-            amp.Reset();
-            amp.SetChannel(amps::BassChannel::Clean);
-            amp.SetControls({0.3, 0.5, 0.5, 0.5, contour, 0.5});
+            amp->Reset();
+            amp->SetChannel(amps::BassChannel::Clean);
+            amp->SetControls({0.3, 0.5, 0.5, 0.5, contour, 0.5});
             double sum = 0.0;
             for (int i = 0; i < n; ++i)
             {
-                const double v = amp.Process(0.1 * std::sin(2.0 * kPi * 400.0 * i / 96000.0));
+                const double v = amp->Process(0.1 * std::sin(2.0 * kPi * 400.0 * i / 96000.0));
                 if (i >= n / 2)
                     sum += v * v;
             }
             return std::sqrt(sum / (n / 2));
         };
         CHECK(run400(1.0) < run400(0.0));
+
+        if (model != amps::BassModel::SolidPunch)
+        {
+            amp->Settle();
+            amp->Reset();
+            amp->SetChannel(amps::BassChannel::Clean);
+            amp->SetControls({0.5, 0.5, 0.5, 0.5, 0.5, 0.5});
+            double sink = 0.0;
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < 48000; ++i)
+                sink += amp->Process(0.3 * std::sin(2.0 * kPi * 82.4 * i / 96000.0));
+            const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / 48000.0;
+            std::printf("  BassAmp model %d costs %.0f ns/sample at 96 kHz (%g)\n",
+                        static_cast<int>(model), ns, sink * 0.0);
+        }
     }
+    std::printf("Bass B+ screen sag under heavy drive: TubeStudio -%.2f V vs RockStack -%.2f V\n",
+                studioSagDrop, rockSagDrop);
+    CHECK(studioSagDrop > 1.0 && rockSagDrop > 0.1 && studioSagDrop > rockSagDrop);
     std::printf("BassAmplifier: TubeStudio/RockStack/SolidPunch Clean/OD/Dist and Contour verified\n");
 }
 

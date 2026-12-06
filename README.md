@@ -8,6 +8,8 @@ them. Header-only C++17, free of JUCE, and built the way Reason's Rack
 Extension toolchain builds a device, so the same code runs in the plug-ins
 and in the Rack Extensions.
 
+> **Quick orientation:** See [llms.txt](llms.txt) for a compact LLM-ready header index and hard invariants, or [Docs/CATALOG.md](Docs/CATALOG.md) for domain decision matrices, reverb comparisons, latency/RT contracts, and copy-paste integration examples.
+
 ## What belongs here
 
 A component belongs here when it is **neutral**: it computes something
@@ -30,32 +32,48 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library; one folder per kind of component
+Source/ProtocodusDSP/   the library (37 headers across 13 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
-  Filters/              biquads, one-poles, delay lines, fractional delays
-  Oversampling/         halfband up- and down-samplers, rate bridges
-  Spectral/             FFTs
-  Dynamics/             the output compressor and peak limiter
-  Circuits/             circuit solvers: linear networks, passive pickup circuits
-  Semiconductors/       diodes and other junctions, for the circuit solvers
-  Tubes/                vacuum tube models
-  Pickups/              piezo and magnetic pickups
-  Amps/                 amplifier stages, power amps and complete amp models
-  Speakers/             loudspeaker drivers and cabinets
-  Microphones/          microphone models
-  Reverbs/              rooms and halls
-  Rigs/                 an amp, its cabinet, the room and the microphones together
+  Filters/              biquads, staggered serial cascades, multi-mode TPT SVF, delay lines, Hilbert quadrature
+  Oversampling/         halfband up- and down-samplers, rate bridges (planned)
+  Spectral/             radix-2 complex & packed real FFTs (ordered + bit-reversal-free convolution)
+  Dynamics/             output compressor/limiter (`OutputStage`), peak guards, lookahead window
+  Circuits/             circuit solvers: linear bilinear networks, passive/piezo circuits
+  Semiconductors/       diodes and junctions for the circuit solvers
+  Tubes/                vacuum tube models (triodes and pentodes)
+  Pickups/              piezo and magnetic pickups (planned)
+  Amps/                 tube circuit solver, preamps, push-pull power amps, bass amp heads
+  Speakers/             loudspeaker drivers, enclosures, and off-axis cone radiation
+  Microphones/          measured microphone capsules, patterns, and near-field proximity
+  Reverbs/              rooms, halls, and cruciform church models
+  Rigs/                 integrated amp, cabinet, room, microphones, and host-rate stage wrapper
   Tape/                 analog magnetic tape machine models
-  Testing/              the portfolio's test harnesses
+  Testing/              the portfolio's test harnesses (planned)
 Scripts/                the portfolio's build and validation scripts
 Tests/                  one suite per folder: Tests/<Folder>Tests.cpp is ProtocodusDSP.<Folder>
 Tools/                  benchmarks and table generators
-Docs/                   the research behind the models, by the portfolio's Docs/ taxonomy
+Docs/                   catalog (`CATALOG.md`) and model documentation
 ```
 
 Code lives in `namespace protocodus::dsp::<folder>`, in lower case
-(`protocodus::dsp::math::Tanh`). A folder appears when its first component
-does.
+(`protocodus::dsp::math::Tanh`; `Dynamics/OutputStage.h` defines its types in
+`namespace protocodus` and re-exports them via `using` in
+`protocodus::dsp::dynamics`). A folder appears when its first component does.
+
+## Quick selector
+
+| Need | Primary component | Key symbols |
+|---|---|---|
+| Fast audio math, dB/gain, bit casts, SIMD | `Math/` | `Tanh`, `Exp`, `DecibelsToGain`, `Double2`, `Float4`, `Hadamard8` |
+| Static or live-modulated EQ / SVF / delay / Hilbert | `Filters/` | `Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `TptSvfSection`, `DelayLine`, `HilbertTransformer` |
+| Complex / real FFT & unordered convolution | `Spectral/` | `ComplexFft`, `RealFft`, `ForwardUnordered`, `InverseUnordered` |
+| Output protection / true-ISP limiting | `Dynamics/` | `OutputStage`, `kVuGuard`, `kTruePeakLimiter`, `StereoPeakGuard` |
+| Bilinear RLC + pot solver / piezo DI | `Circuits/` | `LinearCircuit`, `PairedRows`, `PiezoPreamp` |
+| Nonlinear diodes, tubes, guitar/bass amps | `Semiconductors/`, `Tubes/`, `Amps/` | `DiodeModel`, `TriodeModel`, `PentodeModel`, `TubeCircuit`, `HotRodPreamp`, `PushPullAmp`, `BassAmplifier` |
+| Speaker impedance, cone radiation, mics | `Speakers/`, `Microphones/` | `Load`, `ConePath`, `Microphone` (8 studio mic presets) |
+| Rooms, church, concert hall reverb | `Reverbs/` | `StudioRoom` (`kLivingRoom`), `HouseholderRoom`, `AcousticCaptureRoom`, `LongCaptureRoom`, `Church`, `ConcertHall` |
+| Complete amp rig / host-rate stereo stage | `Rigs/` | `AmpRig`, `AmpStage` |
+| Analog magnetic tape emulation | `Tape/` | `TapeMachine` |
 
 ## In the library
 
@@ -65,25 +83,27 @@ Every header, what it gives you, where it came from and who uses it.
 | File | What it gives you | From | Used by |
 | --- | --- | --- | --- |
 | `Math/Builtins.h` | `Sqrt`, `Abs`, `Copysign`, `IsFinite`, bit casts, `FloorToInt`, `RoundToInt`, `PowerOfTwo`, `Min`/`Max`/`Clamp` and constants: each one instruction under the Rack's `-fno-builtin`; `Trunc`, `Floor`, `Ceil` and `Round`, bit for bit the C library's without its call | the `DspMath.h` of Oregana, Respira and Aculyre, Binaurel's `Builtins.h`, Retra's `RetraMath.h`; Press78's round | — |
-| `Math/FastMath.h` | `Exp2`, `Exp`, `Log`, `Log2`, `Log1p`, `Pow`, `Softplus`, `Tanh`, `TanhFast`, `Atan`, `Sin`, `Cos`, `SinCos`, `SinTurns`, `CosTurns`, `SinCosTurns`, `SinTurnsFast`, `CosTurnsFast`, `Tan`, `DecibelsToGain`, `GainToDecibels`, with no libm call; each with its tested error bound | Ceres's table exp2 (on 128 entries), ARM's table log, fdlibm's sin and cos, Cephes's tan, tanh and atan, YouKnow's PolyZoned tanh with its Hermite tail | — |
+| `Math/FastMath.h` | `Exp2`, `Exp`, `Log`, `Log2`, `Log1p`, `Pow`, `Softplus`, `Tanh`, `TanhFast`, `Atan`, `Atan2`, `Sin`, `Cos`, `SinCos`, `SinTurns`, `CosTurns`, `SinCosTurns`, `SinTurnsFast`, `CosTurnsFast`, `Tan`, `DecibelsToGain` and `GainToDecibels`, each with a tested error bound and no libm call | Ceres's table exp2 (on 128 entries), ARM's table log, fdlibm's sin and cos, Cephes's tan, tanh and atan, YouKnow's PolyZoned tanh with its Hermite tail | — |
 | `Math/ConstexprMath.h` | `ConstexprSqrt` (correctly rounded), `ConstexprExp` and `ConstexprLog` for tables built at compile time, the same on every platform | YouKnow's OTA noise and Retra's `RetraMath.h` each carried their own | — |
 | `Math/FastMathTables.h` | the tables `FastMath.h` reads, written by `Tools/generate_math_tables.py` from exact arithmetic; `ProtocodusDSP.MathTables` fails when they differ | new | — |
 | `Math/HermiteTable.h` | a smooth function of one variable as a table of cubic pieces, built at setup from the function and its slope, read per sample for both | new | — |
 | `Math/Random.h` | `Random`: SplitMix64 noise with `Uniform` and `Bipolar` on open ranges, a ziggurat `Gaussian` from one draw, and `Skip(n)` that jumps n draws exactly in one addition, for catching up and for a fixed value at any index | Ceres's SplitMix64 with skip, YouKnow's ziggurat; the xorshift and LCG noise of Acukoto, Aculyre, Aculele, Acustra, Electry, Keyra, Oregana, Respira, Binaurel, Remit and Retra | — |
-| `Math/Simd.h` | `Double2` and `Float4`: two doubles or four floats to an instruction under the Rack's toolchain, each lane bit for bit the scalar arithmetic; packed and aligned as their lane, so they can be members on the Rack's 8-byte heap; `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `FlushDenormal`, `Sqrt`, `Sum`, `Low`, `High`, `Transpose4x4`, `Hadamard4`, `Hadamard16`, `CatmullRom`; arrays with the same results elsewhere | Keyra's `Four.h`, Maremba's `SimdLanes.h`, Aculyre's `Pair.h`, Oregana's `DspMath.h`, YouKnow's `Double2`, Binaurel's, Remit's and Unrest's `Simd.h` | — |
-| `Circuits/LinearCircuit.h` | any circuit of resistors, capacitors, inductors and pots, driven by voltage and current inputs, as a discrete state space (trapezoidal, the bilinear transform); re-discretised when a pot moves, keeping its charge; the steady state for constant inputs | new | — |
+| `Math/Simd.h` | `Double2`, `Float2` and `Float4` pack two doubles, two floats or four floats at lane alignment for the Rack's heap. Lane arithmetic matches the scalar fallback bit for bit. Includes `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `FlushDenormal`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16` and `CatmullRom` | Keyra's `Four.h`, Maremba's `SimdLanes.h`, Aculyre's `Pair.h`, Oregana's `DspMath.h`, YouKnow's `Double2`, Binaurel's, Remit's and Unrest's `Simd.h` | `StudioRoom`, `AcousticCaptureRoom` |
+| `Circuits/LinearCircuit.h` | any circuit of resistors, capacitors, inductors and pots, driven by voltage and current inputs, as a discrete state space (trapezoidal, the bilinear transform); `PairedRows` for parallel vector accumulation; re-discretised when a pot moves, keeping its charge; the steady state for constant inputs | new | — |
 | `Circuits/PiezoPreamp.h` | physical DI voltage from an open-circuit piezo element, including the loaded cable, diode protection, bootstrapped preamp and seven-sample band-limited rail clipping | Acustra, Aculele, Aculyre | Acustra, Aculele, Aculyre |
 | `Circuits/PiezoBlampTable.h` | 129 fractional positions of the twelve-sample integrated sinc correction for the preamp’s rail crossings | the three instruments’ identical generated tables | `PiezoPreamp` |
-| `Semiconductors/Diode.h` | a junction diode's current and its slope for a Newton solver: Shockley's law behind the bulk's series resistance, tabulated, continuing as straight lines beyond the table; the R3000 rectifier from MCC's curve | new | — |
+| `Semiconductors/Diode.h` | a junction diode's current and its slope for a Newton solver: Shockley's law behind the bulk's series resistance, tabulated (`HermiteTable<4096>`), continuing as straight lines beyond the table; `kR3000` and `k1N4148` | new | — |
 | `Tubes/Triode.h` | a triode's plate and grid currents and their slopes for a Newton solver (Dempwolf and Zölzer's law); two measured 12AX7s | new (Retra's 12AX7 and Electry's tube tables are earlier work) | — |
-| `Tubes/Pentode.h` | a pentode's or beam tetrode's plate, screen and grid currents and their slopes (Koren's law and grid diode), a plate below its cathode drawing nothing; tubes in parallel as one; the 6L6GC, EL34 and 6550 | new | — |
-| `Amps/TubeCircuit.h` | triodes, pentodes and diodes inside any linear circuit, solved by Newton's method each sample from the last sample's currents, each step held to Armijo's rule on the residuals' squares and a sample's last step on the last factors, or for the tubes' voltages where a current meets a large impedance; grid loads for chaining circuits at tube grids, the operating point, and the small-signal gain for Miller capacitances | new | — |
+| `Tubes/Pentode.h` | a pentode's or beam tetrode's plate, screen and grid currents and their slopes (Koren's law and grid diode), a plate below its cathode drawing nothing; tubes in parallel as one (`InParallel`); the 6L6GC, EL34 and 6550 | new | — |
+| `Amps/TubeCircuit.h` | triodes, pentodes and diodes inside any linear circuit, solved by Newton's method each sample from the last sample's currents, each step held to Armijo's rule on the residuals' squares and a sample's last step on the last factors, or for the tubes' voltages where a current meets a large impedance; grid loads for chaining circuits at tube grids, the operating point, O(1) idle state snapshots (`SaveIdle`/`RestoreIdle`), and the small-signal gain for Miller capacitances | new | — |
 | `Amps/HotRodPreamp.h` | Fender's Hot Rod Deluxe preamp from its schematic: four 12AX7 stages, the Volume and Drive paths, the tone stack, the relays and JFETs of Normal, Drive and More Drive, and the zeners at its output; its tapers and audio-taper pots | new | — |
-| `Amps/PowerAmp.h` | a push-pull power amp from its phase inverter to the speaker, solved as one circuit with its feedback, presence and grid blocking, the output transformer and a speaker or resistive load, on a supply that sags by the rectifier's own law, biased as a technician biases it; Fender's Hot Rod Deluxe from its schematic and Hammond's replacement transformers | new | — |
-| `Amps/BassAmp.h` | `BassAmplifier`: `TubeStudio`, `RockStack` and `SolidPunch` electric bass heads with Clean/Overdrive/Distortion channels (parallel sub retention), 3-band EQ + Contour, dynamic B+ sag, and `LinearCircuit` loudspeaker coupling | Basstra's `BassAmp` | — |
-| `Filters/Biquad.h` | `Biquad` and `BiquadPair` second-order sections with denormal-safe tails and cookbook high-pass, low-pass, peak, high-shelf and band-pass designs, prewarped at their corner | Keyra's `PianoModel.cpp` (Binaurel `Filters.h`, Retra `Filters.h` and Reboot `Render/Filters.h` are the others to compare) | — |
-| `Filters/TptStateVariable.h` | Prewarped topology-preserving state-variable filter, integrator reconstruction on retune, and scalar or SIMD updates for low/band/high audio and band detectors | Convretor and Lamer’s two-pole sections, Recut’s detector banks | Binaurel, Convretor, Lamer, Recut, Retra, Unrest |
-| `Dynamics/OutputStage.h` | `OutputStage<Channels>` with linked look-ahead peak limiting, optional soft-knee compression and the `kVuGuard` preset. Exposes the original `protocodus` names and their `dsp::dynamics` aliases | the Rack portfolio's shared output stage | Electry, Acukoto, Aculele, Aculyre, Acustra, Basstra, Keyra, Oregana, Reboot, Respira |
+| `Amps/PowerAmp.h` | a push-pull power amp from its phase inverter to the speaker, solved as one circuit with its feedback, presence and grid blocking, the output transformer and a speaker or resistive load, on a supply that sags by the rectifier's own law, biased as a technician biases it; Fender's Hot Rod Deluxe, B-15N studio bass (2x 6L6GC), and SVT rock bass (6x 6550) designs | new | — |
+| `Amps/BassAmp.h` | `BassAmplifier`: `TubeStudio` (12AX7 + 6L6GC `PushPullAmp`), `RockStack` (12AX7 + 6x 6550 `PushPullAmp`) and `SolidPunch` electric bass heads with Clean/Overdrive/Distortion channels (parallel sub retention), 3-band EQ + Contour, and loudspeaker coupling | Basstra's `BassAmp` | — |
+| `Filters/Biquad.h` | `Biquad`, `BiquadPair` (`Double2`), and staggered-wavefront serial cascades `BiquadCascade2` (`Double2`) & `BiquadCascade4` (`Float4`) with zero added latency, in-place block processing, denormal-safe tails, and prewarped cookbook designs. `SetCoefficients`/`SetBoth` preserve delay state; `DesignPeakFromAmplitude`/`DesignShelfFromAmplitude` retain poles at 0 dB | Keyra's `PianoModel.cpp` (Binaurel `Filters.h`, Retra `Filters.h` and Reboot `Render/Filters.h` are the others to compare) | `TapeMachine` |
+| `Filters/DelayLine.h` | Fixed-storage power-of-two delay line (`DelayLine<T, Capacity>`) and free fractional polynomial interpolators (`InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange5`) with non-finite/out-of-bounds delay clamping | new | — |
+| `Filters/Hilbert.h` | 17th-order elliptic halfband polyphase allpass network (`HilbertTransformer`) packed in `Double2` lanes for wideband 90-degree quadrature `AnalyticSample` pairs and ripple-free `Envelope` detection | new | — |
+| `Filters/TptStateVariable.h` | Prewarped topology-preserving state-variable filter, integrator reconstruction on retune, scalar or SIMD updates (`TptSvfCoefficients<T>`), plus multi-mode trapezoidal `TptSvfSection<T>` / `TptSvf<T>` (`LowPass`, `BandPass`, `HighPass`, `Notch`, `AllPass`, `Peak`, `LowShelf`, `HighShelf`) safe for per-sample sweeps | Convretor and Lamer’s two-pole sections, Recut’s detector banks | Binaurel, Convretor, Lamer, Recut, Retra, Unrest |
+| `Dynamics/OutputStage.h` | `OutputStage<Channels>` with linked look-ahead peak limiting, optional L1-guarded 4x polyphase true-ISP peak detection + 30 ms LF hold (`kTruePeakLimiter`), optional soft-knee compression (`kVuGuard`) | the Rack portfolio's shared output stage & Maremba's true-ISP detector | Electry, Acukoto, Aculele, Aculyre, Acustra, Basstra, Keyra, Oregana, Reboot, Respira |
 | `Dynamics/SlidingMinimum.h` | Fixed-storage minimum gain over a look-ahead window; supports float and double and non-power-of-two capacities | Maremba true-peak protection and the portfolio output stage | `OutputStage`, Maremba |
 | `Dynamics/StereoPeakGuard.h` | Zero-latency linked peak gain with instant attack, exponential recovery and gain-reduction metering | Ceres and Press78 Rack output protection | Ceres, Press78 |
 | `Microphones/Microphone.h` | a microphone after its capsule: the first-order pattern, the gradient's lift near a source, its loss off axis, its maker's on-axis curve and its amplifier's second harmonic; the DPA 4006A, Schoeps MK 4 and MK 2S, Neumann M 150, Telefunken ELA M 251E, Shure SM57, Royer R-121 and Neumann U 87 Ai | Keyra's microphones in `PianoModel.cpp`, with the lift's leak made trapezoidal | — |
@@ -98,6 +118,7 @@ Every header, what it gives you, where it came from and who uses it.
 | `Rigs/AmpRig.h` | guitar and bass amps on a living room's floor, heard by two microphones: `HotRod` or `BassTubeStudio`/`BassRockStack`/`BassSolidPunch` at an oversampled rate to the speaker's cone, then open 1x12, closed 4x12, or bass 1x15/8x10/4x10 cones, their reflections and the room's later field reaching each microphone at the host's; each microphone's type, position, distance and angle, its level kept as it moves, and one off putting the other on both sides; the room's share, from none to the whole room; amp, channel and cabinet switched under a fade | new | — |
 | `Rigs/AmpStage.h` | `AmpStage`: shared host-rate stereo wrapper around `AmpRig` with 2x Kaiser (23-tap) halfband upsampling/decimation, 10 ms continuous control smoothing, warmup, glitch-free bypass crossfade, per-cabinet normalization, and non-finite input sanitization | Electry's `StratAmp` and Basstra's `BassAmp` | — |
 | `Tape/TapeMachine.h` | `TapeMachine`: stereo and mono magnetic tape machine processor with `Thru`/`Input`/`Sync`/`Repro` paths, adaptive 12-pole elliptic halfband oversampling, prewarped NAB/IEC1/IEC2 emphasis and exact reciprocal de-emphasis, AC-biased Jiles-Atherton hysteresis plus a fast allpass-split p-norm behavioral engine, speed-dependent head contour, modulation and cubic oxide noise, quadrature hum, Hermite wow/flutter, AM flutter, crosstalk and VU ballistics | new | — |
+| `Spectral/Fft.h` | Fixed-size zero-allocation `ComplexFft<T, Size>` and packed `RealFft<T, Size>` with precomputed `FastMath` twiddles, `alignof <= 8`, ordered transforms, and bit-reversal-free `ForwardUnordered` / `InverseUnordered` convolution mode (`Multiply`, `MultiplyAccumulate`, `MultiplyBins`) | new | — |
 
 ## Planned
 
@@ -110,11 +131,10 @@ when the better copy changes its sound), and delete the product's copy.
 | --- | --- | --- |
 | `Math/CpuFeatures.h` | AVX2 detection with no runtime library | Aculyre and Acukoto `CpuFeatures.h` |
 | `Filters/Thiran.h`, `Filters/StringLoss.h` | the fractional-delay allpass design and a string's loss sections | Acustra, copied unchanged into Aculyre and Aculele |
-| `Filters/DelayLine.h`, the one-poles | an interpolated delay line and the one-pole filters | Binaurel `Filters.h`, `DelayLine.h`; Retra `Filters.h`; Reboot `Render/Filters.h` |
+| `Filters/OnePole.h` | one-pole smoothing and leaky integrator filters | Binaurel `Filters.h`, Retra `Filters.h`; Reboot `Render/Filters.h` |
 | `Oversampling/PolyphaseHalfband.h` | low-latency IIR halfband stages, 2x to 16x | Maremba `Oversampler.h`, copied into Respira `Decimator.h` |
 | `Oversampling/LinearPhaseHalfband.h` | linear-phase FIR halfband stages with a whole-sample delay | Unrest `Oversampler.h`, Retra and Lamer `Halfband.h`, Reboot `HalfbandKernel.h`, Trancera `Oversampling.h` |
 | `Oversampling/RateBridge.h` | a fixed-rate engine at any host rate | Oregana `RateBridge.h`, Trancera `Resampler.h` |
-| `Spectral/Fft.h` | real and complex FFTs with no allocation | Binaurel, Reform and Unrest `Fft.h` (three different ones) |
 | `Circuits/PassiveCircuit.h` | the ramp-invariant pickup, pot and cable circuit | Electry `StratCircuit`, Basstra's copy |
 | `Pickups/MagneticPickup.h` | a magnetic pickup reading a string by the flux law | Electry, Basstra's copy |
 | `Amps/` | the other two preamps and power amps, and three guitar amp models with clean, overdrive and distortion channels | new, for Electry; Basstra adds its bass amps |
@@ -184,6 +204,7 @@ C library on this machine.
 | 0.17.0 | Added the long capture room for Aculyre and Acukoto, with native-rate delay lines and calibration shared by preset engines at the same sample rate. |
 | 0.18.0 | Shared the look-ahead minimum with Maremba and the zero-latency stereo peak guard between the Ceres and Press78 Rack adapters. |
 | 0.19.0 | Extracted the golden-ratio (`phi`) and Fibonacci concert-hall reverb (`Reverbs/ConcertHall.h`) from Keyra, offering room, hall, and church reverbs together with `StudioRoom`/`AcousticCaptureRoom`/`LongCaptureRoom` and `Church`. |
+| 0.20.0 | Added `Float2`, two-lane swaps, eight-point Walsh-Hadamard transforms and four-quadrant `Atan2`. StudioRoom shares the unscaled transform. Biquads gained a Q-parameterized low shelf, state-preserving coefficient setters and `DesignShelfFromAmplitude` for live retuning through 0 dB. TapeMachine uses the shared biquads and their `1e-100` state floor, preserves calibration EQ history across trim changes and flushes processed mono and stereo float output below `1e-20` in magnitude to zero. `Dynamics/OutputStage.h` added opt-in L1-guarded 4x polyphase true-ISP detection and 30 ms LF hold (`LimiterSettings` / `kTruePeakLimiter`) while keeping default mode bit-exact. `Amps/BassAmp.h` and `Amps/PowerAmp.h` upgraded `TubeStudio` (B-15N 12AX7 + 2x 6L6GC) and `RockStack` (SVT 12AX7 + 6x 6550) from behavioral waveshapers to schematic `TubeCircuit` + `PushPullAmp` models. Added staggered-wavefront serial biquad cascades (`BiquadCascade2`, `BiquadCascade4`), multi-mode modulation-safe `TptSvfSection`/`TptSvf`, `Filters/DelayLine.h` (`Linear`, `Hermite3`, `BSpline3`, `Lagrange5`), `Filters/Hilbert.h` (`HilbertTransformer`), and `Spectral/Fft.h` (`ComplexFft` with unordered DIF/DIT convolution and `RealFft`). |
 
 ## Licensing
 

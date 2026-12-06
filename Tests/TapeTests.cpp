@@ -7,12 +7,17 @@
 
 #include "ProtocodusDSP/Tape/TapeMachine.h"
 
+#include <algorithm>
+#include <array>
+#include <cfenv>
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 using namespace protocodus::dsp::tape;
+namespace math = protocodus::dsp::math;
 
 namespace {
 
@@ -303,6 +308,171 @@ void CheckJilesAthertonLinearityAndCompression()
     }
 }
 
+void CheckCalibrationEqRetune()
+{
+    constexpr double fs = 48000.0, input = 0.25;
+    struct Trim { double lfDial, hfDial, dcLevel, maxStep; };
+    const Trim trims[] = {
+        {10.0, 5.0, input * std::pow(10.0, 4.0 / 20.0), 0.002}, // +4 dB at DC
+        {5.0, 10.0, input, 1.0e-12},                            // +4 dB at Nyquist
+    };
+    for (SignalPath path : {SignalPath::Sync, SignalPath::Repro})
+        for (const auto& trim : trims)
+        {
+            CalibrationEq eq;
+            eq.Configure(fs, trim.lfDial, trim.hfDial, trim.lfDial, trim.hfDial);
+            double previous = 0.0;
+            for (int i = 0; i < 4096; ++i)
+                previous = eq.Process(input, path);
+            CHECK(std::fabs(previous - trim.dcLevel) < 1.0e-9);
+
+            eq.Configure(fs, 5.0, 5.0, 5.0, 5.0);
+            double maxStep = 0.0;
+            for (int i = 0; i < 4096; ++i)
+            {
+                const double next = eq.Process(input, path);
+                maxStep = std::fmax(maxStep, std::fabs(next - previous));
+                previous = next;
+            }
+            CHECK(maxStep < trim.maxStep);
+            CHECK(std::fabs(previous - input) < 1.0e-9);
+        }
+
+    // Retune during the high shelf's step response, while it still has a transient.
+    CalibrationEq eq;
+    eq.Configure(fs, 5.0, 5.0, 5.0, 10.0);
+    eq.Process(input, SignalPath::Repro);
+    CalibrationEq running = eq;
+    const double expected = running.Process(input, SignalPath::Repro);
+    CHECK(std::fabs(expected - input) > 1.0e-3);
+    eq.Configure(fs, 5.0, 5.0, 5.0, 5.0);
+    CHECK(std::fabs(eq.Process(input, SignalPath::Repro) - expected) < 1.0e-12);
+}
+
+void CheckCalibrationEqPathSwitch()
+{
+    constexpr int fs = 48000, block = fs / 10;
+    Parameters p;
+    p.engine = EngineMode::Behavioral;
+    p.path = SignalPath::Repro;
+    p.autoCal = false;
+    p.reproLfTrim = p.reproHfTrim = p.syncLfTrim = p.syncHfTrim = 10.0; // +4 dB
+    p.noiseEnabled = false;
+    p.wowFlutterDepth = p.amFlutterDepth = 0.0;
+
+    TapeMachine tape;
+    tape.Prepare(fs);
+    tape.SetParameters(p);
+    std::array<double, block> left, right;
+    for (int i = 0; i < block; ++i)
+    {
+        left[i] = 0.25 * std::cos(2.0 * kPi * 100.0 * i / fs);
+        right[i] = -left[i];
+    }
+    tape.ProcessStereo(left.data(), right.data(), block);
+    CHECK(std::fabs(left.back()) > 1.0e-3 && std::fabs(right.back()) > 1.0e-3);
+
+    const auto processSilence = [&] {
+        left.fill(0.0);
+        right.fill(0.0);
+        tape.ProcessStereo(left.data(), right.data(), block);
+    };
+    p.path = SignalPath::Sync;
+    tape.SetParameters(p);
+    for (int i = 0; i < fs; i += block)
+        processSilence();
+    p.path = SignalPath::Repro;
+    tape.SetParameters(p);
+    processSilence();
+
+    for (int i = 0; i < block; ++i)
+    {
+        CHECK(math::IsFinite(left[i]) && math::IsFinite(right[i]));
+        CHECK(std::fabs(left[i]) < 1.0e-12 && std::fabs(right[i]) < 1.0e-12);
+    }
+}
+
+void CheckPeakingEqRetune()
+{
+    constexpr double fs = 48000.0, freq = 100.0, q = 0.707, amplitude = 0.25;
+    constexpr int samples = 4800; // Ten periods at 100 Hz.
+    const double w = 2.0 * kPi * freq / fs;
+    Biquad peak;
+    peak.SetPeakingEq(fs, freq, q, 6.0);
+    double previous = 0.0;
+    for (int i = 0; i <= samples; ++i)
+        previous = peak.Process(amplitude * std::cos(w * i));
+    CHECK(std::fabs(previous - amplitude * std::pow(10.0, 6.0 / 20.0)) < 1.0e-9);
+
+    peak.SetPeakingEq(fs, freq, q, 0.0);
+    double maxStep = 0.0;
+    for (int i = 1; i <= samples; ++i)
+    {
+        const double next = peak.Process(amplitude * std::cos(w * i));
+        maxStep = std::fmax(maxStep, std::fabs(next - previous));
+        previous = next;
+    }
+    // The retune at the crest stays within the boosted tone's maximum slope.
+    std::printf("100 Hz tape peak retune: largest sample step %.3g\n", maxStep);
+    CHECK(maxStep < 2.0 * amplitude * w);
+    CHECK(std::fabs(previous - amplitude) < 1.0e-9);
+}
+
+void CheckFloatOutputTails()
+{
+#if defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#endif
+    struct Sample { double input; float expected; };
+    constexpr Sample cases[] = {
+        {5.0e-21, 0.0f}, {1.0e-20, 1.0e-20f}, {2.0e-20, 2.0e-20f},
+        {1.0e-300, 0.0f}, {std::numeric_limits<double>::denorm_min(), 0.0f}
+    };
+    for (const auto& sample : cases)
+        for (float sign : {-1.0f, 1.0f})
+        {
+            const volatile double input = sign * sample.input;
+            std::feclearexcept(FE_UNDERFLOW);
+            const volatile float output = detail::NarrowToFloat(input);
+            CHECK(std::fetestexcept(FE_UNDERFLOW) == 0);
+            CHECK(output == sign * sample.expected);
+        }
+
+    constexpr int fs = 48000, burst = fs / 20, length = burst + 2 * fs;
+    Parameters p;
+    p.engine = EngineMode::Behavioral;
+    p.path = SignalPath::Repro;
+    p.noiseEnabled = false;
+    p.wowFlutterDepth = 0.0;
+    p.amFlutterDepth = 0.0;
+
+    std::vector<float> left(length), right(length), mono(length);
+    for (int i = 0; i < burst; ++i)
+    {
+        left[i] = mono[i] = static_cast<float>(0.25 * std::sin(2.0 * kPi * 4000.0 * i / fs));
+        right[i] = -left[i];
+    }
+    TapeMachine tape;
+    tape.Prepare(fs);
+    tape.SetParameters(p);
+    std::feclearexcept(FE_UNDERFLOW);
+    tape.ProcessStereo(left.data(), right.data(), length);
+    CHECK(std::fetestexcept(FE_UNDERFLOW) == 0);
+    tape.Reset();
+    std::feclearexcept(FE_UNDERFLOW);
+    tape.ProcessMono(mono.data(), length);
+    CHECK(std::fetestexcept(FE_UNDERFLOW) == 0);
+
+    for (const auto* channel : {&left, &right, &mono})
+    {
+        const auto tail = channel->begin() + burst, end = channel->end();
+        CHECK(std::any_of(tail, end, [](float x) { return std::fabs(x) > 1.0e-3f; }));
+        for (float x : *channel)
+            CHECK(x == 0.0f || std::fabs(x) >= 1.0e-20f);
+        CHECK(channel->back() == 0.0f);
+    }
+}
+
 void CheckEndToEndEnginesPathsAndCrosstalk()
 {
     for (EngineMode eng : {EngineMode::Physical, EngineMode::Behavioral})
@@ -397,6 +567,10 @@ int main()
     CheckQuadratureOscStability();
     CheckHarmonicExciterSymmetry();
     CheckJilesAthertonLinearityAndCompression();
+    CheckCalibrationEqRetune();
+    CheckCalibrationEqPathSwitch();
+    CheckPeakingEqRetune();
+    CheckFloatOutputTails();
     CheckEndToEndEnginesPathsAndCrosstalk();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Tape");
 }

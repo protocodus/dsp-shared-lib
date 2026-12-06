@@ -338,6 +338,32 @@ inline double Atan(double x) noexcept
     return Copysign(result, x);
 }
 
+// Four-quadrant arctangent, within 3 ulp of atan2. Reduce to the octant
+// whose tangent is at most one, then restore the quadrant and sign.
+inline double Atan2(double y, double x) noexcept
+{
+    if (x != x || y != y)
+        return detail::kNaN;
+    const double ax = Abs(x), ay = Abs(y);
+    const int gap = static_cast<int>(BitsOf(ay) >> 52) - static_cast<int>(BitsOf(ax) >> 52);
+    // At a gap above 60 bits the smaller component cannot move pi/2 or pi
+    // by half an ulp. Only an angle near zero needs the tiny quotient.
+    if (gap > 60)
+        return Copysign(kHalfPi, y);
+    if (gap < -60)
+    {
+        if (x < 0.0)
+            return Copysign(kPi, y);
+        return gap < -1075 ? Copysign(0.0, y) : y / ax;
+    }
+    if (ay > ax)
+        return Copysign(kHalfPi - Copysign(Atan(ax / ay), x), y);
+
+    // Equal magnitudes include both infinities and both signed zeros.
+    const double angle = ax == ay ? (ax == 0.0 ? 0.0 : 0.25 * kPi) : Atan(ay / ax);
+    return Copysign(Copysign(1.0, x) < 0.0 ? kPi - angle : angle, y);
+}
+
 // Sine and cosine in radians, within 0.8 ulp for |x| < 1.6e6 (see
 // ReduceHalfPi); NaN at infinity. SinCos gives both for one reduction.
 inline void SinCos(double x, double& s, double& c) noexcept

@@ -222,25 +222,19 @@ private:
     void Mix(const math::Double2 (&p)[4], double input, double& first, double& second) noexcept
     {
         constexpr double kScale = 0.35355339059327376; // 1 / sqrt(8)
-        const math::Double2 a0 = p[0] + p[1], a1 = p[0] - p[1];
-        const math::Double2 a2 = p[2] + p[3], a3 = p[2] - p[3];
-        const math::Double2 b0 = a0 + a2, b2 = a0 - a2;
-        const math::Double2 b1 = a1 + a3, b3 = a1 - a3;
-        const double o0 = b0[0] + b0[1], o4 = b0[0] - b0[1];
-        const double o1 = b1[0] + b1[1], o5 = b1[0] - b1[1];
-        const double o2 = b2[0] + b2[1], o6 = b2[0] - b2[1];
-        const double o3 = b3[0] + b3[1], o7 = b3[0] - b3[1];
-        first = o1 * kScale;
-        second = o2 * kScale;
+        math::Double2 p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
+        math::Hadamard8Unscaled(p0, p1, p2, p3);
+        first = p1[0] * kScale;
+        second = p2[0] * kScale;
         const math::Double2 s = math::Double2::Splat(kScale);
         const math::Double2 in = math::Double2::Splat(input);
         // kInput = {1, -1, -1, 1, -1, 1, 1, -1} -> pairs (0,4)=(1,-1), (1,5)=(-1,1), (2,6)=(-1,1), (3,7)=(1,-1)
         const math::Double2 posNeg = math::Double2::Of(1.0, -1.0);
         const math::Double2 negPos = math::Double2::Of(-1.0, 1.0);
-        lines[head][0] = s * math::MulAdd(math::Double2::Of(o0, o4), posNeg, in);
-        lines[head][1] = s * math::MulAdd(math::Double2::Of(o1, o5), negPos, in);
-        lines[head][2] = s * math::MulAdd(math::Double2::Of(o2, o6), negPos, in);
-        lines[head][3] = s * math::MulAdd(math::Double2::Of(o3, o7), posNeg, in);
+        lines[head][0] = s * math::MulAdd(p0, posNeg, in);
+        lines[head][1] = s * math::MulAdd(p1, negPos, in);
+        lines[head][2] = s * math::MulAdd(p2, negPos, in);
+        lines[head][3] = s * math::MulAdd(p3, posNeg, in);
     }
 
     // The energy of the network's impulse response with each line losing

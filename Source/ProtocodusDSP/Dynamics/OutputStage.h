@@ -27,7 +27,8 @@
 // once every kControlPeriod frames, and only while the compressor is over its
 // knee, so it suits the Rack toolchain's -fno-builtin; Prepare() calls it.
 
-#include "SlidingMinimum.h"
+#include "ProtocodusDSP/Dynamics/SlidingMinimum.h"
+#include "ProtocodusDSP/Math/Builtins.h"
 
 #include <algorithm>
 #include <array>
@@ -36,6 +37,30 @@
 #include <cstdint>
 
 namespace protocodus {
+
+namespace detail {
+
+// Four-times Kaiser (beta 8.6) polyphase true-peak detector kernel (Maremba):
+// three fractional phases (0.25, 0.50, 0.75) plus actual samples, 32 taps per
+// phase. Detector only; the delayed audio never passes through this FIR.
+inline constexpr int kTruePeakTaps = 32;
+inline constexpr double kTruePeakMaximumL1 = 2.366697;
+inline constexpr float kTruePeakPhases[3][kTruePeakTaps] = {
+    {-7.00001474e-05f, 0.000220266113f, -0.000525522802f, 0.00107626955f, -0.00199127034f, 0.0034211427f, -0.00555404229f, 0.00862740539f, -0.0129540749f, 0.0189812593f, -0.027427651f, 0.0396273099f, -0.0585226417f, 0.0923178345f, -0.17567198f, 0.899440885f, 0.297454894f, -0.122530997f, 0.0725760162f, -0.0479313731f, 0.0329323784f, -0.0228396431f, 0.0157190468f, -0.0106103271f, 0.00695584388f, -0.00438623596f, 0.00263106194f, -0.00147962093f, 0.00076348742f, -0.000348489208f, 0.000130399872f, -3.16281512e-05f},
+    {-6.85502091e-05f, 0.000242014372f, -0.000608378963f, 0.0012863545f, -0.00243347371f, 0.0042509078f, -0.00699039409f, 0.0109679177f, -0.0165939108f, 0.0244411789f, -0.0354011506f, 0.05106638f, -0.0747888237f, 0.115296774f, -0.204789385f, 0.63412255f, 0.63412255f, -0.204789385f, 0.115296774f, -0.0747888237f, 0.05106638f, -0.0354011506f, 0.0244411789f, -0.0165939108f, 0.0109679177f, -0.00699039409f, 0.0042509078f, -0.00243347371f, 0.0012863545f, -0.000608378963f, 0.000242014372f, -6.85502091e-05f},
+    {-3.16281512e-05f, 0.000130399872f, -0.000348489208f, 0.00076348742f, -0.00147962093f, 0.00263106194f, -0.00438623596f, 0.00695584388f, -0.0106103271f, 0.0157190468f, -0.0228396431f, 0.0329323784f, -0.0479313731f, 0.0725760162f, -0.122530997f, 0.297454894f, 0.899440885f, -0.17567198f, 0.0923178345f, -0.0585226417f, 0.0396273099f, -0.027427651f, 0.0189812593f, -0.0129540749f, 0.00862740539f, -0.00555404229f, 0.0034211427f, -0.00199127034f, 0.00107626955f, -0.000525522802f, 0.000220266113f, -7.00001474e-05f}
+};
+
+} // namespace detail
+
+struct LimiterSettings {
+    float ceiling = 0.84139514f;     // -1.5 dBFS (OutputStage::kCeiling)
+    double releaseSeconds = 0.08;    // exponential release time constant
+    double holdSeconds = 0.0;        // 0 = no hold; e.g. 0.030 for 30 ms LF hold
+    bool truePeak = false;           // L1-guarded 4x polyphase FIR + sinusoidal inter-sample estimator
+};
+
+inline constexpr LimiterSettings kTruePeakLimiter { 0.84139514f, 0.06, 0.03, true };
 
 // The compressor in front of the limiter; the default is none. It reads the
 // louder channel's power, as Reason's channel meter does, smoothed over
@@ -83,9 +108,20 @@ public:
     }
 
     void Prepare(double sampleRate, const CompressorSettings& compressor = {}) noexcept {
+        Prepare(sampleRate, compressor, {});
+    }
+
+    void Prepare(double sampleRate, const CompressorSettings& compressor,
+                 const LimiterSettings& limiter) noexcept {
         delay_ = DelayFor(sampleRate);
         window_ = delay_ + 1;
-        decay_ = static_cast<float>(std::exp(-1.0 / (kReleaseSeconds * sampleRate)));
+        ceiling_ = std::max(limiter.ceiling, 1.0e-6f);
+        const double releaseSeconds = std::max(limiter.releaseSeconds, 1.0e-6);
+        decay_ = static_cast<float>(std::exp(-1.0 / (releaseSeconds * sampleRate)));
+        holdFrames_ = limiter.holdSeconds > 0.0 ? static_cast<int>(std::ceil(limiter.holdSeconds * sampleRate)) : 0;
+        truePeak_ = limiter.truePeak;
+        gainWindow_ = truePeak_ ? std::max(1, window_ - (detail::kTruePeakTaps - 1)) : window_;
+        firSkipThreshold_ = static_cast<float>(static_cast<double>(ceiling_) / detail::kTruePeakMaximumL1);
         compressing_ = compressor.ratio > 1.0;
         slope_ = 1.0 - 1.0 / std::max(compressor.ratio, 1.0);
         thresholdDb_ = compressor.thresholdDb;
@@ -109,10 +145,16 @@ public:
         gains_.fill(1.0f);
         held_.Reset();
         reduction_ = 0.0f;
-        sum_ = static_cast<double>(window_);
+        sum_ = static_cast<double>(gainWindow_);
         reduced_ = 0;
         frame_ = 0;
-        delayIndex_ = windowIndex_ = 0;
+        delayIndex_ = windowIndex_ = firWrite_ = 0;
+        holdRemaining_ = 0;
+        previous1_.fill(0.0);
+        previous2_.fill(0.0);
+        for (auto& channel : firHistory_)
+            channel.fill(0.0f);
+        firHotFrames_.fill(0);
     }
 
     [[nodiscard]] int DelaySamples() const noexcept { return delay_; }
@@ -160,33 +202,94 @@ private:
     }
 
     void Limit(std::array<float, Channels>& frame) noexcept {
-        float peak = 0.0f;
-        for (const float sample : frame)
-            peak = std::max(peak, sample < 0.0f ? -sample : sample);
-        const float need = peak > kCeiling ? kCeiling / peak : 1.0f;
+        float need = 1.0f;
+        if (!truePeak_) {
+            float peak = 0.0f;
+            for (const float sample : frame)
+                peak = std::max(peak, sample < 0.0f ? -sample : sample);
+            need = peak > ceiling_ ? ceiling_ / peak : 1.0f;
+        } else {
+            double peak = 0.0;
+            const std::size_t write = static_cast<std::size_t>(firWrite_);
+            for (std::size_t ch = 0; ch < Channels; ++ch) {
+                const float sampleF = frame[ch];
+                const double c = static_cast<double>(sampleF);
+                const double absC = dsp::math::Abs(c);
+                double chPeak = absC;
+                const double a = previous2_[ch];
+                const double b = previous1_[ch];
+                const double absA = dsp::math::Abs(a);
+                const double absB = dsp::math::Abs(b);
+                if (absB > 1.0e-12 && absB >= absA && absB >= absC) {
+                    const double cosw = (a + c) / (2.0 * b);
+                    const double denom = 1.0 - cosw * cosw;
+                    if (denom > 1.0e-12) {
+                        const double diff = c - a;
+                        const double ampSq = b * b + (diff * diff) / (4.0 * denom);
+                        chPeak = dsp::math::Max(chPeak, dsp::math::Sqrt(dsp::math::Min(2.0 * b * b, ampSq)));
+                    }
+                }
+                previous2_[ch] = b;
+                previous1_[ch] = c;
+
+                auto& history = firHistory_[ch];
+                history[write] = history[write + detail::kTruePeakTaps] = sampleF;
+                if (dsp::math::Abs(sampleF) > firSkipThreshold_)
+                    firHotFrames_[ch] = detail::kTruePeakTaps;
+                if (firHotFrames_[ch] > 0) {
+                    --firHotFrames_[ch];
+                    const float* samples = history.data() + write + 1;
+                    for (const auto& phase : detail::kTruePeakPhases) {
+                        float sum = 0.0f;
+                        for (int tap = 0; tap < detail::kTruePeakTaps; ++tap)
+                            sum += phase[tap] * samples[tap];
+                        chPeak = dsp::math::Max(chPeak, dsp::math::Abs(static_cast<double>(sum)));
+                    }
+                }
+                peak = dsp::math::Max(peak, chPeak);
+            }
+            firWrite_ = firWrite_ + 1 == detail::kTruePeakTaps ? 0 : firWrite_ + 1;
+            need = peak > static_cast<double>(ceiling_)
+                ? static_cast<float>(static_cast<double>(ceiling_) / peak)
+                : 1.0f;
+        }
 
         const float hold = held_.Push(need, frame_, static_cast<std::size_t>(window_));
 
-        // Immediate attack, exponential release. The release decays the
-        // reduction, 1 minus the gain, rather than raising the gain toward 1:
-        // near 1, a float gain's step would fall under its rounding and stall
-        // short of 1. A reduction under 1e-6 is none.
-        float released = reduction_ * decay_;
-        if (released < 1.0e-6f)
-            released = 0.0f;
-        reduction_ = std::max(1.0f - hold, released);
+        // Immediate attack, optional LF hold, exponential release on reduction (1 - gain).
+        const float neededReduction = 1.0f - hold;
+        if (holdFrames_ == 0) {
+            float released = reduction_ * decay_;
+            if (released < 1.0e-6f)
+                released = 0.0f;
+            reduction_ = std::max(neededReduction, released);
+        } else {
+            if (hold < 1.0f && neededReduction >= reduction_) {
+                reduction_ = neededReduction;
+                holdRemaining_ = holdFrames_;
+            } else if (hold < 1.0f && hold <= (1.0f - reduction_) * 1.001f) {
+                holdRemaining_ = holdFrames_;
+            } else if (holdRemaining_ > 0) {
+                --holdRemaining_;
+            } else {
+                float released = reduction_ * decay_;
+                if (released < 1.0e-6f)
+                    released = 0.0f;
+                reduction_ = std::max(neededReduction, released);
+            }
+        }
         const float gain = 1.0f - reduction_;
 
         // The window's mean, exactly 1 while every gain in it is.
         const float leaving = gains_[static_cast<std::size_t>(windowIndex_)];
         gains_[static_cast<std::size_t>(windowIndex_)] = gain;
-        windowIndex_ = windowIndex_ + 1 == window_ ? 0 : windowIndex_ + 1;
+        windowIndex_ = windowIndex_ + 1 == gainWindow_ ? 0 : windowIndex_ + 1;
         reduced_ += (gain < 1.0f ? 1 : 0) - (leaving < 1.0f ? 1 : 0);
         sum_ += static_cast<double>(gain) - static_cast<double>(leaving);
         if (reduced_ == 0)
-            sum_ = static_cast<double>(window_);
+            sum_ = static_cast<double>(gainWindow_);
         const float applied = reduced_ == 0
-            ? 1.0f : std::min(1.0f, static_cast<float>(sum_ / static_cast<double>(window_)));
+            ? 1.0f : std::min(1.0f, static_cast<float>(sum_ / static_cast<double>(gainWindow_)));
 
         for (std::size_t channel = 0; channel < Channels; ++channel) {
             const float out = delayed_[channel][static_cast<std::size_t>(delayIndex_)];
@@ -208,18 +311,27 @@ private:
     std::array<std::array<float, kMaximumDelay>, Channels> delayed_ {};
     dsp::dynamics::SlidingMinimum<float, 2048> held_; // power of two above kMaximumDelay
     std::array<float, kMaximumDelay + 1> gains_ {};
+    std::array<double, Channels> previous1_ {}, previous2_ {};
+    std::array<std::array<float, detail::kTruePeakTaps * 2>, Channels> firHistory_ {};
+    std::array<int, Channels> firHotFrames_ {};
+    float ceiling_ = kCeiling;
+    float firSkipThreshold_ = 0.3555145f;
     float reduction_ = 0.0f;
     double sum_ = 2.0;
     int reduced_ = 0;
     std::uint64_t frame_ = 0;
-    int delayIndex_ = 0, windowIndex_ = 0;
-    int delay_ = 1, window_ = 2;
+    int delayIndex_ = 0, windowIndex_ = 0, firWrite_ = 0;
+    int delay_ = 1, window_ = 2, gainWindow_ = 2;
+    int holdFrames_ = 0, holdRemaining_ = 0;
+    bool truePeak_ = false;
     float decay_ = 0.0f;
 };
 } // namespace protocodus
 
 namespace protocodus::dsp::dynamics {
 using ::protocodus::CompressorSettings;
+using ::protocodus::kTruePeakLimiter;
 using ::protocodus::kVuGuard;
+using ::protocodus::LimiterSettings;
 using ::protocodus::OutputStage;
 } // namespace protocodus::dsp::dynamics

@@ -1,0 +1,264 @@
+# Protocodus DSP Catalog (`v0.20.0`)
+
+Reference guide for choosing, placing, and integrating the 37 headers across 13 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+
+---
+
+## 1. Decision Matrices by Domain
+
+### Math (`namespace protocodus::dsp::math`)
+
+| When to choose | Header | Key symbols |
+|---|---|---|
+| Libm-free scalar IEEE ops, bit casts (`-fno-builtin`-safe), rounding, subnormal flush, pi/ln constants | `Math/Builtins.h` | `Sqrt`, `Abs`, `Copysign`, `IsFinite`, `BitsOf`, `DoubleFromBits`, `FloorToInt`, `RoundToInt`, `Trunc`, `Floor`, `Ceil`, `Round`, `FlushDenormal`, `PowerOfTwo`, `Min`, `Max`, `Clamp`, `kPi`, `kTwoPi`, `kHalfPi`, `kLn2`, `kLog2e`, `kSqrt2` |
+| Compile-time / `constexpr` square root, exponential, and natural log for static tables | `Math/ConstexprMath.h` | `ConstexprSqrt`, `ConstexprExp`, `ConstexprLog`, `kConstexprInfinity`, `kConstexprNaN` |
+| High-throughput transcendental math, waveshaping, dB conversion on audio thread | `Math/FastMath.h` | `Exp2`, `Exp`, `Log`, `Log2`, `Log1p`, `Pow`, `Softplus`, `Tanh`, `TanhFast`, `Atan`, `Atan2`, `Sin`, `Cos`, `SinCos`, `SinTurns`, `CosTurns`, `SinCosTurns`, `SinTurnsFast`, `CosTurnsFast`, `Tan`, `DecibelsToGain`, `GainToDecibels`, `LogParts` |
+| Internal `constexpr` lookup tables backing `FastMath.h` (`math::detail`) | `Math/FastMathTables.h` | `kExp2Table`, `kLogTable`, `kLog2Table`, `kTanhFastFine`, `kTanhFastTail` |
+| Smooth $C^1$ cubic Hermite lookup table evaluated for `{value, slope}` at runtime | `Math/HermiteTable.h` | `HermiteTable<Size>` |
+| Deterministic SplitMix64 uniform/bipolar PRNG + ziggurat Gaussian noise with O(1) `Skip(n)` | `Math/Random.h` | `Random`, `Ziggurat`, `ZigguratProposal` |
+| Portable SIMD lanes (`alignof <= 8`), 4x4 transpose, FDN Hadamard mixing, Catmull-Rom interpolation | `Math/Simd.h` | `Double2`, `Float2`, `Float4`, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `FlushDenormal`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom` |
+
+### Filters (`namespace protocodus::dsp::filters`)
+
+| When to choose | Header | Key symbols |
+|---|---|---|
+| Static or live-modulated RBJ EQ / filter stages (`Biquad`, stereo `BiquadPair` on `Double2`, or staggered-wavefront serial cascades `BiquadCascade2` / `BiquadCascade4`) | `Filters/Biquad.h` | `Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `Shape` (`HighPass`, `LowPass`, `BandPass`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `SetCoefficients`, `SetBoth`, `Retune`, `RetuneBoth`, `Clear`, `FlushDenormals` |
+| Fixed-storage fractional delay line with linear / cubic Hermite / cubic B-spline / 5th-order Lagrange interpolation | `Filters/DelayLine.h` | `DelayLine<T, Capacity>`, `DelayInterpolation`, `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange5` |
+| Wideband 90-degree quadrature analytic signal `(inPhase, quadrature)` and ripple-free instantaneous envelope (`Double2` polyphase allpass) | `Filters/Hilbert.h` | `AnalyticSample`, `HilbertTransformer` (`Process`, `Envelope`, `Clear`) |
+| Zero-delay topology-preserving SVF with core bands and multi-mode trapezoidal EQ sections safe for audio-rate sweeps | `Filters/TptStateVariable.h` | `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>`, `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>` |
+
+> [!TIP]
+> For modulated parametric EQs, call `DesignPeakFromAmplitude` or `DesignShelfFromAmplitude` with `amplitudeSqrt` ($10^{\text{dB}/40}$) and apply coefficients via `SetCoefficients` / `SetBoth` so poles are preserved at 0 dB and delay state stays intact.
+
+### Dynamics (`namespace protocodus::dsp::dynamics`)
+
+| When to choose | Header | Key symbols |
+|---|---|---|
+| Full output protection stage: optional VU-ballistic soft compressor + 2 ms lookahead ceiling limiter (or 4x Kaiser FIR true-ISP limiter) | `Dynamics/OutputStage.h` | **Defined in `protocodus`, re-exported via `using` in `protocodus::dsp::dynamics`**: `OutputStage<Channels>`, `CompressorSettings`, `kVuGuard`, `LimiterSettings`, `kTruePeakLimiter` |
+| Zero-latency stereo-linked sample-peak gain reducer when the caller owns trim, bypass, and output rounding | `Dynamics/StereoPeakGuard.h` | `PeakRecovery` (`Decay`, `Increment`), `StereoPeakGuard<PeakRecovery>` |
+| Fixed-capacity O(1) sliding-window minimum tracker (e.g., lookahead limiter envelope) | `Dynamics/SlidingMinimum.h` | `SlidingMinimum<Sample, Capacity>` |
+
+### Circuits (`namespace protocodus::dsp::circuits`)
+
+| When to choose | Header | Key symbols |
+|---|---|---|
+| Exact bilinear (trapezoidal) state-space solver for any RLC + transformer + pot network with charge preservation and O(1) DC steady state | `Circuits/LinearCircuit.h` | `Taper` (`Linear`, `Audio`, `ReverseAudio`), `TaperFraction`, `PairedRows<Rows, Columns>`, `LinearCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs>` |
+| Open-circuit piezo transducer + cable + bootstrapped OPA2134 DI preamp with 7-sample BLAMP rail clipping | `Circuits/PiezoPreamp.h` | `PiezoPreamp` (`latencySamples = 7`) |
+| Internal 129-position 12-sample integrated-sinc BLAMP correction table (`circuits::detail`) | `Circuits/PiezoBlampTable.h` | Internal table consumed by `PiezoPreamp` |
+
+### Semiconductors & Tubes (`protocodus::dsp::semiconductors`, `protocodus::dsp::tubes`)
+
+| When to choose | Header | Key symbols |
+|---|---|---|
+| Tabulated Shockley diode + series resistance with exact C1 slope and linear continuation for Newton solvers | `Semiconductors/Diode.h` | `DiodeParameters`, `DiodeCurrent`, `DiodeModel` (`HermiteTable<4096>`), `kR3000`, `k1N4148` |
+| Dempwolf & Zölzer triode plate/grid currents and derivatives for circuit solvers | `Tubes/Triode.h` | `TriodeParameters`, `TriodeCurrents`, `TriodeModel`, `k12AX7`, `k12AX7EHX` |
+| Koren pentode / beam-tetrode plate/screen/grid currents (`InParallel` scaling for matched tubes) | `Tubes/Pentode.h` | `PentodeParameters`, `PentodeCurrents`, `PentodeModel`, `k6L6GC`, `kEL34`, `k6550`, `InParallel` |
+
+### Amps (`namespace protocodus::dsp::amps`)
+
+| When to choose | Header | Key symbols |
+|---|---|---|
+| Generalized Armijo-damped Newton solver embedding triodes, pentodes, and diodes inside `LinearCircuit` | `Amps/TubeCircuit.h` | `TubeCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs, MaxCurrents=2>` (`AddTriode`, `AddPentode`, `AddDiode`, `Settle`, `SaveIdle`, `RestoreIdle`) |
+| Complete Fender Hot Rod Deluxe preamp (4x 12AX7, Normal/Drive/MoreDrive, tone stack, zeners) | `Amps/HotRodPreamp.h` | `AudioTaper`, `HotRodPreamp` (`Channel::{Normal, Drive, MoreDrive}`) |
+| Class-AB push-pull power stage with sagging rectifier supply, phase inverter, OT, and loudspeaker coupling | `Amps/PowerAmp.h` | `PushPullDesign`, `PushPullAmp`, `HotRodDeluxe()`, `BassTubeStudioDesign()`, `BassRockStackDesign()` |
+| Complete electric bass amplifier heads with Clean/Overdrive/Distortion channels and EQ/Contour | `Amps/BassAmp.h` | `BassModel` (`TubeStudio` 2x 6L6GC, `RockStack` 6x 6550, `SolidPunch`), `BassChannel`, `BassAmplifier` |
+
+### Speakers, Microphones & Rigs (`speakers`, `microphones`, `rigs`)
+
+| When to choose | Header | Key symbols |
+|---|---|---|
+| Loudspeaker electromechanical voice-coil + enclosure impedance load for `PushPullAmp` / `LinearCircuit` | `Speakers/Loudspeaker.h` | `DriverParameters`, `Cabinet`, `LoadElements`, `LoudspeakerParts`, `Load`, `AddLoudspeaker`, `SetLoudspeaker`, `kCelestionAType`, `kCelestionG12T75`, `kCelestionVintage30`, `kCelestionF12X200`, `kBass15Driver`, `kBass10SealedDriver`, `kBass10StudioDriver` |
+| Off-axis cone diffraction, breakup radiation, and distance/air attenuation (`ConePath`) | `Speakers/Radiation.h` | `ConeParameters`, `Cone`, `ConePath`, `ConePower`, `PistonLevel`, `kATypeCone`, `kG12T75Cone`, `kVintage30Cone`, `kBass115Cone`, `kBass810Cone`, `kBass410Cone` |
+| Measured studio microphone capsule (first-order polar pattern, near-field proximity lift, off-axis tilt, on-axis EQ, 2nd harmonic) | `Microphones/Microphone.h` | `MicrophoneParameters`, `Microphone`, `kDpa4006A`, `kSchoepsMk4`, `kSchoepsMk2S`, `kNeumannM150`, `kTelefunkenElaM251E`, `kShureSm57`, `kRoyerR121`, `kNeumannU87Ai` |
+| Integrated amp + cabinet + dual-mic + living-room processor | `Rigs/AmpRig.h` | `Amp`, `Cabinet`, `AmpControls`, `kMicrophoneTypes`, `kMicrophoneList`, `MicPlacement`, `AmpRig` |
+| Turnkey stereo host-rate amp/cab stage with auto 2x Kaiser oversampling (`< 88.2 kHz`), 10 ms slew, warmup, bypass crossfade | `Rigs/AmpStage.h` | `AmpStageConfig`, `AmpStageSettings`, `AmpStage` |
+
+### Reverbs & Tape (`protocodus::dsp::reverbs`, `protocodus::dsp::tape`)
+
+| When to choose | Header | Key symbols |
+|---|---|---|
+| Physically calibrated living room reflections + 8-line Hadamard diffuse field (pairs with `AmpRig`) | `Reverbs/StudioRoom.h` | `Point`, `Room`, `DiffuseField`, `kLivingRoom`, `Image`, `Turn`, `Reflection` |
+| Small room with 6 early taps/side + 4 Dattorro input diffusers + 8-line Householder FDN | `Reverbs/HouseholderRoom.h` | `HouseholderRoom` |
+| Small acoustic capture room with 10 image paths to spaced cardioids + 8-line FDN | `Reverbs/AcousticCaptureRoom.h` | `AcousticCaptureRoomDesign`, `AcousticCaptureRoomCore`, `AcousticCaptureRoom` |
+| Native-grid long-decay acoustic room variant calibrated to match capture-room wet return balance | `Reverbs/LongCaptureRoom.h` | `LongCaptureRoom` |
+| Cruciform two-volume cathedral/church reverb with coupled 16+16 Hadamard FDN and M/S diffusers | `Reverbs/Church.h` | `ChurchNetwork<MaxStages>`, `Church` (up to 192 kHz), `Church48k` (`<= 48 kHz`) |
+| Golden-ratio / Fibonacci concert hall with 13 geometric reflections + 32-line modulated Hadamard FDN | `Reverbs/ConcertHall.h` | `ConcertHallSizing`, `ConcertHallGeometry`, `ConcertHallDesign`, `ConcertHallNetwork<...>`, `ConcertHall` (up to 192 kHz), `ConcertHall48k` (`<= 48 kHz`) |
+| Analog magnetic tape machine (Thru/Input/Sync/Repro, Jiles-Atherton hysteresis or p-norm, flutter, crosstalk, VU) | `Tape/TapeMachine.h` | `SignalPath`, `EngineMode`, `TapeSpeed`, `TapeFormulation`, `EmphasisStandard`, `Parameters`, `TapeMachine` |
+
+### Spectral (`namespace protocodus::dsp::spectral`)
+
+| When to choose | Header | Key symbols |
+|---|---|---|
+| Fixed-size zero-allocation complex or packed real radix-2 FFT, plus DIF/DIT bit-reversal-free convolution | `Spectral/Fft.h` | `ComplexFft<T, Size>` (`Forward`, `Inverse`, `ForwardUnordered`, `InverseUnordered`, `BitReverse`, `Multiply`, `MultiplyAccumulate`), `RealFft<T, Size>` (`Forward`, `Inverse`, `MultiplyBins`) |
+
+---
+
+## 2. Six-Reverb Comparison
+
+| Reverb | Acoustic Space & Origin | Early Field | Late Network | Sample-Rate Variants / Decay |
+|---|---|---|---|---|
+| `Reverbs/StudioRoom.h` | `5 x 4 x 2.5 m` living room (paired with `Speakers::ConePath` & `AmpRig`) | 6 image-source first reflections | 8-line Hadamard FDN + ISO 9613-1 air loss | Arbitrary host/oversampled rate; `0.5 s` LF / `0.384 s` @ 8 kHz |
+| `Reverbs/HouseholderRoom.h` | Small acoustic room (Aculyre / Acukoto) | 6 early reflections per side | 4 Dattorro allpass diffusers + 8-line Householder FDN | Up to `192 kHz`; `1.1 s` low / `0.45 s` high RT60 |
+| `Reverbs/AcousticCaptureRoom.h` | `5.2 x 4.1 x 2.7 m` capture room (Acustra / Aculele) | 10 image paths to spaced cardioid pair | 4 allpasses + 8 prime-length FDN lines | `AcousticCaptureRoomDesign::Decay` (`Capture`, `Long`); up to `64 kHz` control design / oversampled buffer variants |
+| `Reverbs/LongCaptureRoom.h` | Native-grid capture geometry (lyre / koto) | Shared `AcousticCaptureRoomCore<true>` geometry + 150 Hz HPF | 8-line FDN with `-1.10 dB` (`kReturnTrim`) return match | `22.05..192 kHz`; `1.1 s` DC / `0.45 s` @ 4 kHz RT60 |
+| `Reverbs/Church.h` | Cruciform church (Nave + Transept/Crossing) | Geometric Nave + Crossing early reflections + 3-stage Schroeder + `>160 Hz` M/S Side diffuser | Coupled 16+16 Hadamard networks via unitary Givens aperture + freeze | `Church` (`MaxStages=4`, up to 192 kHz), `Church48k` (`MaxStages=1`, `<= 48 kHz`) |
+| `Reverbs/ConcertHall.h` | Golden-ratio (`1 : phi : phi^2`) Concert Hall (Keyra) | 13 geometric reflections (5 walls + canopy + 7 second-order) + 4-stage Fibonacci diffuser | 32-line Hadamard FDN (16 modulated lines, 8 dispersion allpasses, Thue-Morse outputs) | `ConcertHall` (up to 192 kHz), `ConcertHall48k` (`<= 48 kHz`); `0.340 s .. 2.330 s` RT60 |
+
+---
+
+## 3. Placement, Latency & Real-Time Contract
+
+- **Alignment**: Every member in every header aligns to at most `8` bytes (`Double2` is `alignof == 8`; `Float2` and `Float4` are `alignof == 4`), compatible with Reason's 8-byte Rack heap allocator.
+- **Heap vs. Stack**: Heap-allocate (`std::make_unique`) large stateful processors once in `Prepare()` / construction: `AmpRig`, `AmpStage` (~300 KB inside `AmpRig`), `BassAmplifier`, `PushPullAmp`, `HotRodPreamp`, `ConcertHall` / `ConcertHall48k`, `Church` / `Church48k`, `TapeMachine`, `HouseholderRoom`, `AcousticCaptureRoom`, `LongCaptureRoom`, and large `DelayLine` / `ComplexFft` / `RealFft` instances. Small primitives (`Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `TptSvf`, `HilbertTransformer`, `Random`, `Microphone`, `StereoPeakGuard`, `OutputStage`) may live by value inside owning structs.
+- **Latency**:
+  - Zero-latency: `Math/*`, `Filters/*` (including `BiquadCascade2`, `BiquadCascade4`, `TptSvf`, `HilbertTransformer`), `StereoPeakGuard`, `LinearCircuit`, `TubeCircuit`, `Microphone`, and direct `Reverbs/*` paths (except internal pre-delay where musical).
+  - `Circuits/PiezoPreamp.h`: `PiezoPreamp::latencySamples` (`7` samples).
+  - `Dynamics/OutputStage.h`: `OutputStage::DelaySamples()` = `DelayFor(sampleRate)` (`2 ms` rounded down to a multiple of 4 samples, clamped `[4, 1536]`). Same lookahead budget covers `kTruePeakLimiter` mode when active.
+  - `Rigs/AmpStage.h`: Introduces halfband upsampler/decimator group delay when `hostRate < 88200` Hz (1x bypass at `>= 88200` Hz).
+- **Real-Time Call Rules**:
+  - **Setup-time only**: `Prepare(...)`, `Settle(...)`, `Build(...)`, `SaveIdle(...)`.
+  - **Audio-thread O(1) safe**: `Process(...)`, `Clear()`, `Reset()` (including `BassAmplifier::Reset()`, `PushPullAmp::Reset()`, and `TubeCircuit::Reset()`/`RestoreIdle()`, which restore pre-settled idle state without re-running Newton settling), `Retune(...)`, `SetCoefficients(...)`.
+
+---
+
+## 4. Integration Recipes
+
+### CMake (`Native VST3 / AU / CLAP / Standalone`)
+
+```cmake
+add_subdirectory(External/ProtocodusDSP)
+target_link_libraries(MyProductDSP PRIVATE Protocodus::DSP)
+```
+
+For Reason Rack Extensions (`build45.py`), add `External/ProtocodusDSP/Source` to the include path (never a subfolder of `Source/`) and include `"ProtocodusDSP/<Folder>/<Header>.h"`.
+
+### Live EQ Retuning (`Filters/Biquad.h`)
+
+```cpp
+#include "ProtocodusDSP/Filters/Biquad.h"
+
+namespace filters = protocodus::dsp::filters;
+filters::Biquad eq;
+// Inside SetParameters (audio thread, keeps delay state and 0 dB poles):
+const auto designed = filters::DesignPeakFromAmplitude(1200.0, 0.9, 1.4125375446, sampleRate);
+eq.SetCoefficients(designed);
+const float out = static_cast<float>(eq.Process(static_cast<double>(in)));
+```
+
+### Stereo Master Safety Limiter with True-Peak Mode (`Dynamics/OutputStage.h`)
+
+```cpp
+#include "ProtocodusDSP/Dynamics/OutputStage.h"
+
+namespace dyn = protocodus::dsp::dynamics;
+dyn::OutputStage<2> stage;
+// Setup thread:
+stage.Prepare(sampleRate, dyn::kVuGuard, dyn::kTruePeakLimiter);
+// Audio thread per frame:
+std::array<float, 2> frame { left, right };
+stage.Process(frame);
+```
+
+### Host-Rate Guitar / Bass Amp Stage (`Rigs/AmpStage.h`)
+
+```cpp
+#include "ProtocodusDSP/Rigs/AmpStage.h"
+
+auto amp = std::make_unique<protocodus::dsp::rigs::AmpStage>();
+protocodus::dsp::rigs::AmpStageConfig config;
+amp->Prepare(sampleRate, config); // setup thread only
+```
+
+### Measured Microphone Capsule (`Microphones/Microphone.h`)
+
+```cpp
+#include "ProtocodusDSP/Microphones/Microphone.h"
+
+namespace mics = protocodus::dsp::microphones;
+mics::Microphone mic;
+mic.Prepare(mics::kNeumannU87Ai, sampleRate);
+mic.SetNearField(0.25, 343.2);
+mic.SetAngle(0.8660254); // 30 deg off axis
+const double signal = mic.Process(pascals);
+```
+
+### Staggered Serial Biquad Cascade (`Filters/Biquad.h`)
+
+Zero added latency, safe for in-place buffers (`in == out`), ~1.94× (`BiquadCascade2`) and ~1.97× (`BiquadCascade4`) block throughput over scalar chains:
+
+```cpp
+#include "ProtocodusDSP/Filters/Biquad.h"
+
+namespace filters = protocodus::dsp::filters;
+filters::BiquadCascade4 chain;
+chain.Set(0, filters::Design(filters::Shape::HighPass, 80.0, 0.707, 0.0, sampleRate));
+chain.Set(1, filters::Design(filters::Shape::Peak, 1200.0, 1.4, 4.5, sampleRate));
+chain.Set(2, filters::Design(filters::Shape::Peak, 3500.0, 2.0, -3.5, sampleRate));
+chain.Set(3, filters::Design(filters::Shape::HighShelf, 8000.0, 0.707, 2.5, sampleRate));
+chain.ProcessBlock(block, block, numSamples); // in-place safe
+```
+
+### Modulation-Safe Multi-Mode TPT SVF (`Filters/TptStateVariable.h`)
+
+Safe for per-sample cutoff/gain sweeps in `float` or `double` without resetting integrator state:
+
+```cpp
+#include "ProtocodusDSP/Filters/TptStateVariable.h"
+
+namespace filters = protocodus::dsp::filters;
+filters::TptSvf<float> svf;
+svf.SetCoefficients(filters::TptSvfSection<float>::Design(filters::TptSvfMode::Peak, 1200.0, 1.2, 4.0, sampleRate));
+const float y = svf.Process(x);
+```
+
+### Fractional Delay & Quadrature Envelope (`Filters/DelayLine.h`, `Filters/Hilbert.h`)
+
+```cpp
+#include "ProtocodusDSP/Filters/DelayLine.h"
+#include "ProtocodusDSP/Filters/Hilbert.h"
+
+namespace filters = protocodus::dsp::filters;
+auto delay = std::make_unique<filters::DelayLine<double, 256>>();
+delay->Write(x);
+const double delayed = delay->Read(12.375, filters::DelayInterpolation::Lagrange5);
+
+filters::HilbertTransformer hilbert;
+const double envelope = hilbert.Envelope(delayed); // ripple-free analytic magnitude
+```
+
+### Unordered DIF/DIT Convolution & Thread-Safe Real FFT (`Spectral/Fft.h`)
+
+```cpp
+#include "ProtocodusDSP/Spectral/Fft.h"
+
+namespace spectral = protocodus::dsp::spectral;
+auto cfft = std::make_unique<spectral::ComplexFft<float, 256>>();
+cfft->ForwardUnordered(aRe, aIm);
+cfft->ForwardUnordered(bRe, bIm);
+spectral::ComplexFft<float, 256>::Multiply(aRe, aIm, bRe, bIm, aRe, aIm);
+cfft->InverseUnordered(aRe, aIm); // omits bit-reversal on both forward and inverse
+
+auto rfft = std::make_unique<spectral::RealFft<float, 256>>();
+rfft->Forward(timeIn, re, im); // single-owner convenience: rfft->Inverse(re, im, timeOut);
+const auto& constRfft = *rfft;
+constRfft.Inverse(re, im, timeOut, workRe, workIm); // thread-safe stateless overload
+```
+
+---
+
+## 5. Adoption Guide by Product Class (FX & Synths)
+
+- **Spectral & Convolution FX (`Unrest`, `Binaurel`, `Maremba` close capture)**
+  - `Spectral/Fft.h`: `ComplexFft` (`ForwardUnordered` / `Multiply` / `MultiplyAccumulate` / `InverseUnordered`) removes bit-reversal permutations from partitioned convolution and WOLA spectral paths; `RealFft` provides packed real transforms with a stateless `const` `Inverse(..., workRe, workIm)` overload for shared multi-voice/multi-thread engines.
+  - `Filters/Biquad.h`: `BiquadCascade2` (`Double2`) and `BiquadCascade4` (`Float4`) accelerate multi-band serial EQ and tilt banks on block boundaries with zero latency.
+  - `Filters/TptStateVariable.h` & `Filters/Hilbert.h`: `TptSvfSection` supports click-free modulated dynamic resonant cuts; `HilbertTransformer` gives low-latency ripple-free band/envelope detection.
+- **Spatial, Modulation, & Lo-Fi / Tape FX (`Binaurel`, `Retra`, `Remit`, `Lamer`)**
+  - `Filters/DelayLine.h`: `DelayInterpolation::BSpline3` provides smooth $C^2$ LFO-modulated chorus/wobble reads, while `Lagrange5` preserves high-frequency accuracy in fractional ITD, room-reflection, and acoustic delay taps.
+  - `Filters/TptStateVariable.h`: Control-rate/audio-rate `LowShelf`, `HighShelf`, `Peak`, `Notch`, `AllPass`, `LowPass`, and `HighPass` sections run libm-free via `Math/FastMath.h` and preserve state across cutoff sweeps.
+  - `Filters/Hilbert.h`: `AnalyticSample` `(inPhase, quadrature)` enables single-sideband frequency shifting and Barberpole phasing with ~16 MACs/sample and zero FFT latency.
+- **Dynamics, Envelope & CV FX (`Convretor`, `Unrest`)**
+  - `Filters/Hilbert.h` & `Filters/TptStateVariable.h`: `HilbertTransformer::Envelope` tracks instantaneous analytic magnitude $\sqrt{I^2 + Q^2}$ without zero-crossing bass ripple ahead of threshold/CV outputs, paired with `TptSvf<double>` pre-filtering.
+- **Synths & Physical-Modeling Instruments (`Trancera`, `YouKnow`, `Ceres`, `Press78`, `Keyra`, `Electry`, `Basstra`, `Oregana`, `Acustra`, `Aculele`, `Aculyre`, `Acukoto`, `Respira`)**
+  - `Filters/TptStateVariable.h`: Modulation-safe `TptSvfSection` for audio-rate synth filters (including `float` voice paths with guaranteed post-quantization pole stability).
+  - `Filters/DelayLine.h`: `Lagrange5` sharpens fractional waveguide string/pipe tuning in high registers without allpass dispersion jumps; `BSpline3` handles smooth chorus/flanger modulation.
+  - `Filters/Biquad.h`: `BiquadCascade2` and `BiquadCascade4` speed up serial tone stacks, chorus anti-aliasing chains, and 4–7 section mic/cabinet EQ filters in block-processed engines.

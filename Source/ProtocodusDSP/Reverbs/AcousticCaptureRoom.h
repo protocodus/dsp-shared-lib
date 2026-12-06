@@ -4,6 +4,8 @@
 // Aculele. Ten image paths reach a spaced cardioid pair. Eight prime-length
 // feedback lines and four allpasses describe the diffuse field. The host adapters
 // convert rates around one shared, energy-normalised wet processor.
+#include "ProtocodusDSP/Math/Simd.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -328,25 +330,7 @@ private:
         return std::abs(value);
 #endif
     }
-
-    static void roomHadamard(std::array<float, RoomDesign::kLineCount>& values) noexcept;
 };
-
-template<bool LongDecay>
-inline void AcousticCaptureRoomCore<LongDecay>::roomHadamard(std::array<float, RoomDesign::kLineCount>& values) noexcept
-{
-    for (std::size_t span = 1; span < values.size(); span *= 2)
-        for (std::size_t start = 0; start < values.size(); start += 2 * span)
-            for (std::size_t index = start; index < start + span; ++index)
-            {
-                const float a = values[index];
-                const float b = values[index + span];
-                values[index] = a + b;
-                values[index + span] = a - b;
-            }
-    for (auto& value : values)
-        value *= 0.35355339f;
-}
 
 template<bool LongDecay>
 inline void AcousticCaptureRoomCore<LongDecay>::prepareWetCalibrated(double hostRate, double rate, int conversionDelay,
@@ -648,21 +632,12 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
     lateRight += s0[0]; lateRight -= s0[1]; lateRight += s0[2]; lateRight -= s0[3];
     lateRight += s1[0]; lateRight -= s1[1]; lateRight += s1[2]; lateRight -= s1[3];
 
-    const auto hadamard4 = [] (Vector v) noexcept
-    {
-        const Vector u = __builtin_shufflevector(v, v, 0, 0, 2, 2)
-                       + __builtin_shufflevector(v, -v, 1, 5, 3, 7);
-        return __builtin_shufflevector(u, u, 0, 1, 0, 1)
-             + __builtin_shufflevector(u, -u, 2, 3, 6, 7);
-    };
-    const Vector w0 = hadamard4(s0);
-    const Vector w1 = hadamard4(s1);
-    const Vector h0 = (w0 + w1) * 0.35355339f;
-    const Vector h1 = (w0 - w1) * 0.35355339f;
+    math::Float4 h0{s0}, h1{s1};
+    math::Hadamard8(h0, h1);
     const Vector signScale = { 0.35355339f, 0.35355339f, -0.35355339f, -0.35355339f };
     const Vector lateV = { late, late, late, late };
-    const Vector written0 = flush20(h0 + signScale * lateV);
-    const Vector written1 = flush20(h1 + signScale * lateV);
+    const Vector written0 = flush20(h0.v + signScale * lateV);
+    const Vector written1 = flush20(h1.v + signScale * lateV);
     lines[0][static_cast<std::size_t>(heads[0])] = written0[0];
     lines[1][static_cast<std::size_t>(heads[1])] = written0[1];
     lines[2][static_cast<std::size_t>(heads[2])] = written0[2];
@@ -674,9 +649,9 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
     for (std::size_t line = 0; line < RoomDesign::kLineCount; ++line)
         heads[line] = heads[line] + 1 == lengths[line] ? 0 : heads[line] + 1;
 #else
-    std::array<float, RoomDesign::kLineCount> outputs {};
+    float outputs[RoomDesign::kLineCount] {};
     silent = input == 0.0f && late == 0.0f;
-    for (std::size_t line = 0; line < outputs.size(); ++line)
+    for (std::size_t line = 0; line < RoomDesign::kLineCount; ++line)
     {
         const float stored = lines[line][static_cast<std::size_t>(heads[line])];
         silent = silent && stored == 0.0f;
@@ -689,8 +664,8 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
         lateLeft += line < 4 ? state : -state;
         lateRight += (line & 1u) == 0u ? state : -state;
     }
-    roomHadamard(outputs);
-    for (std::size_t line = 0; line < outputs.size(); ++line)
+    math::Hadamard8(outputs);
+    for (std::size_t line = 0; line < RoomDesign::kLineCount; ++line)
     {
         // The input enters every line with its own sign (a third pattern).
         const float sign = ((line >> 1u) & 1u) == 0u ? 1.0f : -1.0f;

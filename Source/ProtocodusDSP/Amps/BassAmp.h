@@ -2,24 +2,30 @@
 
 // Electric bass amplifier models driving a loudspeaker load:
 //
-//   TubeStudio   classic warm studio tube bass head (B-15 heritage, 2.4 ohm
-//                output impedance, gentle 180 Hz emphasis, smooth sag)
-//   RockStack    big-iron rock bass head (SVT heritage, 1.8 ohm output
-//                impedance, 680 Hz mid growl)
+//   TubeStudio   classic warm studio tube bass head (B-15N heritage: two
+//                12AX7 preamp stages feeding a schematic PushPullAmp of twin
+//                6L6GCs with B+ sag and electro-mechanical speaker coupling)
+//   RockStack    big-iron rock bass head (SVT heritage: two 12AX7 preamp
+//                stages feeding a 6x 6550 PushPullAmp on a stiff high-voltage
+//                supply into a 4-ohm heavy-iron output transformer)
 //   SolidPunch   modern FET/solid-state bass head (0.25 ohm damping, crisp
 //                1.4 kHz presence, tight supply)
 //
-// Each offers Clean, Overdrive (warm staged drive + 25% sub-preserving clean
-// blend below 115 Hz), and Distortion (high-gain saturation + 35% clean sub
-// blend), a prewarped 3-band tone stack + Contour (400 Hz scoop / 2.2 kHz
-// shelf), dynamic power-stage B+ sag, and LinearCircuit electro-mechanical
+// Each offers Clean, Overdrive (warm staged drive + sub-preserving clean
+// blend below 125 Hz), and Distortion (high-gain saturation + clean sub
+// blend), a prewarped 3-band tone stack + Contour (420 Hz scoop / 2.4 kHz
+// shelf), real or dynamic power-stage B+ sag, and electro-mechanical
 // loudspeaker coupling returning the cone's velocity (m/s).
 
+#include "ProtocodusDSP/Amps/PowerAmp.h"
+#include "ProtocodusDSP/Amps/TubeCircuit.h"
 #include "ProtocodusDSP/Circuits/LinearCircuit.h"
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Speakers/Loudspeaker.h"
+#include "ProtocodusDSP/Tubes/Pentode.h"
+#include "ProtocodusDSP/Tubes/Triode.h"
 
 namespace protocodus::dsp::amps {
 
@@ -45,12 +51,24 @@ public:
         double gain = 0.5, bass = 0.5, middle = 0.5, treble = 0.5, contour = 0.5, master = 0.5;
     };
 
-    void Build(const speakers::DriverParameters& driver, const speakers::Cabinet& cabinet) noexcept
+    // Builds all three bass amplifiers once. Tube models are shared and must outlive
+    // the BassAmplifier (`rockPowerTubes` is three 6550s in parallel per side).
+    void Build(const tubes::TriodeModel& preampTube, const tubes::TriodeModel& inverterTube,
+               const tubes::PentodeModel& studioPowerTubes, const tubes::PentodeModel& rockPowerTubes,
+               const speakers::DriverParameters& driver, const speakers::Cabinet& cabinet) noexcept
     {
+        BuildPreampStage(stage1, stage1In, stage1Supply, stage1Out, stage1Draw, preampTube, 33e3);
+        BuildPreampStage(stage2, stage2In, stage2Supply, stage2Out, stage2Draw, preampTube, 68e3);
+        studioPower.Build(inverterTube, studioPowerTubes, BassTubeStudioDesign(), &driver, cabinet);
+        rockPower.Build(inverterTube, rockPowerTubes, BassRockStackDesign(), &driver, cabinet);
+        // Set presence to neutral center (0.5) for bass head voicing.
+        studioPower.SetPresence(0.5);
+        rockPower.SetPresence(0.5);
+
         speakerLoad = {};
         speakerLoad.AddVoltageInput(1, 0);
-        // Output source impedance (estimate: 2.4 / 1.8 / 0.25 ohms for tube / rock / solid-state).
-        loadSourceResistance = speakerLoad.AddResistor(1, 2, 2.4);
+        // Output source impedance (estimate: 0.25 ohms solid-state damping).
+        loadSourceResistance = speakerLoad.AddResistor(1, 2, 0.25);
         const auto load = speakers::Load(driver, cabinet);
         loadVelocityPerVolt = load.velocityPerVolt;
         loadParts = speakers::AddLoudspeaker(speakerLoad, 2, 0, 3, 4, load);
@@ -60,14 +78,40 @@ public:
     void Prepare(double sampleRate) noexcept
     {
         rate = math::Clamp(sampleRate, 8000.0, 384000.0);
-        // Dynamic B+ sag attack (8 ms) and release (140 ms) time constants (estimate).
+        // Dynamic B+ sag attack (8 ms) and release (140 ms) for SolidPunch (estimate).
         sagAttack = 1.0 - math::Exp(-1.0 / (0.008 * rate));
         sagRelease = 1.0 - math::Exp(-1.0 / (0.140 * rate));
+        studioPower.Prepare(rate, kPreampIdleAmps);
+        rockPower.Prepare(rate, kPreampIdleAmps);
+        stage1.SetInput(stage1In, 0.0);
+        stage1.SetInput(stage1Supply, studioPower.PreampSupply());
+        stage1.Prepare(rate);
+        stage2.SetInput(stage2In, 0.0);
+        stage2.SetInput(stage2Supply, studioPower.PreampSupply());
+        stage2.Prepare(rate);
         speakerLoad.Prepare(rate);
         UpdateSpeakerLoad();
         UpdateTopologyFilters();
         UpdateToneFilters();
+        Settle();
         Reset();
+    }
+
+    // Settles idle tube operating points cleanly (not real-time; called by Prepare).
+    void Settle() noexcept
+    {
+        studioPower.Settle();
+        rockPower.Settle();
+        const double supply = model == BassModel::RockStack ? rockPower.PreampSupply() : studioPower.PreampSupply();
+        stage1.SetInput(stage1In, 0.0);
+        stage1.SetInput(stage1Supply, supply);
+        stage1.Settle();
+        stage2.SetInput(stage2In, 0.0);
+        stage2.SetInput(stage2Supply, supply);
+        stage2.Settle();
+        stage1Idle = stage1.SaveIdle();
+        stage2Idle = stage2.SaveIdle();
+        hasIdle = true;
     }
 
     void SetLoad(const speakers::DriverParameters& driver, const speakers::Cabinet& cabinet) noexcept
@@ -77,6 +121,8 @@ public:
         speakers::SetLoudspeaker(speakerLoad, loadParts, load);
         UpdateSourceResistance();
         speakerLoad.Update();
+        studioPower.SetLoad(driver, cabinet);
+        rockPower.SetLoad(driver, cabinet);
     }
 
     void SetModel(BassModel m) noexcept
@@ -113,6 +159,8 @@ public:
             UpdateToneFilters();
     }
 
+    // Clears signal-path filters and SolidPunch state in O(1) without unsettling
+    // the settled DC tube operating points (safe on the audio thread).
     void Reset() noexcept
     {
         inputHpf.Clear();
@@ -126,6 +174,13 @@ public:
         dcBlock.Clear();
         speakerLoad.Reset();
         sagEnv = 0.0;
+        if (hasIdle)
+        {
+            stage1.RestoreIdle(stage1Idle);
+            stage2.RestoreIdle(stage2Idle);
+            studioPower.Reset();
+            rockPower.Reset();
+        }
     }
 
     // One sample at `rate`: input volts into amp, returns cone velocity (m/s).
@@ -134,55 +189,115 @@ public:
         const double clean = inputHpf.Process(inputVolts);
         const double emphasized = preEmphasis.Process(clean);
 
-        // Two-stage nonlinear preamp (asymmetric triode/FET -> symmetric saturation).
-        const double x = emphasized * driveScale;
-        const double s1 = math::TanhFast(x + chAsym * x * x / (1.0 + math::Abs(x)));
-        const double s2 = math::TanhFast(s1 * chS2Drive);
-        double pre = s2;
+        if (model == BassModel::SolidPunch)
+        {
+            const double x = emphasized * driveScale;
+            const double s1 = math::TanhFast(x + chAsym * x * x / (1.0 + math::Abs(x)));
+            const double s2 = math::TanhFast(s1 * chS2Drive);
+            double pre = s2;
+            if (chSubShare > 0.0)
+            {
+                const double lowSub = subSplitLp.Process(clean);
+                pre = s2 * (1.0 - 0.55 * chSubShare) + chSubShare * lowSub * 1.4;
+            }
+            pre *= chLevel;
+
+            const double pwrIn = pre * masterDrive;
+            const double absPwrIn = math::Abs(pwrIn);
+            const double sagCoeff = absPwrIn > sagEnv ? sagAttack : sagRelease;
+            sagEnv = math::FlushDenormal(sagEnv + sagCoeff * (absPwrIn - sagEnv));
+            const double sagDrop = 1.0 / (1.0 + chSagCoeffScale * sagEnv);
+            const double pwrDrive = pwrIn / (1.0 + 0.12 * sagEnv) * 0.25;
+            // 14 V peak nominal power-stage swing (estimate: high-headroom FET rail).
+            const double vAmp = 14.0 * sagDrop * math::TanhFast(pwrDrive + 0.04 * pwrDrive * pwrDrive / (1.0 + math::Abs(pwrDrive)));
+
+            double eq = ApplyToneStack(vAmp);
+            if (speakerVoltage)
+                *speakerVoltage = eq;
+
+            speakerLoad.Ready();
+            const double vMotional = speakerLoad.Output(loadParts.motional, &eq);
+            speakerLoad.Advance(&eq);
+            return vMotional * loadVelocityPerVolt;
+        }
+
+        // Schematic 12AX7 preamp stages coupled to real 6L6GC / 6550 PushPullAmp.
+        PushPullAmp& power = model == BassModel::TubeStudio ? studioPower : rockPower;
+        const double supply = power.PreampSupply();
+        stage1.SetInput(stage1Supply, supply);
+        stage1.SetInput(stage1In, emphasized * tubeStage1Drive);
+        stage1.Process();
+        const double v1 = stage1.Output(stage1Out);
+
+        stage2.SetInput(stage2Supply, supply);
+        stage2.SetInput(stage2In, v1 * tubeStage2Drive);
+        stage2.Process();
+        double pre = stage2.Output(stage2Out) * tubeLevel;
         if (chSubShare > 0.0)
         {
             const double lowSub = subSplitLp.Process(clean);
-            pre = s2 * (1.0 - 0.55 * chSubShare) + chSubShare * lowSub * 1.4;
+            pre = pre * (1.0 - 0.35 * chSubShare) + chSubShare * lowSub * 1.25;
         }
-        pre *= chLevel;
 
-        // Power-amp stage nonlinearity with dynamic B+ sag and warm even-harmonic transformer flux.
-        const double pwrIn = pre * masterDrive;
-        const double absPwrIn = math::Abs(pwrIn);
-        const double sagCoeff = absPwrIn > sagEnv ? sagAttack : sagRelease;
-        sagEnv = math::FlushDenormal(sagEnv + sagCoeff * (absPwrIn - sagEnv));
-        const double sagDrop = 1.0 / (1.0 + chSagCoeffScale * sagEnv);
-        const double pwrDrive = pwrIn / (1.0 + 0.12 * sagEnv) * 0.25;
-        // 14 V peak nominal power-stage swing (estimate: 50-300 W into 4/8 ohm bass load).
-        const double vAmp = 14.0 * sagDrop * math::TanhFast(pwrDrive + 0.04 * pwrDrive * pwrDrive / (1.0 + math::Abs(pwrDrive)));
-
-        double eq = bassFilter.Process(vAmp);
-        eq = midFilter.Process(eq);
-        eq = trebleFilter.Process(eq);
-        eq = contourMid.Process(eq);
-        eq = contourHigh.Process(eq);
-        eq = dcBlock.Process(eq);
+        const double eq = ApplyToneStack(pre);
+        const double preampAmps = stage1.Output(stage1Draw) + stage2.Output(stage2Draw);
+        const double vSpk = power.Process(eq * tubeMasterDrive, preampAmps);
         if (speakerVoltage)
-            *speakerVoltage = eq;
+            *speakerVoltage = vSpk;
+        return power.ConeVelocity();
+    }
 
-        speakerLoad.Ready();
-        const double vMotional = speakerLoad.Output(loadParts.motional, &eq);
-        speakerLoad.Advance(&eq);
-        return vMotional * loadVelocityPerVolt;
+    const PushPullAmp& ActivePowerAmp() const noexcept
+    {
+        return model == BassModel::RockStack ? rockPower : studioPower;
     }
 
     bool IsBuilt() const noexcept { return built; }
 
 private:
+    // Idle draw of two 12AX7 common-cathode stages (~1.2 mA each at ~345 V).
+    static constexpr double kPreampIdleAmps = 2.4e-3;
+    using PreampStage = TubeCircuit<6, 5, 2, 2, 2>;
+
+    static void BuildPreampStage(PreampStage& stage, int& inSig, int& inSupply, int& outSig, int& outDraw,
+                                 const tubes::TriodeModel& tube, double gridStopperOhms) noexcept
+    {
+        stage = {};
+        auto& c = stage.Circuit();
+        const auto& p = tube.Parameters();
+        // 1 input, 2 grid, 3 plate, 4 cathode, 5 supply, 6 coupled output.
+        inSig = c.AddVoltageInput(1);
+        inSupply = c.AddVoltageInput(5);
+        c.AddResistor(1, 2, gridStopperOhms);
+        c.AddResistor(2, 0, 1e6);           // grid leak
+        c.AddCapacitor(2, 4, p.cgk);
+        c.AddCapacitor(2, 3, p.cgp);
+        c.AddCapacitor(3, 4, p.cpk);
+        c.AddResistor(5, 3, 100e3);         // plate load
+        c.AddResistor(4, 0, 1.5e3);         // cathode bias
+        c.AddCapacitor(4, 0, 22e-6);        // cathode bypass
+        c.AddCapacitor(3, 6, 47e-9);        // coupling capacitor (full 30 Hz bass)
+        c.AddResistor(6, 0, 470e3);         // next-stage / tone-stack load
+        stage.AddTriode(tube, 2, 3, 4);
+        outSig = c.AddVoltageOutput(6);
+        outDraw = c.AddSourceCurrentOutput(inSupply);
+    }
+
+    double ApplyToneStack(double v) noexcept
+    {
+        double eq = bassFilter.Process(v);
+        eq = midFilter.Process(eq);
+        eq = trebleFilter.Process(eq);
+        eq = contourMid.Process(eq);
+        eq = contourHigh.Process(eq);
+        return dcBlock.Process(eq);
+    }
+
     void UpdateSourceResistance() noexcept
     {
-        // Output impedances (estimate): TubeStudio 2.4 ohm, RockStack 1.8 ohm, SolidPunch 0.25 ohm.
-        double rOut = 2.4;
-        if (model == BassModel::RockStack)
-            rOut = 1.8;
-        else if (model == BassModel::SolidPunch)
-            rOut = 0.25;
-        speakerLoad.SetResistance(loadSourceResistance, rOut);
+        // SolidPunch damping impedance (estimate: 0.25 ohms); tube heads use their
+        // own PushPullAmp transformer + NFB source impedance.
+        speakerLoad.SetResistance(loadSourceResistance, 0.25);
     }
 
     void UpdateSpeakerLoad() noexcept
@@ -202,6 +317,11 @@ private:
             chAsym = 0.13;
             chS2Drive = 0.9;
             chLevel = 1.0;
+
+            tubeDriveBase = 0.22;
+            tubeDriveSpan = 0.78;
+            tubeStage2Drive = 0.032;
+            tubeLevel = 0.0145;
         }
         else if (channel == BassChannel::Overdrive)
         {
@@ -211,6 +331,11 @@ private:
             chAsym = 0.20;
             chS2Drive = 1.4;
             chLevel = 0.38;
+
+            tubeDriveBase = 0.95;
+            tubeDriveSpan = 2.8;
+            tubeStage2Drive = 0.055;
+            tubeLevel = 0.0085;
         }
         else
         {
@@ -220,16 +345,13 @@ private:
             chAsym = 0.24;
             chS2Drive = 1.4;
             chLevel = 0.26;
+
+            tubeDriveBase = 2.4;
+            tubeDriveSpan = 6.5;
+            tubeStage2Drive = 0.085;
+            tubeLevel = 0.0065;
         }
-        if (model == BassModel::SolidPunch)
-        {
-            chAsym *= 0.35;
-            chSagCoeffScale = 0.05;
-        }
-        else
-        {
-            chSagCoeffScale = 0.18;
-        }
+        chSagCoeffScale = 0.05;
         UpdateGainAndMaster();
     }
 
@@ -237,6 +359,11 @@ private:
     {
         driveScale = chDriveBase + chDriveSpan * controls.gain * controls.gain;
         masterDrive = (0.35 + 2.6 * controls.master * controls.master) * ampOutGain;
+
+        tubeStage1Drive = tubeDriveBase + tubeDriveSpan * controls.gain * controls.gain;
+        // Scale tube power-amp input to match SolidPunch speaker voltage & cabinet balance.
+        const double tubeScale = model == BassModel::RockStack ? 2.15 : 3.25;
+        tubeMasterDrive = (0.35 + 2.6 * controls.master * controls.master) * ampOutGain * tubeScale;
     }
 
     void UpdateTopologyFilters() noexcept
@@ -301,12 +428,21 @@ private:
 
     double ampOutGain = 1.0;
     double chDriveBase = 1.0, chDriveSpan = 2.8, chAsym = 0.08, chS2Drive = 0.9, chSubShare = 0.0, chLevel = 1.0;
-    double chSagCoeffScale = 0.18;
+    double chSagCoeffScale = 0.05;
     double driveScale = 1.0, masterDrive = 1.0;
+    double tubeDriveBase = 0.22, tubeDriveSpan = 0.78, tubeStage2Drive = 0.032, tubeLevel = 0.085;
+    double tubeStage1Drive = 0.415, tubeMasterDrive = 0.68;
     double sagEnv = 0.0, sagAttack = 0.0, sagRelease = 0.0;
 
     filters::Biquad inputHpf {}, subSplitLp {}, preEmphasis {};
     filters::Biquad bassFilter {}, midFilter {}, trebleFilter {}, contourMid {}, contourHigh {}, dcBlock {};
+
+    PreampStage stage1 {}, stage2 {};
+    PreampStage::IdleState stage1Idle {}, stage2Idle {};
+    bool hasIdle = false;
+    int stage1In = 0, stage1Supply = 0, stage1Out = 0, stage1Draw = 0;
+    int stage2In = 0, stage2Supply = 0, stage2Out = 0, stage2Draw = 0;
+    PushPullAmp studioPower {}, rockPower {};
 
     circuits::LinearCircuit<4, 3, 1, 1> speakerLoad {};
     int loadSourceResistance = 0;

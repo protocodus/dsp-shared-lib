@@ -6,11 +6,17 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Filters/Biquad.h"
+#include "ProtocodusDSP/Filters/DelayLine.h"
+#include "ProtocodusDSP/Filters/Hilbert.h"
 #include "ProtocodusDSP/Filters/TptStateVariable.h"
+#include "ProtocodusDSP/Math/Builtins.h"
 
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <limits>
+#include <vector>
 
 using namespace protocodus::dsp;
 using filters::Biquad;
@@ -28,15 +34,62 @@ std::complex<double> Response(const Biquad& f, double hertz)
 }
 
 double Gain(const Biquad& f, double hertz) { return std::abs(Response(f, hertz)); }
+double ExactSum3(double a, double b, double c)
+{
+    const auto twoSum = [](double x, double y, double& err) {
+        const double s = x + y;
+        const double v = s - x;
+        err = (x - (s - v)) + (y - v);
+        return s;
+    };
+    double e1 = 0.0, e2 = 0.0, e3 = 0.0;
+    const double s1 = twoSum(a, b, e1);
+    const double s2 = twoSum(s1, c, e2);
+    const double s3 = twoSum(s2, e1 + e2, e3);
+    return s3 + e3;
+}
+double DcGain(const Biquad& f)
+{
+    return std::fabs(ExactSum3(f.b0, f.b1, f.b2) / ExactSum3(1.0, f.a1, f.a2));
+}
+double NyqGain(const Biquad& f)
+{
+    return std::fabs(ExactSum3(f.b0, -f.b1, f.b2) / ExactSum3(1.0, -f.a1, f.a2));
+}
+
+bool ExactJuryStable(double a1, double a2)
+{
+    if (!(std::fabs(a2) < 1.0))
+        return false;
+    const double absA1 = std::fabs(a1);
+    if (!(absA1 < 2.0))
+        return false;
+    const auto twoSum = [](double x, double y, double& err) {
+        const double s = x + y;
+        const double v = s - x;
+        err = (x - (s - v)) + (y - v);
+        return s;
+    };
+    double e1 = 0.0, e2 = 0.0, e3 = 0.0, e3c = 0.0;
+    const double s1 = twoSum(1.0, a2, e1);
+    const double s2 = twoSum(e1, -absA1, e2);
+    const double s3 = twoSum(s1, s2, e3);
+    const double s3c = twoSum(s3, e3, e3c);
+    const double sign = s3c != 0.0 ? s3c : (e3c != 0.0 ? e3c : e2);
+    return sign > 0.0;
+}
 
 // Low- and high-pass: |H| = Q at the corner, 1 in the passband's limit, 0
 // in the stopband's. Peak: its gain at the centre, 1 at DC and Nyquist.
-// Shelf: 1 at DC, its gain at Nyquist and half its decibels at the corner.
+// Shelves reach their full gain at one end and half their decibels at the corner.
 // Band-pass: 1 at the centre, 0 at DC and Nyquist.
 void DesignsKeepTheirPrototypes()
 {
     double worst = 0.0;
-    const auto off = [&](double got, double want) { worst = std::fmax(worst, std::fabs(got - want)); };
+    const auto off = [&](double got, double want) {
+        CHECK(std::isfinite(got));
+        worst = std::fmax(worst, std::fabs(got - want));
+    };
     for (double hertz : {31.0, 440.0, 5000.0, 15000.0})
         for (double q : {0.3, 0.7071067811865476, 2.5})
         {
@@ -59,12 +112,29 @@ void DesignsKeepTheirPrototypes()
                 off(Gain(peak, hertz), full);
                 off(Gain(peak, 0.0), 1.0);
                 off(Gain(peak, kRate / 2.0), 1.0);
-                const Biquad shelf = filters::Design(Shape::HighShelf, hertz, q, decibels, kRate);
-                off(Gain(shelf, 0.0), 1.0);
-                off(Gain(shelf, kRate / 2.0), full);
-                off(Gain(shelf, hertz), std::sqrt(full));
+                const double a = std::sqrt(full);
+                const Biquad highShelf = filters::Design(Shape::HighShelf, hertz, q, decibels, kRate);
+                off(Gain(highShelf, 0.0), 1.0);
+                off(Gain(highShelf, kRate / 2.0), full);
+                off(Gain(highShelf, hertz), a);
+                const Biquad lowShelf = filters::Design(Shape::LowShelf, hertz, q, decibels, kRate);
+                off(Gain(lowShelf, 0.0), full);
+                off(Gain(lowShelf, kRate / 2.0), 1.0);
+                off(Gain(lowShelf, hertz), a);
+
+                // The three endpoint gains are independent of Q. A point on
+                // the slope also checks Q against the analog low-shelf prototype.
+                const double probe = 0.5 * hertz;
+                const std::complex<double> s(0.0, std::tan(kPi * probe / kRate) / std::tan(kPi * hertz / kRate));
+                const auto damping = (std::sqrt(a) / q) * s;
+                off(Gain(lowShelf, probe), std::abs(a * (s*s + damping + a) / (a*s*s + damping + 1.0)));
             }
         }
+    for (Shape shape : {Shape::Peak, Shape::LowShelf, Shape::HighShelf})
+    {
+        const Biquad flat = filters::Design(shape, 1200.0, 0.7, 0.0, kRate);
+        CHECK(flat.b0 == 1.0 && flat.b1 == 0.0 && flat.b2 == 0.0 && flat.a1 == 0.0 && flat.a2 == 0.0);
+    }
     // A corner above 0.45 of the rate is designed there.
     const Biquad clamped = filters::Design(Shape::LowPass, 30000.0, 0.7, 0.0, kRate);
     const Biquad at = filters::Design(Shape::LowPass, 0.45 * kRate, 0.7, 0.0, kRate);
@@ -75,11 +145,72 @@ void DesignsKeepTheirPrototypes()
     CHECK(same);
 }
 
+void UnityEqualizersKeepTheirPoles()
+{
+    for (Shape shape : {Shape::Peak, Shape::LowShelf, Shape::HighShelf})
+    {
+        for (double corner : {100.0, 440.0, 8500.0})
+        {
+            constexpr double q = 0.1;
+            const double w = 2.0 * kPi * corner / kRate;
+            const double alpha = std::sin(w) / (2.0 * q);
+            const Biquad flat = shape == Shape::Peak
+                ? filters::DesignPeakFromAmplitude(corner, q, 1.0, kRate)
+                : filters::DesignShelfFromAmplitude(shape, corner, q, 1.0, kRate);
+            CHECK(std::fabs(flat.a1 - (-2.0 * std::cos(w) / (1.0 + alpha))) < 1.0e-12);
+            CHECK(std::fabs(flat.a2 - (1.0 - alpha) / (1.0 + alpha)) < 1.0e-12);
+            CHECK(flat.b0 == 1.0 && flat.b1 == flat.a1 && flat.b2 == flat.a2);
+            for (double hertz : {0.0, 20.0, corner, 1000.0, 10000.0, kRate / 2.0})
+                CHECK(std::abs(Response(flat, hertz) - 1.0) < 1.0e-12);
+        }
+    }
+
+    constexpr double corner = 100.0, q = 0.707, input = 0.25;
+    Biquad shelf = filters::Design(Shape::LowShelf, corner, q, 4.0, kRate);
+    double previous = 0.0;
+    for (int i = 0; i < 4096; ++i)
+        previous = shelf.Process(input);
+    CHECK(std::fabs(previous - input * std::pow(10.0, 4.0 / 20.0)) < 1.0e-9);
+
+    shelf.SetCoefficients(filters::DesignShelfFromAmplitude(Shape::LowShelf, corner, q, 1.0, kRate));
+    double maxStep = 0.0;
+    for (int i = 0; i < 4096; ++i)
+    {
+        const double next = shelf.Process(input);
+        maxStep = std::fmax(maxStep, std::fabs(next - previous));
+        previous = next;
+    }
+    // The 100 Hz poles spread the 0.146 change in DC level over many samples.
+    CHECK(maxStep < 0.002);
+    CHECK(std::fabs(previous - input) < 1.0e-9);
+}
+
+void RunningPeakRetunesToUnity()
+{
+    constexpr double corner = 100.0, q = 0.707;
+    Biquad peak = filters::Design(Shape::Peak, corner, q, 6.0, kRate);
+    peak.Process(1.0);
+    const double tail = peak.Process(0.0);
+    CHECK(tail > 0.01);
+
+    peak.SetCoefficients(filters::DesignPeakFromAmplitude(corner, q, 1.0, kRate));
+    double previous = tail, maxStep = 0.0;
+    for (int i = 0; i < 4096; ++i)
+    {
+        const double next = peak.Process(0.0);
+        maxStep = std::fmax(maxStep, std::fabs(next - previous));
+        previous = next;
+    }
+    // At 100 Hz the ringing decays by only a few percent of its level per sample.
+    CHECK(maxStep < 0.03 * tail);
+    CHECK(std::fabs(previous) < 1.0e-12);
+}
+
 // A sine through Process, once it has settled, against |H| and arg H.
 void ProcessFollowsItsTransferFunction()
 {
     double worst = 0.0;
-    for (Shape shape : {Shape::LowPass, Shape::HighPass, Shape::Peak, Shape::HighShelf, Shape::BandPass})
+    for (Shape shape : {Shape::LowPass, Shape::HighPass, Shape::Peak, Shape::LowShelf, Shape::HighShelf, Shape::BandPass})
         for (double hertz : {100.0, 1000.0, 9000.0})
         {
             Biquad f = filters::Design(shape, 2000.0, 1.3, 6.0, kRate);
@@ -97,6 +228,489 @@ void ProcessFollowsItsTransferFunction()
         }
     std::printf("Biquad::Process: worst %.3g off its transfer function on settled sines\n", worst);
     CHECK(worst < 1.0e-9);
+}
+
+void CoefficientChangesKeepState()
+{
+    Biquad next = filters::Design(Shape::LowShelf, 1800.0, 0.6, -6.0, kRate);
+    next.z1 = 1.0;
+    next.z2 = -1.0;
+    Biquad f;
+    f.z1 = 0.125;
+    f.z2 = -0.5;
+    f.SetCoefficients(next);
+    CHECK(f.b0 == next.b0 && f.b1 == next.b1 && f.b2 == next.b2 && f.a1 == next.a1 && f.a2 == next.a2);
+    CHECK(f.z1 == 0.125 && f.z2 == -0.5);
+
+    filters::BiquadPair pair;
+    pair.z1 = math::Double2::Of(0.125, -0.25);
+    pair.z2 = math::Double2::Of(-0.5, 0.75);
+    pair.SetBoth(next);
+    for (int i = 0; i < 2; ++i)
+        CHECK(pair.b0[i] == next.b0 && pair.b1[i] == next.b1 && pair.b2[i] == next.b2
+              && pair.a1[i] == next.a1 && pair.a2[i] == next.a2);
+    CHECK(pair.z1[0] == 0.125 && pair.z1[1] == -0.25 && pair.z2[0] == -0.5 && pair.z2[1] == 0.75);
+}
+
+void RetuneBoundsLargeCutoffJumps()
+{
+    for (double cut : {0.0, 5.0, 20.0, 100.0, 440.0})
+    {
+        for (Shape shape : {Shape::LowPass, Shape::HighPass, Shape::BandPass,
+                            Shape::Peak, Shape::LowShelf, Shape::HighShelf})
+        {
+            Biquad f = filters::Design(shape, 8500.0, 0.707, 6.0, kRate);
+            f.Process(1.0);
+            f.Process(0.0);
+            const double bound = std::fabs(f.z1) + 1.0e-12;
+            const Biquad next = filters::Design(shape, cut, 0.707, 0.0, kRate);
+            const Biquad retuned = shape == Shape::Peak
+                ? filters::DesignPeakFromAmplitude(cut, 0.707, 1.0, kRate)
+                : ((shape == Shape::LowShelf || shape == Shape::HighShelf)
+                       ? filters::DesignShelfFromAmplitude(shape, cut, 0.707, 1.0, kRate)
+                       : next);
+            f.Retune(retuned);
+
+            for (int n = 0; n < 48000; ++n)
+            {
+                const double y = f.Process(0.0);
+                CHECK(std::isfinite(y));
+                CHECK(std::fabs(y) <= bound);
+                if (cut == 0.0 && n >= 1)
+                    CHECK(y == 0.0);
+            }
+        }
+    }
+
+    filters::BiquadPair pair;
+    const Biquad initial = filters::Design(Shape::LowPass, 8500.0, 0.707, 0.0, kRate);
+    pair.SetBoth(initial);
+    pair.Process(math::Double2::Of(1.0, -0.5));
+    pair.Process(math::Double2::Splat(0.0));
+    const double b0 = std::fabs(pair.z1[0]) + 1.0e-12;
+    const double b1 = std::fabs(pair.z1[1]) + 1.0e-12;
+    pair.RetuneBoth(filters::DesignPeakFromAmplitude(20.0, 0.707, 1.0, kRate));
+    for (int n = 0; n < 48000; ++n)
+    {
+        const auto y = pair.Process(math::Double2::Splat(0.0));
+        CHECK(std::isfinite(y[0]) && std::isfinite(y[1]));
+        CHECK(std::fabs(y[0]) <= b0 && std::fabs(y[1]) <= b1);
+    }
+
+    pair.SetBoth(initial);
+    pair.Process(math::Double2::Of(1.0, -0.5));
+    pair.Process(math::Double2::Splat(0.0));
+    pair.RetuneBoth(filters::Design(Shape::LowPass, 0.0, 0.707, 0.0, kRate));
+    pair.Process(math::Double2::Splat(0.0));
+    const auto settled = pair.Process(math::Double2::Splat(0.0));
+    CHECK(settled[0] == 0.0 && settled[1] == 0.0);
+}
+
+void ZeroAndTinyGainsStayFiniteAndStable()
+{
+    for (double a : {0.0, 1.0e-300, 1.0e-20, 1.0e-12, 1.0})
+    {
+        for (Shape shape : {Shape::Peak, Shape::LowShelf, Shape::HighShelf})
+        {
+            for (double corner : {0.0, 1.0e-9, 10.0, 20.0, 1000.0, 12000.0})
+            {
+                for (double q : {1.0e-14, 0.707, 1.0})
+                {
+                    Biquad f = shape == Shape::Peak
+                        ? filters::DesignPeakFromAmplitude(corner, q, a, kRate)
+                        : filters::DesignShelfFromAmplitude(shape, corner, q, a, kRate);
+                    CHECK(std::isfinite(f.b0) && std::isfinite(f.b1) && std::isfinite(f.b2));
+                    CHECK(std::isfinite(f.a1) && std::isfinite(f.a2));
+                    const bool poleFree = f.a1 == 0.0 && f.a2 == 0.0;
+                    const bool strictJury = ExactJuryStable(f.a1, f.a2);
+                    CHECK(poleFree || strictJury);
+
+                    const double y0 = f.Process(1.0);
+                    const double y1 = f.Process(0.0);
+                    const double y2 = f.Process(0.0);
+                    const double y3 = f.Process(0.0);
+                    CHECK(std::isfinite(y0) && std::isfinite(y1) && std::isfinite(y2) && std::isfinite(y3));
+                    if (a == 0.0 && corner > 0.0)
+                        CHECK(y0 == 0.0 && y1 == 0.0 && y2 == 0.0 && y3 == 0.0);
+                }
+            }
+        }
+    }
+
+    const Biquad tinyQUnity = filters::DesignPeakFromAmplitude(12000.0, 1.0e-14, 1.0, kRate);
+    CHECK(tinyQUnity.b0 == 1.0);
+    CHECK(std::fabs(Gain(tinyQUnity, 12000.0) - 1.0) < 1.0e-12);
+
+    const Biquad tinyLowShelf = filters::DesignShelfFromAmplitude(Shape::LowShelf, 1.0e-9, 0.707, 1.0e-20, kRate);
+    CHECK(std::fabs(tinyLowShelf.b0 - 1.0) < 0.01);
+    CHECK(std::fabs(Gain(tinyLowShelf, kRate / 2.0) - 1.0) < 1.0e-9);
+
+    const Biquad nyquistLowShelf = filters::DesignShelfFromAmplitude(Shape::LowShelf, 12000.0, 0.707, 1.0e-20, kRate);
+    CHECK(std::fabs(Gain(nyquistLowShelf, kRate / 2.0) - 1.0) < 1.0e-9);
+    CHECK(Gain(nyquistLowShelf, 0.0) < 1.0e-12);
+    for (double hz : {23999.99236, 23999.999, 23999.9999})
+        CHECK(Gain(nyquistLowShelf, hz) <= 1.001);
+    for (int k = 0; k <= 200; ++k)
+    {
+        const double hz = 24000.0 - std::pow(10.0, -static_cast<double>(k) / 20.0);
+        CHECK(Gain(nyquistLowShelf, hz) <= 1.001);
+    }
+
+    const Biquad lowCornerWidePeak = filters::Design(Shape::Peak, 0.00011, 0.0002, 80.0, kRate);
+    CHECK(ExactJuryStable(lowCornerWidePeak.a1, lowCornerWidePeak.a2));
+    CHECK(std::fabs(Gain(lowCornerWidePeak, 20.0) - 2.926173) < 1.0e-3);
+    CHECK(std::fabs(Gain(lowCornerWidePeak, 0.0) - 1.0) < 1.0e-2);
+
+    const Biquad lowCornerDeepShelf = filters::DesignShelfFromAmplitude(Shape::LowShelf, 0.01, 0.707, 1.0e-30, kRate);
+    CHECK(ExactJuryStable(lowCornerDeepShelf.a1, lowCornerDeepShelf.a2));
+    CHECK(Gain(lowCornerDeepShelf, 1000.0) < 1.0e-10);
+    CHECK(std::fabs(Gain(lowCornerDeepShelf, kRate / 2.0) - 1.0) < 1.0e-9);
+
+    const Biquad subMilliLp = filters::Design(Shape::LowPass, 0.00016, 0.5, 0.0, kRate);
+    CHECK(ExactJuryStable(subMilliLp.a1, subMilliLp.a2));
+    CHECK(std::fabs(Gain(subMilliLp, 0.0) - 1.0) < 1.0e-6);
+
+    const Biquad quarterBp = filters::Design(Shape::BandPass, 12000.0, 6.0e15, 0.0, kRate);
+    CHECK(ExactJuryStable(quarterBp.a1, quarterBp.a2));
+    {
+        const std::complex<double> z1(0.0, 1.0);
+        const std::complex<double> z2(-1.0, 0.0);
+        const double mag = std::abs((quarterBp.b0 + quarterBp.b1 * z1 + quarterBp.b2 * z2)
+                                    / (1.0 + quarterBp.a1 * z1 + quarterBp.a2 * z2));
+        CHECK(std::fabs(mag - 1.0) < 1.0e-6);
+    }
+
+    const double infRate = std::numeric_limits<double>::infinity();
+    const double nanRate = std::numeric_limits<double>::quiet_NaN();
+    for (double badRate : {infRate, nanRate})
+    {
+        for (Shape shape : {Shape::LowPass, Shape::HighPass, Shape::BandPass,
+                            Shape::Peak, Shape::LowShelf, Shape::HighShelf})
+        {
+            const Biquad f = filters::Design(shape, 1000.0, 0.707, 6.0, badRate);
+            CHECK(std::isfinite(f.b0) && std::isfinite(f.b1) && std::isfinite(f.b2));
+            CHECK(std::isfinite(f.a1) && std::isfinite(f.a2));
+            CHECK(f.a1 == 0.0 && f.a2 == 0.0);
+        }
+    }
+
+    const Biquad dcHighShelf = filters::DesignShelfFromAmplitude(Shape::HighShelf, 10.0, 0.707, 1.0e-20, kRate);
+    CHECK(std::fabs(Gain(dcHighShelf, 0.0) - 1.0) < 1.0e-9);
+    CHECK(Gain(dcHighShelf, kRate / 2.0) < 1.0e-12);
+
+    const Biquad dcHighShelf1k = filters::DesignShelfFromAmplitude(Shape::HighShelf, 1000.0, 0.707, 1.0e-20, kRate);
+    CHECK(std::fabs(Gain(dcHighShelf1k, 0.0) - 1.0) < 1.0e-9);
+    CHECK(Gain(dcHighShelf1k, kRate / 2.0) < 1.0e-12);
+    CHECK(Gain(dcHighShelf1k, 0.00008049455) <= 1.001);
+    for (int k = -160; k <= 88; ++k)
+    {
+        const double hz = std::fmin(std::pow(10.0, static_cast<double>(k) * 0.05), kRate / 2.0);
+        CHECK(Gain(dcHighShelf1k, hz) <= 1.001);
+    }
+
+    const Biquad highShelfWideBoost = filters::Design(Shape::HighShelf, 0.001, 1.0e-10, 40.0, kRate);
+    CHECK(ExactJuryStable(highShelfWideBoost.a1, highShelfWideBoost.a2));
+    CHECK(std::fabs(Gain(highShelfWideBoost, 1000.0) - 10.0) < 0.05);
+    CHECK(std::fabs(DcGain(highShelfWideBoost) - 1.0) < 0.01);
+    CHECK(std::fabs(Gain(highShelfWideBoost, kRate / 2.0) - 100.0) < 0.1);
+
+    const Biquad peakAt1Hz = filters::DesignPeakFromAmplitude(1.0, 1.0e-14, 1.5, kRate);
+    CHECK(ExactJuryStable(peakAt1Hz.a1, peakAt1Hz.a2));
+    CHECK(std::fabs(DcGain(peakAt1Hz) - 1.0) < 1.0e-2);
+    CHECK(std::fabs(Gain(peakAt1Hz, 1.0) - 2.25) < 1.0e-3);
+
+    const Biquad tinyLowPass = filters::Design(Shape::LowPass, 1.0e-5, 0.707, 0.0, kRate);
+    Biquad lpStep = tinyLowPass;
+    for (int i = 0; i < 48000; ++i)
+        CHECK(std::fabs(lpStep.Process(1.0)) <= 1.0e-6);
+
+    const Biquad extremeQBandPass = filters::Design(Shape::BandPass, 12000.0, 1.0e16, 0.0, kRate);
+    CHECK(std::fabs(Gain(extremeQBandPass, 12000.0) - 1.0) < 1.0e-6);
+
+    const Biquad extremeQBandPass1k = filters::Design(Shape::BandPass, 1000.0, 1.0e16, 0.0, kRate);
+    CHECK(std::fabs(Gain(extremeQBandPass1k, 1000.0) - 1.0) < 1.0e-4);
+
+    const Biquad extremeQBandPassLow = filters::Design(Shape::BandPass, 12000.0, 1.0e-307, 0.0, kRate);
+    CHECK(std::fabs(Gain(extremeQBandPassLow, 12000.0) - 1.0) < 1.0e-6);
+
+    const Biquad extremeQLowPass = filters::Design(Shape::LowPass, 12000.0, 1.0e16, 0.0, kRate);
+    CHECK(std::fabs(Gain(extremeQLowPass, 0.0) - 1.0) < 1.0e-9 && Gain(extremeQLowPass, kRate / 2.0) < 1.0e-9);
+
+    const Biquad lp1kHighQ = filters::Design(Shape::LowPass, 1000.0, 1.0e12, 0.0, kRate);
+    CHECK(ExactJuryStable(lp1kHighQ.a1, lp1kHighQ.a2));
+    const double lp1kHighQGain = Gain(lp1kHighQ, 1000.0);
+    CHECK(lp1kHighQGain > 9.5e11 && lp1kHighQGain < 1.05e12);
+    CHECK(std::fabs(Gain(lp1kHighQ, 0.0) - 1.0) < 1.0e-6);
+
+    const Biquad lp9Wide = filters::Design(Shape::LowPass, 9.0, 1.0e-14, 0.0, kRate);
+    CHECK(ExactJuryStable(lp9Wide.a1, lp9Wide.a2));
+    CHECK(std::fabs(DcGain(lp9Wide) - 1.0) < 1.0e-6);
+
+    const Biquad lpLowDcActive = filters::Design(Shape::LowPass, 0.00011, 0.707, 0.0, kRate);
+    CHECK(ExactJuryStable(lpLowDcActive.a1, lpLowDcActive.a2));
+    CHECK(std::fabs(DcGain(lpLowDcActive) - 1.0) < 1.0e-6);
+
+    const Biquad lpLowQNudge = filters::Design(Shape::LowPass, 0.068, 3.2e-12, 0.0, kRate);
+    CHECK(ExactJuryStable(lpLowQNudge.a1, lpLowQNudge.a2));
+    CHECK(std::fabs(DcGain(lpLowQNudge) - 1.0) < 1.0e-6);
+
+    const Biquad lpQuarterLowQ = filters::Design(Shape::LowPass, 12000.0, 1.0e-14, 0.0, kRate);
+    CHECK(ExactJuryStable(lpQuarterLowQ.a1, lpQuarterLowQ.a2));
+    CHECK(std::fabs(DcGain(lpQuarterLowQ) - 1.0) < 1.0e-6);
+    {
+        const std::complex<double> z1(0.0, 1.0);
+        const std::complex<double> z2(-1.0, 0.0);
+        const double mag = std::abs((lpQuarterLowQ.b0 + lpQuarterLowQ.b1 * z1 + lpQuarterLowQ.b2 * z2)
+                                    / (1.0 + lpQuarterLowQ.a1 * z1 + lpQuarterLowQ.a2 * z2));
+        CHECK(std::fabs(mag - 1.0e-14) < 1.0e-16);
+    }
+
+    const Biquad highShelfWide = filters::Design(Shape::HighShelf, 0.0001, 1.0e-5, -20.0, kRate);
+    CHECK(ExactJuryStable(highShelfWide.a1, highShelfWide.a2));
+    CHECK(std::fabs(Gain(highShelfWide, 100.0) - 0.1014) < 1.0e-3);
+    CHECK(std::fabs(Gain(highShelfWide, 0.0) - 1.0) < 1.0e-6);
+    CHECK(std::fabs(Gain(highShelfWide, kRate / 2.0) - 0.1) < 1.0e-6);
+
+    const Biquad lowShelfTinyCorner = filters::Design(Shape::LowShelf, 0.0002, 0.707, -20.0, kRate);
+    CHECK(ExactJuryStable(lowShelfTinyCorner.a1, lowShelfTinyCorner.a2));
+    CHECK(std::fabs(Gain(lowShelfTinyCorner, 0.0) - 0.1) < 0.01);
+    CHECK(std::fabs(Gain(lowShelfTinyCorner, kRate / 2.0) - 1.0) < 1.0e-9);
+
+    const Biquad zeroRatePeak = filters::DesignPeakFromAmplitude(1000.0, 0.707, 1.0, 0.0);
+    CHECK(std::isfinite(zeroRatePeak.b0) && zeroRatePeak.b0 == 1.0 && zeroRatePeak.a1 == 0.0 && zeroRatePeak.a2 == 0.0);
+    const Biquad zeroRateShelf = filters::DesignShelfFromAmplitude(Shape::LowShelf, 1000.0, 0.707, 1.0, 0.0);
+    CHECK(std::isfinite(zeroRateShelf.b0) && zeroRateShelf.b0 == 1.0 && zeroRateShelf.a1 == 0.0 && zeroRateShelf.a2 == 0.0);
+    const Biquad subnormalQLp = filters::Design(Shape::LowPass, 1000.0, 1.0e-309, 0.0, kRate);
+    CHECK(std::isfinite(subnormalQLp.b0) && std::isfinite(subnormalQLp.a1) && std::isfinite(subnormalQLp.a2));
+
+    const Biquad extremeQHighPass = filters::Design(Shape::HighPass, 12000.0, 1.0e16, 0.0, kRate);
+    CHECK(Gain(extremeQHighPass, 0.0) < 1.0e-9 && std::fabs(Gain(extremeQHighPass, kRate / 2.0) - 1.0) < 1.0e-9);
+
+    const Biquad tinyLowShelfGain = filters::Design(Shape::LowShelf, 0.0001, 0.707, 6.0, kRate);
+    for (double fHz : {0.0, 0.0001, 0.00764, 0.1, 100.0, 10000.0})
+        CHECK(Gain(tinyLowShelfGain, fHz) >= 0.99 && Gain(tinyLowShelfGain, fHz) <= 2.01);
+
+    // DesignFilter Nyquist stability, tiny-margin nudge, and HighPass Nyquist gain.
+    for (Shape s : {Shape::LowPass, Shape::HighPass, Shape::BandPass})
+    {
+        const Biquad fNudge = filters::Design(s, 100.0, 6.545e-18, 0.0, kRate);
+        CHECK(ExactJuryStable(fNudge.a1, fNudge.a2));
+        const Biquad fNyqStab = filters::Design(s, 21600.0, 1.839e-17, 0.0, kRate);
+        CHECK(ExactJuryStable(fNyqStab.a1, fNyqStab.a2));
+    }
+    const Biquad hpNyq18 = filters::Design(Shape::HighPass, 18000.0, 2.455e-17, 0.0, kRate);
+    CHECK(ExactJuryStable(hpNyq18.a1, hpNyq18.a2));
+    CHECK(std::fabs(NyqGain(hpNyq18) - 1.0) < 1.0e-6);
+    const Biquad hpNyq21 = filters::Design(Shape::HighPass, 21600.0, 1.288e-17, 0.0, kRate);
+    CHECK(ExactJuryStable(hpNyq21.a1, hpNyq21.a2));
+    CHECK(std::fabs(NyqGain(hpNyq21) - 1.0) < 1.0e-6);
+
+    // DenomSum exactness on negative Jury quadrants.
+    {
+        const double sNeg = -1.0 + std::ldexp(1.0, -53);
+        const double a2Neg = -0.6 * std::ldexp(1.0, -53);
+        CHECK(std::fabs(filters::detail::DenomSum(sNeg, a2Neg) - ExactSum3(1.0, sNeg, a2Neg)) < 1.0e-30);
+        const double halfEps = -0.5 + std::ldexp(1.0, -54);
+        CHECK(std::fabs(filters::detail::DenomSum(halfEps, halfEps) - ExactSum3(1.0, halfEps, halfEps)) < 1.0e-30);
+    }
+
+    // Butterworth deep-cut shelf sweep across a = 1e-20..1e-16: no boost spike > 1.001.
+    for (double aSweep : {1.7e-20, 1.0e-19, 6.768e-19, 1.0e-18, 1.0e-17, 1.0e-16})
+    {
+        for (double fHz : {100.0, 1000.0})
+        {
+            const Biquad cutLs = filters::DesignShelfFromAmplitude(
+                Shape::LowShelf, fHz, 0.7071067811865476, aSweep, kRate);
+            CHECK(ExactJuryStable(cutLs.a1, cutLs.a2));
+            CHECK(Gain(cutLs, kRate / 2.0) <= 1.001);
+            CHECK(Gain(cutLs, 22000.0) <= 1.001);
+            const Biquad cutHs = filters::DesignShelfFromAmplitude(
+                Shape::HighShelf, fHz, 0.7071067811865476, aSweep, kRate);
+            CHECK(ExactJuryStable(cutHs.a1, cutHs.a2));
+            CHECK(Gain(cutHs, 0.0) <= 1.001);
+            CHECK(Gain(cutHs, 5.0) <= 1.001);
+        }
+    }
+
+    // High-boost wide-Q peaks keep center frequency and unit DC/Nyquist endpoints.
+    {
+        const Biquad p12 = filters::Design(Shape::Peak, 12000.0, 2.0e-13, 60.0, kRate);
+        CHECK(ExactJuryStable(p12.a1, p12.a2));
+        CHECK(std::fabs(p12.a1) < 1.0e-6);
+        CHECK(std::fabs(DcGain(p12) - 1.0) < 1.0e-3 && std::fabs(NyqGain(p12) - 1.0) < 1.0e-3);
+
+        const Biquad p6 = filters::Design(Shape::Peak, 6000.0, 1.0e-12, 80.0, kRate);
+        CHECK(ExactJuryStable(p6.a1, p6.a2));
+        CHECK(std::fabs(Gain(p6, 6000.0) - 1.0e4) < 10.0);
+        CHECK(std::fabs(DcGain(p6) - 1.0) < 1.0e-3 && std::fabs(NyqGain(p6) - 1.0) < 1.0e-3);
+
+        const Biquad p12Ultra = filters::Design(Shape::Peak, 12000.0, 1.0e-20, 80.0, kRate);
+        CHECK(ExactJuryStable(p12Ultra.a1, p12Ultra.a2));
+        CHECK(std::fabs(DcGain(p12Ultra) - 1.0) < 1.0e-3 && std::fabs(NyqGain(p12Ultra) - 1.0) < 1.0e-3);
+
+        const Biquad pLowSub = filters::Design(Shape::Peak, 0.0001, 1.0e-307, 40.0, kRate);
+        CHECK(ExactJuryStable(pLowSub.a1, pLowSub.a2));
+        CHECK(std::fabs(DcGain(pLowSub) - 1.0) < 1.0e-3 && std::fabs(NyqGain(pLowSub) - 1.0) < 1.0e-3);
+    }
+
+    // Extreme low-Q shelves keep accurate DC and Nyquist endpoints.
+    {
+        const Biquad ls6 = filters::Design(Shape::LowShelf, 10.0, 1.0e-14, 6.0, kRate);
+        CHECK(ExactJuryStable(ls6.a1, ls6.a2));
+        CHECK(std::fabs(DcGain(ls6) - std::pow(10.0, 6.0 / 20.0)) < 1.0e-3);
+        CHECK(std::fabs(NyqGain(ls6) - 1.0) < 1.0e-3);
+
+        const Biquad hs6 = filters::Design(Shape::HighShelf, 1000.0, 1.0e-16, 6.0, kRate);
+        CHECK(ExactJuryStable(hs6.a1, hs6.a2));
+        CHECK(std::fabs(DcGain(hs6) - 1.0) < 1.0e-3);
+        CHECK(std::fabs(NyqGain(hs6) - std::pow(10.0, 6.0 / 20.0)) < 1.0e-3);
+
+        const Biquad hs40 = filters::Design(Shape::HighShelf, 1000.0, 1.0e-15, 40.0, kRate);
+        CHECK(ExactJuryStable(hs40.a1, hs40.a2));
+        CHECK(std::fabs(DcGain(hs40) - 1.0) < 1.0e-3);
+        CHECK(std::fabs(NyqGain(hs40) - 100.0) < 0.1);
+
+        const Biquad lsHuge = filters::DesignShelfFromAmplitude(Shape::LowShelf, 1.0e-5, 1.0e-307, 1.0e4, kRate);
+        CHECK(ExactJuryStable(lsHuge.a1, lsHuge.a2));
+        CHECK(std::fabs(NyqGain(lsHuge) - 1.0) < 1.0e-3);
+    }
+
+    // Subnormal, huge, NaN, and Inf arguments always return finite, stable coefficients.
+    {
+        const Biquad subPeak = filters::DesignPeakFromAmplitude(1.0e-320, 0.707, 1.0e-310, kRate);
+        CHECK(subPeak.b0 == 1.0 && subPeak.b1 == 0.0 && subPeak.b2 == 0.0 && subPeak.a1 == 0.0 && subPeak.a2 == 0.0);
+
+        const double qNaN = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        for (Shape s : {Shape::LowPass, Shape::HighPass, Shape::BandPass, Shape::Peak, Shape::LowShelf, Shape::HighShelf})
+        {
+            for (const Biquad& bad : {
+                     filters::Design(s, qNaN, 0.707, 6.0, kRate),
+                     filters::Design(s, 1000.0, qNaN, 6.0, kRate),
+                     filters::Design(s, 1000.0, 0.707, qNaN, kRate),
+                     filters::Design(s, inf, 0.707, 6.0, kRate),
+                     filters::Design(s, 1000.0, inf, 6.0, kRate),
+                     filters::Design(s, 1000.0, 0.707, inf, kRate),
+                     filters::Design(s, 1000.0, 0.707, -inf, kRate),
+                 })
+            {
+                CHECK(std::isfinite(bad.b0) && std::isfinite(bad.b1) && std::isfinite(bad.b2));
+                CHECK(std::isfinite(bad.a1) && std::isfinite(bad.a2));
+                CHECK(ExactJuryStable(bad.a1, bad.a2));
+            }
+        }
+        const Biquad infAmpPeak = filters::DesignPeakFromAmplitude(1000.0, 0.707, inf, kRate);
+        CHECK(std::isfinite(infAmpPeak.b0) && std::isfinite(infAmpPeak.b2) && ExactJuryStable(infAmpPeak.a1, infAmpPeak.a2));
+        const Biquad infAmpShelf = filters::DesignShelfFromAmplitude(Shape::LowShelf, 1000.0, 0.707, inf, kRate);
+        CHECK(std::isfinite(infAmpShelf.b0) && std::isfinite(infAmpShelf.b2) && ExactJuryStable(infAmpShelf.a1, infAmpShelf.a2));
+    }
+
+    const Biquad subnormalShelf = filters::DesignShelfFromAmplitude(
+        Shape::LowShelf, std::sqrt(1.0e-310) * (kRate / kPi), 0.5, 1.0e-310, kRate);
+    CHECK(std::isfinite(subnormalShelf.b0) && std::isfinite(subnormalShelf.a1) && std::isfinite(subnormalShelf.a2));
+    Biquad subnormalRun = subnormalShelf;
+    CHECK(std::isfinite(subnormalRun.Process(1.0)) && std::isfinite(subnormalRun.Process(0.0)));
+
+    Biquad retuneGuard;
+    retuneGuard.Retune({1.0, 0.0, 0.0, -2.0, 0.0});
+    CHECK(retuneGuard.Process(1.0) == 1.0);
+    for (int i = 0; i < 16; ++i)
+        CHECK(retuneGuard.Process(0.0) == 0.0);
+
+    Biquad boundaryStable;
+    boundaryStable.Retune({0.25, 0.0, 0.0, std::nextafter(0.5, 0.0), -0.5});
+    CHECK(boundaryStable.b0 == 0.25 && boundaryStable.a2 == -0.5);
+
+    Biquad floorState;
+    floorState.z1 = 1.0e-100;
+    floorState.Retune(filters::Design(Shape::LowPass, 20.0, 0.707, 0.0, kRate));
+    for (int i = 0; i < 16; ++i)
+        CHECK(std::fabs(floorState.Process(0.0)) <= 1.0e-100);
+
+    const Biquad hugePeak = filters::DesignPeakFromAmplitude(12000.0, 1.0e-250, 1.0e154, kRate);
+    CHECK(std::isfinite(hugePeak.b0) && std::isfinite(hugePeak.b2));
+    CHECK(std::isfinite(hugePeak.a1) && std::isfinite(hugePeak.a2));
+
+    for (Shape extremeShape : {Shape::Peak, Shape::HighShelf, Shape::BandPass})
+    {
+        Biquad f = filters::Design(extremeShape, 12000.0, 1.0e-307, 40.0, kRate);
+        CHECK(std::isfinite(f.b0) && std::isfinite(f.b1) && std::isfinite(f.b2));
+        CHECK(std::isfinite(f.a1) && std::isfinite(f.a2));
+        CHECK(std::isfinite(f.Process(1.0)) && std::isfinite(f.Process(0.0)));
+        if (extremeShape == Shape::Peak)
+            CHECK(std::fabs(f.b0 - 100.0) < 1.0e-9 && std::fabs(f.b2 + 100.0) < 1.0e-9);
+    }
+
+    // Preserve audible bandwidth when a wide low-corner filter's cos(w) rounds to 1.
+    const Biquad wideBand = filters::Design(Shape::BandPass, 0.0001, 1.0e-6, 0.0, kRate);
+    CHECK(ExactJuryStable(wideBand.a1, wideBand.a2));
+    CHECK(Gain(wideBand, 0.0) == 0.0);
+    CHECK(std::fabs(Gain(wideBand, 20.0) - 0.98058) < 1.0e-3);
+
+    const Biquad widePeak = filters::DesignPeakFromAmplitude(0.0001, 1.0e-6, 2.0, kRate);
+    CHECK(ExactJuryStable(widePeak.a1, widePeak.a2));
+    CHECK(std::fabs(Gain(widePeak, 0.0) - 1.0) < 1.0e-9);
+    CHECK(std::fabs(Gain(widePeak, 20.0) - 3.73243) < 1.0e-3);
+
+    // Do not clamp damping when requested poles are already representable and stable.
+    const Biquad sharpLp = filters::Design(Shape::LowPass, 12000.0, 1.0e12, 0.0, kRate);
+    CHECK(ExactJuryStable(sharpLp.a1, sharpLp.a2));
+    const double lpCornerGain = Gain(sharpLp, 12000.0);
+    CHECK(lpCornerGain > 9.5e11 && lpCornerGain < 1.05e12);
+
+    // Keep peak centered when stabilizing unrepresentably narrow poles.
+    const Biquad centeredExtremePeak = filters::DesignPeakFromAmplitude(1000.0, 1.0e16, 2.0, kRate);
+    CHECK(ExactJuryStable(centeredExtremePeak.a1, centeredExtremePeak.a2));
+    CHECK(std::fabs(Gain(centeredExtremePeak, 0.0) - 1.0) < 1.0e-9);
+    CHECK(std::fabs(Gain(centeredExtremePeak, kRate / 2.0) - 1.0) < 1.0e-9);
+    CHECK(std::fabs(Gain(centeredExtremePeak, 1000.0) - 4.0) < 1.0e-3);
+
+    // Cancellation-safe Jury boundary cases checked against exact IEEE-754 oracle.
+    for (const auto& pair : std::initializer_list<std::pair<double, double>> {
+             {0.7, -0.3},
+             {std::nextafter(0.7, 1.0), -0.3},
+             {0.3, -0.7},
+             {std::nextafter(0.3, 1.0), -0.7},
+             {std::nextafter(0.5, 0.0), -0.5},
+             {0.5, -0.5},
+             {1.5, 0.5},
+             {std::nextafter(1.5, 0.0), 0.5},
+         })
+    {
+        const bool expected = ExactJuryStable(pair.first, pair.second);
+        CHECK(filters::detail::IsJuryStable(pair.first, pair.second) == expected);
+        Biquad testRetune;
+        testRetune.Retune({0.25, 0.0, 0.0, pair.first, pair.second});
+        if (expected)
+            CHECK(testRetune.b0 == 0.25 && testRetune.a1 == pair.first && testRetune.a2 == pair.second);
+        else
+            CHECK(testRetune.b0 == 1.0 && testRetune.a1 == 0.0 && testRetune.a2 == 0.0);
+    }
+
+    // Honor |y[n]| <= |z1| retune bound even near the denormal floor.
+    const Biquad lp1k = filters::Design(Shape::LowPass, 1000.0, 0.707, 0.0, kRate);
+    Biquad nearFloor;
+    nearFloor.z1 = 1.15e-100;
+    nearFloor.Retune(lp1k);
+    for (int i = 0; i < 32; ++i)
+        CHECK(std::fabs(nearFloor.Process(0.0)) <= 1.15e-100);
+
+    filters::BiquadPair nearFloorPair;
+    nearFloorPair.z1 = math::Double2::Of(1.15e-100, -1.15e-100);
+    nearFloorPair.Retune(0, lp1k);
+    nearFloorPair.Retune(1, lp1k);
+    for (int i = 0; i < 32; ++i)
+    {
+        const auto y = nearFloorPair.Process(math::Double2::Splat(0.0));
+        CHECK(std::fabs(y[0]) <= 1.15e-100 && std::fabs(y[1]) <= 1.15e-100);
+    }
+    nearFloorPair.z1 = math::Double2::Of(1.15e-100, -1.15e-100);
+    nearFloorPair.RetuneBoth(lp1k);
+    for (int i = 0; i < 32; ++i)
+    {
+        const auto y = nearFloorPair.Process(math::Double2::Splat(0.0));
+        CHECK(std::fabs(y[0]) <= 1.15e-100 && std::fabs(y[1]) <= 1.15e-100);
+    }
 }
 
 void BiquadPairMatchesScalarAndFlushesDenormals()
@@ -126,6 +740,14 @@ void BiquadPairMatchesScalarAndFlushesDenormals()
         CHECK(std::fpclassify(y[0]) != FP_SUBNORMAL);
         CHECK(std::fpclassify(y[1]) != FP_SUBNORMAL);
     }
+    s0.z1 = -1.0e-101;
+    s0.z2 = 1.0e-100;
+    pair.z1 = math::Double2::Of(s0.z1, -s0.z2);
+    pair.z2 = math::Double2::Of(s0.z2, -s0.z1);
+    s0.FlushDenormals();
+    pair.FlushDenormals();
+    CHECK(s0.z1 == 0.0 && s0.z2 == 1.0e-100);
+    CHECK(pair.z1[0] == 0.0 && pair.z1[1] == -1.0e-100 && pair.z2[0] == 1.0e-100 && pair.z2[1] == 0.0);
     std::printf("BiquadPair: worst %.3g from two scalar Biquads\n", worst);
 }
 
@@ -201,6 +823,370 @@ void TptLaneProducts()
     CHECK(ic2[0] == 0.9375 && ic2[1] == -0.40625);
 }
 
+void BiquadCascade2MatchesScalarAndInPlace()
+{
+    static_assert(alignof(filters::BiquadCascade2) <= 8, "BiquadCascade2 alignment exceeds 8 bytes");
+    const Biquad s0 = filters::Design(Shape::Peak, 1100.0, 1.3, 6.0, kRate);
+    const Biquad s1 = filters::Design(Shape::HighShelf, 5200.0, 0.707, -4.5, kRate);
+
+    const std::size_t lengths[] = { 0, 1, 2, 3, 7, 64, 257 };
+    for (const std::size_t len : lengths)
+    {
+        filters::BiquadCascade2 cascade;
+        filters::BiquadCascade2 inplace;
+        Biquad ref0 = s0;
+        Biquad ref1 = s1;
+        cascade.Set(0, s0);
+        cascade.Set(1, s1);
+        inplace.Set(0, s0);
+        inplace.Set(1, s1);
+
+        std::vector<double> input(len, 0.0);
+        std::vector<double> out(len, 0.0);
+        std::vector<double> io(len, 0.0);
+        for (std::size_t i = 0; i < len; ++i)
+        {
+            input[i] = 0.5 * std::sin(0.17 * static_cast<double>(i)) + 0.3 * std::cos(0.71 * static_cast<double>(i));
+            io[i] = input[i];
+        }
+
+        cascade.ProcessBlock(input.data(), out.data(), len);
+        inplace.ProcessBlock(io.data(), io.data(), len);
+        for (std::size_t i = 0; i < len; ++i)
+        {
+            const double expected = ref1.Process(ref0.Process(input[i]));
+            CHECK(std::fabs(out[i] - expected) < 1.0e-13);
+            CHECK(std::fabs(io[i] - expected) < 1.0e-13);
+        }
+    }
+
+    filters::BiquadCascade2 c;
+    c.Set(0, filters::Design(Shape::LowPass, 2000.0, 4.0, 0.0, kRate));
+    c.Set(1, filters::Design(Shape::HighPass, 120.0, 2.0, 0.0, kRate));
+    for (int i = 0; i < 64; ++i)
+        c.Process(i == 0 ? 1.0 : 0.0);
+    Biquad unstable {};
+    unstable.a1 = 2.5;
+    unstable.a2 = 1.1;
+    c.Retune(0, unstable);
+    CHECK(c.b0[0] == 1.0 && c.a1[0] == 0.0 && c.a2[0] == 0.0 && c.z2[0] == 0.0);
+    c.Retune(1, filters::Design(Shape::HighPass, 400.0, 1.5, 0.0, kRate));
+    CHECK(std::isfinite(c.Process(0.0)));
+    c.z1.v[0] = std::numeric_limits<double>::quiet_NaN();
+    c.z1.v[1] = std::numeric_limits<double>::infinity();
+    c.Retune(0, filters::Design(Shape::Peak, 1000.0, 1.0, 3.0, kRate));
+    c.Retune(1, unstable);
+    CHECK(c.z1[0] == 0.0 && c.z2[0] == 0.0 && c.z1[1] == 0.0 && c.z2[1] == 0.0);
+    CHECK(std::isfinite(c.Process(0.25)));
+    c.FlushDenormals();
+    c.Clear();
+    CHECK(c.Process(0.0) == 0.0);
+}
+
+void BiquadCascade4MatchesScalarAndInPlace()
+{
+    static_assert(alignof(filters::BiquadCascade4) <= 8, "BiquadCascade4 alignment exceeds 8 bytes");
+    const Biquad stages[4] = {
+        filters::Design(Shape::HighPass, 90.0, 0.707, 0.0, kRate),
+        filters::Design(Shape::Peak, 650.0, 1.6, 5.5, kRate),
+        filters::Design(Shape::Peak, 3200.0, 2.2, -7.0, kRate),
+        filters::Design(Shape::LowShelf, 240.0, 0.8, 3.0, kRate),
+    };
+
+    auto stepFloatScalar = [](const Biquad& q, float& z1, float& z2, float x) {
+        const float b0 = static_cast<float>(q.b0);
+        const float b1 = static_cast<float>(q.b1);
+        const float b2 = static_cast<float>(q.b2);
+        const float a1 = static_cast<float>(q.a1);
+        const float a2 = static_cast<float>(q.a2);
+        const float y = b0 * x + z1;
+        z1 = math::FlushDenormal((b1 * x + z2) - a1 * y);
+        z2 = math::FlushDenormal(b2 * x - a2 * y);
+        return y;
+    };
+
+    const std::size_t lengths[] = { 0, 1, 2, 3, 4, 5, 19, 128 };
+    for (const std::size_t len : lengths)
+    {
+        filters::BiquadCascade4 cascade;
+        filters::BiquadCascade4 inplace;
+        float z1[4] {};
+        float z2[4] {};
+        for (int s = 0; s < 4; ++s)
+        {
+            cascade.Set(s, stages[s]);
+            inplace.Set(s, stages[s]);
+        }
+
+        std::vector<float> input(len, 0.0f);
+        std::vector<float> out(len, 0.0f);
+        std::vector<float> io(len, 0.0f);
+        for (std::size_t i = 0; i < len; ++i)
+        {
+            input[i] = 0.4f * std::sin(0.13f * static_cast<float>(i)) - 0.3f * std::cos(0.59f * static_cast<float>(i));
+            io[i] = input[i];
+        }
+
+        cascade.ProcessBlock(input.data(), out.data(), len);
+        inplace.ProcessBlock(io.data(), io.data(), len);
+        for (std::size_t i = 0; i < len; ++i)
+        {
+            float v = input[i];
+            for (int s = 0; s < 4; ++s)
+                v = stepFloatScalar(stages[s], z1[s], z2[s], v);
+            CHECK(std::fabs(out[i] - v) < 1.0e-5f);
+            CHECK(std::fabs(io[i] - v) < 1.0e-5f);
+        }
+    }
+
+    // Float-quantized near-unit-circle pole that rounds outside the Jury triangle must be rejected cleanly.
+    filters::BiquadCascade4 c;
+    Biquad extremeDouble {};
+    extremeDouble.b0 = 1.0;
+    extremeDouble.a1 = -1.9999999;
+    extremeDouble.a2 = 0.99999999; // casts to 1.0f -> Jury unstable in float!
+    c.Retune(2, extremeDouble);
+    CHECK(c.b0[2] == 1.0f && c.a1[2] == 0.0f && c.a2[2] == 0.0f);
+    c.z1.v[0] = std::numeric_limits<float>::quiet_NaN();
+    c.z1.v[1] = -std::numeric_limits<float>::infinity();
+    c.Retune(0, stages[0]);
+    c.Retune(1, extremeDouble);
+    CHECK(c.z1[0] == 0.0f && c.z2[0] == 0.0f && c.z1[1] == 0.0f && c.z2[1] == 0.0f);
+    CHECK(std::isfinite(c.Process(0.25f)));
+    c.SetIdentity(0);
+    c.FlushDenormals();
+    c.Clear();
+    CHECK(c.Process(0.0f) == 0.0f);
+}
+
+template <typename T>
+double SteadyStateSvfGain(const filters::TptSvfSection<T>& sec, double hertz)
+{
+    filters::TptSvf<T> f;
+    f.SetCoefficients(sec);
+    const double w = 2.0 * kPi * hertz / kRate;
+    for (int i = 0; i < 4000; ++i)
+        (void)f.Process(static_cast<T>(std::sin(w * i)));
+    double s11 = 0.0, s12 = 0.0, s22 = 0.0;
+    double rhs1 = 0.0, rhs2 = 0.0;
+    for (int i = 4000; i < 5024; ++i)
+    {
+        const double c = std::cos(w * i);
+        const double s = std::sin(w * i);
+        const double y = static_cast<double>(f.Process(static_cast<T>(s)));
+        s11 += c * c;
+        s12 += c * s;
+        s22 += s * s;
+        rhs1 += y * c;
+        rhs2 += y * s;
+    }
+    const double det = s11 * s22 - s12 * s12;
+    const double a = (s22 * rhs1 - s12 * rhs2) / det;
+    const double b = (s11 * rhs2 - s12 * rhs1) / det;
+    return std::hypot(a, b);
+}
+
+template <typename T>
+void TptSvfMultiModeMatchesAnalogPrototypes()
+{
+    using filters::TptSvfMode;
+    using filters::TptSvfSection;
+    const double tol = sizeof(T) == sizeof(float) ? 2.0e-3 : 1.0e-6;
+    const double fc = 2000.0;
+    const double q = 1.4;
+    const double qTol = sizeof(T) == sizeof(float) ? 5.0e-3 : 5.0e-4;
+
+    const auto lp = TptSvfSection<T>::Design(TptSvfMode::LowPass, fc, q, 0.0, kRate);
+    CHECK(std::fabs(SteadyStateSvfGain(lp, 20.0) - 1.0) < 5.0e-3);
+    CHECK(std::fabs(SteadyStateSvfGain(lp, fc) - q) < qTol);
+    CHECK(SteadyStateSvfGain(lp, 22000.0) < 0.05);
+
+    const auto hp = TptSvfSection<T>::Design(TptSvfMode::HighPass, fc, q, 0.0, kRate);
+    CHECK(SteadyStateSvfGain(hp, 20.0) < 5.0e-4);
+    CHECK(std::fabs(SteadyStateSvfGain(hp, fc) - q) < qTol);
+    CHECK(std::fabs(SteadyStateSvfGain(hp, 22000.0) - 1.0) < 5.0e-3);
+
+    const auto bp = TptSvfSection<T>::Design(TptSvfMode::BandPass, fc, 2.0, 0.0, kRate);
+    CHECK(std::fabs(SteadyStateSvfGain(bp, fc) - 1.0) < tol);
+    CHECK(SteadyStateSvfGain(bp, 100.0) < 0.15);
+
+    const auto notch = TptSvfSection<T>::Design(TptSvfMode::Notch, fc, 2.0, 0.0, kRate);
+    CHECK(std::fabs(SteadyStateSvfGain(notch, 20.0) - 1.0) < 5.0e-3);
+    CHECK(SteadyStateSvfGain(notch, fc) < tol);
+    CHECK(std::fabs(SteadyStateSvfGain(notch, 22000.0) - 1.0) < 5.0e-3);
+
+    const auto ap = TptSvfSection<T>::Design(TptSvfMode::AllPass, fc, 1.1, 0.0, kRate);
+    CHECK(std::fabs(SteadyStateSvfGain(ap, 200.0) - 1.0) < tol);
+    CHECK(std::fabs(SteadyStateSvfGain(ap, fc) - 1.0) < tol);
+    CHECK(std::fabs(SteadyStateSvfGain(ap, 14000.0) - 1.0) < tol);
+
+    const auto peak = TptSvfSection<T>::Design(TptSvfMode::Peak, fc, 1.5, 6.0, kRate);
+    const double gain6 = std::pow(10.0, 6.0 / 20.0);
+    const double sqrtGain6 = std::sqrt(gain6);
+    CHECK(std::fabs(SteadyStateSvfGain(peak, 20.0) - 1.0) < 5.0e-3);
+    CHECK(std::fabs(SteadyStateSvfGain(peak, fc) - gain6) < 5.0e-3);
+    CHECK(std::fabs(SteadyStateSvfGain(peak, 22000.0) - 1.0) < 5.0e-3);
+
+    const auto ls = TptSvfSection<T>::Design(TptSvfMode::LowShelf, fc, 0.7071067811865476, 6.0, kRate);
+    CHECK(std::fabs(SteadyStateSvfGain(ls, 20.0) - gain6) < 5.0e-3);
+    CHECK(std::fabs(SteadyStateSvfGain(ls, fc) - sqrtGain6) < 5.0e-3);
+    CHECK(std::fabs(SteadyStateSvfGain(ls, 22000.0) - 1.0) < 5.0e-3);
+
+    const auto hs = TptSvfSection<T>::Design(TptSvfMode::HighShelf, fc, 0.7071067811865476, 6.0, kRate);
+    CHECK(std::fabs(SteadyStateSvfGain(hs, 20.0) - 1.0) < 5.0e-3);
+    CHECK(std::fabs(SteadyStateSvfGain(hs, fc) - sqrtGain6) < 5.0e-3);
+    CHECK(std::fabs(SteadyStateSvfGain(hs, 22000.0) - gain6) < 5.0e-3);
+
+    // 0 dB unity preservation and NaN / zero-rate safety.
+    const auto unityPeak = TptSvfSection<T>::Design(TptSvfMode::Peak, fc, 1.5, 0.0, kRate);
+    CHECK(std::fabs(SteadyStateSvfGain(unityPeak, fc) - 1.0) < tol);
+    const auto invalid = TptSvfSection<T>::Design(TptSvfMode::LowPass, std::numeric_limits<double>::quiet_NaN(), q, 0.0, 0.0);
+    filters::TptSvf<T> safe;
+    safe.SetCoefficients(invalid);
+    CHECK(safe.Process(T(0.5)) == T(0.5));
+
+    // Extreme low cutoff / high Q / high boost quantization stability + double clamping before T cast.
+    const TptSvfSection<T> extremeCases[] = {
+        TptSvfSection<T>::Design(TptSvfMode::LowPass, 1.0, 1000.0, 0.0, 192000.0),
+        TptSvfSection<T>::Design(TptSvfMode::Peak, 2.0, 1000.0, 120.0, 48000.0),
+        TptSvfSection<T>::Design(TptSvfMode::LowShelf, 10.0, 1000.0, 120.0, 48000.0),
+        TptSvfSection<T>::FromPrewarped(TptSvfMode::LowPass, T(1.0e-5), T(500.0)),
+    };
+    for (const auto& sec : extremeCases)
+    {
+        filters::TptSvf<T> f;
+        f.SetCoefficients(sec);
+        double maxAbs = 0.0;
+        for (int i = 0; i < 20000; ++i)
+        {
+            const T x = i == 0 ? T(1.0) : T(0.0);
+            const double y = static_cast<double>(f.Process(x));
+            CHECK(std::isfinite(y));
+            maxAbs = std::max(maxAbs, std::fabs(y));
+        }
+        CHECK(maxAbs < 1.0e7);
+    }
+
+    const auto bigArgs = TptSvfSection<T>::DesignFromAmplitude(TptSvfMode::Peak, 1000.0, 1.0e40, 1.0e40, 48000.0);
+    const auto maxClamped = TptSvfSection<T>::DesignFromAmplitude(TptSvfMode::Peak, 1000.0, 1.0e3, 1.0e4, 48000.0);
+    CHECK(bigArgs.a1 == maxClamped.a1 && bigArgs.a2 == maxClamped.a2 && bigArgs.m1 == maxClamped.m1);
+}
+
+void DelayLineInterpolatorsAndBounds()
+{
+    filters::DelayLine<double, 64> line;
+    static_assert(alignof(decltype(line)) <= 8, "DelayLine alignment exceeds 8 bytes");
+    line.Clear();
+
+    // Feed a degree-5 polynomial P(n) = 0.001*n^5 - 0.01*n^4 + 0.05*n^3 - 0.2*n^2 + 0.7*n - 1.2
+    auto poly5 = [](double x) {
+        return (((((0.001 * x - 0.01) * x + 0.05) * x - 0.2) * x + 0.7) * x) - 1.2;
+    };
+    for (int n = 0; n <= 20; ++n)
+        line.Write(poly5(static_cast<double>(n)));
+
+    // Tap(d) reads sample at index (20 - d).
+    CHECK(std::fabs(line.ReadTap(0) - poly5(20.0)) < 1.0e-12);
+    CHECK(std::fabs(line.ReadTap(10) - poly5(10.0)) < 1.0e-12);
+    CHECK(std::fabs(line.ReadLinear(5.0) - poly5(15.0)) < 1.0e-12);
+    CHECK(std::fabs(line.ReadHermite3(5.0) - poly5(15.0)) < 1.0e-12);
+    CHECK(std::fabs(line.ReadLagrange5(5.0) - poly5(15.0)) < 1.0e-11);
+
+    // Lagrange5 reproduces arbitrary degree-5 polynomials at fractional delays.
+    CHECK(std::fabs(line.Read(6.375, filters::DelayInterpolation::Lagrange5) - poly5(20.0 - 6.375)) < 1.0e-10);
+
+    // Hermite3 reproduces quadratic polynomials accurately.
+    filters::DelayLine<double, 32> quadLine;
+    auto poly2 = [](double x) { return 0.25 * x * x - 1.5 * x + 2.0; };
+    for (int n = 0; n <= 16; ++n)
+        quadLine.Write(poly2(static_cast<double>(n)));
+    CHECK(std::fabs(quadLine.Read(4.35, filters::DelayInterpolation::Hermite3) - poly2(16.0 - 4.35)) < 1.0e-12);
+
+    // BSpline3 reproduces linear ramps and remains bounded.
+    filters::DelayLine<double, 32> linLine;
+    for (int n = 0; n <= 16; ++n)
+        linLine.Write(0.75 * n - 1.0);
+    CHECK(std::fabs(linLine.Read(4.6, filters::DelayInterpolation::BSpline3) - (0.75 * (16.0 - 4.6) - 1.0)) < 1.0e-12);
+
+    // Non-finite, negative, and oversized delays clamp safely without UB/OOB.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    for (const auto mode : { filters::DelayInterpolation::Linear, filters::DelayInterpolation::Hermite3,
+                             filters::DelayInterpolation::BSpline3, filters::DelayInterpolation::Lagrange5 })
+    {
+        CHECK(std::isfinite(line.Read(nan, mode)));
+        CHECK(std::isfinite(line.Read(inf, mode)));
+        CHECK(std::isfinite(line.Read(-inf, mode)));
+        CHECK(std::isfinite(line.Read(-10.0, mode)));
+        CHECK(std::isfinite(line.Read(1000.0, mode)));
+    }
+}
+
+void HilbertTransformerQuadratureAndEnvelope()
+{
+    filters::HilbertTransformer hilbert;
+    static_assert(alignof(filters::HilbertTransformer) <= 8, "HilbertTransformer alignment exceeds 8 bytes");
+
+    const double testHz[] = { 24.0, 50.0, 100.0, 440.0, 1000.0, 5000.0, 15000.0, 23900.0 };
+    for (const double hz : testHz)
+    {
+        hilbert.Clear();
+        const double w = 2.0 * kPi * hz / kRate;
+        // Settle 4800 samples (100 ms) so low-frequency poles settle cleanly.
+        for (int n = 0; n < 4800; ++n)
+            (void)hilbert.Process(std::cos(w * static_cast<double>(n)));
+
+        double minEnv = 10.0;
+        double maxEnv = 0.0;
+        double maxPhaseErrDeg = 0.0;
+        double prevAngle = 0.0;
+        double phaseStepSum = 0.0;
+        constexpr int kMeasure = 512;
+        for (int n = 4800; n < 4800 + kMeasure; ++n)
+        {
+            const auto z = hilbert.Process(std::cos(w * static_cast<double>(n)));
+            const double env = std::hypot(z.inPhase, z.quadrature);
+            minEnv = std::min(minEnv, env);
+            maxEnv = std::max(maxEnv, env);
+            const double envApi = std::hypot(z.inPhase, z.quadrature);
+            CHECK(std::isfinite(envApi));
+
+            const double angle = std::atan2(z.quadrature, z.inPhase);
+            if (n > 4800)
+            {
+                double d = angle - prevAngle;
+                if (d < 0.0)
+                    d += 2.0 * kPi;
+                phaseStepSum += d;
+                const double errDeg = std::fabs((d - w) * (180.0 / kPi));
+                maxPhaseErrDeg = std::max(maxPhaseErrDeg, errDeg);
+            }
+            prevAngle = angle;
+        }
+        CHECK(minEnv > 0.985 && maxEnv < 1.015);
+        CHECK(maxPhaseErrDeg < 1.0);
+        const double meanStep = phaseStepSum / static_cast<double>(kMeasure - 1);
+        CHECK(std::fabs(meanStep - w) < 1.0e-3);
+    }
+
+    // Envelope helper & silent tail denormal flush check.
+    hilbert.Clear();
+    CHECK(hilbert.Envelope(0.0) == 0.0);
+    for (int n = 0; n < 200; ++n)
+        (void)hilbert.Process(std::sin(0.2 * n));
+    for (int n = 0; n < 12000; ++n)
+        (void)hilbert.Process(0.0);
+    const auto midTail = hilbert.Process(0.0);
+    CHECK(std::fabs(midTail.inPhase) < 1.0e-6 && std::fabs(midTail.quadrature) < 1.0e-6);
+    for (int n = 0; n < 180000; ++n)
+        (void)hilbert.Process(0.0);
+    const auto tail = hilbert.Process(0.0);
+    CHECK(tail.inPhase == 0.0 && tail.quadrature == 0.0);
+    hilbert.Clear();
+    const auto reset = hilbert.Process(0.0);
+    CHECK(reset.inPhase == 0.0 && reset.quadrature == 0.0);
+}
+
 } // namespace
 
 int main()
@@ -209,8 +1195,19 @@ int main()
     TptCornerAndState<double>();
     TptStateUpdatesKeepTheirRounding();
     TptLaneProducts();
+    BiquadCascade2MatchesScalarAndInPlace();
+    BiquadCascade4MatchesScalarAndInPlace();
+    TptSvfMultiModeMatchesAnalogPrototypes<float>();
+    TptSvfMultiModeMatchesAnalogPrototypes<double>();
+    DelayLineInterpolatorsAndBounds();
+    HilbertTransformerQuadratureAndEnvelope();
     DesignsKeepTheirPrototypes();
+    UnityEqualizersKeepTheirPoles();
+    RunningPeakRetunesToUnity();
     ProcessFollowsItsTransferFunction();
+    CoefficientChangesKeepState();
+    RetuneBoundsLargeCutoffJumps();
+    ZeroAndTinyGainsStayFiniteAndStable();
     BiquadPairMatchesScalarAndFlushesDenormals();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");
 }

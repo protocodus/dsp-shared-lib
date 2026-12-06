@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 # The library's version. A change that moves any product's output bumps it;
 # products pin a commit, so nothing reaches them until they advance the pin.
-project(ProtocodusDSP VERSION 0.19.0 LANGUAGES CXX)
+project(ProtocodusDSP VERSION 0.20.0 LANGUAGES CXX)
 
 # Header-only: a product links this target (CMake) or adds Source/ to its
 # include path (the Rack's build45.py), and includes
@@ -103,6 +103,7 @@ protocodusdsp_suite(Speakers)
 protocodusdsp_suite(Microphones)
 protocodusdsp_suite(Reverbs)
 protocodusdsp_suite(Rigs)
+protocodusdsp_suite(Spectral)
 
 # Speed against the C library, for choosing between implementations. A
 # development-machine figure, never a pass or fail.

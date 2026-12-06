@@ -209,6 +209,24 @@ public:
             if (moved < 1e-9)
                 break;
         }
+        idle.amp = amp.SaveIdle();
+        idle.supply = supply.SaveState();
+        idle.supplyVolts = supplyVolts;
+        idle.rectifierTop = rectifierTop;
+        idle.preampCurrent = preampCurrent;
+        hasIdle = true;
+    }
+
+    // Restores the last settled idle operating point in O(1) without solving.
+    void Reset() noexcept
+    {
+        if (!hasIdle)
+            return;
+        amp.RestoreIdle(idle.amp);
+        supply.RestoreState(idle.supply);
+        supplyVolts = idle.supplyVolts;
+        rectifierTop = idle.rectifierTop;
+        preampCurrent = idle.preampCurrent;
     }
 
 private:
@@ -498,6 +516,16 @@ private:
     std::array<double, 4> supplyVolts {};
     double bias = 0.0, rectifierVolts = 0.0, rectifierTop = 0.0, preampCurrent = 0.0;
     double invRectifierPeak = 1.0, rectifierScale = 0.0;
+
+    struct IdleState
+    {
+        TubeCircuit<kNodes, 21, 5, 7, 12>::IdleState amp {};
+        circuits::LinearCircuit<7, 5, 5, 5>::State supply {};
+        std::array<double, 4> supplyVolts {};
+        double rectifierTop = 0.0, preampCurrent = 0.0;
+    };
+    IdleState idle {};
+    bool hasIdle = false;
 };
 
 // ---- Amplifiers ---------------------------------------------------------
@@ -563,6 +591,99 @@ constexpr PushPullDesign HotRodDeluxe() noexcept
     d.inverterCap = 22e-6;       // C35
     d.preampDrop = 10e3;         // R75
     d.preampCap = 22e-6;         // C36
+    return d;
+}
+
+// Studio 6L6GC tube bass power amp (Ampeg B-15N heritage, ~28 W into 8 ohms):
+// twin 6L6GCs with gentler negative feedback (~2.4 ohm source impedance),
+// deep-core output transformer, and a higher-impedance 5AR4-style supply for
+// classic warm B+ sag.
+constexpr PushPullDesign BassTubeStudioDesign() noexcept
+{
+    PushPullDesign d {};
+    d.inputCap = 47e-9;          // estimate: passes 30.9 Hz B0 fundamental cleanly
+    d.plateFirst = 82e3;         // sibling: 12AX7 long-tailed pair (HotRodDeluxe)
+    d.plateSecond = 100e3;       // sibling: asymmetric plate loads balance LTP swing
+    d.cathodeResistor = 470.0;   // sibling: LTP bias
+    d.tailResistor = 6.8e3;      // sibling: LTP bias tail
+    d.feedbackShunt = 4.7e3;     // sibling
+    d.gridLeak = 1e6;            // sibling
+    d.secondGridCap = 220e-9;    // estimate: sub-2 Hz feedback reference for low bass
+    d.plateCap = 47e-12;         // sibling: ultrasonic stability
+    d.feedbackResistor = 4.7e3;  // estimate: closed-loop NFB yields ~2.4 ohm output damping into 8 ohms
+    d.presenceCap = 100e-9;      // sibling
+    d.presenceOhms = 25e3;       // sibling
+    d.couplingCap = 100e-9;      // sibling
+    d.biasFeed = 220e3;          // spec: standard 6L6GC max fixed-bias grid leak
+    d.gridStopper = 1.5e3;       // sibling
+    d.biasVolts = -46.0;         // estimate: starting point for 35 mA secant bias
+    d.idleCurrent = 0.035;       // estimate: ~14 W/tube plate+screen dissipation at 420 V
+    d.tubesPerSide = 1;          // two 6L6GC
+    d.screenResistor = 1000.0;   // spec: B-15N 1k screen grid resistors
+    d.flyback = semiconductors::kR3000; // sibling: inductive spike protection
+    d.plateToPlate = 4200.0;     // sibling: classic twin-6L6 bass primary into 8 ohms
+    d.ratedLoad = 8.0;
+    d.primaryResistance = 95.0;  // sibling (Hammond 1750JA mean)
+    d.secondaryResistance = 0.45;// sibling
+    d.leakage = 25.0e-3;         // estimate: tight bass OT leakage
+    d.magnetising = 18.0;        // estimate: deeper bass primary inductance
+    d.rectifierPeak = 445.0;     // estimate: ~420 V loaded B+ at idle
+    d.windingResistance = 110.0; // estimate: higher supply impedance for smooth vintage sag
+    d.mainsHz = 60.0;
+    d.reservoir = 40e-6;         // spec: B-15N 40 uF reservoir
+    d.chokeHenries = 4.0;        // sibling
+    d.chokeOhms = 160.0;         // sibling
+    d.screenCap = 20e-6;         // spec: 20 uF screen filter
+    d.inverterDrop = 4.7e3;      // sibling
+    d.inverterCap = 20e-6;
+    d.preampDrop = 10e3;         // sibling
+    d.preampCap = 20e-6;
+    return d;
+}
+
+// High-headroom 6550 rock bass power amp (Ampeg SVT heritage, ~300 W into 4 ohms):
+// sextet of 6550s (3 per side via tubes::InParallel), heavy-iron output
+// transformer, and stiff high-voltage supply.
+constexpr PushPullDesign BassRockStackDesign() noexcept
+{
+    PushPullDesign d {};
+    d.inputCap = 47e-9;          // estimate: preserves 30.9 Hz B0
+    d.plateFirst = 82e3;         // sibling: 12AX7 LTP
+    d.plateSecond = 100e3;       // sibling
+    d.cathodeResistor = 470.0;   // sibling
+    d.tailResistor = 6.8e3;      // estimate: firm LTP tail drive for 6 output tubes
+    d.feedbackShunt = 4.7e3;     // sibling
+    d.gridLeak = 1e6;            // sibling
+    d.secondGridCap = 220e-9;    // estimate
+    d.plateCap = 47e-12;         // sibling
+    d.feedbackResistor = 8.2e3;  // estimate: SVT negative feedback (~1.5 ohm output damping into 4 ohms)
+    d.presenceCap = 100e-9;      // sibling
+    d.presenceOhms = 25e3;       // sibling
+    d.couplingCap = 100e-9;      // sibling
+    d.biasFeed = 150e3;          // spec: 3 parallel 470k bias feeds (~157k equivalent)
+    d.gridStopper = 500.0;       // spec: 3 parallel 1.5k grid stoppers
+    d.biasVolts = -63.0;         // estimate: starting point for 35 mA/tube secant bias
+    d.idleCurrent = 0.035;       // estimate: 105 mA per 3-tube side at ~555 V B+
+    d.tubesPerSide = 3;          // six 6550 (3 in parallel per side)
+    d.screenResistor = 156.0;    // spec: 3 parallel 470 ohm screen resistors
+    d.flyback = semiconductors::kR3000; // sibling
+    d.plateToPlate = 1800.0;     // reported: SVT 300 W 6550 sextet primary impedance
+    d.ratedLoad = 4.0;
+    d.primaryResistance = 24.0;  // estimate: heavy-gauge big-iron primary half
+    d.secondaryResistance = 0.18;// estimate: 4 ohm tap copper resistance
+    d.leakage = 12.0e-3;         // estimate: low-leakage big-iron OT
+    d.magnetising = 22.0;        // estimate: high bass inductance
+    d.rectifierPeak = 590.0;     // estimate: ~555 V stiff B+
+    d.windingResistance = 22.0;  // estimate: stiff high-current power transformer
+    d.mainsHz = 60.0;
+    d.reservoir = 220e-6;        // estimate: SVT stiff reservoir capacitance
+    d.chokeHenries = 2.0;        // estimate: high-current choke
+    d.chokeOhms = 35.0;          // estimate
+    d.screenCap = 100e-6;        // estimate
+    d.inverterDrop = 33e3;       // estimate: drops ~550 V screens to ~400 V for 12AX7 LTP
+    d.inverterCap = 47e-6;       // estimate
+    d.preampDrop = 22e3;         // estimate: drops to ~345 V for 12AX7 preamp
+    d.preampCap = 47e-6;         // estimate
     return d;
 }
 

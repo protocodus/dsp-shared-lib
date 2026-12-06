@@ -1,8 +1,8 @@
 #pragma once
 
-// Two doubles or four floats to an instruction, for loops the Rack's
-// toolchain would otherwise run one value at a time: it vectorizes nothing
-// by itself, but GNU vector types survive it as SSE2 and NEON. Each lane
+// Two doubles or four floats to an instruction, for loops the Rack's toolchain
+// would otherwise run one value at a time. GNU vector types survive it as
+// SSE2 and NEON. Float2 uses two-lane NEON on native AArch64. Each lane
 // does the scalar code's arithmetic in the scalar code's order, so a kernel
 // written with these gives the bits of the scalar loop it replaces.
 //
@@ -152,7 +152,8 @@ inline Float4 Sqrt(Float4 x) noexcept { return Float4::Of(Sqrt(x.v[0]), Sqrt(x.v
 
 #else
 
-struct Double2
+// i686 can align a double member to four bytes. Keep the packed ABI here too.
+struct alignas(8) Double2
 {
     double v[2];
 
@@ -250,24 +251,160 @@ inline Float4 Sqrt(Float4 x) noexcept { return {{Sqrt(x.v[0]), Sqrt(x.v[1]), Sqr
 
 #endif
 
+#if defined(PROTOCODUSDSP_VECTOR_LANES) && defined(__aarch64__) \
+    && !defined(__phdsp64__) && !defined(__phdsp32__)
+#define PROTOCODUSDSP_NEON_FLOAT2 1
+struct __attribute__((packed, aligned(4))) Float2
+{
+    typedef float Lanes __attribute__((vector_size(8)));
+    Lanes v;
+#else
+struct Float2
+{
+    float v[2];
+#endif
+
+    static Float2 Of(float lane0, float lane1) noexcept { return {{lane0, lane1}}; }
+    static Float2 Splat(float x) noexcept { return Of(x, x); }
+    static Float2 Load(const float* p) noexcept { return Of(p[0], p[1]); }
+    void Store(float* p) const noexcept { p[0] = v[0]; p[1] = v[1]; }
+    float operator[](int lane) const noexcept { return v[lane]; }
+
+    Float2 operator+(Float2 o) const noexcept;
+    Float2 operator-(Float2 o) const noexcept;
+    Float2 operator*(Float2 o) const noexcept;
+    Float2 operator/(Float2 o) const noexcept;
+    Float2 operator-() const noexcept { return Of(-v[0], -v[1]); }
+    Float2& operator+=(Float2 o) noexcept { return *this = *this + o; }
+    Float2& operator-=(Float2 o) noexcept { return *this = *this - o; }
+    Float2& operator*=(Float2 o) noexcept { return *this = *this * o; }
+    Float2& operator/=(Float2 o) noexcept { return *this = *this / o; }
+};
+
+namespace detail {
+
+// A Float4 can still occupy the register from which the caller took two lanes.
+// Keep each operand and result at its arithmetic width, even across adjacent
+// inlined operations. The empty assembly constrains the native register width.
+// The Jukebox frontend already leaves scalar operations scalar.
+template <typename T>
+inline T KeepFloat2Width(T value) noexcept
+{
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    __asm__ volatile("" : "+w"(value));
+#elif defined(__SSE__) && (defined(__GNUC__) || defined(__clang__))
+    __asm__ volatile("" : "+x"(value));
+#elif !defined(__phdsp__)
+    const volatile T lane = value;
+    value = lane;
+#endif
+    return value;
+}
+
+template <typename Operation, typename... Inputs>
+inline Float2 ApplyFloat2(Operation op, Inputs... inputs) noexcept
+{
+#if defined(PROTOCODUSDSP_NEON_FLOAT2)
+    return {KeepFloat2Width(op(KeepFloat2Width(inputs.v)...))};
+#else
+    const auto lane = [&](int i) { return KeepFloat2Width(op(KeepFloat2Width(inputs.v[i])...)); };
+    return {{lane(0), lane(1)}};
+#endif
+}
+
+} // namespace detail
+
+inline Float2 Float2::operator+(Float2 o) const noexcept
+{
+    return detail::ApplyFloat2([](auto a, auto b) { return a + b; }, *this, o);
+}
+inline Float2 Float2::operator-(Float2 o) const noexcept
+{
+    return detail::ApplyFloat2([](auto a, auto b) { return a - b; }, *this, o);
+}
+inline Float2 Float2::operator*(Float2 o) const noexcept
+{
+    return detail::ApplyFloat2([](auto a, auto b) { return a * b; }, *this, o);
+}
+inline Float2 Float2::operator/(Float2 o) const noexcept
+{
+    return detail::ApplyFloat2([](auto a, auto b) { return a / b; }, *this, o);
+}
+inline Float2 MulAdd(Float2 addend, Float2 a, Float2 b) noexcept
+{
+    return detail::ApplyFloat2([](auto c, auto x, auto y) { return c + x * y; }, addend, a, b);
+}
+inline Float2 MulSub(Float2 minuend, Float2 a, Float2 b) noexcept
+{
+    return detail::ApplyFloat2([](auto c, auto x, auto y) { return c - x * y; }, minuend, a, b);
+}
+inline Float2 Min(Float2 a, Float2 b) noexcept
+{
+    return detail::ApplyFloat2([](auto x, auto y) { return Min(x, y); }, a, b);
+}
+inline Float2 Max(Float2 a, Float2 b) noexcept
+{
+    return detail::ApplyFloat2([](auto x, auto y) { return Max(x, y); }, a, b);
+}
+inline Float2 Clamp(Float2 x, Float2 low, Float2 high) noexcept
+{
+    return detail::ApplyFloat2([](auto v, auto lo, auto hi) { return Clamp(v, lo, hi); }, x, low, high);
+}
+inline Float2 Abs(Float2 x) noexcept { return Float2::Of(Abs(x[0]), Abs(x[1])); }
+inline Float2 FlushDenormal(Float2 x) noexcept
+{
+    return detail::ApplyFloat2([](auto v, auto mag) { return mag < 1.0e-20f ? decltype(v){} : v; }, x, Abs(x));
+}
+inline Float2 Sqrt(Float2 x) noexcept
+{
+#if defined(PROTOCODUSDSP_ELEMENTWISE_SQRT)
+    return detail::ApplyFloat2([](auto v) { return __builtin_elementwise_sqrt(v); }, x);
+#elif defined(PROTOCODUSDSP_NEON_FLOAT2)
+    return detail::ApplyFloat2([](Float2::Lanes v) { return Float2::Lanes{Sqrt(v[0]), Sqrt(v[1])}; }, x);
+#else
+    return detail::ApplyFloat2([](float v) { return Sqrt(v); }, x);
+#endif
+}
+
 // The numbers, not alignof(double): the SDK also builds for targets where a
 // double inside a struct is aligned to 4.
 static_assert(sizeof(Double2) == 16 && alignof(Double2) == 8, "two doubles, aligned as one");
+static_assert(sizeof(Float2) == 8 && alignof(Float2) == 4, "two floats, aligned as one");
 static_assert(sizeof(Float4) == 16 && alignof(Float4) == 4, "four floats, aligned as one");
 
 // The lanes added in a fixed order, the same in every build: v0 + v1, and
 // (v0 + v1) + (v2 + v3).
 inline double Sum(Double2 x) noexcept { return x.v[0] + x.v[1]; }
+inline float Sum(Float2 x) noexcept
+{
+#if defined(PROTOCODUSDSP_NEON_FLOAT2)
+    const Float2::Lanes lanes = detail::KeepFloat2Width(x.v);
+    return lanes[0] + lanes[1];
+#else
+    return detail::KeepFloat2Width(detail::KeepFloat2Width(x.v[0]) + detail::KeepFloat2Width(x.v[1]));
+#endif
+}
+#undef PROTOCODUSDSP_NEON_FLOAT2
 inline float Sum(Float4 x) noexcept { return (x.v[0] + x.v[1]) + (x.v[2] + x.v[3]); }
 
 // Lane 0 of each, and lane 1 of each: two two-lane results gathered for a
 // store or a further step.
 inline Double2 Low(Double2 a, Double2 b) noexcept { return Double2::Of(a.v[0], b.v[0]); }
 inline Double2 High(Double2 a, Double2 b) noexcept { return Double2::Of(a.v[1], b.v[1]); }
+inline Float2 Low(Float2 a, Float2 b) noexcept { return Float2::Of(a.v[0], b.v[0]); }
+inline Float2 High(Float2 a, Float2 b) noexcept { return Float2::Of(a.v[1], b.v[1]); }
+
+inline Double2 Swapped(Double2 x) noexcept { return Double2::Of(x.v[1], x.v[0]); }
+inline Float2 Swapped(Float2 x) noexcept { return Float2::Of(x.v[1], x.v[0]); }
 
 inline Double2 Clamp(Double2 x, double low, double high) noexcept
 {
     return Clamp(x, Double2::Splat(low), Double2::Splat(high));
+}
+
+inline Float2 Clamp(Float2 x, float low, float high) noexcept
+{
+    return Clamp(x, Float2::Splat(low), Float2::Splat(high));
 }
 
 inline Float4 Clamp(Float4 x, float low, float high) noexcept
@@ -310,12 +447,78 @@ inline void Hadamard4(Float4& x0, Float4& x1, Float4& x2, Float4& x3) noexcept
     x3 = half * (d0 - d1);
 }
 
+namespace detail {
+
+inline Float4 Hadamard4Unscaled(Float4 x) noexcept
+{
+#if defined(PROTOCODUSDSP_VECTOR_LANES) && defined(__clang__)
+    const Float4::Lanes u = __builtin_shufflevector(x.v, x.v, 0, 0, 2, 2)
+                          + __builtin_shufflevector(x.v, -x.v, 1, 5, 3, 7);
+    return {__builtin_shufflevector(u, u, 0, 1, 0, 1)
+          + __builtin_shufflevector(u, -u, 2, 3, 6, 7)};
+#else
+    const float s0 = x.v[0] + x.v[1], d0 = x.v[0] - x.v[1];
+    const float s1 = x.v[2] + x.v[3], d1 = x.v[2] - x.v[3];
+    return Float4::Of(s0 + s1, d0 + d1, s0 - s1, d0 - d1);
+#endif
+}
+
+} // namespace detail
+
 // Orthonormal 4-point Walsh-Hadamard transform of the 4 lanes of a single Float4 (0.5x scale).
 inline Float4 Hadamard4(Float4 x) noexcept
 {
-    const float s0 = x.v[0] + x.v[1], d0 = x.v[0] - x.v[1];
-    const float s1 = x.v[2] + x.v[3], d1 = x.v[2] - x.v[3];
-    return Float4::Of(0.5f * (s0 + s1), 0.5f * (d0 + d1), 0.5f * (s0 - s1), 0.5f * (d0 - d1));
+    return Float4::Splat(0.5f) * detail::Hadamard4Unscaled(x);
+}
+
+// H2 (across lanes) times H4 (across pairs). Pair i holds x[i] and x[i+4]
+// on both input and output, as in StudioRoom's eight delay lines.
+inline void Hadamard8Unscaled(Double2& p0, Double2& p1, Double2& p2, Double2& p3) noexcept
+{
+    const Double2 s0 = p0 + p1, d0 = p0 - p1;
+    const Double2 s1 = p2 + p3, d1 = p2 - p3;
+    const auto butterfly = [](Double2 x) { return Double2::Of(x[0] + x[1], x[0] - x[1]); };
+    p0 = butterfly(s0 + s1);
+    p1 = butterfly(d0 + d1);
+    p2 = butterfly(s0 - s1);
+    p3 = butterfly(d0 - d1);
+}
+
+inline void Hadamard8(Double2& p0, Double2& p1, Double2& p2, Double2& p3) noexcept
+{
+    Hadamard8Unscaled(p0, p1, p2, p3);
+    const Double2 scale = Double2::Splat(0.35355339059327376); // 1 / sqrt(8)
+    p0 *= scale;
+    p1 *= scale;
+    p2 *= scale;
+    p3 *= scale;
+}
+
+inline void Hadamard8(double (&x)[8]) noexcept
+{
+    Double2 p0 = Double2::Of(x[0], x[4]), p1 = Double2::Of(x[1], x[5]);
+    Double2 p2 = Double2::Of(x[2], x[6]), p3 = Double2::Of(x[3], x[7]);
+    Hadamard8(p0, p1, p2, p3);
+    Low(p0, p1).Store(x);
+    Low(p2, p3).Store(x + 2);
+    High(p0, p1).Store(x + 4);
+    High(p2, p3).Store(x + 6);
+}
+
+inline void Hadamard8(Float4& lo, Float4& hi) noexcept
+{
+    const Float4 a = detail::Hadamard4Unscaled(lo), b = detail::Hadamard4Unscaled(hi);
+    const Float4 scale = Float4::Splat(0.35355339f); // 1 / sqrt(8)
+    lo = (a + b) * scale;
+    hi = (a - b) * scale;
+}
+
+inline void Hadamard8(float (&x)[8]) noexcept
+{
+    Float4 lo = Float4::Load(x), hi = Float4::Load(x + 4);
+    Hadamard8(lo, hi);
+    lo.Store(x);
+    hi.Store(x + 4);
 }
 
 // Unscaled 16-point fast Walsh-Hadamard transform across four Float4 rows (pure SIMD via Transpose4x4).

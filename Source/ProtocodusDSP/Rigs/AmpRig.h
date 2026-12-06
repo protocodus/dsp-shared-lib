@@ -115,9 +115,10 @@ public:
             inverterTube.Prepare(tubes::k12AX7);
             preampTube.Prepare(tubes::k12AX7EHX);
             powerTubes.Prepare(tubes::k6L6GC);
+            powerTubes6550.Prepare(tubes::InParallel(tubes::k6550, 3));
             hotRodPreamp.Build(preampTube);
             hotRodPower.Build(inverterTube, powerTubes, amps::HotRodDeluxe(), &Driver(ampCabinet), Box(ampCabinet));
-            bassAmp.Build(Driver(ampCabinet), Box(ampCabinet));
+            bassAmp.Build(preampTube, inverterTube, powerTubes, powerTubes6550, Driver(ampCabinet), Box(ampCabinet));
             directLoad = {};
             directLoad.AddVoltageInput(1, 0);
             directLoad.AddResistor(1, 2, 0.25);
@@ -713,7 +714,7 @@ private:
 
     // The amp.
     tubes::TriodeModel inverterTube, preampTube;
-    tubes::PentodeModel powerTubes;
+    tubes::PentodeModel powerTubes, powerTubes6550;
     amps::HotRodPreamp hotRodPreamp;
     amps::PushPullAmp hotRodPower;
     amps::BassAmplifier bassAmp;

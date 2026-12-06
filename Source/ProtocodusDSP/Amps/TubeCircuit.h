@@ -206,6 +206,26 @@ public:
         return g;
     }
 
+    struct IdleState
+    {
+        typename Network::State networkState {};
+        std::array<double, MaxInputs + kMaxCurrents> u {};
+        std::array<double, kMaxCurrents> x {};
+        std::array<double, kMaxSensed> voltage {};
+    };
+
+    IdleState SaveIdle() const noexcept { return {network.SaveState(), u, x, voltage}; }
+
+    void RestoreIdle(const IdleState& s) noexcept
+    {
+        network.RestoreState(s.networkState);
+        u = s.u;
+        x = s.x;
+        before = s.x;
+        voltage = s.voltage;
+        started = false;
+    }
+
     // The operating point for the external inputs as they are: the tube
     // currents that the circuit's steady state (capacitors open, inductors
     // shorted) agrees with, then the reactive parts' history to match.

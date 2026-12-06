@@ -13,9 +13,12 @@ namespace {
 using Stage = protocodus::OutputStage<2>;
 using Frames = std::vector<std::array<float, 2>>;
 constexpr double kPi = 3.14159265358979323846;
+static_assert(alignof(Stage) <= 8, "Rack heap alignment");
 static_assert(std::is_same_v<Stage, protocodus::dsp::dynamics::OutputStage<2>>);
 static_assert(std::is_same_v<protocodus::CompressorSettings, protocodus::dsp::dynamics::CompressorSettings>);
+static_assert(std::is_same_v<protocodus::LimiterSettings, protocodus::dsp::dynamics::LimiterSettings>);
 static_assert(&protocodus::kVuGuard == &protocodus::dsp::dynamics::kVuGuard);
+static_assert(&protocodus::kTruePeakLimiter == &protocodus::dsp::dynamics::kTruePeakLimiter);
 
 void Expect(bool value, const char* what, double rate) {
     if (!value) {
@@ -152,6 +155,73 @@ int main() {
             sum += static_cast<double>(squeezed[i][0]) * squeezed[i][0];
         const double levelDb = 10.0 * std::log10(sum / static_cast<double>(squeezed.size() - from));
         Expect(std::abs(levelDb - (-4.0 - 9.0)) < 0.5, "10:1 above the knee", rate);
+    }
+
+    // Opt-in 4x true-ISP detection + 30 ms LF hold + L1-guarded bit-exact bypass.
+    for (const double rate : { 44100.0, 48000.0, 96000.0 }) {
+        const int delay = Stage::DelayFor(rate);
+
+        // 1. fs/4 sine shifted by pi/4: every sample <= 0.955 * kCeiling (below ceiling),
+        // yet inter-sample true peak reaches kCeiling * 1.35 (+2.6 dB over ceiling).
+        Frames isp(static_cast<std::size_t>(0.25 * rate));
+        const float ispAmp = Stage::kCeiling * 1.35f;
+        for (std::size_t i = 0; i < isp.size(); ++i) {
+            const float v = static_cast<float>(ispAmp * std::sin(0.5 * kPi * static_cast<double>(i) + 0.25 * kPi));
+            isp[i] = { v, -v };
+        }
+        Stage sampleOnly;
+        sampleOnly.Prepare(rate);
+        Expect(Exact(isp, Run(sampleOnly, isp), delay, 0, isp.size()),
+               "sample-peak default misses pure fs/4 ISP as expected", rate);
+
+        Stage truePeakStage;
+        truePeakStage.Prepare(rate, {}, protocodus::kTruePeakLimiter);
+        const Frames tpOut = Run(truePeakStage, isp);
+        double maxReconstructed = 0.0;
+        for (std::size_t i = static_cast<std::size_t>(0.05 * rate); i + 32 < tpOut.size() - 32; ++i) {
+            maxReconstructed = std::max(maxReconstructed, std::abs(static_cast<double>(tpOut[i][0])));
+            for (const auto& phase : protocodus::detail::kTruePeakPhases) {
+                float s = 0.0f;
+                for (int tap = 0; tap < protocodus::detail::kTruePeakTaps; ++tap)
+                    s += phase[tap] * tpOut[i - 15 + static_cast<std::size_t>(tap)][0];
+                maxReconstructed = std::max(maxReconstructed, std::abs(static_cast<double>(s)));
+            }
+        }
+        Expect(maxReconstructed <= Stage::kCeiling * 1.002,
+               "true-peak limiter pulls 4x ISP down to ceiling", rate);
+
+        // 2. L1-guard skips FIR cleanly and leaves quiet signal bit-exact.
+        truePeakStage.Reset();
+        const Frames quiet = Tone(rate, 0.5, 0.35 * Stage::kCeiling);
+        Expect(Exact(quiet, Run(truePeakStage, quiet), delay, 0, quiet.size()),
+               "L1-guarded true-peak passthrough bit-exact below threshold", rate);
+
+        // 3. 30 ms LF hold prevents gain pumping between 30 Hz half-cycles, then recovers cleanly.
+        Frames lowFreq(static_cast<std::size_t>(1.6 * rate), { 0.0f, 0.0f });
+        const std::size_t lfHotEnd = static_cast<std::size_t>(0.5 * rate);
+        for (std::size_t i = 0; i < lfHotEnd; ++i) {
+            const float v = static_cast<float>(2.0 * Stage::kCeiling * std::sin(2.0 * kPi * 30.0 * static_cast<double>(i) / rate));
+            lowFreq[i] = { v, v };
+        }
+        truePeakStage.Reset();
+        const Frames lfOut = Run(truePeakStage, lowFreq);
+        // Check consecutive 30 Hz cycle peaks stay flat (within 0.5%) in steady-state window [0.15s, 0.45s].
+        std::vector<double> cyclePeaks;
+        const std::size_t cycleLen = static_cast<std::size_t>(rate / 30.0);
+        for (std::size_t start = static_cast<std::size_t>(0.15 * rate);
+             start + cycleLen <= static_cast<std::size_t>(0.45 * rate);
+             start += cycleLen)
+        {
+            double p = 0.0;
+            for (std::size_t j = 0; j < cycleLen; ++j)
+                p = std::max(p, std::abs(static_cast<double>(lfOut[start + j][0])));
+            cyclePeaks.push_back(p);
+        }
+        const auto [minIt, maxIt] = std::minmax_element(cyclePeaks.begin(), cyclePeaks.end());
+        Expect(*maxIt <= Stage::kCeiling * 1.002 && (*maxIt - *minIt) <= 0.005 * Stage::kCeiling,
+               "30 ms LF hold prevents 30 Hz inter-half-cycle gain modulation", rate);
+        Expect(Exact(lowFreq, lfOut, delay, static_cast<std::size_t>(1.2 * rate), lowFreq.size()),
+               "true-peak + hold returns to bit-exact passthrough after silence", rate);
     }
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Dynamics");
 }

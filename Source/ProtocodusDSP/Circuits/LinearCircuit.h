@@ -255,6 +255,16 @@ public:
             Discretise();
     }
 
+    using State = std::array<double, MaxReactive>;
+
+    State SaveState() const noexcept { return history; }
+
+    void RestoreState(const State& s) noexcept
+    {
+        history = s;
+        Ready();
+    }
+
     void Reset() noexcept
     {
         history.fill(0.0);

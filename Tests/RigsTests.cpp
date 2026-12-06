@@ -347,6 +347,7 @@ void RigRoomCost()
 
 void AmpStageGuitarAndBass()
 {
+    static_assert(alignof(rigs::AmpRig) <= 8, "Rack heap alignment");
     static_assert(alignof(rigs::AmpStage) <= 8, "Rack heap alignment");
 
     // 1. Guitar AmpStage: bypass bit-exact, NaN-safe, smooth 48k (2x) and 96k (1x), in-place.

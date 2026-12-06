@@ -3,9 +3,19 @@
 This is Protocodus DSP, the library of neutral building blocks every
 Protocodus instrument and effect shares (README: What belongs here). Its
 public repository is `protocodus/dsp-shared-lib`; products mount it as the
-pinned submodule `External/ProtocodusDSP`. Repository layout, naming, CI,
-versions and the `Docs/` taxonomy follow the Protocodus portfolio standard
-kept in the project, not in this repository.
+pinned submodule `External/ProtocodusDSP`. Repository layout, naming, CI, versions and the `Docs/` taxonomy follow the
+Protocodus portfolio standard kept in the project, not in this repository.
+
+## Quick orientation for agents
+
+- Start with `llms.txt` for a compact map of all 37 headers, namespaces,
+  presets, and hard real-time/Rack invariants.
+- Read `Docs/CATALOG.md` for domain decision matrices, the 6-reverb comparison
+  table, placement (`alignof <= 8` vs `std::make_unique`), latency, and
+  copy-paste integration recipes.
+- Keep `README.md` (`## In the library` -> `## Planned`) synchronized whenever a
+  header is added, renamed, or removed (`ProtocodusDSP.Index` enforces 1:1
+  coverage via `Tests/check_index.py`).
 
 ## What goes in, and what stays out
 
@@ -28,9 +38,11 @@ kept in the project, not in this repository.
 ## Code rules
 
 - Header-only, C++17, JUCE-free. `Source/ProtocodusDSP/<Folder>/<Component>.h`,
-  `namespace protocodus::dsp::<folder>`; include by the path under `Source/`.
-  Never name a header after a C library header (`Math.h`, `Complex.h`): a
-  disk that ignores case would serve it for `<math.h>` if a folder were ever
+  `namespace protocodus::dsp::<folder>` (exception: `Dynamics/OutputStage.h`
+  defines its symbols in `namespace protocodus` and re-exports them via `using`
+  in `namespace protocodus::dsp::dynamics`); include by the path under
+  `Source/`. Never name a header after a C library header (`Math.h`, `Complex.h`):
+  a disk that ignores case would serve it for `<math.h>` if a folder were ever
   put on an include path.
 - It compiles the way the Rack builds a device: `-fno-builtin
   -fno-exceptions -fno-rtti`, warnings as errors (`ProtocodusDSPCxx17`). No
@@ -43,6 +55,10 @@ kept in the project, not in this repository.
 - No allocation, file I/O, locks or exceptions after `prepare`. Members are
   aligned as a double at most: the Rack's heap gives 8 bytes, and a member
   that asks for 16 faults on x86 there.
+- Setup vs. audio thread: `Prepare(...)` and `Settle(...)` run at setup time
+  only. `Reset()` must stay O(1) audio-thread safe (nonlinear tube/amp models
+  save settled idle state during `Prepare()` via `SaveIdle()` and restore it in
+  `Reset()` via `RestoreIdle()`).
 - Tag every physical constant beside the code that uses it: **spec** (a
   maker's document or schematic), **reported** (a published measurement or
   fit, cited), **sibling** (a closely related part's documented value, with

@@ -13,6 +13,7 @@
 // Header-only, zero heap allocations, no libm calls on the audio path, and no
 // load-time globals. Members align to at most 8 bytes.
 
+#include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Random.h"
@@ -129,6 +130,14 @@ inline double FlushDenormal(double x) noexcept
     return (math::Abs(x) < kDenormalFloor) ? 0.0 : x;
 }
 
+inline float NarrowToFloat(double x) noexcept
+{
+    // The conversion must read the flushed double. Narrowing x before the
+    // selection would raise underflow even for a sample that returns zero.
+    const volatile double flushed = math::Abs(x) < 1.0e-20 ? 0.0 : x;
+    return static_cast<float>(flushed);
+}
+
 } // namespace detail
 
 struct ParamSmoother
@@ -160,96 +169,50 @@ struct ParamSmoother
     }
 };
 
-// Direct-Form II Transposed double-precision biquad using FastMath.
-struct Biquad
+// Tape's frequency, Q and shelf-slope controls on the shared section.
+struct Biquad : filters::Biquad
 {
-    double b0 = 1.0, b1 = 0.0, b2 = 0.0;
-    double a1 = 0.0, a2 = 0.0;
-    double z1 = 0.0, z2 = 0.0;
-
-    void Reset() noexcept { z1 = 0.0; z2 = 0.0; }
-
-    inline double Process(double x) noexcept
-    {
-        const double y = b0 * x + z1;
-        z1 = detail::FlushDenormal(b1 * x - a1 * y + z2);
-        z2 = detail::FlushDenormal(b2 * x - a2 * y);
-        return y;
-    }
+    void Reset() noexcept { Clear(); }
 
     void SetPeakingEq(double fs, double freq, double q, double gainDb) noexcept
     {
         const double a = math::DecibelsToGain(gainDb * 0.5);
-        const double w0 = math::kTwoPi * math::Clamp(freq, 5.0, fs * 0.45) / fs;
-        double sw = 0.0, cw = 1.0;
-        math::SinCos(w0, sw, cw);
-        const double alpha = sw / (2.0 * math::Max(0.05, q));
-        const double a0 = 1.0 + alpha / a;
-        b0 = (1.0 + alpha * a) / a0;
-        b1 = (-2.0 * cw) / a0;
-        b2 = (1.0 - alpha * a) / a0;
-        a1 = (-2.0 * cw) / a0;
-        a2 = (1.0 - alpha / a) / a0;
+        SetCoefficients(filters::DesignPeakFromAmplitude(math::Clamp(freq, 5.0, fs * 0.45),
+                                                         math::Max(0.05, q), a, fs));
     }
 
     void SetLowPass(double fs, double freq, double q) noexcept
     {
-        const double w0 = math::kTwoPi * math::Clamp(freq, 5.0, fs * 0.45) / fs;
-        double sw = 0.0, cw = 1.0;
-        math::SinCos(w0, sw, cw);
-        const double alpha = sw / (2.0 * math::Max(0.1, q));
-        const double a0 = 1.0 + alpha;
-        b0 = ((1.0 - cw) * 0.5) / a0;
-        b1 = (1.0 - cw) / a0;
-        b2 = b0;
-        a1 = (-2.0 * cw) / a0;
-        a2 = (1.0 - alpha) / a0;
+        Configure(filters::Shape::LowPass, fs, freq, math::Max(0.1, q), 0.0);
     }
 
     void SetBandPass(double fs, double freq, double q) noexcept
     {
-        const double w0 = math::kTwoPi * math::Clamp(freq, 5.0, fs * 0.45) / fs;
-        double sw = 0.0, cw = 1.0;
-        math::SinCos(w0, sw, cw);
-        const double alpha = sw / (2.0 * math::Max(0.1, q));
-        const double a0 = 1.0 + alpha;
-        b0 = alpha / a0;
-        b1 = 0.0;
-        b2 = -alpha / a0;
-        a1 = (-2.0 * cw) / a0;
-        a2 = (1.0 - alpha) / a0;
+        Configure(filters::Shape::BandPass, fs, freq, math::Max(0.1, q), 0.0);
     }
 
     void SetLowShelf(double fs, double freq, double gainDb, double slope = 0.707) noexcept
     {
-        const double a = math::DecibelsToGain(gainDb * 0.5);
-        const double w0 = math::kTwoPi * math::Clamp(freq, 5.0, fs * 0.45) / fs;
-        double sw = 0.0, cw = 1.0;
-        math::SinCos(w0, sw, cw);
-        const double alpha = sw * 0.5 * math::Sqrt((a + 1.0 / a) * (1.0 / math::Max(0.1, slope) - 1.0) + 2.0);
-        const double twoSqrtAAlpha = 2.0 * math::Sqrt(a) * alpha;
-        const double a0 = (a + 1.0) + (a - 1.0) * cw + twoSqrtAAlpha;
-        b0 = (a * ((a + 1.0) - (a - 1.0) * cw + twoSqrtAAlpha)) / a0;
-        b1 = (2.0 * a * ((a - 1.0) - (a + 1.0) * cw)) / a0;
-        b2 = (a * ((a + 1.0) - (a - 1.0) * cw - twoSqrtAAlpha)) / a0;
-        a1 = (-2.0 * ((a - 1.0) + (a + 1.0) * cw)) / a0;
-        a2 = ((a + 1.0) + (a - 1.0) * cw - twoSqrtAAlpha) / a0;
+        SetShelf(filters::Shape::LowShelf, fs, freq, gainDb, slope);
     }
 
     void SetHighShelf(double fs, double freq, double gainDb, double slope = 0.707) noexcept
     {
+        SetShelf(filters::Shape::HighShelf, fs, freq, gainDb, slope);
+    }
+
+private:
+    void Configure(filters::Shape shape, double fs, double freq, double q, double gainDb) noexcept
+    {
+        SetCoefficients(filters::Design(shape, math::Clamp(freq, 5.0, fs * 0.45), q, gainDb, fs));
+    }
+
+    void SetShelf(filters::Shape shape, double fs, double freq, double gainDb, double slope) noexcept
+    {
         const double a = math::DecibelsToGain(gainDb * 0.5);
-        const double w0 = math::kTwoPi * math::Clamp(freq, 5.0, fs * 0.45) / fs;
-        double sw = 0.0, cw = 1.0;
-        math::SinCos(w0, sw, cw);
-        const double alpha = sw * 0.5 * math::Sqrt((a + 1.0 / a) * (1.0 / math::Max(0.1, slope) - 1.0) + 2.0);
-        const double twoSqrtAAlpha = 2.0 * math::Sqrt(a) * alpha;
-        const double a0 = (a + 1.0) - (a - 1.0) * cw + twoSqrtAAlpha;
-        b0 = (a * ((a + 1.0) + (a - 1.0) * cw + twoSqrtAAlpha)) / a0;
-        b1 = (-2.0 * a * ((a - 1.0) + (a + 1.0) * cw)) / a0;
-        b2 = (a * ((a + 1.0) + (a - 1.0) * cw - twoSqrtAAlpha)) / a0;
-        a1 = (2.0 * ((a - 1.0) - (a + 1.0) * cw)) / a0;
-        a2 = ((a + 1.0) - (a - 1.0) * cw - twoSqrtAAlpha) / a0;
+        slope = math::Max(0.1, slope);
+        const double q = 1.0 / math::Sqrt((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0);
+        SetCoefficients(filters::DesignShelfFromAmplitude(shape, math::Clamp(freq, 5.0, fs * 0.45), q, a, fs));
     }
 };
 
@@ -570,6 +533,11 @@ struct AdaptiveOversampler
 // Fast p=4 asymmetric algebraic soft-clipper (two Sqrt calls, zero Pow).
 inline double SoftClipP4(double x, double threshold, double asym) noexcept
 {
+    // Below |x| = 1e-12, u = env/t <= 1e-7 so u^4 <= 1e-28 and 1 + u^4 rounds
+    // to 1 exactly; returning early avoids subnormal u^4 underflow without
+    // stalling the env -> u -> u^4 -> sqrt chain on active samples.
+    if (math::Abs(x) < 1.0e-12)
+        return x;
     const double env = math::Abs((1.0 - asym) * x + asym * math::Abs(x));
     const double u = env / math::Max(1.0e-5, threshold);
     const double u2 = u * u;
@@ -975,24 +943,49 @@ struct DualContourMorph
 struct CalibrationEq
 {
     Biquad syncLf, syncHf, reproLf, reproHf;
+    double syncHfInput = 0.0, reproHfInput = 0.0;
 
     void Configure(double fs1x, double syncLfDial, double syncHfDial,
                    double reproLfDial, double reproHfDial) noexcept
     {
-        syncLf.Reset(); syncHf.Reset(); reproLf.Reset(); reproHf.Reset();
         syncLf.SetLowShelf(fs1x,   100.0, (syncLfDial  - 5.0) * 0.8, 0.707);
-        syncHf.SetHighShelf(fs1x, 8500.0, (syncHfDial  - 5.0) * 0.8, 0.707);
+        SetHighTrim(syncHf, fs1x, syncHfDial, syncHfInput);
         reproLf.SetLowShelf(fs1x,  100.0, (reproLfDial - 5.0) * 0.8, 0.707);
-        reproHf.SetHighShelf(fs1x,8500.0, (reproHfDial - 5.0) * 0.8, 0.707);
+        SetHighTrim(reproHf, fs1x, reproHfDial, reproHfInput);
     }
 
-    void Reset() noexcept { syncLf.Reset(); syncHf.Reset(); reproLf.Reset(); reproHf.Reset(); }
+    void Reset() noexcept
+    {
+        syncLf.Reset(); syncHf.Reset(); reproLf.Reset(); reproHf.Reset();
+        syncHfInput = reproHfInput = 0.0;
+    }
 
     inline double Process(double x, SignalPath path) noexcept
     {
-        if (path == SignalPath::Sync)  return syncHf.Process(syncLf.Process(x));
-        if (path == SignalPath::Repro) return reproHf.Process(reproLf.Process(x));
+        if (path == SignalPath::Sync)
+        {
+            syncHfInput = syncLf.Process(x);
+            return syncHf.Process(syncHfInput);
+        }
+        if (path == SignalPath::Repro)
+        {
+            reproHfInput = reproLf.Process(x);
+            return reproHf.Process(reproHfInput);
+        }
         return x;
+    }
+
+private:
+    static void SetHighTrim(Biquad& shelf, double fs, double dial, double lastInput) noexcept
+    {
+        // A high shelf passes DC at unity. At a held input x its delay state
+        // is ((1 - b0) * x, (b2 - a2) * x). Carry the transient relative to
+        // that state so changing b0 cannot make the held input jump.
+        const double oldB0 = shelf.b0, oldB2MinusA2 = shelf.b2 - shelf.a2;
+        shelf.SetHighShelf(fs, 8500.0, (dial - 5.0) * 0.8, 0.707);
+        shelf.z1 += (oldB0 - shelf.b0) * lastInput;
+        shelf.z2 += ((shelf.b2 - shelf.a2) - oldB2MinusA2) * lastInput;
+        shelf.FlushDenormals();
     }
 };
 
@@ -1228,6 +1221,7 @@ public:
             c.bpSplit1.Prepare(fsOs, 950.0, 1.1);
             c.bpSplit2.Prepare(fsOs, 2800.0, 1.2);
 
+            c.calEq.Reset();
             c.dualMorph.Prepare(fs1x);
             c.noiseHum.Prepare(fs1x, static_cast<std::uint64_t>(ch + 1) * 0x9E3779B9ull, currentParams.mainsHz);
             c.wowAm.Prepare(fs1x, (ch == 1) ? 1.17 : 0.0, (ch == 1) ? 0x5A5AA5A598765432ull : 0xA5A55A5A12345678ull);
@@ -1271,6 +1265,7 @@ public:
     {
         const bool osChanged = (p.engine != currentParams.engine);
         const bool mainsChanged = (p.mainsHz != currentParams.mainsHz);
+        const bool pathChanged = (p.path != currentParams.path);
         currentParams = p;
 
         if (osChanged)
@@ -1333,6 +1328,8 @@ public:
             c.emphasis.Configure(fsOs, p.speed, p.emphasis, hfRec);
             c.jaCore.Prepare(fsOs, spec, math::Clamp(p.bias + c.offsets.biasDelta, -1.0, 1.0));
             c.headContour.Configure(fsOs, p.speed, isSync, c.offsets.headBumpScale);
+            if (pathChanged)
+                c.calEq.Reset();
             c.calEq.Configure(fs1x, sLf, sHf, rLf, rHf);
 
             const double hfCrossHz = math::Clamp(3800.0 * speedFactor * (1.0 - 0.18 * p.bias), 1800.0, 8500.0);
@@ -1454,8 +1451,8 @@ public:
             ProcessStereo(bufL, bufR, n);
             for (int i = 0; i < n; ++i)
             {
-                left[offset + i]  = static_cast<float>(bufL[i]);
-                right[offset + i] = static_cast<float>(bufR[i]);
+                left[offset + i]  = detail::NarrowToFloat(bufL[i]);
+                right[offset + i] = detail::NarrowToFloat(bufR[i]);
             }
             offset += n;
         }
@@ -1497,7 +1494,7 @@ public:
 
             const double y = x * gOut;
             c.vu.Push(y);
-            samples[i] = static_cast<float>(y);
+            samples[i] = detail::NarrowToFloat(y);
         }
     }
 

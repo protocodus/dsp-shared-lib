@@ -3,6 +3,7 @@
 // the forms the products carried. A development-machine figure for choosing
 // between implementations, never a pass or fail.
 
+#include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Random.h"
 
@@ -18,15 +19,15 @@ namespace {
 
 volatile double sink = 0.0;
 
-template <typename F>
-double NanosecondsPerCall(F f, const std::vector<double>& arguments)
+template <typename F, typename Argument>
+double NanosecondsPerCall(F f, const std::vector<Argument>& arguments)
 {
     double best = 1.0e30;
     for (int round = 0; round < 7; ++round)
     {
         const auto start = std::chrono::steady_clock::now();
         double sum = 0.0;
-        for (double x : arguments)
+        for (const auto& x : arguments)
             sum += f(x);
         const auto stop = std::chrono::steady_clock::now();
         sink = sink + sum;
@@ -44,13 +45,29 @@ std::vector<double> Range(double from, double to)
     return v;
 }
 
-template <typename Fast, typename Lib>
-void Row(const char* name, Fast fast, Lib lib, double from, double to)
+template <typename Fast, typename Lib, typename Argument>
+void Row(const char* name, Fast fast, Lib lib, const std::vector<Argument>& arguments)
 {
-    const auto arguments = Range(from, to);
     const double a = NanosecondsPerCall(fast, arguments);
     const double b = NanosecondsPerCall(lib, arguments);
     std::printf("%-13s %7.2f ns   libm %7.2f ns   %5.2fx\n", name, a, b, b / a);
+}
+
+template <typename Fast, typename Lib>
+void Row(const char* name, Fast fast, Lib lib, double from, double to)
+{
+    Row(name, fast, lib, Range(from, to));
+}
+
+void Atan2Row()
+{
+    struct Point { double y, x; };
+    std::vector<Point> points(1 << 20);
+    m::Random random(13);
+    for (auto& p : points)
+        p = {random.Bipolar(), random.Bipolar()};
+    Row("Atan2", [](const Point& p) { return m::Atan2(p.y, p.x); },
+        [](const Point& p) { return std::atan2(p.y, p.x); }, points);
 }
 
 template <typename Ours, typename Theirs>
@@ -77,6 +94,7 @@ int main()
     Row("Tanh", [](double x) { return m::Tanh(x); }, [](double x) { return std::tanh(x); }, -4.0, 4.0);
     Row("TanhFast", [](double x) { return m::TanhFast(x); }, [](double x) { return std::tanh(x); }, -4.0, 4.0);
     Row("Atan", [](double x) { return m::Atan(x); }, [](double x) { return std::atan(x); }, -10.0, 10.0);
+    Atan2Row();
     Row("Sin", [](double x) { return m::Sin(x); }, [](double x) { return std::sin(x); }, -10.0, 10.0);
     Row("Cos", [](double x) { return m::Cos(x); }, [](double x) { return std::cos(x); }, -10.0, 10.0);
     Row("SinTurns", [](double p) { return m::SinTurns(p); }, [](double p) { return std::sin(m::kTwoPi * p); }, 0.0, 1.0);
@@ -95,5 +113,141 @@ int main()
         const double radius = std::sqrt(-2.0 * std::log(random.Uniform()));
         return radius * std::cos(m::kTwoPi * random.Uniform());
     });
+
+    std::vector<protocodus::dsp::filters::Section> sections(1 << 20);
+    for (std::size_t i = 0; i < sections.size(); ++i)
+    {
+        const double u = static_cast<double>((i * 2654435761u) % sections.size()) / sections.size();
+        const double db = u < 0.5 ? (-12.0 + 22.0 * u) : (1.0 + 22.0 * (u - 0.5));
+        sections[i] = {protocodus::dsp::filters::Shape::HighShelf, 200.0 + 15800.0 * u, 0.4 + 1.6 * u, db};
+    }
+    Row("PeakDesign",
+        [&](const protocodus::dsp::filters::Section& s) {
+            const auto f = protocodus::dsp::filters::Design(
+                protocodus::dsp::filters::Shape::Peak, s.hertz, s.q, s.decibels, 48000.0);
+            return f.b0 + f.b1 + f.b2 + f.a1 + f.a2;
+        },
+        [&](const protocodus::dsp::filters::Section& s) {
+            const double a = std::pow(10.0, s.decibels / 40.0);
+            const double w = protocodus::dsp::math::kTwoPi * s.hertz / 48000.0;
+            const double cw = std::cos(w), alpha = std::sin(w) / (2.0 * s.q);
+            const double invA0 = 1.0 / (1.0 + alpha / a);
+            const double b0 = (1.0 + alpha * a) * invA0;
+            const double b1 = -2.0 * cw * invA0;
+            const double b2 = (1.0 - alpha * a) * invA0;
+            const double a1 = b1;
+            const double a2 = (1.0 - alpha / a) * invA0;
+            return b0 + b1 + b2 + a1 + a2;
+        },
+        sections);
+    Row("ShelfDesign",
+        [&](const protocodus::dsp::filters::Section& s) {
+            const auto f = protocodus::dsp::filters::Design(s, 48000.0);
+            return f.b0 + f.b1 + f.b2 + f.a1 + f.a2;
+        },
+        [&](const protocodus::dsp::filters::Section& s) {
+            const double a = std::pow(10.0, s.decibels / 40.0);
+            const double w = protocodus::dsp::math::kTwoPi * s.hertz / 48000.0;
+            const double cw = std::cos(w), alpha = std::sin(w) / (2.0 * s.q);
+            const double r = 2.0 * std::sqrt(a) * alpha;
+            const double invA0 = 1.0 / ((a + 1.0) - (a - 1.0) * cw + r);
+            const double b0 = a * ((a + 1.0) + (a - 1.0) * cw + r) * invA0;
+            const double b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cw) * invA0;
+            const double b2 = a * ((a + 1.0) + (a - 1.0) * cw - r) * invA0;
+            const double a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cw) * invA0;
+            const double a2 = ((a + 1.0) - (a - 1.0) * cw - r) * invA0;
+            return b0 + b1 + b2 + a1 + a2;
+        },
+        sections);
+    Row("LowPassDesign",
+        [&](const protocodus::dsp::filters::Section& s) {
+            const auto f = protocodus::dsp::filters::Design(
+                protocodus::dsp::filters::Shape::LowPass, s.hertz, s.q, 0.0, 48000.0);
+            return f.b0 + f.b1 + f.b2 + f.a1 + f.a2;
+        },
+        [&](const protocodus::dsp::filters::Section& s) {
+            const double w = protocodus::dsp::math::kTwoPi * s.hertz / 48000.0;
+            const double cw = std::cos(w), alpha = std::sin(w) / (2.0 * s.q);
+            const double invA0 = 1.0 / (1.0 + alpha);
+            const double b0 = 0.5 * (1.0 - cw) * invA0;
+            const double b1 = (1.0 - cw) * invA0;
+            const double b2 = b0;
+            const double a1 = -2.0 * cw * invA0;
+            const double a2 = (1.0 - alpha) * invA0;
+            return b0 + b1 + b2 + a1 + a2;
+        },
+        sections);
+
+    // Block serial cascade speedup: BiquadCascade2/4 vs chained scalar sections.
+    {
+        constexpr std::size_t kBlock = 4096;
+        std::vector<double> dIn(kBlock);
+        std::vector<double> dOut(kBlock);
+        std::vector<float> fIn(kBlock);
+        std::vector<float> fOut(kBlock);
+        for (std::size_t i = 0; i < kBlock; ++i)
+        {
+            dIn[i] = 0.25 * std::sin(0.11 * static_cast<double>(i));
+            fIn[i] = static_cast<float>(dIn[i]);
+        }
+
+        const auto f0 = protocodus::dsp::filters::Design(protocodus::dsp::filters::Shape::HighPass, 80.0, 0.707, 0.0, 48000.0);
+        const auto f1 = protocodus::dsp::filters::Design(protocodus::dsp::filters::Shape::Peak, 1200.0, 1.4, 5.0, 48000.0);
+        const auto f2 = protocodus::dsp::filters::Design(protocodus::dsp::filters::Shape::Peak, 3500.0, 2.0, -4.0, 48000.0);
+        const auto f3 = protocodus::dsp::filters::Design(protocodus::dsp::filters::Shape::HighShelf, 8000.0, 0.707, 3.0, 48000.0);
+
+        protocodus::dsp::filters::BiquadCascade2 cascade2;
+        cascade2.Set(0, f0);
+        cascade2.Set(1, f1);
+        protocodus::dsp::filters::Biquad scalar2a = f0;
+        protocodus::dsp::filters::Biquad scalar2b = f1;
+
+        auto benchBlock = [](auto fn) {
+            double best = 1.0e30;
+            for (int r = 0; r < 9; ++r)
+            {
+                const auto start = std::chrono::steady_clock::now();
+                double acc = 0.0;
+                for (int rep = 0; rep < 256; ++rep)
+                    acc += fn();
+                const auto stop = std::chrono::steady_clock::now();
+                sink = sink + acc;
+                const double nsPerSample =
+                    std::chrono::duration<double, std::nano>(stop - start).count() / (256.0 * kBlock);
+                best = nsPerSample < best ? nsPerSample : best;
+            }
+            return best;
+        };
+
+        const double c2Ns = benchBlock([&] {
+            cascade2.ProcessBlock(dIn.data(), dOut.data(), kBlock);
+            return dOut[kBlock - 1];
+        });
+        const double s2Ns = benchBlock([&] {
+            for (std::size_t i = 0; i < kBlock; ++i)
+                dOut[i] = scalar2b.Process(scalar2a.Process(dIn[i]));
+            return dOut[kBlock - 1];
+        });
+        std::printf("%-13s %7.2f ns   scalar2 %7.2f ns   %5.2fx\n", "Cascade2/smp", c2Ns, s2Ns, s2Ns / c2Ns);
+
+        protocodus::dsp::filters::BiquadCascade4 cascade4;
+        cascade4.Set(0, f0);
+        cascade4.Set(1, f1);
+        cascade4.Set(2, f2);
+        cascade4.Set(3, f3);
+        protocodus::dsp::filters::Biquad s4a = f0, s4b = f1, s4c = f2, s4d = f3;
+
+        const double c4Ns = benchBlock([&] {
+            cascade4.ProcessBlock(fIn.data(), fOut.data(), kBlock);
+            return static_cast<double>(fOut[kBlock - 1]);
+        });
+        const double s4Ns = benchBlock([&] {
+            for (std::size_t i = 0; i < kBlock; ++i)
+                fOut[i] = static_cast<float>(s4d.Process(s4c.Process(s4b.Process(s4a.Process(fIn[i])))));
+            return static_cast<double>(fOut[kBlock - 1]);
+        });
+        std::printf("%-13s %7.2f ns   scalar4 %7.2f ns   %5.2fx\n", "Cascade4/smp", c4Ns, s4Ns, s4Ns / c4Ns);
+    }
+
     return 0;
 }

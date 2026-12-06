@@ -10,11 +10,13 @@
 #include "ProtocodusDSP/Math/Simd.h"
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <new>
 
 namespace m = protocodus::dsp::math;
@@ -177,6 +179,53 @@ void EdgeCases()
 }
 
 bool SameBits(double a, double b) { return (a != a && b != b) || m::BitsOf(a) == m::BitsOf(b); }
+
+void Atan2Accuracy()
+{
+    const double inf = std::numeric_limits<double>::infinity(), nan = std::numeric_limits<double>::quiet_NaN();
+    const double axes[] = {-inf, -1.0, -0.0, 0.0, 1.0, inf, nan};
+    for (double y : axes)
+        for (double x : axes)
+            CHECK(SameBits(m::Atan2(y, x), std::atan2(y, x)));
+
+    std::uint64_t worst = 0;
+    double worstY = 0.0, worstX = 0.0;
+    const auto check = [&](double y, double x) {
+        const auto got = m::BitsOf(m::Atan2(y, x)), want = m::BitsOf(std::atan2(y, x));
+        // For results of the same sign, adjacent doubles have adjacent encodings.
+        const auto distance = got > want ? got - want : want - got;
+        if (distance > worst)
+        {
+            worst = distance;
+            worstY = y;
+            worstX = x;
+        }
+    };
+    const double magnitudes[] = {std::numeric_limits<double>::denorm_min(), std::numeric_limits<double>::min(),
+                                 1.0e-300, 0x1p-61, 0.66, std::nextafter(0.66, 1.0), 1.0,
+                                 std::nextafter(1.0, 2.0), 2.0, 1.0e300, std::numeric_limits<double>::max()};
+    for (double y : magnitudes)
+        for (double x : magnitudes)
+        {
+            check(y, x);
+            check(y, -x);
+            check(-y, x);
+            check(-y, -x);
+        }
+
+    m::Random random(29);
+    for (int i = 0; i < 200000; ++i)
+    {
+        const double y = random.Bipolar(), x = random.Bipolar();
+        check(y, x);
+        const int ey = static_cast<int>(random.Next() % 2098) - 1074;
+        const int ex = static_cast<int>(random.Next() % 2098) - 1074;
+        check(std::ldexp(y, ey), std::ldexp(x, ex));
+    }
+    std::printf("Atan2 worst %llu ulp from atan2 at (%.17g, %.17g)\n",
+                static_cast<unsigned long long>(worst), worstY, worstX);
+    CHECK(worst <= 3);
+}
 
 // Trunc, Floor, Ceil and Round against the C library bit for bit, signed
 // zeros included: the awkward values, then random doubles of every sign and
@@ -350,6 +399,32 @@ void Randomness()
 bool Same(double a, double b) { return m::BitsOf(a) == m::BitsOf(b) || (a != a && b != b); }
 bool Same(float a, float b) { return m::BitsOf(a) == m::BitsOf(b) || (a != a && b != b); }
 
+// Keep scalar reference and lane MulAdd/MulSub across the same call boundary so GVN cannot
+// reuse product[lane] or x * y on only one side under -ffp-contract=fast.
+template <typename Scalar>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+Scalar RefMulAdd(Scalar c, Scalar a, Scalar b) noexcept { return c + a * b; }
+
+template <typename Scalar>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+Scalar RefMulSub(Scalar c, Scalar a, Scalar b) noexcept { return c - a * b; }
+
+template <typename Lanes>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+Lanes LaneMulAdd(Lanes c, Lanes a, Lanes b) noexcept { return m::MulAdd(c, a, b); }
+
+template <typename Lanes>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+Lanes LaneMulSub(Lanes c, Lanes a, Lanes b) noexcept { return m::MulSub(c, a, b); }
+
 template <typename Lanes, typename Scalar, int kCount>
 bool LanesMatch(Lanes got, const Scalar (&want)[kCount])
 {
@@ -379,6 +454,7 @@ bool LaneOperations(m::Random& random, const Scalar* specials, int specialCount)
         const Lanes x = Lanes::Load(a), y = Lanes::Load(b), z = Lanes::Load(c);
         Scalar sum[kCount], difference[kCount], product[kCount], quotient[kCount], negated[kCount];
         Scalar mulAdd[kCount], mulSub[kCount], low[kCount], high[kCount], magnitude[kCount], root[kCount];
+        Scalar clamped[kCount], clampedScalar[kCount], flushed[kCount];
         for (int lane = 0; lane < kCount; ++lane)
         {
             sum[lane] = a[lane] + b[lane];
@@ -386,12 +462,15 @@ bool LaneOperations(m::Random& random, const Scalar* specials, int specialCount)
             product[lane] = a[lane] * b[lane];
             quotient[lane] = a[lane] / b[lane];
             negated[lane] = -a[lane];
-            mulAdd[lane] = c[lane] + a[lane] * b[lane];
-            mulSub[lane] = c[lane] - a[lane] * b[lane];
+            mulAdd[lane] = RefMulAdd(c[lane], a[lane], b[lane]);
+            mulSub[lane] = RefMulSub(c[lane], a[lane], b[lane]);
             low[lane] = m::Min(a[lane], b[lane]);
             high[lane] = m::Max(a[lane], b[lane]);
             magnitude[lane] = m::Abs(a[lane]);
             root[lane] = m::Sqrt(a[lane]);
+            clamped[lane] = m::Clamp(a[lane], b[lane], c[lane]);
+            clampedScalar[lane] = m::Clamp(a[lane], Scalar(-1), Scalar(2));
+            flushed[lane] = m::FlushDenormal(a[lane]);
         }
         Lanes accumulated = x;
         accumulated += y;
@@ -402,10 +481,17 @@ bool LaneOperations(m::Random& random, const Scalar* specials, int specialCount)
         for (int lane = 0; lane < kCount; ++lane)
             steps[lane] = (a[lane] + b[lane] - c[lane]) * b[lane] / c[lane];
         same = same && LanesMatch(x + y, sum) && LanesMatch(x - y, difference) && LanesMatch(x * y, product)
-               && LanesMatch(x / y, quotient) && LanesMatch(-x, negated) && LanesMatch(m::MulAdd(z, x, y), mulAdd)
-               && LanesMatch(m::MulSub(z, x, y), mulSub) && LanesMatch(m::Min(x, y), low)
+               && LanesMatch(x / y, quotient) && LanesMatch(-x, negated) && LanesMatch(LaneMulAdd(z, x, y), mulAdd)
+               && LanesMatch(LaneMulSub(z, x, y), mulSub) && LanesMatch(m::Min(x, y), low)
                && LanesMatch(m::Max(x, y), high) && LanesMatch(m::Abs(x), magnitude) && LanesMatch(m::Sqrt(x), root)
-               && LanesMatch(accumulated, steps);
+               && LanesMatch(m::Clamp(x, y, z), clamped) && LanesMatch(m::Clamp(x, Scalar(-1), Scalar(2)), clampedScalar)
+               && LanesMatch(m::FlushDenormal(x), flushed) && LanesMatch(accumulated, steps);
+        if constexpr (kCount == 2)
+        {
+            const Scalar lows[] = {a[0], b[0]}, highs[] = {a[1], b[1]}, swapped[] = {a[1], a[0]};
+            same = same && LanesMatch(m::Low(x, y), lows) && LanesMatch(m::High(x, y), highs)
+                   && LanesMatch(m::Swapped(x), swapped) && Same(m::Sum(x), a[0] + a[1]);
+        }
         Scalar stored[kCount];
         x.Store(stored);
         Scalar first[kCount];
@@ -414,6 +500,86 @@ bool LaneOperations(m::Random& random, const Scalar* specials, int specialCount)
         same = same && LanesMatch(Lanes::Load(stored), a) && LanesMatch(Lanes::Splat(a[0]), first);
     }
     return same;
+}
+
+struct alignas(8) Float2Storage { float before; m::Float2 pair; float samples[2]; float after; };
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void AddMisalignedFloat2(Float2Storage* storage)
+{
+    storage->pair = m::Float2::Load(storage->samples);
+    storage->pair += m::Float2::Of(0.25f, 0.5f);
+    storage->pair.Store(storage->samples);
+}
+
+// Exercise the division with ordinary Release settings even though the
+// caller below observes the floating-point environment.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void DivideFloat2(const float* x, const float* y, float* out, bool compound)
+{
+    auto quotient = m::Float2::Load(x);
+    if (compound)
+        quotient /= m::Float2::Load(y);
+    else
+        quotient = quotient / m::Float2::Load(y);
+    quotient.Store(out);
+}
+
+void Float2DivisionExceptions()
+{
+#if defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#endif
+    volatile float inputs[] = {8.0f, -3.0f, 2.0f, 6.0f};
+    for (bool compound : {false, true})
+    {
+        const float x[] = {inputs[0], inputs[1]}, y[] = {inputs[2], inputs[3]};
+        float quotient[2];
+        std::feclearexcept(FE_INVALID);
+        DivideFloat2(x, y, quotient, compound);
+        CHECK(std::fetestexcept(FE_INVALID) == 0);
+        CHECK(quotient[0] == 4.0f && quotient[1] == -0.5f);
+    }
+}
+
+// Keep the full register at the call boundary and use ordinary Release arithmetic.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void RootAndDoubleLowLanes(m::Float4 input, float* roots, float* sums)
+{
+    const m::Float2 low = m::Float2::Of(input[0], input[1]);
+    m::Sqrt(low).Store(roots);
+    (low + low).Store(sums);
+
+    // Two inlined calls can also be widened together when only their first
+    // lanes survive. Both sums still come from the low half of input.
+    const m::Float2 a = m::Float2::Splat(input[0]), b = m::Float2::Splat(input[1]);
+    m::Low(a + a, b + b).Store(sums + 2);
+    sums[4] = m::Sum(a);
+    sums[5] = m::Sum(b);
+}
+
+void Float2DiscardedLaneExceptions()
+{
+#if defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#endif
+    const volatile float lanes[] = {4.0f, 9.0f, -1.0f, 3.0e38f};
+    const m::Float4 input = m::Float4::Of(lanes[0], lanes[1], lanes[2], lanes[3]);
+    float roots[2], sums[6];
+    std::feclearexcept(FE_INVALID | FE_OVERFLOW);
+    RootAndDoubleLowLanes(input, roots, sums);
+    CHECK(std::fetestexcept(FE_INVALID) == 0);
+    CHECK(std::fetestexcept(FE_OVERFLOW) == 0);
+    CHECK(roots[0] == 2.0f && roots[1] == 3.0f);
+    CHECK(sums[0] == 8.0f && sums[1] == 18.0f);
+    CHECK(sums[2] == 8.0f && sums[3] == 18.0f);
+    CHECK(sums[4] == 8.0f && sums[5] == 18.0f);
 }
 
 void Lanes()
@@ -425,6 +591,7 @@ void Lanes()
     m::Random random(11);
     CHECK((LaneOperations<m::Double2, double, 2>(random, doubles, 10)));
     CHECK((LaneOperations<m::Float4, float, 4>(random, floats, 10)));
+    CHECK((LaneOperations<m::Float2, float, 2>(random, floats, 10)));
 
     const m::Double2 p = m::Double2::Of(1.0, 2.0), q = m::Double2::Of(3.0, 4.0);
     CHECK(m::Sum(p) == 3.0 && m::Low(p, q)[0] == 1.0 && m::Low(p, q)[1] == 3.0 && m::High(p, q)[0] == 2.0
@@ -441,6 +608,22 @@ void Lanes()
     d0 += d1;
     f0 *= f0;
     CHECK(d0[0] == 1.75 && d0[1] == 2.3125 && f0[3] == 4.0f);
+
+    // Both the packed member and the load/store address are four bytes off
+    // an eight-byte boundary. The guards catch a store wider than two floats.
+    const auto storage = std::make_unique<Float2Storage>();
+    CHECK(reinterpret_cast<std::uintptr_t>(&storage->pair) % 8 == 4);
+    CHECK(reinterpret_cast<std::uintptr_t>(storage->samples) % 8 == 4);
+    storage->before = 10.0f;
+    storage->after = 20.0f;
+    storage->samples[0] = 4.0f;
+    storage->samples[1] = -2.0f;
+    AddMisalignedFloat2(storage.get());
+    CHECK(storage->samples[0] == 4.25f && storage->samples[1] == -1.5f);
+    CHECK(storage->before == 10.0f && storage->after == 20.0f);
+
+    const m::Float2 tiny = m::Float2::Of(std::nextafter(-1.0e-20f, 0.0f), -1.0e-20f);
+    CHECK(Same(m::FlushDenormal(tiny)[0], 0.0f) && Same(m::FlushDenormal(tiny)[1], -1.0e-20f));
 
     // Clamp and FlushDenormal match scalar Builtins bit-for-bit across normal and special values.
     const float fDenormTest[] = {0.0f, -0.0f, 1.4e-45f, -1.0e-25f, 1.0e-20f, -1.0e-20f, 0.5f, -3.5f};
@@ -548,6 +731,73 @@ void Lanes()
         CHECK(m::Abs(cmGot[k] - cmWant[k]) < 1.0e-6f);
 }
 
+template <typename Scalar, typename Transform>
+void CheckHadamard8(Transform transform, bool normalized = true)
+{
+    const Scalar scale = normalized ? std::sqrt(Scalar(0.125)) : Scalar(1);
+    // Each basis vector reads out an entire matrix column. Sylvester's
+    // entry (r, c) is negative exactly when r & c has odd parity.
+    for (int c = 0; c < 8; ++c)
+    {
+        Scalar x[8] {};
+        x[c] = 1;
+        transform(x);
+        for (int r = 0; r < 8; ++r)
+        {
+            const int bits = r & c;
+            const bool negative = ((bits ^ (bits >> 1) ^ (bits >> 2)) & 1) != 0;
+            CHECK(x[r] == (negative ? -scale : scale));
+        }
+    }
+
+    const Scalar input[8] = {1.5, -2.0, 0.75, 3.25, -0.5, 0.125, 1.0, -1.75};
+    Scalar x[8];
+    std::copy_n(input, 8, x);
+    transform(x);
+    double energyIn = 0.0, energyOut = 0.0;
+    for (int i = 0; i < 8; ++i)
+    {
+        energyIn += double(input[i]) * input[i];
+        energyOut += double(x[i]) * x[i];
+    }
+    // H^T H = I with normalization and 8I without it. H is symmetric.
+    const double factor = normalized ? 1.0 : 8.0;
+    const double tolerance = 8.0 * std::numeric_limits<Scalar>::epsilon();
+    CHECK(std::fabs(energyOut - factor * energyIn) <= tolerance * factor * energyIn);
+    transform(x);
+    for (int i = 0; i < 8; ++i)
+        CHECK(std::fabs(x[i] - factor * input[i]) <= tolerance * factor);
+}
+
+void Hadamard8Transforms()
+{
+    using PairTransform = void (*)(m::Double2&, m::Double2&, m::Double2&, m::Double2&) noexcept;
+    const auto checkPairs = [](PairTransform transform, bool normalized) {
+        CheckHadamard8<double>([&](double (&x)[8]) {
+            m::Double2 p[4];
+            for (int i = 0; i < 4; ++i)
+                p[i] = m::Double2::Of(x[i], x[i + 4]);
+            transform(p[0], p[1], p[2], p[3]);
+            for (int i = 0; i < 4; ++i)
+            {
+                x[i] = p[i][0];
+                x[i + 4] = p[i][1];
+            }
+        }, normalized);
+    };
+    checkPairs(m::Hadamard8Unscaled, false);
+    checkPairs(m::Hadamard8, true);
+    CheckHadamard8<float>([](float (&x)[8]) {
+        m::Float4 lo = m::Float4::Load(x), hi = m::Float4::Load(x + 4);
+        m::Hadamard8(lo, hi);
+        lo.Store(x);
+        hi.Store(x + 4);
+    });
+    const auto array = [](auto& x) { m::Hadamard8(x); };
+    CheckHadamard8<double>(array);
+    CheckHadamard8<float>(array);
+}
+
 void Builtins()
 {
     CHECK(m::FloorToInt(-1.5) == -2 && m::FloorToInt(-1.0) == -1 && m::FloorToInt(1.5) == 1);
@@ -564,10 +814,14 @@ int main()
 {
     Accuracy();
     EdgeCases();
+    Atan2Accuracy();
     Rounding();
     ConstexprMaths();
     Randomness();
     Lanes();
+    Float2DivisionExceptions();
+    Float2DiscardedLaneExceptions();
+    Hadamard8Transforms();
     Builtins();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }
