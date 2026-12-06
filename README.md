@@ -206,6 +206,18 @@ C library on this machine.
 | 0.19.0 | Extracted the golden-ratio (`phi`) and Fibonacci concert-hall reverb (`Reverbs/ConcertHall.h`) from Keyra, offering room, hall, and church reverbs together with `StudioRoom`/`AcousticCaptureRoom`/`LongCaptureRoom` and `Church`. |
 | 0.20.0 | Added `Float2`, two-lane swaps, eight-point Walsh-Hadamard transforms and four-quadrant `Atan2`. StudioRoom shares the unscaled transform. Biquads gained a Q-parameterized low shelf, state-preserving coefficient setters and `DesignShelfFromAmplitude` for live retuning through 0 dB. TapeMachine uses the shared biquads and their `1e-100` state floor, preserves calibration EQ history across trim changes and flushes processed mono and stereo float output below `1e-20` in magnitude to zero. `Dynamics/OutputStage.h` added opt-in L1-guarded 4x polyphase true-ISP detection and 30 ms LF hold (`LimiterSettings` / `kTruePeakLimiter`) while keeping default mode bit-exact. `Amps/BassAmp.h` and `Amps/PowerAmp.h` upgraded `TubeStudio` (B-15N 12AX7 + 2x 6L6GC) and `RockStack` (SVT 12AX7 + 6x 6550) from behavioral waveshapers to schematic `TubeCircuit` + `PushPullAmp` models. Added staggered-wavefront serial biquad cascades (`BiquadCascade2`, `BiquadCascade4`), multi-mode modulation-safe `TptSvfSection`/`TptSvf`, `Filters/DelayLine.h` (`Linear`, `Hermite3`, `BSpline3`, `Lagrange5`), `Filters/Hilbert.h` (`HilbertTransformer`), and `Spectral/Fft.h` (`ComplexFft` with unordered DIF/DIT convolution and `RealFft`). |
 
+## References
+
+Other open-source audio DSP libraries and curated directories available as
+alternatives:
+
+- [lsp-dsp-lib](https://github.com/lsp-plugins/lsp-dsp-lib) — SIMD-accelerated
+  C++ audio DSP kernels for math, filtering, FFT, and dynamics.
+- [Cycfi Q](https://github.com/cycfi/q) — Header-only C++ audio DSP library
+  covering filters, dynamics, envelopes, and synthesis utilities.
+- [awesome-audio-dsp](https://github.com/BillyDM/awesome-audio-dsp) — Curated
+  collection of open-source audio DSP libraries, papers, and resources.
+
 ## Licensing
 
 Source-available under the PolyForm Noncommercial License 1.0.0, with an
