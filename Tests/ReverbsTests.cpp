@@ -8,9 +8,10 @@
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Reverbs/AcousticCaptureRoom.h"
-#include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "ProtocodusDSP/Reverbs/Church.h"
+#include "ProtocodusDSP/Reverbs/ConcertHall.h"
 #include "ProtocodusDSP/Reverbs/HouseholderRoom.h"
+#include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "ProtocodusDSP/Reverbs/StudioRoom.h"
 
 #include <cmath>
@@ -536,6 +537,335 @@ void LongRoomDecayAndLifecycle()
     }
 }
 
+void ConcertHallGeometryAndReflectionPaths()
+{
+    using C = reverbs::ConcertHallConstants;
+    using G = reverbs::ConcertHallGeometry;
+
+    const G::Vec3 source { 0.0, 0.0, 0.0 };
+    const G::Vec3 micPos { 1.5, 0.35, 0.25 };
+    const G::Vec3 micAxis { -0.866, -0.50, -0.15 };
+
+    for (double rate : { 48000.0, 192000.0 })
+    {
+        const G::HallBox box = G::MakeDefaultHallBox(0.75f);
+        const G::EarlyTapSet taps = G::ComputeReflections(
+            box, source, micPos, micAxis, 0.35, 0.75f, rate, C::kEarlyCapacity48k * 4 - 2);
+
+        const double direct = std::sqrt(
+            (source.x - micPos.x) * (source.x - micPos.x)
+            + (source.y - micPos.y) * (source.y - micPos.y)
+            + (source.z - micPos.z) * (source.z - micPos.z));
+
+        // Independent image coordinates for all 5 primary walls.
+        const G::Vec3 primaryImages[5] {
+            { -2.0 * box.behind - source.x, source.y, source.z },
+            { 2.0 * box.beyond - source.x, source.y, source.z },
+            { source.x, 2.0 * box.lowSide - source.y, source.z },
+            { source.x, 2.0 * box.highSide - source.y, source.z },
+            { source.x, source.y, 2.0 * box.ceiling - source.z }
+        };
+        for (int w = 0; w < 5; ++w)
+        {
+            const double path = std::sqrt(
+                (primaryImages[w].x - micPos.x) * (primaryImages[w].x - micPos.x)
+                + (primaryImages[w].y - micPos.y) * (primaryImages[w].y - micPos.y)
+                + (primaryImages[w].z - micPos.z) * (primaryImages[w].z - micPos.z));
+            const double expectedDelay = (path - direct) * rate / C::kSoundSpeed;
+            CHECK(std::fabs(taps.delaySamples[static_cast<std::size_t>(w)] - expectedDelay) < 1.0e-6);
+            CHECK(taps.gain[static_cast<std::size_t>(w)] > 0.0
+                  && taps.gain[static_cast<std::size_t>(w)] <= C::kEarlyWallCap + 1.0e-12);
+        }
+
+        // Overhead stage canopy and 2nd-order bounces active at size = 0.75.
+        CHECK(taps.delaySamples[5] > 0.0 && taps.gain[5] > 0.0 && taps.gain[5] <= C::kEarlyWallCap + 1.0e-12);
+        for (int j = 6; j < C::kEarlyReflections; ++j)
+        {
+            CHECK(taps.delaySamples[static_cast<std::size_t>(j)] > 0.0);
+            CHECK(taps.gain[static_cast<std::size_t>(j)] > 0.0
+                  && taps.gain[static_cast<std::size_t>(j)] <= C::kEarlyWallCap + 1.0e-12);
+        }
+
+        // Stage canopy and 2nd-order bounces are muted for compact studio size <= 0.25.
+        const G::HallBox smallBox = G::MakeDefaultHallBox(0.25f);
+        const G::EarlyTapSet smallTaps = G::ComputeReflections(
+            smallBox, source, micPos, micAxis, 0.35, 0.25f, rate, C::kEarlyCapacity48k * 4 - 2);
+        for (int j = 5; j < C::kEarlyReflections; ++j)
+            CHECK(smallTaps.gain[static_cast<std::size_t>(j)] == 0.0);
+
+        // Canopy does not reflect downward to a listener positioned above canopyHeight.
+        const G::Vec3 aboveCanopyMic { 2.0, 0.0, box.canopyHeight + 0.5 };
+        const G::EarlyTapSet highTaps = G::ComputeReflections(
+            box, source, aboveCanopyMic, micAxis, 0.35, 0.75f, rate, C::kEarlyCapacity48k * 4 - 2);
+        CHECK(highTaps.gain[5] == 0.0);
+    }
+}
+
+void ConcertHallDecayAndSampleRates()
+{
+    using C = reverbs::ConcertHallConstants;
+
+    // Exact golden-ratio RT60 law: 0.89 * phi^(4 * size - 2).
+    const double phi = 0.5 * (1.0 + std::sqrt(5.0));
+    CHECK(std::fabs(C::ReverberationTimeSeconds(0.0f) - 0.89 * std::pow(phi, -2.0)) < 1.0e-7);
+    CHECK(std::fabs(C::ReverberationTimeSeconds(0.5f) - 0.89) < 1.0e-9);
+    CHECK(std::fabs(C::ReverberationTimeSeconds(1.0f) - 0.89 * std::pow(phi, 2.0)) < 1.0e-7);
+
+    auto checkDesignAtRate = [&](double rate, int multiple, float size) {
+        reverbs::ConcertHallDesign d;
+        d.Prepare(rate, multiple);
+        d.SetSize(size, false);
+        const double targetRt60 = C::ReverberationTimeSeconds(size);
+        for (int k = 0; k < C::kLines; ++k)
+        {
+            const std::size_t ks = static_cast<std::size_t>(k);
+            // Air shelf DC gain matches b0 + b1 with 1 + a1 denominator.
+            const double lowGain = (d.b0[ks] + d.b1[ks]) / (1.0 + static_cast<double>(d.airA1));
+            const int innerExtra = C::HasInnerDiffuser(k) ? d.innerDiffDelay[ks >> 2] : 0;
+            const double pass = static_cast<double>(d.delay[ks] + innerExtra) / rate;
+            const double rt60 = -3.0 * pass / std::log10(lowGain);
+            CHECK(std::fabs(rt60 - targetRt60) < 1.0e-5);
+        }
+    };
+
+    for (double rate : { 44100.0, 48000.0, 96000.0, 192000.0 })
+        for (float size : { 0.0f, 0.5f, 1.0f })
+            checkDesignAtRate(rate, 4, size);
+
+    for (double rate : { 44100.0, 48000.0 })
+        for (float size : { 0.0f, 0.5f, 1.0f })
+            checkDesignAtRate(rate, 1, size);
+
+    // Measure impulse decay across size settings and sample rates.
+    auto hall = std::make_unique<reverbs::ConcertHall>();
+    double prevTailEnergy = 0.0;
+    for (float size : { 0.0f, 0.5f, 1.0f })
+    {
+        constexpr double rate = 48000.0;
+        hall->Prepare(rate);
+        hall->SetSize(size, false);
+        constexpr int total = 48000;
+        std::vector<float> in(total, 0.0f);
+        std::vector<float> outL(total, 0.0f), outR(total, 0.0f);
+        in[0] = 1.0f;
+        hall->ProcessBlock(in.data(), in.data(), outL.data(), outR.data(), total);
+
+        double tailEnergy = 0.0;
+        for (int i = 12000; i < total; ++i)
+        {
+            const std::size_t is = static_cast<std::size_t>(i);
+            CHECK(std::isfinite(outL[is]) && std::isfinite(outR[is]));
+            tailEnergy += static_cast<double>(outL[is]) * outL[is]
+                        + static_cast<double>(outR[is]) * outR[is];
+        }
+        CHECK(tailEnergy > prevTailEnergy);
+        prevTailEnergy = tailEnergy;
+    }
+
+    // Cross-rate level consistency at Size = 0.5 between 48 kHz and 192 kHz
+    // using a bandlimited 20 ms 500 Hz Hann-windowed burst.
+    double rms48 = 0.0, rms192 = 0.0;
+    for (double rate : { 48000.0, 192000.0 })
+    {
+        hall->Prepare(rate);
+        hall->SetSize(0.5f, false);
+        const int total = static_cast<int>(0.4 * rate);
+        const int burst = static_cast<int>(0.02 * rate);
+        const int start = static_cast<int>(0.08 * rate);
+        std::vector<float> in(static_cast<std::size_t>(total), 0.0f);
+        std::vector<float> outL(static_cast<std::size_t>(total), 0.0f);
+        std::vector<float> outR(static_cast<std::size_t>(total), 0.0f);
+        constexpr double kTwoPi = 6.28318530717958647693;
+        for (int i = 0; i < burst; ++i)
+        {
+            const double t = static_cast<double>(i) / rate;
+            const double win = 0.5 * (1.0 - std::cos(kTwoPi * static_cast<double>(i) / static_cast<double>(burst)));
+            in[static_cast<std::size_t>(i)] = static_cast<float>(win * std::sin(kTwoPi * 500.0 * t));
+        }
+        hall->ProcessBlock(in.data(), in.data(), outL.data(), outR.data(), total);
+        double sumSq = 0.0;
+        for (int i = start; i < total; ++i)
+        {
+            const std::size_t is = static_cast<std::size_t>(i);
+            sumSq += static_cast<double>(outL[is]) * outL[is] + static_cast<double>(outR[is]) * outR[is];
+        }
+        const double meanSq = sumSq / static_cast<double>(total - start);
+        if (rate == 48000.0) rms48 = meanSq;
+        else rms192 = meanSq;
+    }
+    const double levelRatioDb = 10.0 * std::log10(rms192 / rms48);
+    CHECK(std::fabs(levelRatioDb) < 1.0);
+}
+
+void ConcertHallBufferSplitAndGlideInvariance()
+{
+    auto refHall = std::make_unique<reverbs::ConcertHall>();
+    auto splitHall = std::make_unique<reverbs::ConcertHall>();
+    auto inplaceHall = std::make_unique<reverbs::ConcertHall>();
+
+    for (double rate : { 48000.0, 192000.0 })
+    {
+        const int total = static_cast<int>(0.22 * rate);
+        std::vector<float> inL(static_cast<std::size_t>(total));
+        std::vector<float> inR(static_cast<std::size_t>(total));
+        math::Random rng(1234567u);
+        for (int i = 0; i < total; ++i)
+        {
+            const std::size_t is = static_cast<std::size_t>(i);
+            inL[is] = (i < 512) ? static_cast<float>(0.25 * rng.Bipolar()) : 0.0f;
+            inR[is] = (i < 512) ? static_cast<float>(0.25 * rng.Bipolar()) : 0.0f;
+        }
+
+        std::vector<float> refL(static_cast<std::size_t>(total));
+        std::vector<float> refR(static_cast<std::size_t>(total));
+        std::vector<float> splitL(static_cast<std::size_t>(total));
+        std::vector<float> splitR(static_cast<std::size_t>(total));
+        std::vector<float> inpL = inL;
+        std::vector<float> inpR = inR;
+
+        auto runPair = [&](float fromSize, float toSize) {
+            refHall->Prepare(rate);
+            refHall->SetSize(fromSize, false);
+            splitHall->Prepare(rate);
+            splitHall->SetSize(fromSize, false);
+            inplaceHall->Prepare(rate);
+            inplaceHall->SetSize(fromSize, false);
+
+            // Trigger live glide across buffer splits.
+            refHall->SetSize(toSize, true);
+            splitHall->SetSize(toSize, true);
+            inplaceHall->SetSize(toSize, true);
+            CHECK(refHall->IsGliding());
+
+            refHall->ProcessBlock(inL.data(), inR.data(), refL.data(), refR.data(), total);
+
+            constexpr int pattern[] { 1, 7, 13, 31, 64, 129 };
+            int pos = 0, p = 0;
+            while (pos < total)
+            {
+                const int n = std::min(total - pos, pattern[p % 6]);
+                splitHall->ProcessBlock(inL.data() + pos, inR.data() + pos,
+                                        splitL.data() + pos, splitR.data() + pos, n);
+                inplaceHall->ProcessBlock(inpL.data() + pos, inpR.data() + pos,
+                                          inpL.data() + pos, inpR.data() + pos, n);
+                pos += n;
+                ++p;
+            }
+
+            CHECK(!refHall->IsGliding());
+            CHECK(!splitHall->IsGliding());
+
+            float maxDiff = 0.0f;
+            float maxInplaceDiff = 0.0f;
+            for (int i = 0; i < total; ++i)
+            {
+                const std::size_t is = static_cast<std::size_t>(i);
+                CHECK(std::isfinite(refL[is]) && std::isfinite(refR[is]));
+                CHECK(std::fabs(refL[is]) < 4.0f && std::fabs(refR[is]) < 4.0f);
+                maxDiff = std::fmax(maxDiff, std::fabs(refL[is] - splitL[is]));
+                maxDiff = std::fmax(maxDiff, std::fabs(refR[is] - splitR[is]));
+                maxInplaceDiff = std::fmax(maxInplaceDiff, std::fabs(refL[is] - inpL[is]));
+                maxInplaceDiff = std::fmax(maxInplaceDiff, std::fabs(refR[is] - inpR[is]));
+            }
+            CHECK(maxDiff == 0.0f);
+            CHECK(maxInplaceDiff == 0.0f);
+        };
+
+        runPair(0.9f, 0.0f);
+        inpL = inL;
+        inpR = inR;
+        runPair(0.0f, 1.0f);
+    }
+}
+
+void ConcertHallStereoBalanceAndWalshOrthogonality()
+{
+    using C = reverbs::ConcertHallConstants;
+
+    // Keyra's 5 microphone Walsh rows must remain pairwise orthogonal and
+    // orthogonal to the tank input rows (1 and 3).
+    constexpr int rows[] { 1, 3, 2, 6, 4, 8, 15 };
+    for (std::size_t a = 0; a < 7; ++a)
+    {
+        for (std::size_t b = a + 1; b < 7; ++b)
+        {
+            double dotL = 0.0, dotR = 0.0;
+            for (int p = 0; p < C::kLines / 2; ++p)
+            {
+                const int kL = 2 * p + (p & 1);
+                const int kR = 2 * p + ((p & 1) ^ 1);
+                dotL += C::WalshSign(rows[a], kL) * C::WalshSign(rows[b], kL);
+                dotR += C::WalshSign(rows[a], kR) * C::WalshSign(rows[b], kR);
+            }
+            CHECK(dotL == 0.0 && dotR == 0.0);
+        }
+    }
+
+    auto hall = std::make_unique<reverbs::ConcertHall48k>();
+    hall->Prepare(48000.0);
+    hall->SetSize(0.5f, false);
+
+    constexpr int n = 24000;
+    std::vector<float> in(n, 0.0f), outL(n, 0.0f), outR(n, 0.0f);
+    in[0] = 1.0f;
+    hall->ProcessBlock(in.data(), outL.data(), outR.data(), n);
+
+    double sumL2 = 0.0, sumR2 = 0.0, cross = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        const std::size_t is = static_cast<std::size_t>(i);
+        const double l = outL[is];
+        const double r = outR[is];
+        sumL2 += l * l;
+        sumR2 += r * r;
+        cross += l * r;
+    }
+    CHECK(sumL2 > 0.01 && sumR2 > 0.01);
+    const double lrDb = std::fabs(10.0 * std::log10(sumL2 / sumR2));
+    const double corr = cross / std::sqrt(sumL2 * sumR2);
+    CHECK(lrDb < 0.5);
+    CHECK(std::fabs(corr) < 0.35);
+
+    // Reset reproducibility check (exact bit-for-bit repeat).
+    std::vector<float> outL2(n, 0.0f), outR2(n, 0.0f);
+    hall->Reset();
+    hall->ProcessBlock(in.data(), outL2.data(), outR2.data(), n);
+    float resetDiff = 0.0f;
+    for (int i = 0; i < n; ++i)
+    {
+        const std::size_t is = static_cast<std::size_t>(i);
+        resetDiff = std::fmax(resetDiff, std::fabs(outL[is] - outL2[is]));
+        resetDiff = std::fmax(resetDiff, std::fabs(outR[is] - outR2[is]));
+    }
+    CHECK(resetDiff == 0.0f);
+
+    // Verify CopyBlockFrom produces identical subsequent blocks across cloned tanks.
+    reverbs::ConcertHallDesign design;
+    design.Prepare(48000.0, 1);
+    auto tankA = std::make_unique<reverbs::ConcertHallTankState<1>>();
+    auto tankB = std::make_unique<reverbs::ConcertHallTankState<1>>();
+    float aL[C::kMaxChunk] {}, aR[C::kMaxChunk] {};
+    float bL[C::kMaxChunk] {}, bR[C::kMaxChunk] {};
+    const typename reverbs::ConcertHallTankState<1>::TankTap tapA { 2, aL, aR };
+    const typename reverbs::ConcertHallTankState<1>::TankTap tapB { 2, bL, bR };
+    for (int block = 0; block < 16; ++block)
+    {
+        float exc[C::kMaxChunk] {};
+        if (block == 0) exc[0] = 1.0f;
+        tankA->ProcessChunk(design, exc, exc, nullptr, &tapA, 1, C::kMaxChunk);
+        if (block < 8)
+            tankB->CopyBlockFrom(*tankA, design, C::kMaxChunk);
+        else
+            tankB->ProcessChunk(design, exc, exc, nullptr, &tapB, 1, C::kMaxChunk);
+        design.AdvanceBlock(C::kMaxChunk);
+        if (block >= 8)
+        {
+            for (int s = 0; s < C::kMaxChunk; ++s)
+                CHECK(aL[s] == bL[s] && aR[s] == bR[s]);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -553,5 +883,9 @@ int main()
     LongRoomDecayAndLifecycle();
     HouseholderEarlyReflectionsAndReset();
     HouseholderStereoTail();
+    ConcertHallGeometryAndReflectionPaths();
+    ConcertHallDecayAndSampleRates();
+    ConcertHallBufferSplitAndGlideInvariance();
+    ConcertHallStereoBalanceAndWalshOrthogonality();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");
 }
