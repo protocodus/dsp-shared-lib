@@ -1,6 +1,8 @@
 // The Rack portfolio output-stage contract, originally Tests/portfolio/ToyOutputStage.cpp.
 #include "Check.h"
 #include "ProtocodusDSP/Dynamics/OutputStage.h"
+#include "ProtocodusDSP/Dynamics/StereoPeakGuard.h"
+#include <limits>
 
 #include <cmath>
 #include <cstdio>
@@ -62,7 +64,51 @@ void CheckRoundoffAtCeiling() {
 }
 } // namespace
 
+namespace {
+using namespace protocodus::dsp::dynamics;
+
+template <std::size_t capacity>
+void CheckMinimum() {
+    SlidingMinimum<double, capacity> minimum;
+    std::array<double, capacity> history{};
+    for (std::size_t window = 1; window <= capacity; ++window) {
+        minimum.Reset();
+        history.fill(1.0);
+        const auto start = std::numeric_limits<std::uint64_t>::max() - capacity;
+        for (std::size_t i = 0; i < 7 * capacity; ++i) {
+            // Increasing, decreasing and repeated values force expiry, back
+            // removal and ties, including across the frame counter wrap.
+            const auto position = i % (3 * capacity);
+            const double value = position < capacity ? double(position) / capacity :
+                position < 2 * capacity ? double(2 * capacity - position) / capacity : 0.5;
+            history[i % window] = value;
+            CHECK(minimum.Push(value, start + i, window) ==
+                  *std::min_element(history.begin(), history.begin() + window));
+        }
+    }
+}
+
+template <PeakRecovery recovery>
+void CheckStereoGuard(double release) {
+    StereoPeakGuard<recovery> guard;
+    CHECK(guard.GainFor(0.1, -0.5, 1.0, release) == 1.0);
+    CHECK(guard.GainFor(0.0, -4.0, 1.0, release) == 0.25);
+    for (int i = 1; i <= 5; ++i)
+        CHECK(guard.GainFor(0.0, 0.0, 1.0, release) == 1.0 - 0.75 * std::pow(0.75, i));
+    CHECK(guard.MinimumGain() == 0.25 && guard.LimitedFrames() == 6);
+    guard.ResetGain();
+    CHECK(guard.GainFor(-0.2, 0.0, 1.0, release) == 1.0);
+    CHECK(guard.MinimumGain() == 0.25 && guard.LimitedFrames() == 6);
+    guard.Reset();
+    CHECK(guard.MinimumGain() == 1.0 && guard.LimitedFrames() == 0);
+}
+} // namespace
+
 int main() {
+    CheckMinimum<7>();
+    CheckMinimum<16>();
+    CheckStereoGuard<PeakRecovery::Decay>(0.75);
+    CheckStereoGuard<PeakRecovery::Increment>(0.25);
     CheckRoundoffAtCeiling();
     for (const double rate : { 44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0 }) {
         const int delay = Stage::DelayFor(rate);

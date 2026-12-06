@@ -27,6 +27,8 @@
 // once every kControlPeriod frames, and only while the compressor is over its
 // knee, so it suits the Rack toolchain's -fno-builtin; Prepare() calls it.
 
+#include "SlidingMinimum.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -105,7 +107,7 @@ public:
         for (auto& channel : delayed_)
             channel.fill(0.0f);
         gains_.fill(1.0f);
-        heldFirst_ = heldCount_ = 0;
+        held_.Reset();
         reduction_ = 0.0f;
         sum_ = static_cast<double>(window_);
         reduced_ = 0;
@@ -163,17 +165,7 @@ private:
             peak = std::max(peak, sample < 0.0f ? -sample : sample);
         const float need = peak > kCeiling ? kCeiling / peak : 1.0f;
 
-        // The lowest need in the window: a queue of rising needs, each with
-        // the frame it entered on.
-        while (heldCount_ > 0 && held_[(heldFirst_ + heldCount_ - 1) & kMask].need >= need)
-            --heldCount_;
-        held_[(heldFirst_ + heldCount_) & kMask] = { need, frame_ };
-        ++heldCount_;
-        if (held_[heldFirst_].frame + static_cast<std::uint64_t>(window_) <= frame_) {
-            heldFirst_ = (heldFirst_ + 1) & kMask;
-            --heldCount_;
-        }
-        const float hold = held_[heldFirst_].need;
+        const float hold = held_.Push(need, frame_, static_cast<std::size_t>(window_));
 
         // Immediate attack, exponential release. The release decays the
         // reduction, 1 minus the gain, rather than raising the gain toward 1:
@@ -205,12 +197,6 @@ private:
         ++frame_;
     }
 
-    static constexpr std::size_t kMask = 2047; // a power of two above kMaximumDelay + 1
-    struct Held {
-        float need;
-        std::uint64_t frame;
-    };
-
     // The compressor.
     bool compressing_ = false;
     double slope_ = 0.0, thresholdDb_ = 0.0, kneeDb_ = 0.0;
@@ -220,8 +206,7 @@ private:
 
     // The limiter.
     std::array<std::array<float, kMaximumDelay>, Channels> delayed_ {};
-    std::array<Held, kMask + 1> held_ {};
-    std::size_t heldFirst_ = 0, heldCount_ = 0;
+    dsp::dynamics::SlidingMinimum<float, 2048> held_; // power of two above kMaximumDelay
     std::array<float, kMaximumDelay + 1> gains_ {};
     float reduction_ = 0.0f;
     double sum_ = 2.0;
