@@ -335,7 +335,7 @@ private:
             tubeDriveBase = 0.95;
             tubeDriveSpan = 2.8;
             tubeStage2Drive = 0.055;
-            tubeLevel = 0.0085;
+            tubeLevel = 0.0052;
         }
         else
         {
@@ -349,7 +349,7 @@ private:
             tubeDriveBase = 2.4;
             tubeDriveSpan = 6.5;
             tubeStage2Drive = 0.085;
-            tubeLevel = 0.0065;
+            tubeLevel = 0.0045;
         }
         chSagCoeffScale = 0.05;
         UpdateGainAndMaster();
