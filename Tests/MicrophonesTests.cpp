@@ -247,6 +247,26 @@ void ArrivalsAddAsTheirOwnMicrophones()
     CHECK(worst < 1e-10 * peak);
 }
 
+void FlushTinyClearsSubThresholdTail()
+{
+    Microphone quietMic;
+    quietMic.Prepare(microphones::kSchoepsMk4, kRate);
+    quietMic.SetNearField(0.15, 343.2);
+    quietMic.SetAngle(0.5);
+    quietMic.Process(1e-22, 1e-22, 1e-22);
+    quietMic.Process(0.0, 0.0, 0.0);
+    quietMic.FlushTiny(1e-18);
+    CHECK(quietMic.Process(0.0) == 0.0);
+
+    Microphone activeMic;
+    activeMic.Prepare(microphones::kSchoepsMk4, kRate);
+    activeMic.SetNearField(0.15, 343.2);
+    activeMic.SetAngle(0.5);
+    activeMic.Process(1e-3, 1e-3, 1e-3);
+    activeMic.FlushTiny(1e-18);
+    CHECK(activeMic.Process(0.0) != 0.0);
+}
+
 } // namespace
 
 int main()
@@ -336,5 +356,6 @@ int main()
     OnAxisTheShelfPassesUnchanged();
     DiffuseIsThePatternsMeanSquare();
     ArrivalsAddAsTheirOwnMicrophones();
+    FlushTinyClearsSubThresholdTail();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Microphones");
 }

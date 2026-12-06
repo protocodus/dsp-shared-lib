@@ -277,6 +277,27 @@ public:
         leaked = lastIn = leakedAround = lastAround = lowCutIn = lowCutOut = 0.0;
     }
 
+    void FlushTiny(double threshold) noexcept
+    {
+        const auto zeroIfTiny = [threshold](double& x) noexcept {
+            if (math::Abs(x) < threshold)
+                x = 0.0;
+        };
+        for (int n = 0; n < sections; ++n)
+        {
+            zeroIfTiny(curve[n].z1);
+            zeroIfTiny(curve[n].z2);
+        }
+        zeroIfTiny(tilt.z1);
+        zeroIfTiny(tilt.z2);
+        zeroIfTiny(leaked);
+        zeroIfTiny(lastIn);
+        zeroIfTiny(leakedAround);
+        zeroIfTiny(lastAround);
+        zeroIfTiny(lowCutIn);
+        zeroIfTiny(lowCutOut);
+    }
+
     // The source, and what arrives from elsewhere: `around`, each arrival
     // weighed by Pattern at its own angle, and `aroundNear`, each weighed by
     // the cosine of its angle and the speed of sound over its distance, from
