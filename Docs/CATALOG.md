@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.22.0`)
+# Protocodus DSP Catalog (`v0.23.0`)
 
-Reference guide for choosing, placing, and integrating the 49 headers across 15 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 55 headers across 18 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -24,14 +24,15 @@ Reference guide for choosing, placing, and integrating the 49 headers across 15 
 | When to choose | Header | Key symbols |
 |---|---|---|
 | Arbitrary-order continuous `b(s)/a(s)` bilinear discretizer with prewarp and `< 1e-60` tail settling | `Filters/AnalogFilter.h` | `AnalogFilter<MaxOrder>` (`Design`, `Reset`, `Settled`, `CopyStateFrom`, `Process`) |
-| Static or live-modulated RBJ EQ / filter stages (`Biquad`, stereo `BiquadPair` on `Double2`, or staggered-wavefront serial cascades `BiquadCascade2` / `BiquadCascade4`) | `Filters/Biquad.h` | `Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `Shape` (`HighPass`, `LowPass`, `BandPass`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `SetCoefficients`, `SetBoth`, `Retune`, `RetuneBoth`, `Clear`, `FlushDenormals` |
-| Fixed-storage fractional delay line with linear / cubic Hermite / cubic B-spline / 5th-order Lagrange interpolation | `Filters/DelayLine.h` | `DelayLine<T, Capacity>`, `DelayInterpolation`, `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange5` |
+| Static or live-modulated RBJ EQ / filter stages (`Biquad`, stereo `BiquadPair` on `Double2`, or staggered-wavefront serial cascades `BiquadCascade2` / `BiquadCascade4`) | `Filters/Biquad.h` | `Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `Shape` (`HighPass`, `LowPass`, `BandPass`, `BandPassConstSkirt`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `DesignResonator`, `SetCoefficients`, `SetBoth`, `Retune`, `RetuneBoth`, `Clear`, `FlushDenormals` |
+| Fixed-storage fractional delay line (`float`, `double`, `Double2`) with polynomial & Kaiser-sinc interpolation + smoothstep tap crossfader | `Filters/DelayLine.h` | `DelayLine<T, Capacity>`, `DelayInterpolation`, `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange5`, `KaiserSincTable<Taps, Phases>`, `CrossfadeTap` |
 | Wideband 90-degree quadrature analytic signal `(inPhase, quadrature)` and ripple-free instantaneous envelope (`Double2` polyphase allpass) | `Filters/Hilbert.h` | `AnalyticSample`, `HilbertTransformer` (`Process`, `Envelope`, `Clear`) |
 | FP64 TPT one-pole, DF-II shelves/emphasis/reciprocal, Nyquist-matched poles, Vicanek difference-form LP, DC blocker, and rate scaling | `Filters/OnePole.h` | `OnePole`, `OnePolePair`, `OnePoleSection`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `DcBlocker`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance` |
+| Nonlinear trapezoidal 2-integrator OTA SVF (`tanh` Newton + bracketed fallback, prewarp decramping, `Double2` `ProcessPair`) | `Filters/OtaSvf.h` | `OtaSvfNetwork`, `OtaSvfOutputs`, `OtaSvf` |
 | Difference-form 2nd-order dispersion allpass with exact `H(1) = 1` across retuning | `Filters/SecondOrderAllpass.h` | `SecondOrderAllpass<T>`, `SecondOrderAllpassCoefficients`, `SecondOrderAllpassPhase` |
 | Waveguide string HF bending & constant-angle/viscous loss sections with exact `H(1) = 1` | `Filters/StringLoss.h` | `LossSectionDesign`, `DesignBendingLoss`, `DesignConstantLoss`, `UnitDcSection<T>` |
 | Difference-form 1st/2nd-order Thiran maximally-flat fractional-delay allpass (`H(1) = 1`) | `Filters/Thiran.h` | `Thiran1<T>`, `Thiran2<T>`, `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, `Thiran2PhaseLag` |
-| Zero-delay topology-preserving SVF with core bands and multi-mode trapezoidal EQ sections safe for audio-rate sweeps | `Filters/TptStateVariable.h` | `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>`, `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>` |
+| Zero-delay topology-preserving SVF with core bands and multi-mode trapezoidal EQ sections (`float`, `double`, `Double2`) safe for audio-rate sweeps | `Filters/TptStateVariable.h` | `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>`, `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>` |
 
 ### Control & Oversampling (`protocodus::dsp::control`, `protocodus::dsp::oversampling`)
 
@@ -52,13 +53,14 @@ Reference guide for choosing, placing, and integrating the 49 headers across 15 
 |---|---|---|
 | Full output protection stage: optional VU-ballistic soft compressor + 2 ms lookahead ceiling limiter (or 4x Kaiser FIR true-ISP limiter), exact `<= ceiling`, multi-bus link masks | `Dynamics/OutputStage.h` | **Defined in `protocodus::dsp::dynamics`, re-exported via `using` in `protocodus`**: `OutputStage<Channels>`, `CompressorSettings`, `kVuGuard`, `LimiterSettings`, `kTruePeakLimiter`, `SetLinkMasks`, `SetGroupCeiling`, `ResetGroup`, `ResetChannel` |
 | Zero-latency stereo-linked sample-peak gain reducer when the caller owns trim, bypass, and output rounding | `Dynamics/StereoPeakGuard.h` | `PeakRecovery` (`Decay`, `Increment`), `StereoPeakGuard<PeakRecovery>` |
-| Fixed-capacity O(1) sliding-window minimum tracker (e.g., lookahead limiter envelope) | `Dynamics/SlidingMinimum.h` | `SlidingMinimum<Sample, Capacity>` |
+| Fixed-capacity O(1) sliding-window minimum/maximum/custom-comparator tracker | `Dynamics/SlidingMinimum.h` | `SlidingExtrema<Sample, Capacity, Compare>`, `SlidingMinimum<Sample, Capacity>`, `SlidingMaximum<Sample, Capacity>` |
 
 ### Circuits (`namespace protocodus::dsp::circuits`)
 
 | When to choose | Header | Key symbols |
 |---|---|---|
 | Exact bilinear (trapezoidal) state-space solver for any RLC + transformer + pot network with charge preservation and O(1) DC steady state | `Circuits/LinearCircuit.h` | `Taper` (`Linear`, `Audio`, `ReverseAudio`), `TaperFraction`, `PairedRows<Rows, Columns>`, `LinearCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs>` |
+| Ramp-invariant continuous-to-discrete solver (`expm` Padé-13) for stiff pickup/switch/cable networks with zero Nyquist ringing | `Circuits/StateSpaceCircuit.h` | `MatrixExpPade13<MaxN>`, `StateSpaceCircuit<MaxStates, MaxInputs, MaxOutputs>` |
 | Open-circuit piezo transducer + cable + bootstrapped OPA2134 DI preamp with 7-sample BLAMP rail clipping | `Circuits/PiezoPreamp.h` | `PiezoPreamp` (`latencySamples = 7`) |
 | Internal 129-position 12-sample integrated-sinc BLAMP correction table (`circuits::detail`) | `Circuits/PiezoBlampTable.h` | Internal table consumed by `PiezoPreamp` |
 
@@ -102,11 +104,15 @@ Reference guide for choosing, placing, and integrating the 49 headers across 15 
 | Golden-ratio / Fibonacci concert hall with 13 geometric reflections + 32-line modulated Hadamard FDN | `Reverbs/ConcertHall.h` | `ConcertHallSizing`, `ConcertHallGeometry`, `ConcertHallDesign`, `ConcertHallNetwork<...>`, `ConcertHall` (up to 192 kHz), `ConcertHall48k` (`<= 48 kHz`) |
 | Analog magnetic tape machine (Thru/Input/Sync/Repro, Jiles-Atherton hysteresis or p-norm, flutter, crosstalk, VU) | `Tape/TapeMachine.h` | `SignalPath`, `EngineMode`, `TapeSpeed`, `TapeFormulation`, `EmphasisStandard`, `Parameters`, `TapeMachine` |
 
-### Spectral (`namespace protocodus::dsp::spectral`)
+### Spectral, Waveshapers, Oscillators & Modal (`spectral`, `waveshapers`, `oscillators`, `modal`)
 
 | When to choose | Header | Key symbols |
 |---|---|---|
-| Fixed-size zero-allocation complex or packed real radix-2 FFT, plus DIF/DIT bit-reversal-free convolution | `Spectral/Fft.h` | `ComplexFft<T, Size>` (`Forward`, `Inverse`, `ForwardUnordered`, `InverseUnordered`, `BitReverse`, `Multiply`, `MultiplyAccumulate`), `RealFft<T, Size>` (`Forward`, `Inverse`, `MultiplyBins`) |
+| Fixed-size/runtime zero-alloc complex & real FFTs, `Double2` `RealPairFft`, WOLA windows, and DIF/DIT unordered convolution | `Spectral/Fft.h` | `ComplexFft<T, Size>`, `RealFft<T, Size>`, `RealPairFft<MaxSize>`, `BuildHannWindow`, `BuildSqrtHannWindow`, `BuildSkewedHannWindow` |
+| Fixed-capacity uniform partitioned overlap-save convolver | `Spectral/PartitionedConvolver.h` | `PartitionedConvolver<T, MaxBlockSize, MaxPartitions>` |
+| Tabulated ADAA1/ADAA2 waveshaping with `r = 2 - sqrt(3)` allpass droop compensator (`double` + `Double2`) | `Waveshapers/AdaaShaper.h` | `AdaaTable<MaxSize>`, `DroopCompensator<T>`, `Adaa1`, `Adaa1Pair`, `Adaa2`, `Adaa2Pair` |
+| Analytic PolyBLEP/PolyBLAMP, 3-tap `EdgeLevel`, 4-point Lagrange `PolyBlep4`, and fixed-ring `SincStepBuffer` | `Oscillators/Blep.h` | `PolyBlep`, `PolyBlamp`, `EdgeLevel`, `PolyBlep4`, `SincStepBuffer<HalfWidth, Phases>` |
+| SoA `lanes=4/8` SIMD modal resonator bank with `RunModesPrecise`, `GroupKind` run-skipping, phase-preserving retune, and rate-invariant gain | `Modal/ModalBank.h` | `ModalBank<MaxModes, Lanes, MaxCoordinates>`, `GroupKind`, `ResonatorDenominatorAt`, `RateInvariantResonatorGain`, `ModalResonatorPoles` |
 
 ---
 

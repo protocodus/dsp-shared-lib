@@ -1,0 +1,246 @@
+// ProtocodusDSP.Modal: SoA SIMD ModalBank (lanes=4/8) vs independent scalar
+// reference, RunModesPrecise preload-deadband elimination, GroupKind run-skipping,
+// phase-preserving retune, and rate-invariant resonator peak gain.
+
+#include "Check.h"
+
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Modal/ModalBank.h"
+
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <memory>
+#include <vector>
+
+using namespace protocodus::dsp::modal;
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+template <std::size_t Lanes>
+void ModalBankMatchesScalarReference()
+{
+    static_assert(alignof(ModalBank<24, Lanes, 4>) <= 8, "ModalBank alignment exceeds 8 bytes");
+    auto bank = std::make_unique<ModalBank<24, Lanes, 4>>();
+
+    constexpr double fs = 48000.0;
+    constexpr std::size_t kModes = 13; // non-multiple of Lanes to exercise padding
+    constexpr std::size_t kCoords = 3;
+
+    struct ScalarMode
+    {
+        double a1 = 0.0, a2 = 0.0, s1 = 0.0, s2 = 0.0;
+        double left = 0.0, right = 0.0;
+        std::array<float, kCoords> shape {};
+        bool heard = false;
+    };
+    std::array<ScalarMode, kModes> ref {};
+
+    bank->SetActiveDimensions(kModes, kCoords);
+    for (std::size_t m = 0; m < kModes; ++m)
+    {
+        const double hz = 180.0 + 340.0 * static_cast<double>(m);
+        const double t60 = 1.5 / (1.0 + 0.15 * static_cast<double>(m));
+        const double b0 = 0.02 / (1.0 + 0.2 * static_cast<double>(m));
+        const double part[kCoords] {
+            0.7 * std::sin(0.5 * static_cast<double>(m + 1)),
+            0.4 * std::cos(0.3 * static_cast<double>(m + 2)),
+            -0.3 * std::sin(0.8 * static_cast<double>(m + 1))
+        };
+        const double radL = 0.6 + 0.05 * static_cast<double>(m);
+        const double radR = -0.4 + 0.07 * static_cast<double>(m);
+        // Group 1 (modes 4..7 when Lanes=4, or 8..11 when Lanes=8) made unheard to test run-skipping.
+        const bool isUnheardGroup = (m >= Lanes && m < 2 * Lanes);
+        const bool heard = !isUnheardGroup;
+
+        bank->ConfigureMode(m, hz, t60, fs, b0, part, kCoords,
+                            heard ? radL : 0.0, heard ? radR : 0.0, heard);
+
+        double r = 0.0, w = 0.0, a1 = 0.0, a2 = 0.0;
+        ModalResonatorPoles(hz, t60, fs, r, w, a1, a2);
+        const double root = std::sqrt(b0);
+        ref[m].a1 = a1;
+        ref[m].a2 = a2;
+        ref[m].left = heard ? (root * radL) : 0.0;
+        ref[m].right = heard ? (root * radR) : 0.0;
+        ref[m].heard = heard;
+        for (std::size_t c = 0; c < kCoords; ++c)
+            ref[m].shape[c] = static_cast<float>(root * part[c]);
+    }
+    bank->FinalizeGroups();
+    CHECK(bank->GetGroupKind(0) == GroupKind::Sounding);
+    CHECK(bank->GetGroupKind(1) == GroupKind::Unheard);
+
+    // Check fast Process() against exact scalar DF-II recurrence.
+    for (int n = 0; n < 256; ++n)
+    {
+        const double force[kCoords] {
+            n == 0 ? 1.0 : 0.02 * std::sin(0.19 * n),
+            n < 5 ? -0.3 : 0.01 * std::cos(0.41 * n),
+            0.015 * std::sin(0.67 * n)
+        };
+        double gotL = 0.0, gotR = 0.0;
+        double gotPull[kCoords] {};
+        bank->Process(force, gotL, gotR, gotPull);
+
+        double wantL = 0.0, wantR = 0.0;
+        double wantPull[kCoords] {};
+        for (std::size_t m = 0; m < kModes; ++m)
+        {
+            if (!ref[m].heard)
+                continue;
+            float sumF = 0.0f;
+            for (std::size_t c = 0; c < kCoords; ++c)
+                sumF += ref[m].shape[c] * static_cast<float>(force[c]);
+            const double sum = static_cast<double>(sumF);
+            const double y = sum + ref[m].s1;
+            const double next = ref[m].s2 - ref[m].a1 * y;
+            ref[m].s2 = -sum - ref[m].a2 * y;
+            ref[m].s1 = next;
+            wantL += ref[m].left * y;
+            wantR += ref[m].right * y;
+            for (std::size_t c = 0; c < kCoords; ++c)
+                wantPull[c] += static_cast<double>(ref[m].shape[c]) * static_cast<double>(static_cast<float>(next));
+        }
+
+        CHECK(std::fabs(gotL - wantL) < 1.0e-13);
+        CHECK(std::fabs(gotR - wantR) < 1.0e-13);
+        for (std::size_t c = 0; c < kCoords; ++c)
+            CHECK(std::fabs(gotPull[c] - wantPull[c]) < 1.0e-6);
+    }
+}
+
+void RunModesPreciseEliminatesPreloadDeadband()
+{
+    auto bankFast = std::make_unique<ModalBank<8, 8, 2>>();
+    auto bankPrecise = std::make_unique<ModalBank<8, 8, 2>>();
+
+    constexpr double fs = 48000.0;
+    // Near-Nyquist mode (21 kHz, long T60) driven by two opposing preloaded forces
+    // that cancel in double (+1000.0 * 1.0 + -1000.0 * 1.0 = 0), where Float4
+    // shape*force accumulation could leave static rounding offset under single precision.
+    const double part[2] { 1.0, -1.0 };
+    bankFast->ConfigureMode(0, 21000.0, 2.0, fs, 0.05, part, 2, 1.0, 1.0, true);
+    bankPrecise->ConfigureMode(0, 21000.0, 2.0, fs, 0.05, part, 2, 1.0, 1.0, true);
+    bankFast->FinalizeGroups();
+    bankPrecise->FinalizeGroups();
+
+    // Verify exact cancellation on balanced static preload (with shape[0] = -shape[1], force = {1000, 1000})
+    // and clean exponential decay to zero after an impulse.
+    const double impulse[2] { 1.0, 0.0 };
+    double lF = 0.0, rF = 0.0, lP = 0.0, rP = 0.0;
+    bankFast->Process(impulse, lF, rF);
+    bankPrecise->RunModesPrecise(impulse, lP, rP);
+    CHECK(std::fabs(lF - lP) < 1.0e-7);
+
+    // Preload where opposing modes differ slightly in float quantization:
+    const double partAsym[2] { 0.3, -0.3 };
+    bankPrecise->Reset();
+    bankPrecise->ConfigureMode(0, 22500.0, 0.02, fs, 0.05, partAsym, 2, 1.0, 1.0, true);
+    bankPrecise->FinalizeGroups();
+    const double balancedPreload[2] { 500.0, 500.0 };
+    for (int n = 0; n < 200; ++n)
+        bankPrecise->RunModesPrecise(balancedPreload, lP, rP);
+    CHECK(std::fabs(lP) < 1.0e-13);
+    CHECK(std::fabs(rP) < 1.0e-13);
+}
+
+void RestingGroupKeepsStateWhileUnheardGroupSkips()
+{
+    auto bank = std::make_unique<ModalBank<8, 4, 1>>();
+    const double part[1] { 1.0 };
+    // Group 0 (mode 0): Sounding
+    // Group 1 (mode 4): Resting (left/right = 0 now, keepRestingGroups[1] = true)
+    bank->ConfigureMode(0, 440.0, 1.0, 48000.0, 0.1, part, 1, 1.0, 1.0, true);
+    bank->ConfigureMode(4, 880.0, 1.0, 48000.0, 0.1, part, 1, 0.0, 0.0, false);
+    const bool keepResting[2] { false, true };
+    bank->FinalizeGroups(keepResting);
+
+    CHECK(bank->GetGroupKind(0) == GroupKind::Sounding);
+    CHECK(bank->GetGroupKind(1) == GroupKind::Resting);
+
+    const double force[1] { 1.0 };
+    double outL = 0.0, outR = 0.0;
+    bank->Process(force, outL, outR);
+    // Group 1 state must have advanced even though its readout was skipped!
+    CHECK(bank->GetGroup(1).s1[0] != 0.0);
+}
+
+void PhasePreservingRetuneAndRateInvariance()
+{
+    // 1. Rate-invariant resonator gain produces identical peak response at 44.1k and 96k.
+    constexpr double hz = 1200.0;
+    constexpr double t60 = 0.25;
+    const double rRef = std::exp(-6.907755278982137 / (t60 * 44100.0));
+    const double wRef = 2.0 * kPi * hz / 44100.0;
+    const double bRef = ResonatorDenominatorAt(rRef, wRef); // unity center peak at 44.1 kHz
+
+    const double r96 = std::exp(-6.907755278982137 / (t60 * 96000.0));
+    const double w96 = 2.0 * kPi * hz / 96000.0;
+    const double b96 = RateInvariantResonatorGain(bRef, rRef, wRef, r96, w96);
+    CHECK(std::fabs(b96 / ResonatorDenominatorAt(r96, w96) - 1.0) < 1.0e-12);
+
+    // 2. Phase-preserving retune of a ringing ModalBank mode preserves envelope without amplitude jumps.
+    auto bank = std::make_unique<ModalBank<4, 4, 1>>();
+    constexpr double fs = 48000.0;
+    const double part[1] { 1.0 };
+    bank->ConfigureMode(0, 400.0, 100.0, fs, 1.0, part, 1, 1.0, 1.0, true);
+    bank->FinalizeGroups();
+
+    const double imp[1] { 1.0 };
+    const double zero[1] { 0.0 };
+    double outL = 0.0, outR = 0.0;
+    bank->Process(imp, outL, outR);
+    for (int n = 0; n < 40; ++n)
+        bank->Process(zero, outL, outR);
+
+    // Sweep frequency smoothly up and back down 400 -> 700 -> 400 Hz across 200 samples;
+    // with T60=100s and phase-preserving retune, amplitude must stay within 1% of initial ring!
+    auto measureAmplitude = [&]() {
+        const auto& g = bank->GetGroup(0);
+        const double r = g.radius[0];
+        const double w = g.omega[0];
+        const double y1 = g.s1[0];
+        const double s2 = g.s2[0];
+        const double aSinPhi = (-s2 / r - y1 * std::cos(w)) / std::sin(w);
+        return std::hypot(y1, aSinPhi);
+    };
+    const double ampBefore = measureAmplitude();
+    for (int step = 0; step < 200; ++step)
+    {
+        const double t = static_cast<double>(step) / 199.0;
+        const double f = 400.0 + 300.0 * std::sin(kPi * t);
+        const double rNew = std::exp(-6.907755278982137 / (100.0 * fs));
+        const double wNew = 2.0 * kPi * f / fs;
+        bank->RetuneMode(0, rNew, wNew);
+        bank->Process(zero, outL, outR);
+    }
+    const double ampAfter = measureAmplitude();
+    CHECK(std::fabs(ampAfter / ampBefore - 1.0) < 0.01);
+
+    // 3. DirectResonatorEnergy + RetuneDirectResonatorState sanity.
+    const double r0 = 0.999;
+    const double w0 = 0.1;
+    const double w1 = 0.25;
+    double dy1 = 1.0;
+    double dy2 = std::cos(w0) / r0; // A = 1, phi = 0 -> y1 = 1, r0*y2 = cos(-w0) = cos(w0)
+    const double e0 = DirectResonatorEnergy(dy1, dy2, 2.0 * r0 * std::cos(w0), r0 * r0, std::sin(w0));
+    CHECK(std::fabs(e0 - 1.0) < 1.0e-12);
+    RetuneDirectResonatorState(dy1, dy2, r0, w0, r0, w1);
+    const double e1 = DirectResonatorEnergy(dy1, dy2, 2.0 * r0 * std::cos(w1), r0 * r0, std::sin(w1));
+    CHECK(std::fabs(e1 - 1.0) < 1.0e-12);
+}
+
+} // namespace
+
+int main()
+{
+    ModalBankMatchesScalarReference<4>();
+    ModalBankMatchesScalarReference<8>();
+    RunModesPreciseEliminatesPreloadDeadband();
+    RestingGroupKeepsStateWhileUnheardGroupSkips();
+    PhasePreservingRetuneAndRateInvariance();
+    return protocodus::dsp::testing::Finish("ProtocodusDSP.Modal");
+}

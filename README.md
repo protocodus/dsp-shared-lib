@@ -32,14 +32,17 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (49 headers across 15 active folders)
+Source/ProtocodusDSP/   the library (55 headers across 18 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
-  Filters/              biquads, TPT 1-pole/SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
+  Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
   Oversampling/         IIR polyphase & linear-phase FIR halfband up/down-samplers, IEEE-754 rate bridges
-  Spectral/             radix-2 complex & packed real FFTs (ordered + bit-reversal-free convolution)
-  Dynamics/             output compressor/limiter (`OutputStage`), peak guards, lookahead window
-  Circuits/             circuit solvers: linear bilinear networks, passive/piezo circuits
+  Spectral/             radix-2/4 complex & packed real FFTs, WOLA windows, uniform partitioned convolution
+  Dynamics/             output compressor/limiter (`OutputStage`), peak guards, sliding min/max window
+  Circuits/             circuit solvers: bilinear RLC networks, Padé-13 ramp-invariant state-space, passive/piezo circuits
+  Waveshapers/          tabulated ADAA1/ADAA2 waveshapers with allpass droop compensation
+  Oscillators/          analytic PolyBLEP/PolyBLAMP, EdgeLevel compensator, 4-point Lagrange BLEP, fixed-ring Kaiser-sinc step buffer
+  Modal/                SoA SIMD modal resonator bank with run-skipping, Nyquist-tail precision mode, and phase-preserving retune
   Semiconductors/       diodes and junctions for the circuit solvers
   Tubes/                vacuum tube models (triodes and pentodes)
   Pickups/              piezo and magnetic pickups (planned)
@@ -66,12 +69,14 @@ Code lives in `namespace protocodus::dsp::<folder>`, in lower case
 | Need | Primary component | Key symbols |
 |---|---|---|
 | Fast audio math, dB/gain, bit casts, SIMD | `Math/` | `Tanh`, `Exp`, `DecibelsToGain`, `Double2`, `Float4`, `Hadamard8` |
-| Static or live-modulated EQ / 1-pole / SVF / Thiran / loss / delay / Hilbert | `Filters/` | `OnePole`, `AnalogFilter`, `Biquad`, `BiquadCascade2`/`4`, `TptSvfSection`, `Thiran1`/`2`, `SecondOrderAllpass`, `UnitDcSection`, `DelayLine`, `HilbertTransformer` |
+| Static or live-modulated EQ / 1-pole / SVF / OTA / Thiran / loss / delay / Hilbert | `Filters/` | `OnePole`, `AnalogFilter`, `Biquad`, `BiquadCascade2`/`4`, `TptSvfSection`, `OtaSvf`, `Thiran1`/`2`, `SecondOrderAllpass`, `UnitDcSection`, `DelayLine`, `KaiserSincTable`, `CrossfadeTap`, `HilbertTransformer` |
 | Parameter smoothing, crossfading & curve mapping | `Control/` | `LinearRamp`, `OnePoleSmoother`, `SettlingGlide`, `BatchGlide`, `TriangularSmoother`, `QuinticGlide`, `PendingCrossfader`, `ControlCurve` |
 | IIR/FIR halfband oversampling & rate bridging | `Oversampling/` | `Fast2Halfband2x`, `Elliptic12Halfband2x`, `Hiir19Halfband2x`, `LinearPhaseOversampler8x`, `KaiserHalfband2x`, `StereoFirOversampler`, `RateBridge`, `WindowedSincResampler` |
-| Complex / real FFT & unordered convolution | `Spectral/` | `ComplexFft`, `RealFft`, `ForwardUnordered`, `InverseUnordered` |
-| Output protection / true-ISP limiting | `Dynamics/` | `OutputStage`, `kVuGuard`, `kTruePeakLimiter`, `StereoPeakGuard` |
-| Bilinear RLC + pot solver / piezo DI | `Circuits/` | `LinearCircuit`, `PairedRows`, `PiezoPreamp` |
+| Complex / real FFT, WOLA windows & partitioned convolution | `Spectral/` | `ComplexFft`, `RealFft`, `RealPairFft`, `BuildHannWindow`/`BuildSqrtHannWindow`/`BuildSkewedHannWindow`, `PartitionedConvolver` |
+| Output protection / true-ISP limiting / sliding window | `Dynamics/` | `OutputStage`, `kVuGuard`, `kTruePeakLimiter`, `StereoPeakGuard`, `SlidingMinimum`, `SlidingMaximum` |
+| Bilinear RLC + pot solver / Padé-13 state-space / piezo DI | `Circuits/` | `LinearCircuit`, `PairedRows`, `MatrixExpPade13`, `StateSpaceCircuit`, `PiezoPreamp` |
+| Tabulated ADAA1/ADAA2 waveshaping & BLEP/BLAMP antialiasing | `Waveshapers/`, `Oscillators/` | `AdaaTable`, `Adaa1`/`Adaa2`/`Adaa1Pair`/`Adaa2Pair`, `DroopCompensator`, `PolyBlep`, `PolyBlamp`, `EdgeLevel`, `PolyBlep4`, `SincStepBuffer` |
+| SoA SIMD modal resonator bank & rate-invariant retuning | `Modal/` | `ModalBank`, `ResonatorDenominatorAt`, `RateInvariantResonatorGain`, `ModalResonatorPoles` |
 | Nonlinear diodes, tubes, guitar/bass amps | `Semiconductors/`, `Tubes/`, `Amps/` | `DiodeModel`, `TriodeModel`, `PentodeModel`, `TubeCircuit`, `HotRodPreamp`, `PushPullAmp`, `BassAmplifier` |
 | Speaker impedance, cone radiation, mics | `Speakers/`, `Microphones/` | `Load`, `ConePath`, `Microphone` (8 studio mic presets) |
 | Rooms, church, concert hall reverb | `Reverbs/` | `DiffuseRoom`, `StudioRoom` (`kLivingRoom`), `HouseholderRoom`, `AcousticCaptureRoom`, `LongCaptureRoom`, `Church`, `ConcertHall` |
@@ -139,6 +144,7 @@ Every header, what it gives you, where it came from and who uses it.
 | `Spectral/PartitionedConvolver.h` | Fixed-capacity zero-allocation uniform partitioned overlap-save convolver (`PartitionedConvolver<T, MaxBlockSize, MaxPartitions>`) with runtime `Prepare(blockSize)` and `alignof <= 8` | Maremba `CloseCapture.h`, Binaurel | — |
 | `Waveshapers/AdaaShaper.h` | Tabulated ADAA1/ADAA2 waveshapers (`AdaaTable<MaxSize>`, `Adaa1`/`Adaa1Pair`, `Adaa2`/`Adaa2Pair`, `DroopCompensator`) with Simpson + Hermite F1/F2 tables, `r = 2 - sqrt(3)` allpass droop compensator, and `Double2` SIMD lanes | Retra `Shaper.h`, Unrest `AnalogStage.cpp` | — |
 | `Oscillators/Blep.h` | Analytic 2-sample `PolyBlep`/`PolyBlamp`, 3-tap minimum-phase `1/sinc^2` `EdgeLevel` compensator, 4-point Lagrange `PolyBlep4`, and fixed-ring Kaiser-sinc `SincStepBuffer<HalfWidth, Phases>` | Ceres `ceres.cpp`, YouKnow `YouKnowChorus.cpp`, Reboot `StepBuffer.h` | — |
+| `Modal/ModalBank.h` | SoA `lanes=4/8` SIMD modal resonator bank (`ModalBank<MaxModes, Lanes, MaxCoordinates>`) with `Float4`/`Double2` execution, `RunModesPrecise` Nyquist-tail precision mode, `GroupKind` Sounding/Resting/Unheard run-skipping, phase-preserving retune, and `RateInvariantResonatorGain` | Aculyre `ModeBank.h`, Aculele `AculeleEngine.cpp`, Maremba `DspMath.h` | — |
 
 ## Planned
 
@@ -149,7 +155,6 @@ when the better copy changes its sound), and delete the product's copy.
 
 | File | What it will give you | Today in |
 | --- | --- | --- |
-| `Modal/ModalBank.h` | SoA SIMD modal resonator bank with Nyquist `runModesPrecise` deadband fix, AVX2/FMA3 kernels, `GroupKind` run-skipping, and `RateInvariantResonatorGain` | Aculyre `ModeBank.h`, Aculele `AculeleEngine.cpp`, Maremba `DspMath.h`, Acukoto, Acustra, Keyra |
 | `Pickups/MagneticPickup.h` | a magnetic pickup reading a string by the flux law | Electry, Basstra's copy |
 | `Amps/` | the other two preamps and power amps, and three guitar amp models with clean, overdrive and distortion channels | new, for Electry; Basstra adds its bass amps |
 | `Speakers/` | ported cabinets | new (Retra's `Speaker.h` is earlier work) |
@@ -224,6 +229,7 @@ C library on this machine.
 
 | 0.22.0 | High-impact cross-line extractions (49 headers across 15 folders, zero `<cmath>`/`<cstring>`/`<vector>`, `alignof <= 8`): added `Filters/OnePole.h` (`OnePole`, `OnePolePair`, `OnePoleSection`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `DcBlocker`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance`) and `Filters/AnalogFilter.h` (`AnalogFilter<MaxOrder>`); added `Control/Smoother.h` (`LinearRamp`, `OnePoleSmoother`, `SettlingGlide`, `BatchGlide`, `TriangularSmoother`, `QuinticGlide`, `PendingCrossfader`) and `Control/ControlCurve.h` (`ControlCurve`, `FromNormalized`/`ToNormalized`); added `Oversampling/PolyphaseHalfband.h` (`Fast2Halfband2x`, `PolyphaseDecimator`, `Elliptic12Halfband2x`, `AdaptivePolyphaseOversampler`, `Hiir19Halfband2x`), `Oversampling/LinearPhaseHalfband.h` (`LinearPhaseOversampler8x`, `LinearPhaseDownsampler8x`, `KaiserHalfband2x`, `StereoFirOversampler`), and `Oversampling/RateBridge.h` (exact IEEE-754 grid `ComputeGridPosition`/`ExactLatencySamples`, `Float4` `RateBridge`, `WindowedSincResampler`); added difference-form `Filters/Thiran.h` (`Thiran1`/`Thiran2`), `Filters/StringLoss.h` (`DesignBendingLoss`, `DesignConstantLoss`, `UnitDcSection`), and `Filters/SecondOrderAllpass.h`; added `Reverbs/Room.h` (`DiffuseRoom` 16-line Householder FDN + golden-angle drift + 4 Schroeder diffusers + XY early reflections with O(1) `Reset()`, `AbsorptionFilter`/`AbsorptionPair`, `CayleyScatter`, and ear coherence). Retired internal `OnePole`, `ParamSmoother`, `HalfBand2x`/`AdaptiveOversampler` in `Tape/TapeMachine.h` and `KaiserHalfband2x` in `Rigs/AmpStage.h`. |
 | 0.22.1 | `GaussianOf(word)`: `Random`'s Gaussian on one 64-bit word of a product's own generator, taking exactly that word, so a product keeps its stream and its skip-ahead and gains the faster, exact Gaussian. `Random::Gaussian` is unchanged to the bit. |
+| 0.23.0 | Specialized & SIMD portfolio extractions (55 headers across 18 folders, zero `<cmath>`/`<cstring>`/`<vector>`, `alignof <= 8`): extended `Spectral/Fft.h` with runtime `RealPairFft<MaxSize>` (`Double2` radix-4/radix-2 butterflies + `ForwardPair`/`InversePair`) and WOLA window builders (`BuildHannWindow`, `BuildSqrtHannWindow`, `BuildSkewedHannWindow`), and added `Spectral/PartitionedConvolver.h` (`PartitionedConvolver<T, MaxBlockSize, MaxPartitions>`); generalized `Dynamics/SlidingMinimum.h` (`SlidingExtrema`, `SlidingMaximum`); extended `Filters/TptStateVariable.h` (`Double2` coefficients/sections/SVF), `Filters/Biquad.h` (`Shape::BandPassConstSkirt`, `DesignResonator`), `Filters/DelayLine.h` (`Double2` interpolation, `KaiserSincTable`, `CrossfadeTap`), and added `Filters/OtaSvf.h` (nonlinear trapezoidal 2-integrator OTA SVF with `tanh` Newton + bracketed fallback, prewarp decramping, and `Double2` `ProcessPair`); added `Circuits/StateSpaceCircuit.h` (`MatrixExpPade13` + ramp-invariant active-subspace `StateSpaceCircuit`); added `Waveshapers/AdaaShaper.h` (`AdaaTable`, `Adaa1`/`Adaa2`/`Adaa1Pair`/`Adaa2Pair`, `DroopCompensator` `r=2-sqrt(3)`), `Oscillators/Blep.h` (`PolyBlep`, `PolyBlamp`, `EdgeLevel`, `PolyBlep4`, fixed-ring `SincStepBuffer`), and `Modal/ModalBank.h` (SoA `lanes=4/8` `ModalBank` with `RunModesPrecise`, `GroupKind` run-skipping, phase-preserving retune, and `RateInvariantResonatorGain`). |
 
 ## References
 
