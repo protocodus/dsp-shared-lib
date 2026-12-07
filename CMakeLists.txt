@@ -93,6 +93,7 @@ endfunction()
 
 protocodusdsp_suite(Math)
 protocodusdsp_suite(Filters)
+protocodusdsp_suite(Control)
 protocodusdsp_suite(Dynamics)
 protocodusdsp_suite(Circuits)
 protocodusdsp_suite(Semiconductors)

@@ -1,0 +1,444 @@
+#pragma once
+
+// Control-rate and per-sample parameter smoothers, glides, and crossfaders.
+// Header-only, libm/vector/cstring-free, no load-time globals, alignof <= 8.
+//
+// - LinearRamp: fixed-duration sample ramp with exact endpoint snapping.
+// - OnePoleSmoother: exponential 1-pole parameter smoother (Prepare/SetTarget/
+//   Snap/Next) with denormal flush.
+// - SettlingGlide: float/double 1-pole step that snaps at 1 ULP or tolerance
+//   so float controls never stall one cell short of target.
+// - BatchGlide: 1-batch linear ramp feeding 3 cascaded one-poles (overshoot-free
+//   S-curve, preserves history across mid-glide retargets).
+// - TriangularSmoother<MaxHalfLength>: finite triangular FIR (two cascaded
+//   boxcar moving averages) reaching exact endpoints with zero slope jumps.
+// - QuinticGlide: minimum-jerk quintic C^2 trajectory u^3*(10 - 15*u + 6*u^2).
+// - PendingCrossfader<T>: smoothstep crossfader with single-entry pending queue
+//   so coefficient/settings transitions never step or click mid-fade.
+
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
+
+#include <array>
+#include <cstddef>
+
+namespace protocodus::dsp::control {
+
+// Linear ramp from current value to target over an integer number of samples,
+// snapping to the exact target on the final sample.
+struct LinearRamp
+{
+    double value = 0.0;
+    double target = 0.0;
+    double step = 0.0;
+    int remaining = 0;
+
+    void Snap(double v) noexcept
+    {
+        value = v;
+        target = v;
+        step = 0.0;
+        remaining = 0;
+    }
+
+    void Aim(double newTarget, int samples) noexcept
+    {
+        if (samples <= 1)
+        {
+            Snap(newTarget);
+            return;
+        }
+        target = newTarget;
+        remaining = samples;
+        step = (newTarget - value) / static_cast<double>(samples);
+    }
+
+    double Next() noexcept
+    {
+        if (remaining <= 0)
+            return value;
+        if (--remaining == 0)
+        {
+            value = target;
+            step = 0.0;
+        }
+        else
+        {
+            value += step;
+        }
+        return value;
+    }
+
+    bool Settled() const noexcept { return remaining <= 0; }
+};
+
+// Exponential one-pole parameter smoother.
+struct OnePoleSmoother
+{
+    double current = 0.0;
+    double target = 0.0;
+    double coeff = 0.0;
+
+    void Prepare(double sampleRate, double timeMs, double initialVal) noexcept
+    {
+        const double samples = math::Max(1.0, (timeMs * 0.001) * math::Max(1.0, sampleRate));
+        coeff = math::Exp(-1.0 / samples);
+        current = initialVal;
+        target = initialVal;
+    }
+
+    void SetTarget(double t) noexcept { target = t; }
+
+    void Snap(double v) noexcept
+    {
+        current = v;
+        target = v;
+    }
+
+    double Next() noexcept
+    {
+        current = math::FlushDenormal(target + coeff * (current - target));
+        return current;
+    }
+
+    bool Settled(double tolerance = 1.0e-12) const noexcept
+    {
+        return math::Abs(current - target) <= tolerance;
+    }
+};
+
+// One-pole step that snaps to exact target once the step stalls or falls
+// inside `tolerance`, preventing float followers from stopping one ULP short.
+inline float SettlingGlide(float value, float target, float smoothing, float tolerance = 1.0e-4f) noexcept
+{
+    if (value == target)
+        return target;
+    const float next = value + smoothing * (target - value);
+    return (next == value || math::Abs(target - next) < tolerance) ? target : next;
+}
+
+inline double SettlingGlide(double value, double target, double smoothing, double tolerance = 1.0e-12) noexcept
+{
+    if (value == target)
+        return target;
+    const double next = value + smoothing * (target - value);
+    return (next == value || math::Abs(target - next) < tolerance) ? target : next;
+}
+
+// Straight linear ramp over one host batch feeding three identical one-poles in
+// series: produces a monotonic S-curve with zero overshoot and preserves state
+// when retargeted mid-glide.
+struct BatchGlide
+{
+    double value = 0.0;
+    double target = 0.0;
+    double line = 0.0;
+    double step = 0.0;
+    int lineFrames = 0;
+    std::array<double, 3> stages {};
+    bool moving = false;
+
+    static double CoefficientForSamples(double tauSamples) noexcept
+    {
+        return tauSamples > 0.0 ? -math::Expm1(-1.0 / tauSamples) : 1.0;
+    }
+
+    void Retarget(double next, int frames) noexcept
+    {
+        if (next == target)
+            return;
+        target = next;
+        moving = true;
+        lineFrames = frames > 1 ? frames : 0;
+        if (lineFrames > 0)
+            step = (next - line) / static_cast<double>(lineFrames);
+        else
+            line = next;
+    }
+
+    void Snap() noexcept
+    {
+        value = line = target;
+        lineFrames = 0;
+        stages.fill(target);
+        moving = false;
+    }
+
+    void Snap(double v) noexcept
+    {
+        target = v;
+        Snap();
+    }
+
+    double Advance(double coefficient, double settleTolerance = 1.0e-12) noexcept
+    {
+        if (!moving)
+            return value;
+        if (lineFrames > 0 && --lineFrames == 0)
+            line = target;
+        else if (lineFrames > 0)
+            line += step;
+
+        bool settled = (lineFrames == 0);
+        double input = line;
+        for (double& state : stages)
+        {
+            state += coefficient * (input - state);
+            input = state;
+            settled = settled && (math::Abs(state - target) <= settleTolerance);
+        }
+        if (settled)
+            Snap();
+        else
+            value = stages[2];
+        return value;
+    }
+
+    bool Settled() const noexcept { return !moving; }
+};
+
+// Two cascaded boxcar moving averages giving control steps a finite triangular
+// impulse response of length (2 * L - 1) samples with zero slope jumps and
+// exact endpoint settling. Default MaxHalfLength = 960 covers 5 ms at 192 kHz
+// (10 ms total triangular smoothing window).
+template <std::size_t MaxHalfLength = 960>
+class TriangularSmoother
+{
+    static_assert(MaxHalfLength >= 1, "TriangularSmoother requires MaxHalfLength >= 1");
+
+public:
+    explicit TriangularSmoother(double sampleRate = 48000.0, double halfWindowSeconds = 0.005,
+                                float initialValue = 1.0f) noexcept
+    {
+        Prepare(sampleRate, halfWindowSeconds, initialValue);
+    }
+
+    void Prepare(double sampleRate, double halfWindowSeconds = 0.005, float initialValue = 1.0f) noexcept
+    {
+        const double raw = (sampleRate > 0.0 && halfWindowSeconds > 0.0)
+            ? math::Ceil(halfWindowSeconds * sampleRate)
+            : 1.0;
+        length_ = static_cast<std::size_t>(math::Clamp(raw, 1.0, static_cast<double>(MaxHalfLength)));
+        inverseLength_ = 1.0 / static_cast<double>(length_);
+        Reset(initialValue);
+    }
+
+    void Reset(float value) noexcept
+    {
+        value_ = value;
+        target_ = value;
+        remaining_ = 0;
+        first_.Reset(value, length_);
+        second_.Reset(value, length_);
+    }
+
+    bool SettledAt(float target) const noexcept
+    {
+        return remaining_ == 0 && target_ == target;
+    }
+
+    float Next(float target) noexcept
+    {
+        if (target != target_)
+        {
+            target_ = target;
+            remaining_ = 2 * length_ - 1;
+        }
+        if (remaining_ == 0)
+            return value_;
+        value_ = second_.Next(first_.Next(target, length_, inverseLength_), length_, inverseLength_);
+        if (--remaining_ == 0)
+            Reset(target);
+        return value_;
+    }
+
+    std::size_t HalfLength() const noexcept { return length_; }
+    std::size_t WindowSamples() const noexcept { return 2 * length_ - 1; }
+    float Value() const noexcept { return value_; }
+
+private:
+    struct Average
+    {
+        std::array<float, MaxHalfLength> history {};
+        double sum = 0.0;
+        float initial = 0.0f;
+        std::size_t head = 0;
+        std::size_t written = 0;
+
+        void Reset(float value, std::size_t length) noexcept
+        {
+            sum = static_cast<double>(value) * static_cast<double>(length);
+            initial = value;
+            head = 0;
+            written = 0;
+        }
+
+        float Next(float value, std::size_t length, double inverseLength) noexcept
+        {
+            const float expired = written < length ? initial : history[head];
+            if (written < length)
+                ++written;
+            history[head] = value;
+            if (++head == length)
+                head = 0;
+            sum += static_cast<double>(value) - static_cast<double>(expired);
+            return static_cast<float>(sum * inverseLength);
+        }
+    };
+
+    std::size_t length_ = 1;
+    double inverseLength_ = 1.0;
+    Average first_ {};
+    Average second_ {};
+    float value_ = 1.0f;
+    float target_ = 1.0f;
+    std::size_t remaining_ = 0;
+};
+
+// Minimum-jerk C^2 quintic ease: u^3 * (10 - 15*u + 6*u^2), u in [0, 1].
+inline double QuinticStep(double u) noexcept
+{
+    const double t = math::Clamp(u, 0.0, 1.0);
+    return t * t * t * (10.0 - 15.0 * t + 6.0 * t * t);
+}
+
+// Derivative of QuinticStep(u): 30 * u^2 * (1 - u)^2, u in [0, 1].
+inline double QuinticDerivative(double u) noexcept
+{
+    const double t = math::Clamp(u, 0.0, 1.0);
+    const double om = 1.0 - t;
+    return 30.0 * t * t * om * om;
+}
+
+// Stateful quintic transition between endpoints over an integer sample count.
+struct QuinticGlide
+{
+    double from = 0.0;
+    double to = 0.0;
+    double value = 0.0;
+    double phase = 1.0;
+    double step = 0.0;
+
+    void Snap(double v) noexcept
+    {
+        from = v;
+        to = v;
+        value = v;
+        phase = 1.0;
+        step = 0.0;
+    }
+
+    void Retarget(double newTarget, int samples) noexcept
+    {
+        if (samples <= 1)
+        {
+            Snap(newTarget);
+            return;
+        }
+        from = value;
+        to = newTarget;
+        phase = 0.0;
+        step = 1.0 / static_cast<double>(samples);
+    }
+
+    double Next() noexcept
+    {
+        if (phase >= 1.0)
+            return value;
+        phase += step;
+        if (phase >= 1.0)
+        {
+            phase = 1.0;
+            value = to;
+            step = 0.0;
+        }
+        else
+        {
+            value = from + (to - from) * QuinticStep(phase);
+        }
+        return value;
+    }
+
+    bool Settled() const noexcept { return phase >= 1.0; }
+};
+
+// Smoothstep crossfader for parameter/settings bundles with a single-entry
+// pending queue: requests arriving mid-fade start cleanly when the active fade
+// finishes, guaranteeing monotonic C^1 transitions without step discontinuities.
+template <typename Settings>
+class PendingCrossfader
+{
+public:
+    static constexpr double kDefaultFadeSeconds = 0.020;
+
+    Settings next {};
+
+    void Prepare(double sampleRate, double fadeSeconds = kDefaultFadeSeconds) noexcept
+    {
+        const double fadeSamples = (sampleRate > 0.0 && fadeSeconds > 0.0)
+            ? (fadeSeconds * sampleRate)
+            : 1.0;
+        step_ = fadeSamples > 1.0 ? (1.0 / fadeSamples) : 1.0;
+        Settle();
+    }
+
+    void Request() noexcept { pending_ = true; }
+
+    void Settle() noexcept
+    {
+        from_ = next;
+        to_ = next;
+        pending_ = false;
+        started_ = false;
+        at_ = 1.0;
+        weight_ = 1.0;
+    }
+
+    bool Tick() noexcept
+    {
+        started_ = false;
+        if (at_ >= 1.0)
+        {
+            if (!pending_)
+                return false;
+            from_ = to_;
+            to_ = next;
+            pending_ = false;
+            started_ = true;
+            at_ = 0.0;
+        }
+        at_ += step_;
+        if (at_ >= 1.0 - 1.0e-6 * step_)
+            at_ = 1.0;
+        weight_ = at_ >= 1.0 ? 1.0 : (at_ * at_ * (3.0 - 2.0 * at_));
+        return true;
+    }
+
+    bool Settled() const noexcept { return at_ >= 1.0 && !pending_; }
+    bool ReadyToStart() const noexcept { return at_ >= 1.0 && pending_; }
+    bool Fading() const noexcept { return at_ < 1.0; }
+    bool Started() const noexcept { return started_; }
+
+    int StepsLeftInFade() const noexcept
+    {
+        if (at_ >= 1.0)
+            return 0;
+        const int rem = static_cast<int>((1.0 - at_) / step_);
+        return rem > 0 ? rem : 0;
+    }
+
+    double Weight() const noexcept { return weight_; }
+    const Settings& From() const noexcept { return from_; }
+    const Settings& To() const noexcept { return to_; }
+
+private:
+    Settings from_ {};
+    Settings to_ {};
+    double step_ = 0.002;
+    double at_ = 1.0;
+    double weight_ = 1.0;
+    bool pending_ = false;
+    bool started_ = false;
+};
+
+} // namespace protocodus::dsp::control

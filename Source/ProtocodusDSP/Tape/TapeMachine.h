@@ -13,6 +13,7 @@
 // Header-only, zero heap allocations, no libm calls on the audio path, and no
 // load-time globals. Members align to at most 8 bytes.
 
+#include "ProtocodusDSP/Control/Smoother.h"
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Math/Builtins.h"
@@ -140,35 +141,6 @@ inline float NarrowToFloat(double x) noexcept
 }
 
 } // namespace detail
-
-struct ParamSmoother
-{
-    double current = 0.0;
-    double target  = 0.0;
-    double coeff   = 0.0;
-
-    void Prepare(double fs, double timeMs, double initialVal) noexcept
-    {
-        const double samples = math::Max(1.0, (timeMs * 0.001) * fs);
-        coeff = math::Exp(-1.0 / samples);
-        current = initialVal;
-        target = initialVal;
-    }
-
-    void SetTarget(double t) noexcept { target = t; }
-
-    void Snap(double v) noexcept
-    {
-        current = v;
-        target = v;
-    }
-
-    inline double Next() noexcept
-    {
-        current = detail::FlushDenormal(target + coeff * (current - target));
-        return current;
-    }
-};
 
 // Tape's frequency, Q and shelf-slope controls on the shared section.
 struct Biquad : filters::Biquad
@@ -1480,10 +1452,10 @@ private:
     Parameters currentParams{};
     std::array<ChannelState, 2> channels;
     StereoCrosstalk crosstalk;
-    ParamSmoother inGainSmooth;
-    ParamSmoother outGainSmooth;
-    ParamSmoother wowSmooth;
-    ParamSmoother amSmooth;
+    control::OnePoleSmoother inGainSmooth;
+    control::OnePoleSmoother outGainSmooth;
+    control::OnePoleSmoother wowSmooth;
+    control::OnePoleSmoother amSmooth;
 };
 
 } // namespace protocodus::dsp::tape
