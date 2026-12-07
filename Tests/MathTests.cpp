@@ -129,6 +129,10 @@ void Accuracy()
     // Softplus's error is Exp's at -|x|, which grows with |x|.
     CHECK(WorstError("Softplus", m::Softplus, LibSoftplus, {-60.0, 60.0, 400003}, 1.0e-300, 1.0e-14) <= 1.0e-14);
     CHECK(WorstError("Tanh", m::Tanh, LibTanh, {-25.0, 25.0, 400003}, 1.0e-300, 4.5e-16) <= 4.5e-16);
+    CHECK(WorstError("TanhEst", m::TanhEstrin, LibTanh, {-25.0, 25.0, 400003}, 1.0e-300, 1.0e-15) <= 1.0e-15);
+    CHECK(WorstError("TanhEst", m::TanhEstrin, LibTanh, {-0.625, 0.625, 400003}, 1.0e-300, 1.0e-15) <= 1.0e-15);
+    CHECK(WorstError("Log2Fast", m::Log2Fast, LibLog2, {1.0e-6, 1.0e6, 400003}, 1.0, 5.0e-7) <= 5.0e-7);
+    CHECK(WorstError("Log2Fast", m::Log2Fast, LibLog2, {0.5, 2.0, 400003}, 1.0, 5.0e-7) <= 5.0e-7);
     CHECK(WorstError("TanhFast", m::TanhFast, LibTanh, {-25.0, 25.0, 400003}, 1.0, 4.31e-7) <= 4.31e-7);
     CHECK(WorstError("TanhFast", m::TanhFast, LibTanh, {1.0, 20.0, 400003}, 1.0, 1.2e-8) <= 1.2e-8); // the Hermite tail
     CHECK(WorstError("Sin", m::Sin, LibSin, {-10.0, 10.0, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
@@ -203,6 +207,32 @@ void EdgeCases()
     CHECK(m::SinTurns(1.0e6 + 0.25) == 1.0); // whole turns split off exactly
     CHECK(m::Tan(0.0) == 0.0 && std::fabs(m::Tan(1.5) / std::tan(1.5) - 1.0) < 1.0e-15);
     CHECK(m::Tanh(30.0) == 1.0 && m::Tanh(-30.0) == -1.0);
+    CHECK(m::TanhEstrin(0.0) == 0.0 && m::TanhEstrin(-0.0) == 0.0 && std::signbit(m::TanhEstrin(-0.0)));
+    CHECK(m::TanhEstrin(30.0) == 1.0 && m::TanhEstrin(-30.0) == -1.0);
+    CHECK(m::TanhEstrin(inf) == 1.0 && m::TanhEstrin(-inf) == -1.0 && std::isnan(m::TanhEstrin(nan)));
+    {
+        double prev = -2.0;
+        for (int i = -1000; i <= 1000; ++i)
+        {
+            const double x = 0.01 * i;
+            const double y = m::TanhEstrin(x);
+            CHECK(y >= -1.0 && y <= 1.0 && y >= prev);
+            prev = y;
+        }
+    }
+    CHECK(m::Log2Fast(1.0) == 0.0 && m::Log2Fast(8.0) == 3.0 && m::Log2Fast(0.25) == -2.0);
+    CHECK(m::Log2Fast(std::nextafter(1.0, 0.0)) < 0.0);
+    for (double p2 : { 0.25, 0.5, 1.0, 2.0, 8.0, 1024.0 })
+    {
+        const double below = std::nextafter(p2, 0.0);
+        const double above = std::nextafter(p2, 2.0 * p2);
+        CHECK(m::Log2Fast(below) <= m::Log2Fast(p2));
+        CHECK(m::Log2Fast(p2 * (1.0 - 1.0e-12)) < m::Log2Fast(p2));
+        CHECK(m::Log2Fast(p2) <= m::Log2Fast(above));
+    }
+    CHECK(m::Log2Fast(0.0) == -inf && m::Log2Fast(inf) == inf && std::isnan(m::Log2Fast(-1.0))
+          && std::isnan(m::Log2Fast(nan)));
+    CHECK(std::fabs(m::Log2Fast(4.9e-320) - std::log2(4.9e-320)) < 1.0e-6);
     CHECK(m::TanhFast(0.0) == 0.0);
     CHECK(std::fabs(m::Atan(inf) - m::kHalfPi) < 1.0e-16);
     CHECK(m::Softplus(-800.0) == 0.0 && m::Softplus(800.0) == 800.0);
@@ -613,6 +643,7 @@ bool LaneOperations(m::Random& random, const Scalar* specials, int specialCount)
 }
 
 struct alignas(8) Float2Storage { float before; m::Float2 pair; float samples[2]; float after; };
+struct alignas(8) Float2FastStorage { float before; m::Float2Fast pair; float samples[2]; float after; };
 
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
@@ -621,6 +652,16 @@ void AddMisalignedFloat2(Float2Storage* storage)
 {
     storage->pair = m::Float2::Load(storage->samples);
     storage->pair += m::Float2::Of(0.25f, 0.5f);
+    storage->pair.Store(storage->samples);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void AddMisalignedFloat2Fast(Float2FastStorage* storage)
+{
+    storage->pair = m::Float2Fast::Load(storage->samples);
+    storage->pair += m::Float2Fast::Of(0.25f, 0.5f);
     storage->pair.Store(storage->samples);
 }
 
@@ -702,6 +743,8 @@ void Lanes()
     CHECK((LaneOperations<m::Double2, double, 2>(random, doubles, 10)));
     CHECK((LaneOperations<m::Float4, float, 4>(random, floats, 10)));
     CHECK((LaneOperations<m::Float2, float, 2>(random, floats, 10)));
+    CHECK((LaneOperations<m::Float2Fast, float, 2>(random, floats, 10)));
+    static_assert(alignof(m::Float2Fast) == 4 && alignof(m::Float2Fast) <= 8 && sizeof(m::Float2Fast) == 8);
 
     const m::Double2 p = m::Double2::Of(1.0, 2.0), q = m::Double2::Of(3.0, 4.0);
     CHECK(m::Sum(p) == 3.0 && m::Low(p, q)[0] == 1.0 && m::Low(p, q)[1] == 3.0 && m::High(p, q)[0] == 2.0
@@ -734,6 +777,20 @@ void Lanes()
 
     const m::Float2 tiny = m::Float2::Of(std::nextafter(-1.0e-20f, 0.0f), -1.0e-20f);
     CHECK(Same(m::FlushDenormal(tiny)[0], 0.0f) && Same(m::FlushDenormal(tiny)[1], -1.0e-20f));
+
+    const auto fastStorage = std::make_unique<Float2FastStorage>();
+    CHECK(reinterpret_cast<std::uintptr_t>(&fastStorage->pair) % 8 == 4);
+    fastStorage->before = 10.0f;
+    fastStorage->after = 20.0f;
+    fastStorage->samples[0] = 4.0f;
+    fastStorage->samples[1] = -2.0f;
+    AddMisalignedFloat2Fast(fastStorage.get());
+    CHECK(fastStorage->samples[0] == 4.25f && fastStorage->samples[1] == -1.5f);
+    CHECK(fastStorage->before == 10.0f && fastStorage->after == 20.0f);
+    const m::Float2Fast f2fTiny = m::FlushTiny(m::Float2Fast::Of(1.0e-19f, static_cast<float>(nan)));
+    CHECK(f2fTiny[0] == 0.0f && f2fTiny[1] == 0.0f);
+    const m::Float2Fast f2fKeep = m::FlushTiny(m::Float2Fast::Of(-1.0e-18f, static_cast<float>(inf)));
+    CHECK(f2fKeep[0] == -1.0e-18f && f2fKeep[1] == static_cast<float>(inf));
 
     // Clamp and FlushDenormal match scalar Builtins bit-for-bit across normal and special values.
     const float fDenormTest[] = {0.0f, -0.0f, 1.4e-45f, -1.0e-25f, 1.0e-20f, -1.0e-20f, 0.5f, -3.5f};
@@ -981,6 +1038,8 @@ void SimdExtensions()
     CHECK(fRes[0] == 3.0f && fRes[1] == -3.0f && fRes[2] == 7.0f && fRes[3] == -7.0f);
     const m::Float2 f2Res = 4.0f / (m::Float2::Of(1.0f, 2.0f) * 2.0f);
     CHECK(f2Res[0] == 2.0f && f2Res[1] == 1.0f);
+    const m::Float2Fast f2fRes = 4.0f / (m::Float2Fast::Of(1.0f, 2.0f) * 2.0f);
+    CHECK(f2fRes[0] == 2.0f && f2fRes[1] == 1.0f);
 
     // Vectorized math against scalar FastMath
     const double inf = std::numeric_limits<double>::infinity();
@@ -992,17 +1051,21 @@ void SimdExtensions()
         {
             const m::Double2 x = m::Double2::Of(a, b);
             const m::Double2 th = m::Tanh(x);
+            const m::Double2 the = m::TanhEstrin(x);
             const m::Double2 thf = m::TanhFast(x);
             const m::Double2 ex = m::Exp(x);
             const m::Double2 ex2 = m::Exp2(x);
             const m::Double2 lg2 = m::Log2(x);
+            const m::Double2 lg2f = m::Log2Fast(x);
             const m::Double2 dbg = m::DecibelsToGain(x);
             const m::Double2 gdb = m::GainToDecibels(x);
             CHECK(SameBits(th[0], m::Tanh(a)) && SameBits(th[1], m::Tanh(b)));
+            CHECK(SameBits(the[0], m::TanhEstrin(a)) && SameBits(the[1], m::TanhEstrin(b)));
             CHECK(SameBits(thf[0], m::TanhFast(a)) && SameBits(thf[1], m::TanhFast(b)));
             CHECK(SameBits(ex[0], m::Exp(a)) && SameBits(ex[1], m::Exp(b)));
             CHECK(SameBits(ex2[0], m::Exp2(a)) && SameBits(ex2[1], m::Exp2(b)));
             CHECK(SameBits(lg2[0], m::Log2(a)) && SameBits(lg2[1], m::Log2(b)));
+            CHECK(SameBits(lg2f[0], m::Log2Fast(a)) && SameBits(lg2f[1], m::Log2Fast(b)));
             CHECK(SameBits(dbg[0], m::DecibelsToGain(a)) && SameBits(dbg[1], m::DecibelsToGain(b)));
             CHECK(SameBits(gdb[0], m::GainToDecibels(a)) && SameBits(gdb[1], m::GainToDecibels(b)));
         }
@@ -1051,8 +1114,35 @@ void SimdExtensions()
 
     const m::Double2 dTiny = m::FlushTiny(m::Double2::Of(1.0e-19, -1.0e-17), 1.0e-18);
     CHECK(dTiny[0] == 0.0 && dTiny[1] == -1.0e-17);
+    const m::Double2 dTinyEdge = m::FlushTiny(m::Double2::Of(1.0e-18, -1.0e-18), 1.0e-18);
+    CHECK(dTinyEdge[0] == 1.0e-18 && dTinyEdge[1] == -1.0e-18);
+    const m::Double2 dTinyNan = m::FlushTiny(m::Double2::Of(nan, -nan), 1.0e-18);
+    CHECK(m::BitsOf(dTinyNan[0]) == 0ull && m::BitsOf(dTinyNan[1]) == 0ull);
+    const m::Double2 dTinyInf = m::FlushTiny(m::Double2::Of(inf, -inf), 1.0e-18);
+    CHECK(dTinyInf[0] == inf && dTinyInf[1] == -inf);
+
     const m::Float4 fTiny = m::FlushTiny(m::Float4::Of(1.0e-19f, -1.0e-19f, 1.0e-17f, fNan));
-    CHECK(fTiny[0] == 0.0f && fTiny[1] == 0.0f && fTiny[2] == 1.0e-17f && std::isnan(fTiny[3]));
+    CHECK(fTiny[0] == 0.0f && fTiny[1] == 0.0f && fTiny[2] == 1.0e-17f && m::BitsOf(fTiny[3]) == 0u);
+    const m::Float4 fTinyEdge = m::FlushTiny(
+        m::Float4::Of(1.0e-18f, -1.0e-18f, std::nextafter(1.0e-18f, 0.0f), -fNan));
+    CHECK(fTinyEdge[0] == 1.0e-18f && fTinyEdge[1] == -1.0e-18f
+          && m::BitsOf(fTinyEdge[2]) == 0u && m::BitsOf(fTinyEdge[3]) == 0u);
+    const m::Float4 fTinyInf = m::FlushTiny(m::Float4::Of(fInf, -fInf, -0.0f, 1.0f));
+    CHECK(fTinyInf[0] == fInf && fTinyInf[1] == -fInf && m::BitsOf(fTinyInf[2]) == 0u && fTinyInf[3] == 1.0f);
+
+    // Scalar double, scalar float, and Float2 FlushTiny match vector NaN-zeroing parity.
+    CHECK(m::BitsOf(m::FlushTiny(nan, 1.0e-18)) == 0ull);
+    CHECK(m::BitsOf(m::FlushTiny(-nan, 1.0e-18)) == 0ull);
+    CHECK(m::BitsOf(m::FlushTiny(-0.0, 1.0e-18)) == 0ull);
+    CHECK(m::FlushTiny(1.0e-19, 1.0e-18) == 0.0 && m::FlushTiny(-1.0e-18, 1.0e-18) == -1.0e-18);
+    CHECK(m::FlushTiny(inf, 1.0e-18) == inf && m::FlushTiny(-inf, 1.0e-18) == -inf);
+    CHECK(m::BitsOf(m::FlushTiny(fNan)) == 0u && m::BitsOf(m::FlushTiny(-fNan)) == 0u);
+    CHECK(m::BitsOf(m::FlushTiny(-0.0f)) == 0u && m::FlushTiny(1.0e-19f) == 0.0f);
+    CHECK(m::FlushTiny(-1.0e-18f) == -1.0e-18f && m::FlushTiny(fInf) == fInf && m::FlushTiny(-fInf) == -fInf);
+    const m::Float2 f2Tiny = m::FlushTiny(m::Float2::Of(1.0e-19f, fNan));
+    CHECK(m::BitsOf(f2Tiny[0]) == 0u && m::BitsOf(f2Tiny[1]) == 0u);
+    const m::Float2 f2Keep = m::FlushTiny(m::Float2::Of(-1.0e-18f, -fInf));
+    CHECK(f2Keep[0] == -1.0e-18f && f2Keep[1] == -fInf);
 
     const float fDen = std::numeric_limits<float>::denorm_min();
     const double dDen = std::numeric_limits<double>::denorm_min();

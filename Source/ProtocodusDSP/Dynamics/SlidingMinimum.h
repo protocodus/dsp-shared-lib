@@ -26,8 +26,11 @@ struct GreaterCompare
 
 // Monotonic deque tracking the optimal value (minimum under LessCompare,
 // maximum under GreaterCompare) during the last `window` frames, including the
-// current frame. Push once per frame with `window` in [1, Capacity]. Reset
-// when the window changes. Unsigned frame ages work across counter wrap.
+// current frame, or across variable-width monotonic index intervals via
+// PushAt(index, value) + ExpireBefore(minIndex). Push once per frame with
+// `window` in [1, Capacity]; for PushAt/ExpireBefore, callers must keep at most
+// `Capacity` active elements in [minIndex, index]. Reset when the window
+// changes. Unsigned frame ages work across counter wrap.
 template <class Sample, std::size_t Capacity, class Compare = LessCompare>
 class SlidingExtrema : private Compare
 {
@@ -48,13 +51,25 @@ public:
             first_ = Wrap(first_ + 1);
             --count_;
         }
-        // A newer equal or better value outlives each entry it displaces.
-        const Compare& comp = *this;
-        while (count_ && !comp(entries_[Wrap(first_ + count_ - 1)].value, value))
+        return PushEntry(value, frame);
+    }
+
+    // Pushes a sample at a monotonic signed 64-bit index without fixed-window
+    // auto-expiry; pair with ExpireBefore(minIndex) for variable-width windows
+    // (bounding active un-expired entries to at most Capacity).
+    Sample PushAt(std::int64_t index, Sample value) noexcept
+    {
+        return PushEntry(value, static_cast<std::uint64_t>(index));
+    }
+
+    // Drops any front entries whose signed 64-bit index is strictly less than minIndex.
+    void ExpireBefore(std::int64_t minIndex) noexcept
+    {
+        while (count_ && static_cast<std::int64_t>(entries_[first_].frame) < minIndex)
+        {
+            first_ = Wrap(first_ + 1);
             --count_;
-        entries_[Wrap(first_ + count_)] = {value, frame};
-        ++count_;
-        return entries_[first_].value;
+        }
     }
 
     bool Empty() const noexcept { return count_ == 0; }
@@ -62,6 +77,21 @@ public:
     Sample Current() const noexcept { return count_ ? entries_[first_].value : Sample{}; }
 
 private:
+    Sample PushEntry(Sample value, std::uint64_t frame) noexcept
+    {
+        // A newer equal or better value outlives each entry it displaces.
+        const Compare& comp = *this;
+        while (count_ && !comp(entries_[Wrap(first_ + count_ - 1)].value, value))
+            --count_;
+        if (count_ == Capacity)
+        {
+            first_ = Wrap(first_ + 1);
+            --count_;
+        }
+        entries_[Wrap(first_ + count_)] = {value, frame};
+        ++count_;
+        return entries_[first_].value;
+    }
     static constexpr std::size_t Wrap(std::size_t i) noexcept
     {
         if constexpr ((Capacity & (Capacity - 1)) == 0)

@@ -3,15 +3,19 @@
 // Linear-phase FIR half-band upsamplers, decimators, and 1x/2x/4x/8x oversamplers:
 // - Remez / Parks-McClellan folded half-band tap tables (N=129, N=33, N=17) and
 //   Unrest equiripple tables (N=63, N=23).
-// - Kaiser half-band kernel & 2x stage (`KaiserHalfband2x<OddTaps, Sample>`),
+// - Kaiser half-band kernel & 2x stages (`KaiserHalfband2x<OddTaps>`,
+//   `KaiserHalfband2xN<OddTaps, Sample, Channels>`, `KaiserHalfbandUpsampler2xN`),
 //   supporting AmpStage's 23-tap beta=7.5 stage as well as 63-tap and 111-tap
 //   beta=8.0 / 127-tap beta=8.6 stages, libm-free.
+// - `IntegerFactorDecimator`: arbitrary integer-factor Kaiser-windowed sinc FIR
+//   decimator with standard `Prepare()` and odd-tap symmetric-folded `Double2`
+//   `PrepareSymmetric()` (`Push`/`Output`/`Decimate`, exact integer host latency).
 // - Mirrored-ring `LinearPhaseHalfbandStage<Pairs, Taps, Sample>` &
 //   `LinearPhaseHalfbandDown<Pairs, Taps, Sample>` (zero index masking on reads),
 //   plus `LinearPhaseOversampler8x<Sample>` / `LinearPhaseDownsampler8x<Sample>`.
-// - `StereoFirOversampler` (`Double2` 1x/2x/4x): exact integer base-rate latency
-//   (0 / 31 / 37), dual-input sidechain lock `ProcessDualIn()`, block helpers,
-//   and L==R mono-collapse helper `ProcessMonoOrStereo()`.
+// - `StereoFirOversampler` (`Double2` 1x/2x/4x/8x): exact integer base-rate latency
+//   (0 / 31 / 37 / 39), dual-input sidechain lock `ProcessDualIn()`, block helpers,
+//   and L==R mono-collapse helper `IsMonoEquivalent()`.
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
@@ -428,6 +432,206 @@ private:
     bool sleeping_ = false;
 };
 
+// Multi-channel, float/double/Float2/Double2 Kaiser-windowed FIR 2x half-band
+// upsampler with mirrored ring buffers, optional precomputed outer-to-inner
+// table loading (e.g. kKaiser127Taps), optional quiet-tail bypass, and
+// sample/block/planar upsampling APIs. Kept separate from KaiserHalfband2xN so
+// decimator-only callers pay zero memory overhead.
+template <int OddTaps = 6, typename Sample = double, int Channels = 1>
+class KaiserHalfbandUpsampler2xN
+{
+    static_assert(OddTaps >= 2 && (4 * OddTaps) <= 256, "KaiserHalfbandUpsampler2xN OddTaps out of range");
+    static_assert(Channels >= 1, "KaiserHalfbandUpsampler2xN requires Channels >= 1");
+    static_assert(std::is_same_v<Sample, float> || std::is_same_v<Sample, double>
+                      || std::is_same_v<Sample, math::Float2> || std::is_same_v<Sample, math::Double2>,
+                  "KaiserHalfbandUpsampler2xN supports float, double, Float2, and Double2");
+
+public:
+    using Scalar = typename detail::SampleScalarTrait<Sample>::Type;
+    static constexpr int kOddTaps = OddTaps;
+    static constexpr int kChannels = Channels;
+    static constexpr int kTaps = 4 * OddTaps - 1;
+    static constexpr int kCentre = 2 * OddTaps - 1;
+    static constexpr int kSize = (2 * OddTaps <= 16) ? 16
+                               : ((2 * OddTaps <= 32) ? 32
+                               : ((2 * OddTaps <= 64) ? 64 : 128));
+
+    static constexpr int HighRateDelaySamples() noexcept
+    {
+        return 2 * kOddTaps;
+    }
+
+    static constexpr int BaseRateDelaySamples() noexcept
+    {
+        return kOddTaps;
+    }
+
+    static constexpr int LatencySamples() noexcept
+    {
+        return kOddTaps;
+    }
+
+    void Design(double beta = 7.5) noexcept
+    {
+        KaiserHalfbandKernel<static_cast<std::size_t>(kOddTaps)> k;
+        k.Design(beta);
+        for (int m = 0; m < kOddTaps; ++m)
+            taps_[static_cast<std::size_t>(m)] = static_cast<Scalar>(k.taps[static_cast<std::size_t>(m)]);
+        centreScale_ = static_cast<Scalar>(1.0);
+        Reset();
+    }
+
+    void LoadOuterToInnerTaps(const std::array<double, static_cast<std::size_t>(OddTaps)>& outerToInner,
+                              double centre = 0.5) noexcept
+    {
+        for (int m = 0; m < kOddTaps; ++m)
+        {
+            taps_[static_cast<std::size_t>(m)] =
+                static_cast<Scalar>(outerToInner[static_cast<std::size_t>(kOddTaps - 1 - m)]);
+        }
+        centreScale_ = static_cast<Scalar>(2.0 * centre);
+        Reset();
+    }
+
+    void SetQuietBypass(bool enable, double threshold = 1.0e-12) noexcept
+    {
+        quietBypassEnabled_ = enable;
+        quietThreshold_ = threshold > 0.0 ? threshold : 0.0;
+        if (!enable)
+        {
+            quietFrames_ = 0;
+            sleeping_ = false;
+        }
+    }
+
+    void Clear() noexcept { Reset(); }
+
+    void Reset() noexcept
+    {
+        for (auto& ring : history_)
+            ring.fill(Sample {});
+        write_ = 0;
+        quietFrames_ = quietBypassEnabled_ ? (2 * kOddTaps) : 0;
+        sleeping_ = quietBypassEnabled_;
+    }
+
+    template <int C = Channels, typename std::enable_if<C == 1, int>::type = 0>
+    void Upsample(Sample in, Sample& first, Sample& second) noexcept
+    {
+        Upsample(&in, &first, &second);
+    }
+
+    void Upsample(const Sample* inPerCh, Sample* firstPerCh, Sample* secondPerCh) noexcept
+    {
+        if (quietBypassEnabled_)
+        {
+            bool quiet = true;
+            for (int c = 0; c < Channels; ++c)
+            {
+                if (detail::SampleExceeds(inPerCh[c], quietThreshold_))
+                {
+                    quiet = false;
+                    break;
+                }
+            }
+            if (!quiet)
+            {
+                quietFrames_ = 0;
+                sleeping_ = false;
+            }
+            else if (sleeping_)
+            {
+                for (int c = 0; c < Channels; ++c)
+                {
+                    firstPerCh[c] = Sample {};
+                    secondPerCh[c] = Sample {};
+                }
+                return;
+            }
+            else
+            {
+                ++quietFrames_;
+                if (quietFrames_ >= 2 * kOddTaps)
+                {
+                    for (auto& ring : history_)
+                        ring.fill(Sample {});
+                    write_ = 0;
+                    sleeping_ = true;
+                    for (int c = 0; c < Channels; ++c)
+                    {
+                        firstPerCh[c] = Sample {};
+                        secondPerCh[c] = Sample {};
+                    }
+                    return;
+                }
+            }
+        }
+
+        const int w = write_;
+        const int baseIdx = w + kSize;
+        for (int c = 0; c < Channels; ++c)
+        {
+            auto& ring = history_[static_cast<std::size_t>(c)];
+            ring[static_cast<std::size_t>(w)] = ring[static_cast<std::size_t>(w + kSize)] = inPerCh[c];
+            firstPerCh[c] = detail::ScaleByTap<Sample>(
+                centreScale_, ring[static_cast<std::size_t>(baseIdx - kOddTaps)]);
+            Sample sum {};
+            for (int m = 1; m <= kOddTaps; ++m)
+            {
+                const Sample pairSum = ring[static_cast<std::size_t>(baseIdx - (kOddTaps + m - 1))]
+                                     + ring[static_cast<std::size_t>(baseIdx - (kOddTaps - m))];
+                sum += detail::ScaleByTap<Sample>(taps_[static_cast<std::size_t>(m - 1)], pairSum);
+            }
+            secondPerCh[c] = detail::ScaleScalar(2.0, sum);
+        }
+        write_ = (w + 1) & (kSize - 1);
+    }
+
+    void UpsampleBlock(const Sample* inInterleaved, Sample* outInterleaved, int inFrames) noexcept
+    {
+        if (inInterleaved == nullptr || outInterleaved == nullptr || inFrames <= 0)
+            return;
+        for (int i = 0; i < inFrames; ++i)
+        {
+            const Sample* in = inInterleaved + static_cast<std::size_t>(i) * Channels;
+            Sample* first = outInterleaved + static_cast<std::size_t>(2 * i) * Channels;
+            Sample* second = first + Channels;
+            Upsample(in, first, second);
+        }
+    }
+
+    void UpsamplePlanar(const Sample* const* inPerCh, Sample* const* outPerCh, int inFrames) noexcept
+    {
+        if (inPerCh == nullptr || outPerCh == nullptr || inFrames <= 0)
+            return;
+        Sample in[Channels] {};
+        Sample first[Channels] {};
+        Sample second[Channels] {};
+        for (int i = 0; i < inFrames; ++i)
+        {
+            for (int c = 0; c < Channels; ++c)
+                in[c] = inPerCh[c][i];
+            Upsample(in, first, second);
+            const std::size_t hi = static_cast<std::size_t>(2 * i);
+            for (int c = 0; c < Channels; ++c)
+            {
+                outPerCh[c][hi] = first[c];
+                outPerCh[c][hi + 1] = second[c];
+            }
+        }
+    }
+
+private:
+    std::array<Scalar, kOddTaps> taps_ {};
+    Scalar centreScale_ = static_cast<Scalar>(1.0);
+    std::array<std::array<Sample, 2 * kSize>, Channels> history_ {};
+    int write_ = 0;
+    double quietThreshold_ = 1.0e-12;
+    int quietFrames_ = 0;
+    bool quietBypassEnabled_ = false;
+    bool sleeping_ = false;
+};
+
 // Arbitrary integer-factor Kaiser-windowed sinc FIR decimator (factor in 1..MaxFactor).
 // Designs its unit-DC kernel in Prepare(factor, tapsPerPhase, beta, cutoffRatio) without
 // libm calls and keeps zero heap allocations and alignof <= 8.
@@ -444,18 +648,22 @@ class IntegerFactorDecimator
 public:
     using Scalar = typename detail::SampleScalarTrait<Sample>::Type;
     static constexpr int kMaxTotalTaps = MaxTapsPerPhase * MaxFactor;
+    static constexpr int kMaxStorageTaps = kMaxTotalTaps + 1;
 
     void Prepare(int factor, int tapsPerPhase, double beta = 8.0, double cutoffRatio = 0.5) noexcept
     {
         factor_ = math::Clamp(factor, 1, MaxFactor);
         tapsPerPhase_ = math::Clamp(tapsPerPhase, 4, MaxTapsPerPhase);
         totalTaps_ = factor_ * tapsPerPhase_;
+        hostDelay_ = 0;
+        symmetric_ = false;
+        delayAt1x_ = false;
 
         const double half = 0.5 * static_cast<double>(totalTaps_ - 1);
         const double windowRadius = 0.5 * static_cast<double>(totalTaps_);
         const double cutoff = math::Clamp(cutoffRatio / static_cast<double>(factor_), 0.01, 0.49);
         const double denom = math::BesselI0(beta);
-        double raw[kMaxTotalTaps] {};
+        double raw[kMaxStorageTaps] {};
         double sum = 0.0;
         for (int k = 0; k < totalTaps_; ++k)
         {
@@ -465,6 +673,61 @@ public:
             const double window = (r2 < 1.0) ? (math::BesselI0(beta * math::Sqrt(1.0 - r2)) / denom) : 0.0;
             const double angle = math::kTwoPi * cutoff * d;
             const double sinc = math::Abs(angle) < 1.0e-12 ? 1.0 : math::Sin(angle) / angle;
+            const double tap = sinc * window;
+            raw[static_cast<std::size_t>(k)] = tap;
+            sum += tap;
+        }
+        const double invSum = sum != 0.0 ? (1.0 / sum) : 1.0;
+        for (int k = 0; k < totalTaps_; ++k)
+            taps_[static_cast<std::size_t>(k)] = static_cast<Scalar>(raw[static_cast<std::size_t>(k)] * invSum);
+        Reset();
+    }
+
+    // Configures an odd-tap (2 * hostDelaySamples * factor + 1) symmetric-folded
+    // Kaiser-windowed sinc decimator with exact integer host-sample latency.
+    // Set delayAt1x = true for matched integer delay at factor == 1 (pure delay line).
+    void PrepareSymmetric(int factor, int hostDelaySamples, double beta = 10.0,
+                          double cutoffRatio = 0.45, bool delayAt1x = false) noexcept
+    {
+        factor_ = math::Clamp(factor, 1, MaxFactor);
+        symmetric_ = true;
+        delayAt1x_ = delayAt1x;
+
+        if (factor_ <= 1)
+        {
+            if (delayAt1x_)
+            {
+                hostDelay_ = math::Clamp(hostDelaySamples, 0, kMaxTotalTaps);
+                totalTaps_ = hostDelay_ + 1;
+                tapsPerPhase_ = totalTaps_;
+            }
+            else
+            {
+                hostDelay_ = 0;
+                totalTaps_ = 1;
+                tapsPerPhase_ = 1;
+            }
+            taps_[0] = static_cast<Scalar>(1.0);
+            Reset();
+            return;
+        }
+
+        const int maxDelay = math::Max(1, (kMaxStorageTaps - 1) / (2 * factor_));
+        hostDelay_ = math::Clamp(hostDelaySamples, 1, maxDelay);
+        tapsPerPhase_ = 2 * hostDelay_;
+        totalTaps_ = 2 * hostDelay_ * factor_ + 1;
+
+        const double middle = 0.5 * static_cast<double>(totalTaps_ - 1);
+        const double cutoff = math::Clamp(cutoffRatio / static_cast<double>(factor_), 0.01, 0.49);
+        const double denom = math::BesselI0(beta);
+        double raw[kMaxStorageTaps] {};
+        double sum = 0.0;
+        for (int k = 0; k < totalTaps_; ++k)
+        {
+            const double d = static_cast<double>(k) - middle;
+            const double r = d / middle;
+            const double window = math::BesselI0(beta * math::Sqrt(math::Max(0.0, 1.0 - r * r))) / denom;
+            const double sinc = (d == 0.0) ? (2.0 * cutoff) : (math::Sin(math::kTwoPi * cutoff * d) / (math::kPi * d));
             const double tap = sinc * window;
             raw[static_cast<std::size_t>(k)] = tap;
             sum += tap;
@@ -489,11 +752,93 @@ public:
     int TotalTaps() const noexcept { return totalTaps_; }
     double HighRateDelaySamples() const noexcept
     {
-        return factor_ <= 1 ? 0.0 : 0.5 * static_cast<double>(totalTaps_ - 1);
+        if (factor_ <= 1)
+            return delayAt1x_ ? static_cast<double>(hostDelay_) : 0.0;
+        return 0.5 * static_cast<double>(totalTaps_ - 1);
     }
     double OutputDelaySamples() const noexcept
     {
-        return factor_ <= 1 ? 0.0 : HighRateDelaySamples() / static_cast<double>(factor_);
+        if (factor_ <= 1)
+            return delayAt1x_ ? static_cast<double>(hostDelay_) : 0.0;
+        return HighRateDelaySamples() / static_cast<double>(factor_);
+    }
+
+    template <int C = Channels, typename std::enable_if<C == 1, int>::type = 0>
+    void Push(Sample sample) noexcept
+    {
+        Push(&sample);
+    }
+
+    void Push(const Sample* samplePerCh) noexcept
+    {
+        const int n = totalTaps_;
+        if (symmetric_)
+        {
+            write_ = (write_ == 0 ? n : write_) - 1;
+            for (int c = 0; c < Channels; ++c)
+            {
+                auto& ring = history_[static_cast<std::size_t>(c)];
+                ring[static_cast<std::size_t>(write_)] =
+                    ring[static_cast<std::size_t>(write_ + n)] = samplePerCh[c];
+            }
+        }
+        else
+        {
+            for (int c = 0; c < Channels; ++c)
+            {
+                auto& ring = history_[static_cast<std::size_t>(c)];
+                ring[static_cast<std::size_t>(write_)] =
+                    ring[static_cast<std::size_t>(write_ + n)] = samplePerCh[c];
+            }
+            write_ = (write_ + 1 == n) ? 0 : (write_ + 1);
+        }
+    }
+
+    template <int C = Channels, typename std::enable_if<C == 1, int>::type = 0>
+    Sample Output() const noexcept
+    {
+        Sample out {};
+        Output(&out);
+        return out;
+    }
+
+    void Output(Sample* outPerCh) const noexcept
+    {
+        if (symmetric_)
+        {
+            if (factor_ <= 1)
+            {
+                const int offset = delayAt1x_ ? hostDelay_ : 0;
+                for (int c = 0; c < Channels; ++c)
+                    outPerCh[c] = history_[static_cast<std::size_t>(c)][static_cast<std::size_t>(write_ + offset)];
+                return;
+            }
+            const int n = totalTaps_;
+            for (int c = 0; c < Channels; ++c)
+            {
+                const Sample* p = history_[static_cast<std::size_t>(c)].data() + write_;
+                outPerCh[c] = SymmetricConvolve(p, n);
+            }
+            return;
+        }
+
+        const int n = totalTaps_;
+        if (factor_ <= 1)
+        {
+            const int newest = (write_ == 0 ? n : write_) - 1;
+            for (int c = 0; c < Channels; ++c)
+                outPerCh[c] = history_[static_cast<std::size_t>(c)][static_cast<std::size_t>(newest)];
+            return;
+        }
+        const int newest = (write_ == 0 ? n : write_) - 1;
+        for (int c = 0; c < Channels; ++c)
+        {
+            const Sample* newestFirstBase = &history_[static_cast<std::size_t>(c)][static_cast<std::size_t>(newest + n)];
+            Sample acc {};
+            for (int k = 0; k < n; ++k)
+                acc += detail::ScaleByTap<Sample>(taps_[static_cast<std::size_t>(k)], newestFirstBase[-k]);
+            outPerCh[c] = acc;
+        }
     }
 
     template <int C = Channels, typename std::enable_if<C == 1, int>::type = 0>
@@ -506,6 +851,26 @@ public:
 
     void Decimate(const Sample* inFactorSamplesPerCh, Sample* outPerCh) noexcept
     {
+        if (symmetric_)
+        {
+            if (factor_ <= 1)
+            {
+                if (!delayAt1x_)
+                {
+                    for (int c = 0; c < Channels; ++c)
+                        outPerCh[c] = inFactorSamplesPerCh[c];
+                    return;
+                }
+                Push(inFactorSamplesPerCh);
+                Output(outPerCh);
+                return;
+            }
+            for (int s = 0; s < factor_; ++s)
+                Push(inFactorSamplesPerCh + static_cast<std::size_t>(s) * Channels);
+            Output(outPerCh);
+            return;
+        }
+
         if (factor_ <= 1)
         {
             for (int c = 0; c < Channels; ++c)
@@ -549,7 +914,7 @@ public:
     {
         if (inPerCh == nullptr || outPerCh == nullptr || outFrames <= 0)
             return;
-        if (factor_ <= 1)
+        if (factor_ <= 1 && !delayAt1x_)
         {
             for (int c = 0; c < Channels; ++c)
                 for (int i = 0; i < outFrames; ++i)
@@ -571,12 +936,88 @@ public:
     }
 
 private:
+    Sample SymmetricConvolve(const Sample* p, int n) const noexcept
+    {
+        const int half = n >> 1;
+        if constexpr (std::is_same_v<Sample, double>)
+        {
+            int i = 0;
+            math::Double2 low = math::Double2::Splat(0.0);
+            math::Double2 high = math::Double2::Splat(0.0);
+            for (; i + 4 <= half; i += 4)
+            {
+                const math::Double2 reverseLow = math::Double2::Of(p[n - 1 - i], p[n - 2 - i]);
+                const math::Double2 reverseHigh = math::Double2::Of(p[n - 3 - i], p[n - 4 - i]);
+                low = math::MulAdd(low, math::Double2::Load(&taps_[static_cast<std::size_t>(i)]),
+                                   math::Double2::Load(p + i) + reverseLow);
+                high = math::MulAdd(high, math::Double2::Load(&taps_[static_cast<std::size_t>(i + 2)]),
+                                    math::Double2::Load(p + i + 2) + reverseHigh);
+            }
+            double s0 = low[0], s1 = low[1], s2 = high[0], s3 = high[1];
+            for (; i < half; ++i)
+                s0 += taps_[static_cast<std::size_t>(i)] * (p[i] + p[n - 1 - i]);
+            if ((n & 1) != 0)
+                s0 += taps_[static_cast<std::size_t>(half)] * p[half];
+            return (s0 + s1) + (s2 + s3);
+        }
+        else if constexpr (std::is_same_v<Sample, math::Double2>)
+        {
+            int i = 0;
+            math::Double2 a0 = math::Double2::Splat(0.0);
+            math::Double2 a1 = math::Double2::Splat(0.0);
+            math::Double2 a2 = math::Double2::Splat(0.0);
+            math::Double2 a3 = math::Double2::Splat(0.0);
+            for (; i + 4 <= half; i += 4)
+            {
+                a0 = math::MulAdd(a0, math::Double2::Splat(taps_[static_cast<std::size_t>(i)]),
+                                  p[i] + p[n - 1 - i]);
+                a1 = math::MulAdd(a1, math::Double2::Splat(taps_[static_cast<std::size_t>(i + 1)]),
+                                  p[i + 1] + p[n - 2 - i]);
+                a2 = math::MulAdd(a2, math::Double2::Splat(taps_[static_cast<std::size_t>(i + 2)]),
+                                  p[i + 2] + p[n - 3 - i]);
+                a3 = math::MulAdd(a3, math::Double2::Splat(taps_[static_cast<std::size_t>(i + 3)]),
+                                  p[i + 3] + p[n - 4 - i]);
+            }
+            for (; i < half; ++i)
+            {
+                a0 = math::MulAdd(a0, math::Double2::Splat(taps_[static_cast<std::size_t>(i)]),
+                                  p[i] + p[n - 1 - i]);
+            }
+            if ((n & 1) != 0)
+            {
+                a0 = math::MulAdd(a0, math::Double2::Splat(taps_[static_cast<std::size_t>(half)]),
+                                  p[half]);
+            }
+            return (a0 + a1) + (a2 + a3);
+        }
+        else
+        {
+            int i = 0;
+            Sample a0 {}, a1 {}, a2 {}, a3 {};
+            for (; i + 4 <= half; i += 4)
+            {
+                a0 += detail::ScaleByTap<Sample>(taps_[static_cast<std::size_t>(i)], p[i] + p[n - 1 - i]);
+                a1 += detail::ScaleByTap<Sample>(taps_[static_cast<std::size_t>(i + 1)], p[i + 1] + p[n - 2 - i]);
+                a2 += detail::ScaleByTap<Sample>(taps_[static_cast<std::size_t>(i + 2)], p[i + 2] + p[n - 3 - i]);
+                a3 += detail::ScaleByTap<Sample>(taps_[static_cast<std::size_t>(i + 3)], p[i + 3] + p[n - 4 - i]);
+            }
+            for (; i < half; ++i)
+                a0 += detail::ScaleByTap<Sample>(taps_[static_cast<std::size_t>(i)], p[i] + p[n - 1 - i]);
+            if ((n & 1) != 0)
+                a0 += detail::ScaleByTap<Sample>(taps_[static_cast<std::size_t>(half)], p[half]);
+            return (a0 + a1) + (a2 + a3);
+        }
+    }
+
     int factor_ = 1;
     int tapsPerPhase_ = 4;
     int totalTaps_ = 4;
+    int hostDelay_ = 0;
     int write_ = 0;
-    std::array<Scalar, kMaxTotalTaps> taps_ {};
-    std::array<std::array<Sample, 2 * kMaxTotalTaps>, Channels> history_ {};
+    bool symmetric_ = false;
+    bool delayAt1x_ = false;
+    std::array<Scalar, kMaxStorageTaps> taps_ {};
+    std::array<std::array<Sample, 2 * kMaxStorageTaps>, Channels> history_ {};
 };
 
 // Downsample-only mirrored-ring linear-phase FIR half-band stage generic over scalar or Double2.
@@ -765,11 +1206,12 @@ private:
     LinearPhaseHalfbandStage<4, kRemez17Taps, Sample> inner_ {};
 };
 
-// Linear-phase polyphase half-band FIR 1x / 2x / 4x oversampler in Double2 (alignof <= 8)
+// Linear-phase polyphase half-band FIR 1x / 2x / 4x / 8x oversampler in Double2 (alignof <= 8)
 // with exact integer base-rate group delay:
 //   1x -> 0 samples
 //   2x -> 31 base-rate samples (-89.4 dB equiripple stopband, <0.0003 dB ripple up to 0.41*fs)
 //   4x -> 37 base-rate samples (-98.7 dB Stage 2 stopband + exact 2x-domain +1 integer alignment)
+//   8x -> 39 base-rate samples (Recut 15-tap Stage 3 + exact 4x-domain +1 integer alignment)
 class StereoFirOversampler
 {
 public:
@@ -777,12 +1219,15 @@ public:
     static constexpr int kS1Len = 32;
     static constexpr int kS2Pairs = 6;
     static constexpr int kS2Len = 12;
+    static constexpr int kS3Pairs = 4;
+    static constexpr int kS3Len = 8;
 
     static constexpr int LatencySamples(int factor) noexcept
     {
+        if (factor <= 1) return 0;
         if (factor == 2) return 31;
-        if (factor == 4) return 37;
-        return 0;
+        if (factor <= 4) return 37;
+        return 39;
     }
 
     void Reset() noexcept
@@ -801,13 +1246,24 @@ public:
             dn2Even_[i] = math::Double2::Splat(0.0);
             dn2Odd_[i] = math::Double2::Splat(0.0);
         }
+        for (int i = 0; i < kS3Len * 2; ++i)
+        {
+            up3Ring_[i] = math::Double2::Splat(0.0);
+            scUp3Ring_[i] = math::Double2::Splat(0.0);
+            dn3Even_[i] = math::Double2::Splat(0.0);
+            dn3Odd_[i] = math::Double2::Splat(0.0);
+        }
         s1Idx_ = 0;
         s2Idx_ = 0;
+        s3Idx_ = 0;
         upS1Idx_ = 0;
         scS1Idx_ = 0;
         upS2Idx_ = 0;
         scS2Idx_ = 0;
+        upS3Idx_ = 0;
+        scS3Idx_ = 0;
         s2AlignPrev_ = math::Double2::Splat(0.0);
+        s3AlignPrev_ = math::Double2::Splat(0.0);
     }
 
     template <typename Fn>
@@ -825,10 +1281,18 @@ public:
             dn1InEven = innerSample(up1Even);
             dn1InOdd = innerSample(up1Odd);
         }
-        else
+        else if (factor <= 4)
         {
             const math::Double2 s2A = StepStage2(up1Even, innerSample);
             const math::Double2 s2B = StepStage2(up1Odd, innerSample);
+            dn1InEven = s2AlignPrev_;
+            dn1InOdd = s2A;
+            s2AlignPrev_ = s2B;
+        }
+        else
+        {
+            const math::Double2 s2A = StepStage2_8x(up1Even, innerSample);
+            const math::Double2 s2B = StepStage2_8x(up1Odd, innerSample);
             dn1InEven = s2AlignPrev_;
             dn1InOdd = s2A;
             s2AlignPrev_ = s2B;
@@ -858,10 +1322,18 @@ public:
             dn1InEven = innerSample(up1Even, sc1Even);
             dn1InOdd = innerSample(up1Odd, sc1Odd);
         }
-        else
+        else if (factor <= 4)
         {
             const math::Double2 s2A = StepStage2DualIn(up1Even, sc1Even, useSc, innerSample);
             const math::Double2 s2B = StepStage2DualIn(up1Odd, sc1Odd, useSc, innerSample);
+            dn1InEven = s2AlignPrev_;
+            dn1InOdd = s2A;
+            s2AlignPrev_ = s2B;
+        }
+        else
+        {
+            const math::Double2 s2A = StepStage2DualIn_8x(up1Even, sc1Even, useSc, innerSample);
+            const math::Double2 s2B = StepStage2DualIn_8x(up1Odd, sc1Odd, useSc, innerSample);
             dn1InEven = s2AlignPrev_;
             dn1InOdd = s2A;
             s2AlignPrev_ = s2B;
@@ -883,12 +1355,28 @@ public:
                 Upsample1(up1Ring_, upS1Idx_, in[i], outUp[2 * i], outUp[2 * i + 1]);
             return;
         }
+        if (factor <= 4)
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                math::Double2 up1Even {}, up1Odd {};
+                Upsample1(up1Ring_, upS1Idx_, in[i], up1Even, up1Odd);
+                Upsample2(up2Ring_, upS2Idx_, up1Even, outUp[4 * i], outUp[4 * i + 1]);
+                Upsample2(up2Ring_, upS2Idx_, up1Odd, outUp[4 * i + 2], outUp[4 * i + 3]);
+            }
+            return;
+        }
         for (int i = 0; i < count; ++i)
         {
             math::Double2 up1Even {}, up1Odd {};
             Upsample1(up1Ring_, upS1Idx_, in[i], up1Even, up1Odd);
-            Upsample2(up2Ring_, upS2Idx_, up1Even, outUp[4 * i], outUp[4 * i + 1]);
-            Upsample2(up2Ring_, upS2Idx_, up1Odd, outUp[4 * i + 2], outUp[4 * i + 3]);
+            math::Double2 up2A {}, up2B {}, up2C {}, up2D {};
+            Upsample2(up2Ring_, upS2Idx_, up1Even, up2A, up2B);
+            Upsample2(up2Ring_, upS2Idx_, up1Odd, up2C, up2D);
+            Upsample3(up3Ring_, upS3Idx_, up2A, outUp[8 * i + 0], outUp[8 * i + 1]);
+            Upsample3(up3Ring_, upS3Idx_, up2B, outUp[8 * i + 2], outUp[8 * i + 3]);
+            Upsample3(up3Ring_, upS3Idx_, up2C, outUp[8 * i + 4], outUp[8 * i + 5]);
+            Upsample3(up3Ring_, upS3Idx_, up2D, outUp[8 * i + 6], outUp[8 * i + 7]);
         }
     }
 
@@ -906,12 +1394,28 @@ public:
                 Upsample1(scUp1Ring_, scS1Idx_, in[i], outUp[2 * i], outUp[2 * i + 1]);
             return;
         }
+        if (factor <= 4)
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                math::Double2 up1Even {}, up1Odd {};
+                Upsample1(scUp1Ring_, scS1Idx_, in[i], up1Even, up1Odd);
+                Upsample2(scUp2Ring_, scS2Idx_, up1Even, outUp[4 * i], outUp[4 * i + 1]);
+                Upsample2(scUp2Ring_, scS2Idx_, up1Odd, outUp[4 * i + 2], outUp[4 * i + 3]);
+            }
+            return;
+        }
         for (int i = 0; i < count; ++i)
         {
             math::Double2 up1Even {}, up1Odd {};
             Upsample1(scUp1Ring_, scS1Idx_, in[i], up1Even, up1Odd);
-            Upsample2(scUp2Ring_, scS2Idx_, up1Even, outUp[4 * i], outUp[4 * i + 1]);
-            Upsample2(scUp2Ring_, scS2Idx_, up1Odd, outUp[4 * i + 2], outUp[4 * i + 3]);
+            math::Double2 up2A {}, up2B {}, up2C {}, up2D {};
+            Upsample2(scUp2Ring_, scS2Idx_, up1Even, up2A, up2B);
+            Upsample2(scUp2Ring_, scS2Idx_, up1Odd, up2C, up2D);
+            Upsample3(scUp3Ring_, scS3Idx_, up2A, outUp[8 * i + 0], outUp[8 * i + 1]);
+            Upsample3(scUp3Ring_, scS3Idx_, up2B, outUp[8 * i + 2], outUp[8 * i + 3]);
+            Upsample3(scUp3Ring_, scS3Idx_, up2C, outUp[8 * i + 4], outUp[8 * i + 5]);
+            Upsample3(scUp3Ring_, scS3Idx_, up2D, outUp[8 * i + 6], outUp[8 * i + 7]);
         }
     }
 
@@ -929,10 +1433,31 @@ public:
                 out[i] = Downsample1(inUp[2 * i], inUp[2 * i + 1]);
             return;
         }
+        if (factor <= 4)
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                const math::Double2 s2A = Downsample2(inUp[4 * i], inUp[4 * i + 1]);
+                const math::Double2 s2B = Downsample2(inUp[4 * i + 2], inUp[4 * i + 3]);
+                const math::Double2 dn1InEven = s2AlignPrev_;
+                const math::Double2 dn1InOdd = s2A;
+                s2AlignPrev_ = s2B;
+                out[i] = Downsample1(dn1InEven, dn1InOdd);
+            }
+            return;
+        }
         for (int i = 0; i < count; ++i)
         {
-            const math::Double2 s2A = Downsample2(inUp[4 * i], inUp[4 * i + 1]);
-            const math::Double2 s2B = Downsample2(inUp[4 * i + 2], inUp[4 * i + 3]);
+            const math::Double2 s3_0 = Downsample3(inUp[8 * i + 0], inUp[8 * i + 1]);
+            const math::Double2 s3_1 = Downsample3(inUp[8 * i + 2], inUp[8 * i + 3]);
+            const math::Double2 s2A = Downsample2(s3AlignPrev_, s3_0);
+            s3AlignPrev_ = s3_1;
+
+            const math::Double2 s3_2 = Downsample3(inUp[8 * i + 4], inUp[8 * i + 5]);
+            const math::Double2 s3_3 = Downsample3(inUp[8 * i + 6], inUp[8 * i + 7]);
+            const math::Double2 s2B = Downsample2(s3AlignPrev_, s3_2);
+            s3AlignPrev_ = s3_3;
+
             const math::Double2 dn1InEven = s2AlignPrev_;
             const math::Double2 dn1InOdd = s2A;
             s2AlignPrev_ = s2B;
@@ -983,6 +1508,14 @@ private:
         -3.470697675343321e-04, 2.513845158834759e-03,
         -1.016047562190475e-02, 3.055492430821700e-02,
         -8.198454983732804e-02, 3.094233257597153e-01,
+    };
+    static constexpr double kS3Taps[kS3Pairs] = {
+        -0.003205115988906706, 0.027446552788760393,
+        -0.12564503142277744, 0.6014035946229238,
+    };
+    static constexpr double kS3HalfTaps[kS3Pairs] = {
+        0.5 * -0.003205115988906706, 0.5 * 0.027446552788760393,
+        0.5 * -0.12564503142277744, 0.5 * 0.6014035946229238,
     };
 
     static void Upsample1(math::Double2* ring, int& idx, math::Double2 x,
@@ -1097,6 +1630,94 @@ private:
         return Downsample2(wEven, wOdd);
     }
 
+    static void Upsample3(math::Double2* ring, int& idx, math::Double2 x,
+                          math::Double2& outEven, math::Double2& outOdd) noexcept
+    {
+        const int i = idx;
+        ring[i] = x;
+        ring[i + kS3Len] = x;
+
+        outOdd = ring[i + kS3Len - 3];
+        const math::Double2* ubase = ring + i + kS3Len;
+        const math::Double2 p0 = (ubase[-0] + ubase[-7]) * kS3Taps[0];
+        const math::Double2 p1 = (ubase[-1] + ubase[-6]) * kS3Taps[1];
+        const math::Double2 p2 = (ubase[-2] + ubase[-5]) * kS3Taps[2];
+        const math::Double2 p3 = (ubase[-3] + ubase[-4]) * kS3Taps[3];
+        outEven = (p0 + p1) + (p2 + p3);
+        idx = (i + 1) & (kS3Len - 1);
+    }
+
+    math::Double2 Downsample3(math::Double2 wEven, math::Double2 wOdd) noexcept
+    {
+        dn3Even_[s3Idx_] = wEven;
+        dn3Even_[s3Idx_ + kS3Len] = wEven;
+        dn3Odd_[s3Idx_] = wOdd;
+        dn3Odd_[s3Idx_ + kS3Len] = wOdd;
+
+        const math::Double2* dbase = dn3Even_ + s3Idx_ + kS3Len;
+        const math::Double2 p0 = (dbase[-0] + dbase[-7]) * kS3HalfTaps[0];
+        const math::Double2 p1 = (dbase[-1] + dbase[-6]) * kS3HalfTaps[1];
+        const math::Double2 p2 = (dbase[-2] + dbase[-5]) * kS3HalfTaps[2];
+        const math::Double2 p3 = (dbase[-3] + dbase[-4]) * kS3HalfTaps[3];
+        const math::Double2 direct = dn3Odd_[s3Idx_ + kS3Len - 4] * 0.5;
+        s3Idx_ = (s3Idx_ + 1) & (kS3Len - 1);
+        return direct + ((p0 + p1) + (p2 + p3));
+    }
+
+    template <typename Fn>
+    math::Double2 StepStage3(math::Double2 x, Fn&& innerSample) noexcept
+    {
+        math::Double2 upEven {}, upOdd {};
+        Upsample3(up3Ring_, upS3Idx_, x, upEven, upOdd);
+        const math::Double2 wEven = innerSample(upEven);
+        const math::Double2 wOdd = innerSample(upOdd);
+        return Downsample3(wEven, wOdd);
+    }
+
+    template <typename Fn>
+    math::Double2 StepStage3DualIn(math::Double2 x, math::Double2 sc, bool useSc, Fn&& innerSample) noexcept
+    {
+        math::Double2 upEven {}, upOdd {};
+        Upsample3(up3Ring_, upS3Idx_, x, upEven, upOdd);
+        math::Double2 scEven = math::Double2::Splat(0.0);
+        math::Double2 scOdd = math::Double2::Splat(0.0);
+        if (useSc)
+            Upsample3(scUp3Ring_, scS3Idx_, sc, scEven, scOdd);
+        const math::Double2 wEven = innerSample(upEven, scEven);
+        const math::Double2 wOdd = innerSample(upOdd, scOdd);
+        return Downsample3(wEven, wOdd);
+    }
+
+    template <typename Fn>
+    math::Double2 StepStage2_8x(math::Double2 x, Fn&& innerSample) noexcept
+    {
+        math::Double2 upEven {}, upOdd {};
+        Upsample2(up2Ring_, upS2Idx_, x, upEven, upOdd);
+        const math::Double2 s3A = StepStage3(upEven, innerSample);
+        const math::Double2 s3B = StepStage3(upOdd, innerSample);
+        const math::Double2 dn2InEven = s3AlignPrev_;
+        const math::Double2 dn2InOdd = s3A;
+        s3AlignPrev_ = s3B;
+        return Downsample2(dn2InEven, dn2InOdd);
+    }
+
+    template <typename Fn>
+    math::Double2 StepStage2DualIn_8x(math::Double2 x, math::Double2 sc, bool useSc, Fn&& innerSample) noexcept
+    {
+        math::Double2 upEven {}, upOdd {};
+        Upsample2(up2Ring_, upS2Idx_, x, upEven, upOdd);
+        math::Double2 scEven = math::Double2::Splat(0.0);
+        math::Double2 scOdd = math::Double2::Splat(0.0);
+        if (useSc)
+            Upsample2(scUp2Ring_, scS2Idx_, sc, scEven, scOdd);
+        const math::Double2 s3A = StepStage3DualIn(upEven, scEven, useSc, innerSample);
+        const math::Double2 s3B = StepStage3DualIn(upOdd, scOdd, useSc, innerSample);
+        const math::Double2 dn2InEven = s3AlignPrev_;
+        const math::Double2 dn2InOdd = s3A;
+        s3AlignPrev_ = s3B;
+        return Downsample2(dn2InEven, dn2InOdd);
+    }
+
     math::Double2 up1Ring_[kS1Len * 2] {};
     math::Double2 scUp1Ring_[kS1Len * 2] {};
     math::Double2 dn1Even_[kS1Len * 2] {};
@@ -1105,13 +1726,21 @@ private:
     math::Double2 scUp2Ring_[kS2Len * 2] {};
     math::Double2 dn2Even_[kS2Len * 2] {};
     math::Double2 dn2Odd_[kS2Len * 2] {};
+    math::Double2 up3Ring_[kS3Len * 2] {};
+    math::Double2 scUp3Ring_[kS3Len * 2] {};
+    math::Double2 dn3Even_[kS3Len * 2] {};
+    math::Double2 dn3Odd_[kS3Len * 2] {};
     math::Double2 s2AlignPrev_ {};
+    math::Double2 s3AlignPrev_ {};
     int s1Idx_ = 0;
     int s2Idx_ = 0;
+    int s3Idx_ = 0;
     int upS1Idx_ = 0;
     int scS1Idx_ = 0;
     int upS2Idx_ = 0;
     int scS2Idx_ = 0;
+    int upS3Idx_ = 0;
+    int scS3Idx_ = 0;
 };
 
 } // namespace protocodus::dsp::oversampling

@@ -6,6 +6,7 @@
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Random.h"
+#include "ProtocodusDSP/Math/Simd.h"
 
 #include <chrono>
 #include <cmath>
@@ -87,12 +88,14 @@ int main()
     Row("Exp", [](double x) { return m::Exp(x); }, [](double x) { return std::exp(x); }, -20.0, 20.0);
     Row("Log", [](double x) { return m::Log(x); }, [](double x) { return std::log(x); }, 1.0e-3, 1.0e3);
     Row("Log2", [](double x) { return m::Log2(x); }, [](double x) { return std::log2(x); }, 1.0e-3, 1.0e3);
+    Row("Log2Fast", [](double x) { return m::Log2Fast(x); }, [](double x) { return std::log2(x); }, 1.0e-3, 1.0e3);
     Row("Log1p", [](double x) { return m::Log1p(x); }, [](double x) { return std::log1p(x); }, -0.5, 4.0);
     Row("Pow", [](double x) { return m::Pow(x, 1.4); }, [](double x) { return std::pow(x, 1.4); }, 1.0e-3, 1.0e3);
     Row("Softplus", [](double x) { return m::Softplus(x); },
         [](double x) { return x > 0 ? x + std::log1p(std::exp(-x)) : std::log1p(std::exp(x)); }, -20.0, 20.0);
     Row("Tanh", [](double x) { return m::Tanh(x); }, [](double x) { return std::tanh(x); }, -4.0, 4.0);
     Row("TanhFast", [](double x) { return m::TanhFast(x); }, [](double x) { return std::tanh(x); }, -4.0, 4.0);
+    Row("TanhEstrin", [](double x) { return m::TanhEstrin(x); }, [](double x) { return std::tanh(x); }, -0.62, 0.62);
     Row("Atan", [](double x) { return m::Atan(x); }, [](double x) { return std::atan(x); }, -10.0, 10.0);
     Atan2Row();
     Row("Sin", [](double x) { return m::Sin(x); }, [](double x) { return std::sin(x); }, -10.0, 10.0);
@@ -247,6 +250,98 @@ int main()
             return static_cast<double>(fOut[kBlock - 1]);
         });
         std::printf("%-13s %7.2f ns   scalar4 %7.2f ns   %5.2fx\n", "Cascade4/smp", c4Ns, s4Ns, s4Ns / c4Ns);
+    }
+
+    // Barrier-free Float2Fast vs cross-target Float2 on a 24-step dependent FMA recurrence
+    // (representative of dual-polarization waveguide string allpass/filter steps).
+    {
+        constexpr std::size_t kSamples = 1 << 18;
+        std::vector<float> in(kSamples);
+        for (std::size_t i = 0; i < kSamples; ++i)
+            in[i] = 0.25f * std::sin(0.07f * static_cast<float>(i));
+
+        auto benchRecurrence = [&](auto fn) {
+            double best = 1.0e30;
+            for (int r = 0; r < 9; ++r)
+            {
+                const auto start = std::chrono::steady_clock::now();
+                const float acc = fn();
+                const auto stop = std::chrono::steady_clock::now();
+                sink = sink + static_cast<double>(acc);
+                const double ns = std::chrono::duration<double, std::nano>(stop - start).count() / kSamples;
+                best = ns < best ? ns : best;
+            }
+            return best;
+        };
+
+        const double fastNs = benchRecurrence([&] {
+            m::Float2Fast a = m::Float2Fast::Splat(0.0f);
+            const m::Float2Fast c = m::Float2Fast::Of(0.991f, 0.987f);
+            const m::Float2Fast d = m::Float2Fast::Of(0.11f, -0.09f);
+            for (std::size_t i = 0; i < kSamples; ++i)
+            {
+                const m::Float2Fast x = m::Float2Fast::Splat(in[i]);
+                for (int k = 0; k < 16; ++k)
+                    a = m::MulAdd(x, a, c) - d * a;
+            }
+            return a[0] + a[1];
+        });
+        const double strictNs = benchRecurrence([&] {
+            m::Float2 a = m::Float2::Splat(0.0f);
+            const m::Float2 c = m::Float2::Of(0.991f, 0.987f);
+            const m::Float2 d = m::Float2::Of(0.11f, -0.09f);
+            for (std::size_t i = 0; i < kSamples; ++i)
+            {
+                const m::Float2 x = m::Float2::Splat(in[i]);
+                for (int k = 0; k < 16; ++k)
+                    a = m::MulAdd(x, a, c) - d * a;
+            }
+            return a[0] + a[1];
+        });
+        std::printf("%-13s %7.2f ns   Float2  %7.2f ns   %5.2fx\n", "Float2Fast", fastNs, strictNs, strictNs / fastNs);
+
+        // Compare NaN-zeroing FlushTiny(Double2 / Float4) against old Abs<thr ? 0 : x.
+        std::vector<m::Double2> dVec(kSamples);
+        std::vector<m::Float4> fVec(kSamples);
+        for (std::size_t i = 0; i < kSamples; ++i)
+        {
+            dVec[i] = m::Double2::Of(in[i], (i & 3) == 0 ? 1.0e-120 : -in[i]);
+            fVec[i] = m::Float4::Of(in[i], -in[i], (i & 3) == 0 ? 1.0e-25f : 0.2f, 0.5f);
+        }
+        auto oldFlushD2 = [](m::Double2 x) noexcept {
+            return m::Double2::Of(m::Abs(x[0]) < 1.0e-100 ? 0.0 : x[0],
+                                  m::Abs(x[1]) < 1.0e-100 ? 0.0 : x[1]);
+        };
+        auto oldFlushF4 = [](m::Float4 x) noexcept {
+            return m::Select(m::Abs(x) < m::Float4::Splat(1.0e-18f), m::Float4::Splat(0.0f), x);
+        };
+        const double ftD2New = benchRecurrence([&] {
+            m::Double2 s = m::Double2::Splat(0.0);
+            for (const auto& v : dVec)
+                s += m::FlushTiny(v, 1.0e-100);
+            return static_cast<float>(s[0] + s[1]);
+        });
+        const double ftD2Old = benchRecurrence([&] {
+            m::Double2 s = m::Double2::Splat(0.0);
+            for (const auto& v : dVec)
+                s += oldFlushD2(v);
+            return static_cast<float>(s[0] + s[1]);
+        });
+        std::printf("%-13s %7.2f ns   oldCmp  %7.2f ns   %5.2fx\n", "FlushTinyD2", ftD2New, ftD2Old, ftD2Old / ftD2New);
+
+        const double ftF4New = benchRecurrence([&] {
+            m::Float4 s = m::Float4::Splat(0.0f);
+            for (const auto& v : fVec)
+                s += m::FlushTiny(v, 1.0e-18f);
+            return s[0] + s[1] + s[2] + s[3];
+        });
+        const double ftF4Old = benchRecurrence([&] {
+            m::Float4 s = m::Float4::Splat(0.0f);
+            for (const auto& v : fVec)
+                s += oldFlushF4(v);
+            return s[0] + s[1] + s[2] + s[3];
+        });
+        std::printf("%-13s %7.2f ns   oldCmp  %7.2f ns   %5.2fx\n", "FlushTinyF4", ftF4New, ftF4Old, ftF4Old / ftF4New);
     }
 
     return 0;

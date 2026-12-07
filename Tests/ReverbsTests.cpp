@@ -1077,6 +1077,441 @@ void DiffuseRoomScatterAbsorptionAndDecay()
     }
 }
 
+void AbsorptionRelaxationCrossfadeAndBlockParity()
+{
+    // 1. Verify alignof <= 8 for all AbsorptionFilter and AbsorptionPair instantiations.
+    static_assert(alignof(reverbs::AbsorptionFilter) <= 8, "AbsorptionFilter alignment > 8");
+    static_assert(alignof(reverbs::AbsorptionPair<2, 1>) <= 8, "AbsorptionPair<2,1> alignment > 8");
+    static_assert(alignof(reverbs::AbsorptionPair<2, 2>) <= 8, "AbsorptionPair<2,2> alignment > 8");
+    static_assert(alignof(reverbs::AbsorptionPair<3, 1>) <= 8, "AbsorptionPair<3,1> alignment > 8");
+    static_assert(alignof(reverbs::AbsorptionPair<3, 2>) <= 8, "AbsorptionPair<3,2> alignment > 8");
+    static_assert(alignof(reverbs::AbsorptionPair<4, 1>) <= 8, "AbsorptionPair<4,1> alignment > 8");
+    static_assert(alignof(reverbs::AbsorptionPair<4, 2>) <= 8, "AbsorptionPair<4,2> alignment > 8");
+    static_assert(alignof(reverbs::AbsorptionPair<4, 2>::Coeffs) <= 8, "Coeffs alignment > 8");
+    static_assert(alignof(reverbs::AbsorptionPair<4, 2>::FirstOrderPair) <= 8, "FirstOrderPair alignment > 8");
+    static_assert(alignof(reverbs::AbsorptionPair<4, 2>::SecondOrderPair) <= 8, "SecondOrderPair alignment > 8");
+
+    // 2. Non-reference interval ceiling relaxation in DesignBoundFixed (3- and 4-anchor).
+    {
+        // 3-anchor: [1, 2] is impossibly steep so `fits` is held tight, while [0, 1]
+        // is steeper than `fits` yet valid on its own and relaxes back to decades[0].
+        const double anchors3[3] { 125.0, 500.0, 2000.0 };
+        const double rt3[3] { 2.50, 0.50, 0.005 };
+        const double lineSec = 0.05;
+        reverbs::AbsorptionFilter f3;
+        f3.Prepare(kRate, anchors3, 3, 2);
+        f3.DesignBoundFixed<3>(lineSec, rt3);
+        const double want3_0 = std::pow(10.0, -3.0 * lineSec / rt3[0]);
+        const double want3_1 = std::pow(10.0, -3.0 * lineSec / rt3[1]);
+        CHECK(std::fabs(f3.MagnitudeAt(anchors3[0]) / want3_0 - 1.0) < 0.03);
+        CHECK(std::fabs(f3.MagnitudeAt(anchors3[1]) / want3_1 - 1.0) < 0.03);
+        for (int i = 0; i <= 200; ++i)
+        {
+            const double hz = (0.5 * kRate) * static_cast<double>(i) / 200.0;
+            CHECK(f3.MagnitudeAt(hz) <= 0.9996);
+        }
+
+        // 4-anchor: [2, 3] is impossibly steep so `fits` is held tight, while [0, 1]
+        // and [1, 2] relax back toward their requested anchor targets.
+        const double anchors4[4] { 125.0, 500.0, 2000.0, 8000.0 };
+        const double rt4[4] { 2.50, 0.50, 0.22, 0.005 };
+        {
+            reverbs::AbsorptionFilter f4_1;
+            f4_1.Prepare(kRate, anchors4, 4, 1);
+            f4_1.DesignBoundFixed<4>(lineSec, rt4);
+            const double want1 = std::pow(10.0, -3.0 * lineSec / rt4[1]);
+            const double want2 = std::pow(10.0, -3.0 * lineSec / rt4[2]);
+            CHECK(std::fabs(f4_1.MagnitudeAt(anchors4[1]) / want1 - 1.0) < 0.03);
+            CHECK(std::fabs(f4_1.MagnitudeAt(anchors4[2]) / want2 - 1.0) < 0.03);
+            for (int i = 0; i <= 200; ++i)
+            {
+                const double hz = (0.5 * kRate) * static_cast<double>(i) / 200.0;
+                CHECK(f4_1.MagnitudeAt(hz) <= 0.9996);
+            }
+        }
+        {
+            reverbs::AbsorptionFilter f4_2;
+            f4_2.Prepare(kRate, anchors4, 4, 2);
+            f4_2.DesignBoundFixed<4>(lineSec, rt4);
+            const double want0 = std::pow(10.0, -3.0 * lineSec / rt4[0]);
+            const double want1 = std::pow(10.0, -3.0 * lineSec / rt4[1]);
+            const double want2 = std::pow(10.0, -3.0 * lineSec / rt4[2]);
+            CHECK(std::fabs(f4_2.MagnitudeAt(anchors4[0]) / want0 - 1.0) < 0.03);
+            CHECK(std::fabs(f4_2.MagnitudeAt(anchors4[1]) / want1 - 1.0) < 0.03);
+            CHECK(std::fabs(f4_2.MagnitudeAt(anchors4[2]) / want2 - 1.0) < 0.03);
+            for (int i = 0; i <= 200; ++i)
+            {
+                const double hz = (0.5 * kRate) * static_cast<double>(i) / 200.0;
+                CHECK(f4_2.MagnitudeAt(hz) <= 0.9996);
+            }
+        }
+    }
+
+    // 3. Dual-bank crossfade click-free convergence & unchanged no-op check.
+    {
+        const double anchors[4] { 125.0, 500.0, 2000.0, 8000.0 };
+        const double rtStart[4] { 2.5, 2.2, 1.8, 1.4 };
+        const double rtEnd[4] { 0.35, 0.50, 0.25, 0.12 };
+        using Pair = reverbs::AbsorptionPair<4, 2>;
+        Pair fadePair, jumpPair, targetRef;
+        fadePair.Prepare(kRate, anchors);
+        jumpPair.Prepare(kRate, anchors);
+        targetRef.Prepare(kRate, anchors);
+
+        const auto c0 = fadePair.Design(0.041, 0.067, rtStart);
+        (void)jumpPair.Design(0.041, 0.067, rtStart);
+        const auto c1 = targetRef.Design(0.041, 0.067, rtEnd);
+
+        // Warm up all three filters on a smooth 440 Hz / 1000 Hz sine signal.
+        constexpr int warmup = 2048;
+        double prevFade0 = 0.0;
+        for (int n = 0; n < warmup; ++n)
+        {
+            const math::Double2 x = math::Double2::Of(
+                std::sin(2.0 * kPi * 440.0 * n / kRate),
+                std::sin(2.0 * kPi * 1000.0 * n / kRate));
+            const math::Double2 y = fadePair.Process(x);
+            (void)jumpPair.Process(x);
+            (void)targetRef.Process(x);
+            prevFade0 = y[0];
+        }
+
+        // Calling Take with identical coefficients must leave unchanged_ == true.
+        fadePair.Take(c0, true, true);
+        {
+            const math::Double2 x = math::Double2::Of(0.5, -0.5);
+            const math::Double2 ya = fadePair.Process(x, 0.25);
+            const math::Double2 yb = jumpPair.Process(x);
+            CHECK(ya[0] == yb[0] && ya[1] == yb[1]);
+        }
+
+        // Now trigger crossfade to c1 over 960 samples (20 ms) with smoothstep weights.
+        constexpr int fadeLen = 960;
+        fadePair.Take(c1, true, true);
+        jumpPair.Take(c1, false, false);
+
+        double maxFadeStep = 0.0;
+        double maxJumpStep = 0.0;
+        double prevJump0 = prevFade0;
+        for (int n = 0; n < fadeLen; ++n)
+        {
+            const double t = static_cast<double>(n + 1) / static_cast<double>(fadeLen);
+            const double w = t * t * (3.0 - 2.0 * t);
+            const int s = warmup + 1 + n;
+            const math::Double2 x = math::Double2::Of(
+                std::sin(2.0 * kPi * 440.0 * s / kRate),
+                std::sin(2.0 * kPi * 1000.0 * s / kRate));
+            const math::Double2 yf = fadePair.Process(x, w);
+            const math::Double2 yj = jumpPair.Process(x);
+            (void)targetRef.Process(x);
+            maxFadeStep = std::fmax(maxFadeStep, std::fabs(yf[0] - prevFade0));
+            maxJumpStep = std::fmax(maxJumpStep, std::fabs(yj[0] - prevJump0));
+            prevFade0 = yf[0];
+            prevJump0 = yj[0];
+        }
+        fadePair.Take(c1, false, false);
+        CHECK(maxFadeStep < 0.08);
+        CHECK(maxFadeStep < maxJumpStep);
+
+        // After settling, fadePair converges to targetRef's output.
+        for (int n = 0; n < 2048; ++n)
+        {
+            const int s = warmup + 1 + fadeLen + n;
+            const math::Double2 x = math::Double2::Of(
+                std::sin(2.0 * kPi * 440.0 * s / kRate),
+                std::sin(2.0 * kPi * 1000.0 * s / kRate));
+            const math::Double2 yf = fadePair.ProcessSettled(x);
+            const math::Double2 yr = targetRef.Process(x);
+            if (n >= 1024)
+            {
+                CHECK(std::fabs(yf[0] - yr[0]) < 1.0e-12);
+                CHECK(std::fabs(yf[1] - yr[1]) < 1.0e-12);
+            }
+        }
+    }
+
+    // 4. Per-shelf shelfFlat / isFlat bypass and exact parity across 2/4-pair settled & fading block loops.
+    auto checkInstantiationParity = [&](auto tag) {
+        using Pair = decltype(tag);
+        constexpr int Anchors = Pair::kShelves + 1;
+        const double anchorsAll[4] { 125.0, 500.0, 2000.0, 8000.0 };
+        const double rtA[4] { 1.4, 1.1, 0.75, 0.42 };
+        const double rtB[4] { 0.8, 0.6, 0.35, 0.18 };
+        const double rtFlat[4] { 1.0, 1.0, 1.0, 1.0 };
+        const double rtMixed[4] { 1.0, 1.0, 0.55, 0.30 };
+
+        // Check shelfFlat / isFlat flags on flat designs and explicit per-shelf flat bypass.
+        {
+            Pair pFlat, pBypass, pRef;
+            pFlat.Prepare(kRate, anchorsAll);
+            pBypass.Prepare(kRate, anchorsAll);
+            pRef.Prepare(kRate, anchorsAll);
+            const auto cFlat = pFlat.Design(0.03, 0.05, rtFlat);
+            CHECK(cFlat.isFlat);
+            for (int j = 0; j < Pair::kShelves; ++j)
+                CHECK(cFlat.shelfFlat[j]);
+
+            if constexpr (Anchors >= 3)
+            {
+                auto cBypass = pBypass.DesignCoeffs(0.03, 0.05, rtA);
+                cBypass.b0[0] = math::Double2::Splat(1.0);
+                cBypass.b1[0] = math::Double2::Splat(0.0);
+                cBypass.b2[0] = math::Double2::Splat(0.0);
+                cBypass.a1[0] = math::Double2::Splat(0.0);
+                cBypass.a2[0] = math::Double2::Splat(0.0);
+                cBypass.shelfFlat[0] = true;
+                cBypass.isFlat = false;
+                pBypass.Take(cBypass, false, false);
+                pRef.Take(cBypass, false, false);
+
+                constexpr int M = 32;
+                std::vector<math::Double2> bufA(M), bufB(M), refOut(M);
+                for (int i = 0; i < M; ++i)
+                {
+                    const math::Double2 x = math::Double2::Of(std::sin(0.21 * i), std::cos(0.37 * i));
+                    bufA[static_cast<std::size_t>(i)] = x;
+                    bufB[static_cast<std::size_t>(i)] = x;
+                    refOut[static_cast<std::size_t>(i)] = pRef.Process(x);
+                }
+                Pair::ProcessTwoBlockSettled(pBypass, pFlat, bufA.data(), bufB.data(), M);
+                for (int i = 0; i < M; ++i)
+                {
+                    const std::size_t is = static_cast<std::size_t>(i);
+                    CHECK(std::fabs(bufA[is][0] - refOut[is][0]) < 1.0e-13);
+                    CHECK(std::fabs(bufA[is][1] - refOut[is][1]) < 1.0e-13);
+                }
+            }
+        }
+
+        // Compare Process(x) against ProcessBlockSettled, ProcessTwoBlockSettled,
+        // ProcessFourBlockSettled, and ProcessFourSettled (including mixed flat/active).
+        constexpr int N = 150; // > kMaxFadeChunk (64) to exercise chunking too
+        const double secA[4] { 0.023, 0.031, 0.043, 0.057 };
+        const double secB[4] { 0.029, 0.037, 0.051, 0.067 };
+
+        for (int scenario = 0; scenario < 3; ++scenario)
+        {
+            Pair ref[4], blk1, blk2[2], blk4[4], fourArr[4];
+            for (int k = 0; k < 4; ++k)
+            {
+                ref[k].Prepare(kRate, anchorsAll);
+                blk4[k].Prepare(kRate, anchorsAll);
+                fourArr[k].Prepare(kRate, anchorsAll);
+                if (k < 2)
+                    blk2[k].Prepare(kRate, anchorsAll);
+                if (k == 0)
+                    blk1.Prepare(kRate, anchorsAll);
+
+                const double* rtUse = (scenario == 0) ? rtA
+                    : (scenario == 1) ? ((k == 1 || k == 3) ? rtFlat : rtMixed)
+                                      : rtFlat;
+                (void)ref[k].Design(secA[k], secB[k], rtUse);
+                (void)blk4[k].Design(secA[k], secB[k], rtUse);
+                (void)fourArr[k].Design(secA[k], secB[k], rtUse);
+                if (k < 2)
+                    (void)blk2[k].Design(secA[k], secB[k], rtUse);
+                if (k == 0)
+                    (void)blk1.Design(secA[k], secB[k], rtUse);
+            }
+
+            math::Random rng(1337u + static_cast<unsigned>(scenario));
+            std::vector<math::Double2> in[4], outRef[4], out1, out2[2], out4[4], outFourArr[4];
+            for (int k = 0; k < 4; ++k)
+            {
+                in[k].resize(N);
+                outRef[k].resize(N);
+                out4[k].resize(N);
+                outFourArr[k].resize(N);
+                if (k < 2)
+                    out2[k].resize(N);
+                if (k == 0)
+                    out1.resize(N);
+                for (int i = 0; i < N; ++i)
+                {
+                    in[k][static_cast<std::size_t>(i)] = math::Double2::Of(
+                        0.5 * rng.Bipolar() + 0.3 * std::sin(0.11 * (i + k)),
+                        0.5 * rng.Bipolar() + 0.3 * std::cos(0.17 * (i + k)));
+                }
+            }
+
+            for (int i = 0; i < N; ++i)
+            {
+                const std::size_t is = static_cast<std::size_t>(i);
+                for (int k = 0; k < 4; ++k)
+                {
+                    outRef[k][is] = ref[k].Process(in[k][is]);
+                    outFourArr[k][is] = in[k][is];
+                }
+                Pair::ProcessFourSettled(fourArr, outFourArr[0][is], outFourArr[1][is],
+                                         outFourArr[2][is], outFourArr[3][is]);
+            }
+
+            out1 = in[0];
+            blk1.ProcessBlockSettled(out1.data(), N);
+
+            out2[0] = in[0];
+            out2[1] = in[1];
+            Pair::ProcessTwoBlockSettled(blk2[0], blk2[1], out2[0].data(), out2[1].data(), N);
+
+            for (int k = 0; k < 4; ++k)
+                out4[k] = in[k];
+            Pair::ProcessFourBlockSettled(blk4[0], blk4[1], blk4[2], blk4[3],
+                                          out4[0].data(), out4[1].data(), out4[2].data(), out4[3].data(), N);
+
+            for (int i = 0; i < N; ++i)
+            {
+                const std::size_t is = static_cast<std::size_t>(i);
+                for (int l = 0; l < 2; ++l)
+                {
+                    CHECK(std::fabs(out1[is][l] - outRef[0][is][l]) < 1.0e-13);
+                    CHECK(std::fabs(out2[0][is][l] - outRef[0][is][l]) < 1.0e-13);
+                    CHECK(std::fabs(out2[1][is][l] - outRef[1][is][l]) < 1.0e-13);
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        CHECK(std::fabs(out4[k][is][l] - outRef[k][is][l]) < 1.0e-13);
+                        CHECK(std::fabs(outFourArr[k][is][l] - outRef[k][is][l]) < 1.0e-14);
+                    }
+                }
+            }
+        }
+
+        // Fading block parity (both all-fading and mixed fading/unchanged, count > 64).
+        for (int mixMask = 0; mixMask < 3; ++mixMask)
+        {
+            Pair ref[4], blk2[2], blk4[4];
+            for (int k = 0; k < 4; ++k)
+            {
+                ref[k].Prepare(kRate, anchorsAll);
+                blk4[k].Prepare(kRate, anchorsAll);
+                if (k < 2)
+                    blk2[k].Prepare(kRate, anchorsAll);
+                (void)ref[k].Design(secA[k], secB[k], rtA);
+                (void)blk4[k].Design(secA[k], secB[k], rtA);
+                if (k < 2)
+                    (void)blk2[k].Design(secA[k], secB[k], rtA);
+            }
+
+            // Warm up slightly so filter states are non-zero before fade starts.
+            for (int i = 0; i < 32; ++i)
+            {
+                const math::Double2 w = math::Double2::Of(std::sin(0.2 * i), std::cos(0.3 * i));
+                for (int k = 0; k < 4; ++k)
+                {
+                    (void)ref[k].Process(w);
+                    (void)blk4[k].Process(w);
+                    if (k < 2)
+                        (void)blk2[k].Process(w);
+                }
+            }
+
+            for (int k = 0; k < 4; ++k)
+            {
+                const bool fadeThis = (mixMask == 0) || (mixMask == 1 && (k % 2 == 0)) || (mixMask == 2 && k == 1);
+                const double* nextRt = fadeThis ? rtB : rtA;
+                const auto cNext = ref[k].DesignCoeffs(secA[k], secB[k], nextRt);
+                ref[k].Take(cNext, true, true);
+                blk4[k].Take(cNext, true, true);
+                if (k < 2)
+                    blk2[k].Take(cNext, true, true);
+            }
+
+            math::Random rng(4242u + static_cast<unsigned>(mixMask));
+            std::vector<double> fadeW(N);
+            std::vector<math::Double2> in[4], outRef[4], out2[2], out4[4];
+            for (int i = 0; i < N; ++i)
+            {
+                const double t = static_cast<double>(i) / static_cast<double>(N - 1);
+                fadeW[static_cast<std::size_t>(i)] = t * t * (3.0 - 2.0 * t);
+            }
+            for (int k = 0; k < 4; ++k)
+            {
+                in[k].resize(N);
+                outRef[k].resize(N);
+                out4[k].resize(N);
+                if (k < 2)
+                    out2[k].resize(N);
+                for (int i = 0; i < N; ++i)
+                {
+                    in[k][static_cast<std::size_t>(i)] = math::Double2::Of(
+                        0.4 * rng.Bipolar() + 0.25 * std::sin(0.19 * (i + k)),
+                        0.4 * rng.Bipolar() + 0.25 * std::cos(0.23 * (i + k)));
+                }
+            }
+
+            for (int i = 0; i < N; ++i)
+            {
+                const std::size_t is = static_cast<std::size_t>(i);
+                for (int k = 0; k < 4; ++k)
+                    outRef[k][is] = ref[k].Process(in[k][is], fadeW[is]);
+            }
+
+            out2[0] = in[0];
+            out2[1] = in[1];
+            Pair::ProcessTwoBlockFading(blk2[0], blk2[1], out2[0].data(), out2[1].data(), fadeW.data(), N);
+
+            for (int k = 0; k < 4; ++k)
+                out4[k] = in[k];
+            Pair::ProcessFourBlockFading(blk4[0], blk4[1], blk4[2], blk4[3],
+                                         out4[0].data(), out4[1].data(), out4[2].data(), out4[3].data(),
+                                         fadeW.data(), N);
+
+            for (int i = 0; i < N; ++i)
+            {
+                const std::size_t is = static_cast<std::size_t>(i);
+                for (int l = 0; l < 2; ++l)
+                {
+                    CHECK(std::fabs(out2[0][is][l] - outRef[0][is][l]) < 1.0e-13);
+                    CHECK(std::fabs(out2[1][is][l] - outRef[1][is][l]) < 1.0e-13);
+                    for (int k = 0; k < 4; ++k)
+                        CHECK(std::fabs(out4[k][is][l] - outRef[k][is][l]) < 1.0e-13);
+                }
+            }
+        }
+    };
+
+    checkInstantiationParity(reverbs::AbsorptionPair<2, 1>{});
+    checkInstantiationParity(reverbs::AbsorptionPair<3, 1>{});
+    checkInstantiationParity(reverbs::AbsorptionPair<4, 1>{});
+    checkInstantiationParity(reverbs::AbsorptionPair<2, 2>{});
+    checkInstantiationParity(reverbs::AbsorptionPair<3, 2>{});
+    checkInstantiationParity(reverbs::AbsorptionPair<4, 2>{});
+
+    // 5. Flat-shelf transition resets stale filter state so re-activating the shelf
+    //    never emits an old transient, and DesignFixed preserves unrelaxed behavior.
+    {
+        const double anchors[4] { 125.0, 500.0, 2000.0, 8000.0 };
+        const double rtActive[4] { 2.5, 0.8, 0.3, 0.15 };
+        const double rtFlat[4] { 1.0, 1.0, 1.0, 1.0 };
+        reverbs::AbsorptionPair<4, 2> ap;
+        ap.Prepare(kRate, anchors);
+        (void)ap.Design(0.05, 0.05, rtActive);
+        for (int i = 0; i < 64; ++i)
+            (void)ap.Process(math::Double2::Splat(0.5));
+        // Switch to flat (shelfFlat[*] = true), then immediately back to active with
+        // silence input — output must remain identically 0 (no frozen stale state).
+        (void)ap.Design(0.05, 0.05, rtFlat);
+        (void)ap.Design(0.05, 0.05, rtActive);
+        const math::Double2 afterZero = ap.Process(math::Double2::Splat(0.0));
+        CHECK(afterZero[0] == 0.0 && afterZero[1] == 0.0);
+
+        // DesignFixed preserves pre-0.25.0 tilt without 3/4-anchor relaxation, while
+        // DesignBoundCoeffs applies DesignBoundFixed when [0, 1] can relax back to target.
+        const double rtSteep[4] { 0.20, 2.50, 0.10, 2.50 };
+        const auto cUnrelaxed = ap.DesignCoeffs(0.05, 0.05, rtSteep);
+        const auto cRelaxed = ap.DesignBoundCoeffs(0.05, 0.05, rtSteep);
+        CHECK(cUnrelaxed.b0[0][0] != cRelaxed.b0[0][0]);
+
+        reverbs::AbsorptionFilter fUnrelaxed, fRelaxed;
+        fUnrelaxed.Prepare(kRate, anchors, 4, 2);
+        fRelaxed.Prepare(kRate, anchors, 4, 2);
+        fUnrelaxed.DesignFixed<4>(0.05, rtSteep);
+        fRelaxed.DesignBoundFixed<4>(0.05, rtSteep);
+        const double want0 = std::pow(10.0, -3.0 * 0.05 / rtSteep[0]);
+        CHECK(std::fabs(fRelaxed.MagnitudeAt(anchors[0]) - want0) < 1.0e-3);
+        CHECK(std::fabs(fUnrelaxed.MagnitudeAt(anchors[0]) - want0) > 0.1);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1099,5 +1534,6 @@ int main()
     ConcertHallBufferSplitAndGlideInvariance();
     ConcertHallStereoBalanceAndWalshOrthogonality();
     DiffuseRoomScatterAbsorptionAndDecay();
+    AbsorptionRelaxationCrossfadeAndBlockParity();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");
 }

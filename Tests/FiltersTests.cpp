@@ -1763,6 +1763,42 @@ void StringLossAndUnitDcSections()
             if (targetDbPerSec >= 4.0 && targetDbPerSec <= 250.0)
                 CHECK(std::fabs(decibelsPerSecond / targetDbPerSec - 1.0) < 0.25);
         }
+
+        // Explicit viscous == 0.0 is bit-identical to the 5-argument call.
+        const auto clZero = filters::DesignConstantLoss(delta, airRoot, inharmonicity, fundamental, kRate, 0.0);
+        CHECK(math::BitsOf(clZero.gain) == math::BitsOf(cl.gain)
+              && math::BitsOf(clZero.a1) == math::BitsOf(cl.a1)
+              && math::BitsOf(clZero.a2) == math::BitsOf(cl.a2)
+              && math::BitsOf(clZero.n1) == math::BitsOf(cl.n1)
+              && math::BitsOf(clZero.n2) == math::BitsOf(cl.n2));
+    }
+
+    // Constant loss design with quadratic viscous term (`viscous > 0`):
+    // stable, exact DC = 1, passive, and matches combined loss target.
+    for (double delta : { 0.0, 5.0e-5, 1.5e-4 })
+    {
+        const double airRoot = delta == 0.0 ? 0.0 : 0.006;
+        const double viscous = 4.0e-9;
+        const auto clv = filters::DesignConstantLoss(delta, airRoot, inharmonicity, fundamental, kRate, viscous);
+        CHECK(ExactJuryStable(clv.a1, clv.a2));
+        CHECK(std::fabs(std::abs(evalSection(clv, 0.0)) - 1.0) < 1.0e-14);
+        CHECK(clv.gain < 1.0 && clv.gain > 0.0);
+
+        for (int n = 2; n <= 50; ++n)
+        {
+            const double f = fundamental * filters::StretchedPartial(n, inharmonicity);
+            if (f >= 0.45 * kRate)
+                break;
+            const double mag = std::abs(evalSection(clv, f));
+            CHECK(mag <= 1.0 + 1.0e-12 && mag > 0.0);
+            const double decibelsPerSecond = -20.0 * std::log10(mag) * fundamental;
+            const double targetDbPerSec = 8.685889638065035
+                * (kPi * f * delta
+                   + (airRoot > 0.0 ? airRoot * (std::sqrt(f) - std::sqrt(fundamental)) : 0.0)
+                   + viscous * 4.0 * kPi * kPi * (f * f - fundamental * fundamental));
+            if (targetDbPerSec >= 4.0 && targetDbPerSec <= 250.0)
+                CHECK(std::fabs(decibelsPerSecond / targetDbPerSec - 1.0) < 0.25);
+        }
     }
 
     // UnitDcSection<float>, <double>, and <Double2> preserve exact H(1) = 1 and match transfer function.
@@ -2039,6 +2075,70 @@ void OtaSvfPrototypeNonlinearAndPairParity()
             p0, p1, math::Double2::Of(x0, x1), math::Double2::Of(f0, f1), false, net);
         CHECK(std::fabs(rp[0] - r0) < 1.0e-13);
         CHECK(std::fabs(rp[1] - r1) < 1.0e-13);
+    }
+
+    // 4. ProcessQuad (interleaved Double2 Newton chains with TanhEstrin) parity with scalar Process,
+    // including high-pass, extreme drive (bracketed fallback), and floor-frequency fallback.
+    for (bool highPass : { false, true })
+    {
+        net.SetResonance(0.95);
+        filters::OtaSvf scalar[4];
+        filters::OtaSvf quad[4];
+        filters::OtaSvf* const quadPtrs[4] { &quad[0], &quad[1], &quad[2], &quad[3] };
+        for (int n = 0; n < 300; ++n)
+        {
+            const double src[4] {
+                1.4 * std::sin(0.19 * n),
+                2.5 * std::cos(0.43 * n),
+                3.8 * std::sin(0.61 * n + 0.3),
+                0.7 * std::cos(0.11 * n)
+            };
+            const double freq[4] {
+                n < 240 ? 1800.0 : 12.0,
+                n < 200 ? 18000.0 : 34000.0,
+                n < 180 ? 32000.0 : 950.0,
+                5200.0
+            };
+            double scalarOut[4] {};
+            for (int c = 0; c < 4; ++c)
+                scalarOut[c] = scalar[c].Process(src[c], freq[c], highPass, net);
+            double quadOut[4] {};
+            filters::OtaSvf::ProcessQuad(quadPtrs, src, freq, highPass, net, quadOut);
+            for (int c = 0; c < 4; ++c)
+            {
+                CHECK(std::isfinite(quadOut[c]));
+                CHECK(std::fabs(quadOut[c] - scalarOut[c]) < 1.0e-13);
+            }
+        }
+    }
+
+    // Extreme drive + resonance = 1.0 + high cutoff across all 4 channels in ProcessQuad.
+    {
+        net.SetResonance(1.0);
+        filters::OtaSvf scalar[4];
+        filters::OtaSvf quad[4];
+        filters::OtaSvf* const quadPtrs[4] { &quad[0], &quad[1], &quad[2], &quad[3] };
+        for (int n = 0; n < 256; ++n)
+        {
+            const double src[4] {
+                4.5 * std::sin(0.37 * n),
+                -4.2 * std::cos(0.29 * n),
+                3.9 * std::sin(0.53 * n),
+                -4.8 * std::cos(0.71 * n)
+            };
+            const double freq[4] { 36000.0, 28000.0, 39000.0, 22000.0 };
+            double scalarOut[4] {};
+            for (int c = 0; c < 4; ++c)
+                scalarOut[c] = scalar[c].Process(src[c], freq[c], false, net);
+            double quadOut[4] {};
+            filters::OtaSvf::ProcessQuad(quadPtrs, src, freq, false, net, quadOut);
+            for (int c = 0; c < 4; ++c)
+            {
+                CHECK(std::isfinite(quadOut[c]) && std::fabs(quadOut[c]) < 50.0);
+                // Bracketed fallback stops at kTolerance (1e-9); Tanh vs TanhEstrin stays within ~1e-8.
+                CHECK(std::fabs(quadOut[c] - scalarOut[c]) < 1.0e-7);
+            }
+        }
     }
 }
 

@@ -355,7 +355,219 @@ struct OtaSvf
         return math::Double2::Of(o0, o1);
     }
 
+    // Four filters as two interleaved Double2 Newton chains using division-free
+    // TanhEstrin (with bracketed fallback), falling back to ProcessPair when
+    // any channel is at or below the frequency floor.
+    static void ProcessQuad(OtaSvf* const filters[4],
+                            const double* source,
+                            const double* frequency,
+                            bool highPass,
+                            const OtaSvfNetwork& network,
+                            double* out) noexcept
+    {
+        const bool low0 = frequency[0] <= network.frequencyFloor || frequency[1] <= network.frequencyFloor;
+        const bool low1 = frequency[2] <= network.frequencyFloor || frequency[3] <= network.frequencyFloor;
+        if (low0 || low1)
+        {
+            auto runActivePair = [&](int offset) noexcept {
+                PairSolve p;
+                BeginPair(p, *filters[offset], *filters[offset + 1],
+                          source[offset], source[offset + 1],
+                          frequency[offset], frequency[offset + 1], network);
+                const double effectiveDamping = network.effectiveDamping;
+                const double linear = network.linear;
+                do
+                {
+                    StepPairEstrin(p, effectiveDamping, linear);
+                } while (p.running);
+                EndPairEstrin(p, highPass, network, out[offset], out[offset + 1]);
+            };
+            if (low0)
+                ProcessPair(*filters[0], *filters[1], source[0], source[1], frequency[0], frequency[1],
+                            highPass, network, out[0], out[1]);
+            else
+                runActivePair(0);
+            if (low1)
+                ProcessPair(*filters[2], *filters[3], source[2], source[3], frequency[2], frequency[3],
+                            highPass, network, out[2], out[3]);
+            else
+                runActivePair(2);
+            return;
+        }
+        PairSolve x;
+        PairSolve y;
+        BeginPair(x, *filters[0], *filters[1], source[0], source[1], frequency[0], frequency[1], network);
+        BeginPair(y, *filters[2], *filters[3], source[2], source[3], frequency[2], frequency[3], network);
+        const double effectiveDamping = network.effectiveDamping;
+        const double linear = network.linear;
+        do
+        {
+            if (x.running)
+                StepPairEstrin(x, effectiveDamping, linear);
+            if (y.running)
+                StepPairEstrin(y, effectiveDamping, linear);
+        } while (x.running || y.running);
+        EndPairEstrin(x, highPass, network, out[0], out[1]);
+        EndPairEstrin(y, highPass, network, out[2], out[3]);
+    }
+
 private:
+    struct PairSolve
+    {
+        OtaSvf* first;
+        OtaSvf* second;
+        double firstNonlinear;
+        double secondNonlinear;
+        math::Double2 input;
+        math::Double2 nonlinear;
+        math::Double2 decramp;
+        math::Double2 qConstant;
+        math::Double2 sl;
+        math::Double2 sb;
+        math::Double2 sz;
+        math::Double2 sy;
+        math::Double2 b;
+        math::Double2 tb;
+        math::Double2 tanhArgument;
+        math::Double2 tanhValue;
+        bool converged0;
+        bool converged1;
+        int iteration;
+        bool running;
+    };
+
+    static void BeginPair(PairSolve& p, OtaSvf& first, OtaSvf& second,
+                          double firstSource, double secondSource,
+                          double firstFrequency, double secondFrequency,
+                          const OtaSvfNetwork& network) noexcept
+    {
+        p.first = &first;
+        p.second = &second;
+        const double ratio = network.ratio;
+        const double qBlend = network.qBlend;
+        const double sourceBlend = network.sourceBlend;
+        const double divisor = network.divisor;
+        p.sz = math::Double2::Of(first.sz, second.sz);
+        p.sy = math::Double2::Of(first.sy, second.sy);
+        p.input = math::Double2::Splat(2.0 * ratio) * math::Double2::Of(firstSource, secondSource);
+        p.qConstant = math::MulAdd(math::Double2::Splat(1.0 - qBlend) * p.sz,
+                                   math::Double2::Splat(qBlend * (1.0 - sourceBlend)),
+                                   math::MulSub(p.input, math::Double2::Splat(ratio), p.sy))
+                    / math::Double2::Splat(divisor);
+        p.firstNonlinear = first.NonlinearGain(firstFrequency, network);
+        p.secondNonlinear = second.NonlinearGain(secondFrequency, network);
+        p.nonlinear = math::Double2::Of(p.firstNonlinear, p.secondNonlinear);
+        p.decramp = math::Double2::Of(first.cachedDecramp, second.cachedDecramp);
+        p.sl = math::Double2::Of(first.sl, second.sl);
+        p.sb = math::Double2::Of(first.sb, second.sb);
+        p.tb = math::Double2::Of(first.previousTanhB, second.previousTanhB);
+        p.b = math::Double2::Of(first.previousB, second.previousB);
+        p.tanhArgument = p.b;
+        p.tanhValue = p.tb;
+        p.converged0 = false;
+        p.converged1 = false;
+        p.iteration = 0;
+        p.running = true;
+    }
+
+    static void StepPairEstrin(PairSolve& p, double effectiveDamping, double linear) noexcept
+    {
+        const math::Double2 vLinear = math::Double2::Splat(linear);
+        const math::Double2 vDamping = math::Double2::Splat(effectiveDamping);
+        const math::Double2 vOne = math::Double2::Splat(1.0);
+        p.tanhArgument = p.b;
+        p.tanhValue = p.tb;
+        const math::Double2 lIter = math::MulAdd(math::MulAdd(p.sl, p.nonlinear, p.tb), vLinear, p.b);
+        const math::Double2 h = math::MulSub(p.qConstant, vDamping, p.b) - lIter;
+        const math::Double2 th = math::TanhEstrin(h);
+        const math::Double2 residual = math::MulSub(math::MulSub(p.b - p.sb, p.nonlinear, th), vLinear, h);
+        const math::Double2 dl = math::MulAdd(vLinear, p.nonlinear, math::MulSub(vOne, p.tb, p.tb));
+        const math::Double2 derivative = math::MulAdd(
+            vOne, math::MulAdd(vLinear, p.nonlinear, math::MulSub(vOne, th, th)), vDamping + dl);
+        const math::Double2 delta = residual / derivative;
+        p.b -= delta;
+        ++p.iteration;
+        const math::Double2 absDelta = math::Abs(delta);
+        p.converged0 = absDelta[0] < kTolerance;
+        p.converged1 = absDelta[1] < kTolerance;
+        if (p.converged0 || p.converged1 || p.iteration == 7)
+            p.running = false;
+        else
+            p.tb = math::TanhEstrin(p.b);
+    }
+
+    static void EndPairEstrin(PairSolve& p, bool highPass, const OtaSvfNetwork& network,
+                              double& firstOut, double& secondOut) noexcept
+    {
+        const double effectiveDamping = network.effectiveDamping;
+        const double linear = network.linear;
+        OtaSvf& first = *p.first;
+        OtaSvf& second = *p.second;
+        math::Double2 b = p.b;
+        math::Double2 tanhArgument = p.tanhArgument;
+        math::Double2 tanhValue = p.tanhValue;
+        if (!p.converged0)
+        {
+            double lane = b[0];
+            double arg = tanhArgument[0];
+            double val = tanhValue[0];
+            first.Solve<true>(p.iteration, lane, arg, val, p.firstNonlinear, p.qConstant[0], effectiveDamping, linear);
+            b.v[0] = lane;
+            tanhArgument.v[0] = arg;
+            tanhValue.v[0] = val;
+        }
+        if (!p.converged1)
+        {
+            double lane = b[1];
+            double arg = tanhArgument[1];
+            double val = tanhValue[1];
+            second.Solve<true>(p.iteration, lane, arg, val, p.secondNonlinear, p.qConstant[1], effectiveDamping, linear);
+            b.v[1] = lane;
+            tanhArgument.v[1] = arg;
+            tanhValue.v[1] = val;
+        }
+        const math::Double2 step = b - tanhArgument;
+        math::Double2 tanhB = math::MulAdd(
+            tanhValue, math::MulSub(math::Double2::Splat(1.0), tanhValue, tanhValue), step);
+        const math::Double2 absStep = math::Abs(step);
+        const bool near0 = absStep[0] < kTolerance;
+        const bool near1 = absStep[1] < kTolerance;
+        if (!(near0 && near1))
+        {
+            tanhB = math::Double2::Of(near0 ? tanhB[0] : math::TanhEstrin(b[0]),
+                                      near1 ? tanhB[1] : math::TanhEstrin(b[1]));
+        }
+        first.previousTanhB = tanhB[0];
+        second.previousTanhB = tanhB[1];
+        const math::Double2 vLinear = math::Double2::Splat(linear);
+        const math::Double2 l = math::MulAdd(math::MulAdd(p.sl, p.nonlinear, tanhB), vLinear, b);
+        const double sourceBlend = network.sourceBlend;
+        const math::Double2 z = math::MulAdd(p.qConstant, math::Double2::Splat(network.qBand), b);
+        const math::Double2 vTwo = math::Double2::Splat(2.0);
+        const math::Double2 h = math::MulSub(z, vTwo, b) - l;
+        const math::Double2 y = math::MulAdd(
+            math::MulAdd(math::Double2::Splat(1.0 - sourceBlend) * p.sy,
+                         math::Double2::Splat(sourceBlend), math::MulAdd(-z, vTwo, b)),
+            math::Double2::Splat(network.sourceInput), p.input);
+        const math::Double2 nextSb = vTwo * b - p.sb;
+        const math::Double2 nextSl = vTwo * l - p.sl;
+        const math::Double2 nextSz = vTwo * z - p.sz;
+        const math::Double2 nextSy = vTwo * y - p.sy;
+        first.sb = nextSb[0];
+        second.sb = nextSb[1];
+        first.sl = nextSl[0];
+        second.sl = nextSl[1];
+        first.sz = nextSz[0];
+        second.sz = nextSz[1];
+        first.sy = nextSy[0];
+        second.sy = nextSy[1];
+        first.previousB = b[0];
+        second.previousB = b[1];
+        const math::Double2 out = highPass ? h : math::MulSub(l, p.decramp, h);
+        firstOut = out[0];
+        secondOut = out[1];
+    }
+
     double SettledLow(double b, double tanhArgument, double tanhValue,
                       double nonlinear, double linear) noexcept
     {
@@ -367,17 +579,24 @@ private:
         return sl + nonlinear * tanhB + linear * b;
     }
 
+    template <bool UseEstrin = false>
     void Solve(int iteration, double& b, double& tanhArgument, double& tanhValue,
                double nonlinear, double qConstant, double effectiveDamping, double linear) const noexcept
     {
+        const auto evalTanh = [](double x) noexcept {
+            if constexpr (UseEstrin)
+                return math::TanhEstrin(x);
+            else
+                return math::Tanh(x);
+        };
         for (; iteration < 7; ++iteration)
         {
-            const double tb = (iteration == 0) ? previousTanhB : math::Tanh(b);
+            const double tb = (iteration == 0) ? previousTanhB : evalTanh(b);
             tanhArgument = b;
             tanhValue = tb;
             const double lIter = sl + nonlinear * tb + linear * b;
             const double h = qConstant - effectiveDamping * b - lIter;
-            const double th = math::Tanh(h);
+            const double th = evalTanh(h);
             const double residual = b - sb - nonlinear * th - linear * h;
             const double dl = nonlinear * (1.0 - tb * tb) + linear;
             const double derivative = 1.0 + (nonlinear * (1.0 - th * th) + linear) * (effectiveDamping + dl);
@@ -386,18 +605,25 @@ private:
             if (math::Abs(delta) < kTolerance)
                 return;
         }
-        b = SolveBracketed(b, nonlinear, qConstant, effectiveDamping, linear);
+        b = SolveBracketed<UseEstrin>(b, nonlinear, qConstant, effectiveDamping, linear);
         tanhArgument = b;
-        tanhValue = math::Tanh(b);
+        tanhValue = evalTanh(b);
     }
 
+    template <bool UseEstrin = false>
     double SolveBracketed(double b, double nonlinear, double qConstant,
                           double effectiveDamping, double linear) const noexcept
     {
+        const auto evalTanh = [](double x) noexcept {
+            if constexpr (UseEstrin)
+                return math::TanhEstrin(x);
+            else
+                return math::Tanh(x);
+        };
         const auto evaluate = [&](double x, double& derivative) noexcept {
-            const double tx = math::Tanh(x);
+            const double tx = evalTanh(x);
             const double h = qConstant - effectiveDamping * x - (sl + nonlinear * tx + linear * x);
-            const double th = math::Tanh(h);
+            const double th = evalTanh(h);
             derivative = 1.0 + (nonlinear * (1.0 - th * th) + linear)
                              * (effectiveDamping + nonlinear * (1.0 - tx * tx) + linear);
             return x - sb - nonlinear * th - linear * h;

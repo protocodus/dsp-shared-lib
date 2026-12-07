@@ -218,14 +218,16 @@ inline LossSectionDesign DesignBendingLoss(double factor, double inharmonicity,
 }
 
 // Two-relaxation passive minimum-phase pole-zero section for constant-angle
-// loss (`delta`) and optional square-root viscous air damping (`airRoot`).
+// loss (`delta`), optional square-root viscous air damping (`airRoot`), and
+// optional quadratic frequency-dependent viscous loss (`viscous`).
 inline LossSectionDesign DesignConstantLoss(double delta, double airRoot,
                                             double inharmonicity,
                                             double fundamental,
-                                            double sampleRate) noexcept
+                                            double sampleRate,
+                                            double viscous = 0.0) noexcept
 {
     LossSectionDesign section;
-    if (!(delta > 0.0 || airRoot > 0.0) || !(inharmonicity >= 0.0)
+    if (!(delta > 0.0 || airRoot > 0.0 || viscous > 0.0) || !(inharmonicity >= 0.0)
         || !(fundamental > 0.0) || !(sampleRate > 0.0))
         return section;
 
@@ -246,11 +248,15 @@ inline LossSectionDesign DesignConstantLoss(double delta, double airRoot,
     }
     const double top = below;
     const double sqrtFund = math::Sqrt(fundamental);
+    const double fundSq = fundamental * fundamental;
 
     const auto rateAt = [&] (double partial) noexcept {
         const double frequency = fundamental * StretchedPartial(partial, inharmonicity);
-        return math::kPi * frequency * delta
-             + (airRoot > 0.0 ? airRoot * (math::Sqrt(frequency) - sqrtFund) : 0.0);
+        double rate = math::kPi * frequency * delta
+                    + (airRoot > 0.0 ? airRoot * (math::Sqrt(frequency) - sqrtFund) : 0.0);
+        if (viscous > 0.0)
+            rate += viscous * 4.0 * math::kPi * math::kPi * (frequency * frequency - fundSq);
+        return rate;
     };
     const auto partialAt = [&] (double rate) noexcept {
         double lower = 1.0;

@@ -30,12 +30,12 @@ namespace detail {
 
 inline float FlushState(float x, float threshold) noexcept
 {
-    return math::Abs(x) < threshold ? 0.0f : x;
+    return math::FlushTiny(x, threshold);
 }
 
 inline double FlushState(double x, double threshold) noexcept
 {
-    return math::Abs(x) < threshold ? 0.0 : x;
+    return math::FlushTiny(x, threshold);
 }
 
 inline math::Double2 FlushState(math::Double2 x, double threshold) noexcept
@@ -43,9 +43,54 @@ inline math::Double2 FlushState(math::Double2 x, double threshold) noexcept
     return math::FlushTiny(x, threshold);
 }
 
+inline math::Float2 FlushState(math::Float2 x, float threshold) noexcept
+{
+    return math::FlushTiny(x, threshold);
+}
+
 inline double FlushDenorm(double x) noexcept { return math::FlushDenormal(x); }
 inline float FlushDenorm(float x) noexcept { return math::FlushDenormal(x); }
+inline math::Float2 FlushDenorm(math::Float2 x) noexcept { return math::FlushDenormal(x); }
 inline math::Double2 FlushDenorm(math::Double2 x) noexcept { return math::FlushDenormal(x); }
+
+inline void ClearSampleLane(float& s, int lane) noexcept
+{
+    if (lane == 0)
+        s = 0.0f;
+}
+
+inline void ClearSampleLane(double& s, int lane) noexcept
+{
+    if (lane == 0)
+        s = 0.0;
+}
+
+inline void ClearSampleLane(math::Float2& s, int lane) noexcept
+{
+    if (lane == 0)
+        s = math::Float2::Of(0.0f, s[1]);
+    else if (lane == 1)
+        s = math::Float2::Of(s[0], 0.0f);
+}
+
+inline void ClearSampleLane(math::Double2& s, int lane) noexcept
+{
+    if (lane == 0)
+        s = math::Double2::Of(0.0, s[1]);
+    else if (lane == 1)
+        s = math::Double2::Of(s[0], 0.0);
+}
+
+inline void ClearSampleLane(math::Float4& s, int lane) noexcept
+{
+    if (lane >= 0 && lane < 4)
+    {
+        float lanes[4] {};
+        s.Store(lanes);
+        lanes[lane] = 0.0f;
+        s = math::Float4::Load(lanes);
+    }
+}
 
 } // namespace detail
 
@@ -63,9 +108,15 @@ struct PolyphaseAllpass1
         y1 = Sample{};
     }
 
+    void ClearLane(int lane) noexcept
+    {
+        detail::ClearSampleLane(x1, lane);
+        detail::ClearSampleLane(y1, lane);
+    }
+
     void FlushTiny(double threshold = 1.0e-20) noexcept
     {
-        if constexpr (std::is_same_v<Sample, float>)
+        if constexpr (std::is_same_v<Sample, float> || std::is_same_v<Sample, math::Float2>)
         {
             x1 = detail::FlushState(x1, static_cast<float>(threshold));
             y1 = detail::FlushState(y1, static_cast<float>(threshold));
@@ -80,7 +131,7 @@ struct PolyphaseAllpass1
     Sample Process(Sample x) noexcept
     {
         Sample y {};
-        if constexpr (std::is_same_v<Sample, float>)
+        if constexpr (std::is_same_v<Sample, float> || std::is_same_v<Sample, math::Float2>)
             y = static_cast<float>(a) * (x - y1) + x1;
         else
             y = a * (x - y1) + x1;
@@ -127,13 +178,22 @@ public:
         dnDelay_ = Sample{};
     }
 
+    void ClearLane(int lane) noexcept
+    {
+        for (auto& st : upA_) st.ClearLane(lane);
+        for (auto& st : upB_) st.ClearLane(lane);
+        for (auto& st : dnA_) st.ClearLane(lane);
+        for (auto& st : dnB_) st.ClearLane(lane);
+        detail::ClearSampleLane(dnDelay_, lane);
+    }
+
     void FlushTiny(double threshold = 1.0e-20) noexcept
     {
         for (auto& st : upA_) st.FlushTiny(threshold);
         for (auto& st : upB_) st.FlushTiny(threshold);
         for (auto& st : dnA_) st.FlushTiny(threshold);
         for (auto& st : dnB_) st.FlushTiny(threshold);
-        if constexpr (std::is_same_v<Sample, float>)
+        if constexpr (std::is_same_v<Sample, float> || std::is_same_v<Sample, math::Float2>)
             dnDelay_ = detail::FlushState(dnDelay_, static_cast<float>(threshold));
         else
             dnDelay_ = detail::FlushState(dnDelay_, threshold);
@@ -160,7 +220,7 @@ public:
             a = dnA_[i].Process(a);
         for (std::size_t i = 0; i < OrderB; ++i)
             b = dnB_[i].Process(b);
-        if constexpr (std::is_same_v<Sample, float>)
+        if constexpr (std::is_same_v<Sample, float> || std::is_same_v<Sample, math::Float2>)
             return 0.5f * (a + b);
         else
             return 0.5 * (a + b);

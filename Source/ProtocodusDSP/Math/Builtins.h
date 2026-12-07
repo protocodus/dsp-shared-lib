@@ -193,6 +193,22 @@ inline double Round(double x) noexcept
 inline double FlushDenormal(double x) noexcept { return Abs(x) < 1.0e-100 ? 0.0 : x; }
 inline float FlushDenormal(float x) noexcept { return Abs(x) < 1.0e-20f ? 0.0f : x; }
 
+// Flush magnitudes strictly below threshold, -0.0, and NaN to +0.0 while
+// preserving +-Inf and values with |x| >= threshold bit-for-bit.
+inline double FlushTiny(double x, double threshold = 1.0e-100) noexcept
+{
+    const std::uint64_t tBits = threshold > 0.0 ? BitsOf(threshold) : 0ull;
+    const std::uint64_t mag = BitsOf(x) & 0x7fffffffffffffffull;
+    return (mag >= tBits && mag <= 0x7ff0000000000000ull) ? x : 0.0;
+}
+
+inline float FlushTiny(float x, float threshold = 1.0e-18f) noexcept
+{
+    const std::uint32_t tBits = threshold > 0.0f ? BitsOf(threshold) : 0u;
+    const std::uint32_t mag = BitsOf(x) & 0x7fffffffu;
+    return (mag >= tBits && mag <= 0x7f800000u) ? x : 0.0f;
+}
+
 // IEEE-754 subnormal predicates via bit inspection (safe under FTZ/DAZ).
 inline bool IsSubnormal(float x) noexcept
 {

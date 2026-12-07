@@ -98,6 +98,38 @@ struct Float4
     Float4& operator/=(Float4 o) noexcept { v /= o.v; return *this; }
 } __attribute__((packed, aligned(4)));
 
+// Barrier-free 2-float lane pair (alignof == 4). Unlike Float2, operations omit
+// KeepFloat2Width inline-asm barriers, allowing FMA contraction and avoiding
+// register-width masking; this gives up cross-target rounding identity and
+// upper-lane scrubbing on x86-64 in exchange for higher throughput in long
+// dependent float2 recurrences (e.g., dual-polarization waveguide strings).
+struct Float2Fast
+{
+    typedef float Lanes __attribute__((vector_size(8)));
+    Lanes v;
+
+    static Float2Fast Of(float lane0, float lane1) noexcept { return {Lanes{lane0, lane1}}; }
+    static Float2Fast Splat(float x) noexcept { return Of(x, x); }
+    static Float2Fast Load(const float* p) noexcept
+    {
+        Float2Fast out;
+        __builtin_memcpy(&out, p, sizeof out);
+        return out;
+    }
+    void Store(float* p) const noexcept { __builtin_memcpy(p, this, sizeof *this); }
+    float operator[](int lane) const noexcept { return v[lane]; }
+
+    Float2Fast operator+(Float2Fast o) const noexcept { return {v + o.v}; }
+    Float2Fast operator-(Float2Fast o) const noexcept { return {v - o.v}; }
+    Float2Fast operator*(Float2Fast o) const noexcept { return {v * o.v}; }
+    Float2Fast operator/(Float2Fast o) const noexcept { return {v / o.v}; }
+    Float2Fast operator-() const noexcept { return {-v}; }
+    Float2Fast& operator+=(Float2Fast o) noexcept { v += o.v; return *this; }
+    Float2Fast& operator-=(Float2Fast o) noexcept { v -= o.v; return *this; }
+    Float2Fast& operator*=(Float2Fast o) noexcept { v *= o.v; return *this; }
+    Float2Fast& operator/=(Float2Fast o) noexcept { v /= o.v; return *this; }
+} __attribute__((packed, aligned(4)));
+
 struct Int4
 {
     typedef std::int32_t Lanes __attribute__((vector_size(16)));
@@ -227,15 +259,23 @@ inline Float4 ToFloat4(Int4 x) noexcept
 
 inline Double2 MulAdd(Double2 addend, Double2 a, Double2 b) noexcept { return {addend.v + a.v * b.v}; }
 inline Double2 MulSub(Double2 minuend, Double2 a, Double2 b) noexcept { return {minuend.v - a.v * b.v}; }
+inline Float2Fast MulAdd(Float2Fast addend, Float2Fast a, Float2Fast b) noexcept { return {addend.v + a.v * b.v}; }
+inline Float2Fast MulSub(Float2Fast minuend, Float2Fast a, Float2Fast b) noexcept { return {minuend.v - a.v * b.v}; }
 inline Float4 MulAdd(Float4 addend, Float4 a, Float4 b) noexcept { return {addend.v + a.v * b.v}; }
 inline Float4 MulSub(Float4 minuend, Float4 a, Float4 b) noexcept { return {minuend.v - a.v * b.v}; }
 
 // Each lane as Builtins.h's Min and Max: a < b ? a : b and a > b ? a : b.
 inline Double2 Min(Double2 a, Double2 b) noexcept { return {a.v < b.v ? a.v : b.v}; }
 inline Double2 Max(Double2 a, Double2 b) noexcept { return {a.v > b.v ? a.v : b.v}; }
+inline Float2Fast Min(Float2Fast a, Float2Fast b) noexcept { return {a.v < b.v ? a.v : b.v}; }
+inline Float2Fast Max(Float2Fast a, Float2Fast b) noexcept { return {a.v > b.v ? a.v : b.v}; }
 inline Float4 Min(Float4 a, Float4 b) noexcept { return {a.v < b.v ? a.v : b.v}; }
 inline Float4 Max(Float4 a, Float4 b) noexcept { return {a.v > b.v ? a.v : b.v}; }
 inline Double2 Clamp(Double2 x, Double2 low, Double2 high) noexcept
+{
+    return {x.v < low.v ? low.v : (x.v > high.v ? high.v : x.v)};
+}
+inline Float2Fast Clamp(Float2Fast x, Float2Fast low, Float2Fast high) noexcept
 {
     return {x.v < low.v ? low.v : (x.v > high.v ? high.v : x.v)};
 }
@@ -270,11 +310,31 @@ inline Float4 FlushDenormal(Float4 x) noexcept
     return {Abs(x).v < threshold.v ? zero.v : x.v};
 }
 
+inline Float2Fast Abs(Float2Fast x) noexcept
+{
+    typedef std::uint32_t Bits __attribute__((vector_size(8)));
+    Bits bits;
+    MemCopy(&bits, &x, sizeof bits);
+    bits &= Bits{0x7fffffffu, 0x7fffffffu};
+    Float2Fast out;
+    MemCopy(&out, &bits, sizeof out);
+    return out;
+}
+
+inline Float2Fast FlushDenormal(Float2Fast x) noexcept
+{
+    const Float2Fast threshold = Float2Fast::Splat(1.0e-20f);
+    const Float2Fast zero = Float2Fast::Splat(0.0f);
+    return {Abs(x).v < threshold.v ? zero.v : x.v};
+}
+
 #if defined(PROTOCODUSDSP_ELEMENTWISE_SQRT)
 inline Double2 Sqrt(Double2 x) noexcept { return {__builtin_elementwise_sqrt(x.v)}; }
+inline Float2Fast Sqrt(Float2Fast x) noexcept { return {__builtin_elementwise_sqrt(x.v)}; }
 inline Float4 Sqrt(Float4 x) noexcept { return {__builtin_elementwise_sqrt(x.v)}; }
 #else
 inline Double2 Sqrt(Double2 x) noexcept { return Double2::Of(Sqrt(x.v[0]), Sqrt(x.v[1])); }
+inline Float2Fast Sqrt(Float2Fast x) noexcept { return Float2Fast::Of(Sqrt(x.v[0]), Sqrt(x.v[1])); }
 inline Float4 Sqrt(Float4 x) noexcept { return Float4::Of(Sqrt(x.v[0]), Sqrt(x.v[1]), Sqrt(x.v[2]), Sqrt(x.v[3])); }
 #endif
 
@@ -324,6 +384,32 @@ struct Float4
     Float4& operator-=(Float4 o) noexcept { return *this = *this - o; }
     Float4& operator*=(Float4 o) noexcept { return *this = *this * o; }
     Float4& operator/=(Float4 o) noexcept { return *this = *this / o; }
+};
+
+// Barrier-free 2-float lane pair (alignof == 4). Unlike Float2, operations omit
+// KeepFloat2Width inline-asm barriers, allowing FMA contraction and avoiding
+// register-width masking; this gives up cross-target rounding identity and
+// upper-lane scrubbing on x86-64 in exchange for higher throughput in long
+// dependent float2 recurrences (e.g., dual-polarization waveguide strings).
+struct Float2Fast
+{
+    float v[2];
+
+    static Float2Fast Of(float lane0, float lane1) noexcept { return {{lane0, lane1}}; }
+    static Float2Fast Splat(float x) noexcept { return Of(x, x); }
+    static Float2Fast Load(const float* p) noexcept { return {{p[0], p[1]}}; }
+    void Store(float* p) const noexcept { p[0] = v[0]; p[1] = v[1]; }
+    float operator[](int lane) const noexcept { return v[lane]; }
+
+    Float2Fast operator+(Float2Fast o) const noexcept { return {{v[0] + o.v[0], v[1] + o.v[1]}}; }
+    Float2Fast operator-(Float2Fast o) const noexcept { return {{v[0] - o.v[0], v[1] - o.v[1]}}; }
+    Float2Fast operator*(Float2Fast o) const noexcept { return {{v[0] * o.v[0], v[1] * o.v[1]}}; }
+    Float2Fast operator/(Float2Fast o) const noexcept { return {{v[0] / o.v[0], v[1] / o.v[1]}}; }
+    Float2Fast operator-() const noexcept { return {{-v[0], -v[1]}}; }
+    Float2Fast& operator+=(Float2Fast o) noexcept { return *this = *this + o; }
+    Float2Fast& operator-=(Float2Fast o) noexcept { return *this = *this - o; }
+    Float2Fast& operator*=(Float2Fast o) noexcept { return *this = *this * o; }
+    Float2Fast& operator/=(Float2Fast o) noexcept { return *this = *this / o; }
 };
 
 struct Int4
@@ -444,6 +530,14 @@ inline Double2 MulSub(Double2 minuend, Double2 a, Double2 b) noexcept
 {
     return {{minuend.v[0] - a.v[0] * b.v[0], minuend.v[1] - a.v[1] * b.v[1]}};
 }
+inline Float2Fast MulAdd(Float2Fast addend, Float2Fast a, Float2Fast b) noexcept
+{
+    return {{addend.v[0] + a.v[0] * b.v[0], addend.v[1] + a.v[1] * b.v[1]}};
+}
+inline Float2Fast MulSub(Float2Fast minuend, Float2Fast a, Float2Fast b) noexcept
+{
+    return {{minuend.v[0] - a.v[0] * b.v[0], minuend.v[1] - a.v[1] * b.v[1]}};
+}
 inline Float4 MulAdd(Float4 addend, Float4 a, Float4 b) noexcept
 {
     return {{addend.v[0] + a.v[0] * b.v[0], addend.v[1] + a.v[1] * b.v[1], addend.v[2] + a.v[2] * b.v[2],
@@ -457,6 +551,8 @@ inline Float4 MulSub(Float4 minuend, Float4 a, Float4 b) noexcept
 
 inline Double2 Min(Double2 a, Double2 b) noexcept { return {{Min(a.v[0], b.v[0]), Min(a.v[1], b.v[1])}}; }
 inline Double2 Max(Double2 a, Double2 b) noexcept { return {{Max(a.v[0], b.v[0]), Max(a.v[1], b.v[1])}}; }
+inline Float2Fast Min(Float2Fast a, Float2Fast b) noexcept { return {{Min(a.v[0], b.v[0]), Min(a.v[1], b.v[1])}}; }
+inline Float2Fast Max(Float2Fast a, Float2Fast b) noexcept { return {{Max(a.v[0], b.v[0]), Max(a.v[1], b.v[1])}}; }
 inline Float4 Min(Float4 a, Float4 b) noexcept
 {
     return {{Min(a.v[0], b.v[0]), Min(a.v[1], b.v[1]), Min(a.v[2], b.v[2]), Min(a.v[3], b.v[3])}};
@@ -466,6 +562,10 @@ inline Float4 Max(Float4 a, Float4 b) noexcept
     return {{Max(a.v[0], b.v[0]), Max(a.v[1], b.v[1]), Max(a.v[2], b.v[2]), Max(a.v[3], b.v[3])}};
 }
 inline Double2 Clamp(Double2 x, Double2 low, Double2 high) noexcept
+{
+    return {{Clamp(x.v[0], low.v[0], high.v[0]), Clamp(x.v[1], low.v[1], high.v[1])}};
+}
+inline Float2Fast Clamp(Float2Fast x, Float2Fast low, Float2Fast high) noexcept
 {
     return {{Clamp(x.v[0], low.v[0], high.v[0]), Clamp(x.v[1], low.v[1], high.v[1])}};
 }
@@ -479,12 +579,18 @@ inline Double2 FlushDenormal(Double2 x) noexcept
 {
     return {{FlushDenormal(x.v[0]), FlushDenormal(x.v[1])}};
 }
+inline Float2Fast Abs(Float2Fast x) noexcept { return {{Abs(x.v[0]), Abs(x.v[1])}}; }
+inline Float2Fast FlushDenormal(Float2Fast x) noexcept
+{
+    return {{FlushDenormal(x.v[0]), FlushDenormal(x.v[1])}};
+}
 inline Float4 Abs(Float4 x) noexcept { return {{Abs(x.v[0]), Abs(x.v[1]), Abs(x.v[2]), Abs(x.v[3])}}; }
 inline Float4 FlushDenormal(Float4 x) noexcept
 {
     return {{FlushDenormal(x.v[0]), FlushDenormal(x.v[1]), FlushDenormal(x.v[2]), FlushDenormal(x.v[3])}};
 }
 inline Double2 Sqrt(Double2 x) noexcept { return {{Sqrt(x.v[0]), Sqrt(x.v[1])}}; }
+inline Float2Fast Sqrt(Float2Fast x) noexcept { return {{Sqrt(x.v[0]), Sqrt(x.v[1])}}; }
 inline Float4 Sqrt(Float4 x) noexcept { return {{Sqrt(x.v[0]), Sqrt(x.v[1]), Sqrt(x.v[2]), Sqrt(x.v[3])}}; }
 
 #endif
@@ -608,6 +714,7 @@ inline Float2 Sqrt(Float2 x) noexcept
 // double inside a struct is aligned to 4.
 static_assert(sizeof(Double2) == 16 && alignof(Double2) == 8, "two doubles, aligned as one");
 static_assert(sizeof(Float2) == 8 && alignof(Float2) == 4, "two floats, aligned as one");
+static_assert(sizeof(Float2Fast) == 8 && alignof(Float2Fast) == 4, "two floats, aligned as one, barrier-free");
 static_assert(sizeof(Float4) == 16 && alignof(Float4) == 4, "four floats, aligned as one");
 static_assert(sizeof(Int4) == 16 && alignof(Int4) == 4 && alignof(Int4) <= 8, "four ints, aligned as one");
 static_assert(sizeof(UInt4) == 16 && alignof(UInt4) == 4 && alignof(UInt4) <= 8, "four uints, aligned as one");
@@ -651,6 +758,19 @@ inline Float2& operator+=(Float2& a, float b) noexcept { return a += Float2::Spl
 inline Float2& operator-=(Float2& a, float b) noexcept { return a -= Float2::Splat(b); }
 inline Float2& operator*=(Float2& a, float b) noexcept { return a *= Float2::Splat(b); }
 inline Float2& operator/=(Float2& a, float b) noexcept { return a /= Float2::Splat(b); }
+
+inline Float2Fast operator+(Float2Fast a, float b) noexcept { return a + Float2Fast::Splat(b); }
+inline Float2Fast operator+(float a, Float2Fast b) noexcept { return Float2Fast::Splat(a) + b; }
+inline Float2Fast operator-(Float2Fast a, float b) noexcept { return a - Float2Fast::Splat(b); }
+inline Float2Fast operator-(float a, Float2Fast b) noexcept { return Float2Fast::Splat(a) - b; }
+inline Float2Fast operator*(Float2Fast a, float b) noexcept { return a * Float2Fast::Splat(b); }
+inline Float2Fast operator*(float a, Float2Fast b) noexcept { return Float2Fast::Splat(a) * b; }
+inline Float2Fast operator/(Float2Fast a, float b) noexcept { return a / Float2Fast::Splat(b); }
+inline Float2Fast operator/(float a, Float2Fast b) noexcept { return Float2Fast::Splat(a) / b; }
+inline Float2Fast& operator+=(Float2Fast& a, float b) noexcept { return a += Float2Fast::Splat(b); }
+inline Float2Fast& operator-=(Float2Fast& a, float b) noexcept { return a -= Float2Fast::Splat(b); }
+inline Float2Fast& operator*=(Float2Fast& a, float b) noexcept { return a *= Float2Fast::Splat(b); }
+inline Float2Fast& operator/=(Float2Fast& a, float b) noexcept { return a /= Float2Fast::Splat(b); }
 
 inline Int4 operator+(Int4 a, std::int32_t b) noexcept { return a + Int4::Splat(b); }
 inline Int4 operator+(std::int32_t a, Int4 b) noexcept { return Int4::Splat(a) + b; }
@@ -731,18 +851,61 @@ inline bool AnyMagBitsExceed(Double2 x, std::uint64_t limitBits) noexcept
 
 inline Double2 FlushTiny(Double2 x, double threshold = 1.0e-100) noexcept
 {
+    const std::uint64_t tBits = threshold > 0.0 ? BitsOf(threshold) : 0ull;
 #if defined(PROTOCODUSDSP_VECTOR_LANES)
-    const Double2 thr = Double2::Splat(threshold);
-    const Double2 zero = Double2::Splat(0.0);
-    return {Abs(x).v < thr.v ? zero.v : x.v};
+    typedef std::uint64_t U2 __attribute__((vector_size(16)));
+    typedef std::int64_t I2 __attribute__((vector_size(16)));
+    U2 bits;
+    MemCopy(&bits, &x, sizeof bits);
+    const U2 mag = bits & U2{0x7fffffffffffffffull, 0x7fffffffffffffffull};
+    const I2 keep = (mag >= U2{tBits, tBits}) & (mag <= U2{0x7ff0000000000000ull, 0x7ff0000000000000ull});
+    bits &= (U2)keep;
+    Double2 out;
+    MemCopy(&out, &bits, sizeof out);
+    return out;
 #else
-    return Double2::Of(Abs(x.v[0]) < threshold ? 0.0 : x.v[0], Abs(x.v[1]) < threshold ? 0.0 : x.v[1]);
+    const auto clean = [tBits](double v) noexcept {
+        const std::uint64_t mag = BitsOf(v) & 0x7fffffffffffffffull;
+        return (mag >= tBits && mag <= 0x7ff0000000000000ull) ? v : 0.0;
+    };
+    return Double2::Of(clean(x.v[0]), clean(x.v[1]));
 #endif
 }
 
 inline Float4 FlushTiny(Float4 x, float threshold = 1.0e-18f) noexcept
 {
-    return Select(Abs(x) < Float4::Splat(threshold), Float4::Splat(0.0f), x);
+    const std::uint32_t tBits = threshold > 0.0f ? BitsOf(threshold) : 0u;
+    const UInt4 mag = BitsOf(x) & 0x7fffffffu;
+    const Int4 keep = (mag >= UInt4::Splat(tBits)) & (mag <= UInt4::Splat(0x7f800000u));
+    return Select(keep, x, Float4::Splat(0.0f));
+}
+
+inline Float2 FlushTiny(Float2 x, float threshold = 1.0e-18f) noexcept
+{
+    return Float2::Of(FlushTiny(x[0], threshold), FlushTiny(x[1], threshold));
+}
+
+inline Float2Fast FlushTiny(Float2Fast x, float threshold = 1.0e-18f) noexcept
+{
+    const std::uint32_t tBits = threshold > 0.0f ? BitsOf(threshold) : 0u;
+#if defined(PROTOCODUSDSP_VECTOR_LANES)
+    typedef std::uint32_t U2 __attribute__((vector_size(8)));
+    typedef std::int32_t I2 __attribute__((vector_size(8)));
+    U2 bits;
+    MemCopy(&bits, &x, sizeof bits);
+    const U2 mag = bits & U2{0x7fffffffu, 0x7fffffffu};
+    const I2 keep = (mag >= U2{tBits, tBits}) & (mag <= U2{0x7f800000u, 0x7f800000u});
+    bits &= (U2)keep;
+    Float2Fast out;
+    MemCopy(&out, &bits, sizeof out);
+    return out;
+#else
+    const auto clean = [tBits](float v) noexcept {
+        const std::uint32_t mag = BitsOf(v) & 0x7fffffffu;
+        return (mag >= tBits && mag <= 0x7f800000u) ? v : 0.0f;
+    };
+    return Float2Fast::Of(clean(x.v[0]), clean(x.v[1]));
+#endif
 }
 
 inline Double2 Sanitize(Double2 x, double limit) noexcept
@@ -789,6 +952,7 @@ inline float Sum(Float2 x) noexcept
 }
 #undef PROTOCODUSDSP_NEON_FLOAT2
 inline float Sum(Float4 x) noexcept { return (x.v[0] + x.v[1]) + (x.v[2] + x.v[3]); }
+inline float Sum(Float2Fast x) noexcept { return x.v[0] + x.v[1]; }
 
 // Lane 0 of each, and lane 1 of each: two two-lane results gathered for a
 // store or a further step.
@@ -796,9 +960,12 @@ inline Double2 Low(Double2 a, Double2 b) noexcept { return Double2::Of(a.v[0], b
 inline Double2 High(Double2 a, Double2 b) noexcept { return Double2::Of(a.v[1], b.v[1]); }
 inline Float2 Low(Float2 a, Float2 b) noexcept { return Float2::Of(a.v[0], b.v[0]); }
 inline Float2 High(Float2 a, Float2 b) noexcept { return Float2::Of(a.v[1], b.v[1]); }
+inline Float2Fast Low(Float2Fast a, Float2Fast b) noexcept { return Float2Fast::Of(a.v[0], b.v[0]); }
+inline Float2Fast High(Float2Fast a, Float2Fast b) noexcept { return Float2Fast::Of(a.v[1], b.v[1]); }
 
 inline Double2 Swapped(Double2 x) noexcept { return Double2::Of(x.v[1], x.v[0]); }
 inline Float2 Swapped(Float2 x) noexcept { return Float2::Of(x.v[1], x.v[0]); }
+inline Float2Fast Swapped(Float2Fast x) noexcept { return Float2Fast::Of(x.v[1], x.v[0]); }
 
 inline Double2 Clamp(Double2 x, double low, double high) noexcept
 {
@@ -808,6 +975,11 @@ inline Double2 Clamp(Double2 x, double low, double high) noexcept
 inline Float2 Clamp(Float2 x, float low, float high) noexcept
 {
     return Clamp(x, Float2::Splat(low), Float2::Splat(high));
+}
+
+inline Float2Fast Clamp(Float2Fast x, float low, float high) noexcept
+{
+    return Clamp(x, Float2Fast::Splat(low), Float2Fast::Splat(high));
 }
 
 inline Float4 Clamp(Float4 x, float low, float high) noexcept
@@ -1131,6 +1303,50 @@ inline Double2 Tanh(Double2 x) noexcept
         return x + x * z * (p / q);
     }
     return Double2::Of(Tanh(x.v[0]), Tanh(x.v[1]));
+}
+
+inline Double2 TanhEstrin(Double2 x) noexcept
+{
+    if (!AnyMagBitsExceed(x, 0x3fe3ffffffffffffull)) // both lanes |x| < 0.625
+    {
+        const Double2 s = x * x;
+        const Double2 s2 = s * s;
+        const Double2 s4 = s2 * s2;
+        const Double2 p01 = MulAdd(Double2::Splat(detail::kTanhEstrin0), s, Double2::Splat(detail::kTanhEstrin1));
+        const Double2 p23 = MulAdd(Double2::Splat(detail::kTanhEstrin2), s, Double2::Splat(detail::kTanhEstrin3));
+        const Double2 p45 = MulAdd(Double2::Splat(detail::kTanhEstrin4), s, Double2::Splat(detail::kTanhEstrin5));
+        const Double2 p67 = MulAdd(Double2::Splat(detail::kTanhEstrin6), s, Double2::Splat(detail::kTanhEstrin7));
+        const Double2 p89 = MulAdd(Double2::Splat(detail::kTanhEstrin8), s, Double2::Splat(detail::kTanhEstrin9));
+        const Double2 p03 = MulAdd(p01, s2, p23);
+        const Double2 p47 = MulAdd(p45, s2, p67);
+        const Double2 p8a = MulAdd(p89, s2, Double2::Splat(detail::kTanhEstrin10));
+        const Double2 r = MulAdd(MulAdd(p03, s4, p47), s4 * s4, p8a);
+        return x * MulAdd(Double2::Splat(1.0), s, r);
+    }
+    return Double2::Of(TanhEstrin(x.v[0]), TanhEstrin(x.v[1]));
+}
+
+inline Double2 Log2Fast(Double2 x) noexcept
+{
+    if (x.v[0] >= 2.2250738585072014e-308 && x.v[0] < detail::kInfinity
+        && x.v[1] >= 2.2250738585072014e-308 && x.v[1] < detail::kInfinity)
+    {
+        const std::uint64_t b0 = BitsOf(x.v[0]);
+        const std::uint64_t b1 = BitsOf(x.v[1]);
+        const Double2 e = Double2::Of(static_cast<double>(static_cast<int>((b0 >> 52) & 0x7ffull) - 1023),
+                                      static_cast<double>(static_cast<int>((b1 >> 52) & 0x7ffull) - 1023));
+        const Double2 m = Double2::Of(DoubleFromBits((b0 & 0x000fffffffffffffull) | 0x3ff0000000000000ull),
+                                      DoubleFromBits((b1 & 0x000fffffffffffffull) | 0x3ff0000000000000ull));
+        const Double2 t = m - Double2::Splat(1.0);
+        const Double2 q = MulAdd(Double2::Splat(detail::kLog2FastQ0), t,
+            MulAdd(Double2::Splat(detail::kLog2FastQ1), t,
+                MulAdd(Double2::Splat(detail::kLog2FastQ2), t,
+                    MulAdd(Double2::Splat(detail::kLog2FastQ3), t,
+                        MulAdd(Double2::Splat(detail::kLog2FastQ4), t, Double2::Splat(detail::kLog2FastQ5))))));
+        const Double2 poly = MulAdd(t, t * (t - Double2::Splat(1.0)), q);
+        return e + poly;
+    }
+    return Double2::Of(Log2Fast(x.v[0]), Log2Fast(x.v[1]));
 }
 
 inline Double2 DecibelsToGain(Double2 decibels) noexcept

@@ -208,6 +208,69 @@ void CheckCustomComparatorAndState() {
     CHECK(customMax.Count() == 0);
 }
 
+void CheckVariableWidthWindows() {
+    // 1. Growing & shrinking variable-width windows matching brute-force max/min.
+    constexpr int kCount = 128;
+    std::array<double, kCount> data{};
+    for (int i = 0; i < kCount; ++i)
+        data[static_cast<std::size_t>(i)] =
+            std::sin(0.37 * static_cast<double>(i)) + 0.5 * std::cos(1.13 * static_cast<double>(i));
+
+    SlidingMaximum<double, 64> varMax;
+    SlidingMinimum<double, 64> varMin;
+    static_assert(alignof(decltype(varMax)) <= 8, "Rack heap alignment");
+    static_assert(alignof(decltype(varMin)) <= 8, "Rack heap alignment");
+
+    // Half-width grows slowly with k (like MorphEngine's upper-band envelope),
+    // then shrinks back toward the end so both lo and hi step irregularly.
+    int curRight = -1;
+    for (int k = 0; k < kCount; ++k) {
+        const int half = k < 96 ? (2 + static_cast<int>(0.08f * static_cast<float>(k)))
+                                : std::max(0, 9 - (k - 96) / 3);
+        const int lo = std::max(0, k - half);
+        const int hi = std::min(kCount - 1, k + half);
+        while (curRight < hi) {
+            ++curRight;
+            const double v = data[static_cast<std::size_t>(curRight)];
+            varMax.PushAt(curRight, v);
+            varMin.PushAt(curRight, v);
+        }
+        varMax.ExpireBefore(lo);
+        varMin.ExpireBefore(lo);
+        CHECK(!varMax.Empty() && !varMin.Empty());
+        const double bruteMax = *std::max_element(data.begin() + lo, data.begin() + hi + 1);
+        const double bruteMin = *std::min_element(data.begin() + lo, data.begin() + hi + 1);
+        CHECK(varMax.Current() == bruteMax);
+        CHECK(varMin.Current() == bruteMin);
+    }
+
+    // 2. Expiring past all pushed indices empties cleanly, then resumes.
+    varMax.ExpireBefore(kCount);
+    varMin.ExpireBefore(kCount);
+    CHECK(varMax.Empty() && varMax.Count() == 0);
+    CHECK(varMin.Empty() && varMin.Count() == 0);
+    CHECK(varMax.PushAt(kCount, 3.25) == 3.25);
+    CHECK(varMin.PushAt(kCount, 3.25) == 3.25);
+
+    // 3. Negative indices and ties: newer equal value survives expiry of older tie.
+    SlidingMaximum<int, 8> negMax;
+    CHECK(negMax.PushAt(-4, 10) == 10);
+    CHECK(negMax.PushAt(-2, 10) == 10);
+    CHECK(negMax.PushAt(-1, 5) == 10);
+    negMax.ExpireBefore(-3); // drops -4; -2 (value 10) remains
+    CHECK(!negMax.Empty() && negMax.Current() == 10 && negMax.Count() == 2);
+    negMax.ExpireBefore(-1); // drops -2; -1 (value 5) becomes front
+    CHECK(!negMax.Empty() && negMax.Current() == 5 && negMax.Count() == 1);
+
+    // 4. Signed 64-bit indices well beyond INT_MAX (e.g., > 24h at 192 kHz) work without overflow.
+    SlidingMaximum<int, 8> longMax;
+    const std::int64_t base = 10000000000LL;
+    CHECK(longMax.PushAt(base + 0, 42) == 42);
+    CHECK(longMax.PushAt(base + 3, 19) == 42);
+    longMax.ExpireBefore(base + 1);
+    CHECK(!longMax.Empty() && longMax.Current() == 19 && longMax.Count() == 1);
+}
+
 template <PeakRecovery recovery>
 void CheckStereoGuard(double release) {
     StereoPeakGuard<recovery> guard;
@@ -230,6 +293,7 @@ int main() {
     CheckMaximum<7>();
     CheckMaximum<16>();
     CheckCustomComparatorAndState();
+    CheckVariableWidthWindows();
     CheckStereoGuard<PeakRecovery::Decay>(0.75);
     CheckStereoGuard<PeakRecovery::Increment>(0.25);
     CheckExactCeiling();

@@ -45,6 +45,30 @@ constexpr double kLog10_2_128Lo = -0x1.0c0219dc1da99p-46;
 constexpr double kLog2_10 = 0x1.a934f0979a371p+1;
 constexpr double kInvSqrtPi = 0.56418958354775628695;
 
+// Degree-23 odd polynomial (degree-10 in s = x^2) for tanh(x) on |x| < 0.625,
+// evaluated in Estrin form (4 fused steps deep, no division).
+constexpr double kTanhEstrin0  = -3.33333333333333148e-01;
+constexpr double kTanhEstrin1  =  1.33333333333261500e-01;
+constexpr double kTanhEstrin2  = -5.39682539613069168e-02;
+constexpr double kTanhEstrin3  =  2.18694882598293727e-02;
+constexpr double kTanhEstrin4  = -8.86322982774347123e-03;
+constexpr double kTanhEstrin5  =  3.59205896987225019e-03;
+constexpr double kTanhEstrin6  = -1.45530928769224970e-03;
+constexpr double kTanhEstrin7  =  5.87437278861239988e-04;
+constexpr double kTanhEstrin8  = -2.30776158678562397e-04;
+constexpr double kTanhEstrin9  =  7.95995556195767229e-05;
+constexpr double kTanhEstrin10 = -1.72448740671528368e-05;
+
+// Table-free minimax polynomial Q_5(t) for log2(1 + t) = t + t*(t - 1)*Q_5(t)
+// on [0, 1), keeping endpoints exact (f(0) = 0, f(1) = 1), strictly monotonic,
+// and within 5.0e-7 without division.
+constexpr double kLog2FastQ0 = -4.42657077559841239e-01;
+constexpr double kLog2FastQ1 =  2.77754439722133539e-01;
+constexpr double kLog2FastQ2 = -1.94803602738011367e-01;
+constexpr double kLog2FastQ3 =  1.28389038388351362e-01;
+constexpr double kLog2FastQ4 = -6.20931989145069724e-02;
+constexpr double kLog2FastQ5 =  1.47837789075615077e-02;
+
 // k = round(y 2^s) for |y| < 2^(50 - s), halves to even, by adding 1.5
 // 2^(52 - s): the sum keeps no bits below 2^-s, and its low bits hold k.
 // rint would take one instruction from SSE4.1, which the Rack's baseline
@@ -361,6 +385,52 @@ inline double TanhFast(double x) noexcept
     const double t = position - static_cast<double>(i);
     const detail::CubicPiece& c = fine ? detail::kTanhFastFine[i - 32] : detail::kTanhFastTail[i];
     return Copysign(((c.c3 * t + c.c2) * t + c.c1) * t + c.c0, x);
+}
+
+// Division-free Estrin hyperbolic tangent on |x| < 0.625 (from Ceres),
+// falling back to Tanh(x) beyond. Ideal for Newton/RK4 inner loops where
+// floating-point division stalls the serial dependency chain.
+inline double TanhEstrin(double x) noexcept
+{
+    if (Abs(x) < 0.625)
+    {
+        const double s = x * x;
+        const double s2 = s * s;
+        const double s4 = s2 * s2;
+        const double p01 = detail::kTanhEstrin0 + s * detail::kTanhEstrin1;
+        const double p23 = detail::kTanhEstrin2 + s * detail::kTanhEstrin3;
+        const double p45 = detail::kTanhEstrin4 + s * detail::kTanhEstrin5;
+        const double p67 = detail::kTanhEstrin6 + s * detail::kTanhEstrin7;
+        const double p89 = detail::kTanhEstrin8 + s * detail::kTanhEstrin9;
+        const double p03 = p01 + s2 * p23;
+        const double p47 = p45 + s2 * p67;
+        const double p8a = p89 + s2 * detail::kTanhEstrin10;
+        const double r = (p03 + s4 * p47) + (s4 * s4) * p8a;
+        return x * (1.0 + s * r);
+    }
+    return Tanh(x);
+}
+
+// Table-free log2(x) without libm calls or division, within 5.0e-7 error for
+// positive x, strictly monotonic, and exact at powers of two (Log2Fast(2^k) == k).
+inline double Log2Fast(double x) noexcept
+{
+    if (!(x > 0.0 && x < detail::kInfinity))
+        return detail::LogEdge(x);
+    int bias = 0;
+    if (x < 2.2250738585072014e-308)
+    {
+        x *= 4503599627370496.0;
+        bias = -52;
+    }
+    const std::uint64_t bits = BitsOf(x);
+    const int exponent = static_cast<int>((bits >> 52) & 0x7ffull) - 1023 + bias;
+    const double m = DoubleFromBits((bits & 0x000fffffffffffffull) | 0x3ff0000000000000ull);
+    const double t = m - 1.0;
+    const double q = detail::kLog2FastQ0 + t * (detail::kLog2FastQ1 + t * (detail::kLog2FastQ2
+        + t * (detail::kLog2FastQ3 + t * (detail::kLog2FastQ4 + t * detail::kLog2FastQ5))));
+    const double poly = t + (t * (t - 1.0)) * q;
+    return static_cast<double>(exponent) + poly;
 }
 
 // Arctangent, within 2 ulp (Cephes atan).

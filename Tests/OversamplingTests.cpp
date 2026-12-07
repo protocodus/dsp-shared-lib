@@ -57,7 +57,10 @@ void CheckAlignment()
     static_assert(alignof(oversampling::AdaptivePolyphaseOversampler<double>) <= 8, "alignment > 8");
     static_assert(alignof(oversampling::KaiserHalfband2x<6>) <= 8, "alignment > 8");
     static_assert(alignof(oversampling::KaiserHalfband2xN<32, float, 3>) <= 8, "alignment > 8");
+    static_assert(alignof(oversampling::KaiserHalfbandUpsampler2xN<32, math::Double2, 2>) <= 8, "alignment > 8");
     static_assert(alignof(oversampling::IntegerFactorDecimator<32, 8, float, 2>) <= 8, "alignment > 8");
+    static_assert(alignof(oversampling::IntegerFactorDecimator<62, 4, double, 1>) <= 8, "alignment > 8");
+    static_assert(alignof(oversampling::IntegerFactorDecimator<62, 4, math::Double2, 1>) <= 8, "alignment > 8");
     static_assert(alignof(oversampling::LinearPhaseDownsampler8x<math::Double2>) <= 8, "alignment > 8");
     static_assert(alignof(oversampling::LinearPhaseOversampler8x<math::Double2>) <= 8, "alignment > 8");
     static_assert(alignof(oversampling::StereoFirOversampler) <= 8, "alignment > 8");
@@ -120,6 +123,77 @@ void CheckPolyphaseHalfband()
         }
         const double stopDb = 20.0 * std::log10(std::fmax(1.0e-12, std::sqrt(sumSq / 1024) * std::sqrt(2.0)));
         CHECK(stopDb < -100.0);
+
+        // ClearLane(0/1) zeroes only the target lane while preserving the other lane bit-for-bit.
+        hiir.Reset();
+        for (int i = 0; i < 32; ++i)
+        {
+            math::Double2 u0 {}, u1 {};
+            hiir.Upsample(math::Double2::Of(0.4 * std::sin(0.2 * i), -0.3 * std::cos(0.17 * i)), u0, u1);
+            (void)hiir.Downsample(u0, u1);
+        }
+        auto hiirRef0 = hiir;
+        hiir.ClearLane(0);
+        hiir.ClearLane(-1); // out-of-range lane is a safe no-op
+        hiir.ClearLane(2);
+        {
+            math::Double2 u0 {}, u1 {}, r0 {}, r1 {};
+            hiir.Upsample(math::Double2::Of(0.0, 0.25), u0, u1);
+            hiirRef0.Upsample(math::Double2::Of(0.0, 0.25), r0, r1);
+            CHECK(u0[0] == 0.0 && u1[0] == 0.0);
+            CHECK(u0[1] == r0[1] && u1[1] == r1[1]);
+            const math::Double2 d = hiir.Downsample(math::Double2::Of(0.0, 0.15), math::Double2::Of(0.0, -0.2));
+            const math::Double2 dr = hiirRef0.Downsample(math::Double2::Of(0.0, 0.15), math::Double2::Of(0.0, -0.2));
+            CHECK(d[0] == 0.0 && d[1] == dr[1]);
+        }
+
+        auto hiirRef1 = hiir;
+        hiir.ClearLane(1);
+        {
+            math::Double2 u0 {}, u1 {}, r0 {}, r1 {};
+            hiir.Upsample(math::Double2::Of(-0.35, 0.0), u0, u1);
+            hiirRef1.Upsample(math::Double2::Of(-0.35, 0.0), r0, r1);
+            CHECK(u0[1] == 0.0 && u1[1] == 0.0);
+            CHECK(u0[0] == r0[0] && u1[0] == r1[0]);
+            const math::Double2 d = hiir.Downsample(math::Double2::Of(0.1, 0.0), math::Double2::Of(-0.05, 0.0));
+            const math::Double2 dr = hiirRef1.Downsample(math::Double2::Of(0.1, 0.0), math::Double2::Of(-0.05, 0.0));
+            CHECK(d[1] == 0.0 && d[0] == dr[0]);
+        }
+
+        oversampling::Fast2Halfband2x<math::Float2> fastF2;
+        math::Float2 fu0 {}, fu1 {};
+        fastF2.Upsample(math::Float2::Of(0.5f, -0.5f), fu0, fu1);
+        (void)fastF2.Downsample(fu0, fu1);
+        auto fastRef = fastF2;
+        fastF2.ClearLane(1);
+        fastF2.Upsample(math::Float2::Of(0.25f, 0.0f), fu0, fu1);
+        math::Float2 ru0 {}, ru1 {};
+        fastRef.Upsample(math::Float2::Of(0.25f, 0.0f), ru0, ru1);
+        CHECK(fu0[1] == 0.0f && fu1[1] == 0.0f && fu0[0] == ru0[0] && fu1[0] == ru1[0]);
+
+        oversampling::Fast2Halfband2x<float> fastScalar;
+        float su0 = 1.0f, su1 = 1.0f;
+        fastScalar.Upsample(0.75f, su0, su1);
+        fastScalar.ClearLane(0);
+        fastScalar.Upsample(0.0f, su0, su1);
+        CHECK(su0 == 0.0f && su1 == 0.0f);
+
+        // FlushTiny zeroes NaN consistently across double, float, Float2, and Double2.
+        const double dNan = std::numeric_limits<double>::quiet_NaN();
+        const float fNan = std::numeric_limits<float>::quiet_NaN();
+        oversampling::Fast2Halfband2x<double> nanD;
+        double nd0 = 0.0, nd1 = 0.0;
+        nanD.Upsample(dNan, nd0, nd1);
+        nanD.FlushTiny();
+        nanD.Upsample(0.0, nd0, nd1);
+        CHECK(nd0 == 0.0 && nd1 == 0.0);
+
+        oversampling::Fast2Halfband2x<math::Float2> nanF2;
+        math::Float2 nf0 {}, nf1 {};
+        nanF2.Upsample(math::Float2::Of(fNan, -fNan), nf0, nf1);
+        nanF2.FlushTiny();
+        nanF2.Upsample(math::Float2::Splat(0.0f), nf0, nf1);
+        CHECK(nf0[0] == 0.0f && nf0[1] == 0.0f && nf1[0] == 0.0f && nf1[1] == 0.0f);
     }
 
     // PolyphaseDecimator 1x..16x DC unity, KeepStages retention, and FlushTiny.
@@ -219,16 +293,25 @@ void CheckLinearPhaseHalfband()
         checkKaiser(k111Up, k111Dn, 8.0, 0.35, -80.0);
     }
 
-    // StereoFirOversampler: exact 0/31/37 impulse delay, passband/stopband, ProcessDualIn, block parity.
+    // StereoFirOversampler: exact 0/31/37/39 impulse delay, passband/stopband, ProcessDualIn, block parity.
     {
+        CHECK(oversampling::StereoFirOversampler::LatencySamples(0) == 0);
+        CHECK(oversampling::StereoFirOversampler::LatencySamples(1) == 0);
+        CHECK(oversampling::StereoFirOversampler::LatencySamples(2) == 31);
+        CHECK(oversampling::StereoFirOversampler::LatencySamples(3) == 37);
+        CHECK(oversampling::StereoFirOversampler::LatencySamples(4) == 37);
+        CHECK(oversampling::StereoFirOversampler::LatencySamples(5) == 39);
+        CHECK(oversampling::StereoFirOversampler::LatencySamples(8) == 39);
+        CHECK(oversampling::StereoFirOversampler::LatencySamples(16) == 39);
         auto os = std::make_unique<oversampling::StereoFirOversampler>();
-        for (int factor : { 1, 2, 4 })
+        for (int factor : { 1, 2, 4, 8 })
         {
             os->Reset();
             const int expectedDelay = oversampling::StereoFirOversampler::LatencySamples(factor);
             CHECK((factor == 1 && expectedDelay == 0)
                   || (factor == 2 && expectedDelay == 31)
-                  || (factor == 4 && expectedDelay == 37));
+                  || (factor == 4 && expectedDelay == 37)
+                  || (factor == 8 && expectedDelay == 39));
 
             double peak = 0.0;
             int peakIdx = -1;
@@ -245,10 +328,12 @@ void CheckLinearPhaseHalfband()
             CHECK(peakIdx == expectedDelay);
             CHECK(peak > 0.85 && peak < 1.01);
 
-            // Passband unity at 0.25 * fs.
+            // Passband unity at 0.25 * fs, plus L == R stereo parity.
             os->Reset();
             const double passDb = MeasureSineGainDb(0.25, 128, 256, [&](double x) {
-                return os->Process(math::Double2::Splat(x), factor, [](math::Double2 s) { return s; })[0];
+                const math::Double2 y = os->Process(math::Double2::Splat(x), factor, [](math::Double2 s) { return s; });
+                CHECK(y[0] == y[1]);
+                return y[0];
             });
             CHECK(std::fabs(passDb) < 0.002);
 
@@ -265,19 +350,44 @@ void CheckLinearPhaseHalfband()
             CHECK(maxDiff < 1.0e-14);
         }
 
-        // Block upsample/downsample matches sample-by-sample Process bit-for-bit.
-        for (int factor : { 2, 4 })
+        // 8x stopband attenuation above 0.5 * fs (e.g. 0.70 * fs_base = 0.0875 * fs_8x,
+        // and high-rate 8x alias tone at 0.40 * fs_8x).
+        os->Reset();
+        constexpr int kStopFrames = 256;
+        std::vector<math::Double2> up8Stop(kStopFrames * 8);
+        std::vector<math::Double2> dn8Stop(kStopFrames);
+        for (int s = 0; s < kStopFrames * 8; ++s)
+        {
+            const double tone = std::sin(2.0 * kPi * 0.15 * s) + std::sin(2.0 * kPi * 0.40 * s);
+            up8Stop[static_cast<std::size_t>(s)] = math::Double2::Splat(tone);
+        }
+        os->DownsampleBlock(up8Stop.data(), dn8Stop.data(), kStopFrames, 8);
+        double stopSq8 = 0.0;
+        for (int i = 64; i < kStopFrames; ++i)
+            stopSq8 += dn8Stop[static_cast<std::size_t>(i)][0] * dn8Stop[static_cast<std::size_t>(i)][0];
+        const double stopDb8 = 20.0 * std::log10(std::fmax(1.0e-12, std::sqrt(stopSq8 / (kStopFrames - 64))));
+        CHECK(stopDb8 < -80.0);
+
+        // Block upsample/downsample matches sample-by-sample Process bit-for-bit across 2x, 4x, 8x.
+        for (int factor : { 2, 4, 8 })
         {
             auto osSample = std::make_unique<oversampling::StereoFirOversampler>();
             auto osBlock = std::make_unique<oversampling::StereoFirOversampler>();
-            constexpr int kFrames = 32;
+            constexpr int kFrames = 48;
             std::array<math::Double2, kFrames> in {};
-            std::array<math::Double2, kFrames * 4> up {};
+            std::array<math::Double2, kFrames * 8> up {};
+            std::array<math::Double2, kFrames * 8> upSc {};
             std::array<math::Double2, kFrames> outBlock {};
             for (int i = 0; i < kFrames; ++i)
                 in[static_cast<std::size_t>(i)] = math::Double2::Of(std::sin(0.13 * i), std::cos(0.27 * i));
 
             osBlock->UpsampleBlock(in.data(), up.data(), kFrames, factor);
+            osBlock->UpsampleScBlock(in.data(), upSc.data(), kFrames, factor);
+            for (int k = 0; k < kFrames * factor; ++k)
+            {
+                CHECK(up[static_cast<std::size_t>(k)][0] == upSc[static_cast<std::size_t>(k)][0]);
+                CHECK(up[static_cast<std::size_t>(k)][1] == upSc[static_cast<std::size_t>(k)][1]);
+            }
             osBlock->DownsampleBlock(up.data(), outBlock.data(), kFrames, factor);
             for (int i = 0; i < kFrames; ++i)
             {
@@ -583,6 +693,249 @@ void CheckGeneralKaiserDecimators()
             const double passDb = 20.0 * std::log10(std::fmax(1.0e-12, std::sqrt(passSq / (frames - 32)) * std::sqrt(2.0)));
             CHECK(stopDb < -70.0);
             CHECK(std::fabs(passDb) < 0.05);
+        }
+    }
+
+    // 4. KaiserHalfbandUpsampler2xN: parity with KaiserHalfband2x, DC unity, image stopband,
+    //    exact impulse delay, Float2/Double2 stereo parity, block/planar APIs, and zero bloat on KaiserHalfband2xN.
+    {
+        oversampling::KaiserHalfband2x<6> refUp;
+        oversampling::KaiserHalfbandUpsampler2xN<6, double, 1> genUp;
+        refUp.Design(7.5);
+        genUp.Design(7.5);
+        for (int i = 0; i < 64; ++i)
+        {
+            double rf0 = 0.0, rf1 = 0.0, gf0 = 0.0, gf1 = 0.0;
+            const double x = std::sin(0.21 * i);
+            refUp.Upsample(x, rf0, rf1);
+            genUp.Upsample(x, gf0, gf1);
+            CHECK(rf0 == gf0 && std::fabs(rf1 - gf1) < 1.0e-15);
+        }
+
+        // Double2 & Float2 stereo parity + DC unity + exact delay + image rejection.
+        auto upD2 = std::make_unique<oversampling::KaiserHalfbandUpsampler2xN<16, math::Double2, 1>>();
+        auto upF2 = std::make_unique<oversampling::KaiserHalfbandUpsampler2xN<16, math::Float2, 1>>();
+        auto upScalarL = std::make_unique<oversampling::KaiserHalfbandUpsampler2xN<16, double, 1>>();
+        auto upScalarR = std::make_unique<oversampling::KaiserHalfbandUpsampler2xN<16, double, 1>>();
+        upD2->Design(8.0);
+        upF2->Design(8.0);
+        upScalarL->Design(8.0);
+        upScalarR->Design(8.0);
+
+        // Impulse delay == HighRateDelaySamples() == 32 high-rate samples (base frame 16, first phase).
+        math::Double2 peakFirst {}, peakSecond {};
+        int peakHiIdx = -1;
+        double peakAmp = 0.0;
+        for (int i = 0; i < 40; ++i)
+        {
+            const math::Double2 in = (i == 0) ? math::Double2::Of(1.0, -0.5) : math::Double2::Splat(0.0);
+            upD2->Upsample(in, peakFirst, peakSecond);
+            if (std::fabs(peakFirst[0]) > peakAmp)
+            {
+                peakAmp = std::fabs(peakFirst[0]);
+                peakHiIdx = 2 * i;
+            }
+            if (std::fabs(peakSecond[0]) > peakAmp)
+            {
+                peakAmp = std::fabs(peakSecond[0]);
+                peakHiIdx = 2 * i + 1;
+            }
+        }
+        const int expectedUpHiDelay =
+            oversampling::KaiserHalfbandUpsampler2xN<16, math::Double2, 1>::HighRateDelaySamples();
+        CHECK(peakHiIdx == expectedUpHiDelay);
+        CHECK(std::fabs(peakAmp - 1.0) < 1.0e-12);
+
+        // DC gain == 1.0 and stereo parity against two scalar channels.
+        upD2->Reset();
+        upScalarL->Reset();
+        upScalarR->Reset();
+        math::Double2 dc0 {}, dc1 {};
+        for (int i = 0; i < 64; ++i)
+            upD2->Upsample(math::Double2::Splat(1.0), dc0, dc1);
+        CHECK(std::fabs(dc0[0] - 1.0) < 1.0e-12 && std::fabs(dc1[0] - 1.0) < 1.0e-12);
+        CHECK(std::fabs(dc0[1] - 1.0) < 1.0e-12 && std::fabs(dc1[1] - 1.0) < 1.0e-12);
+
+        upD2->Reset();
+        upF2->Reset();
+        double maxStereoErr = 0.0;
+        // Measure image rejection at 2x rate: input tone at 0.12*fs_1x -> signal at 0.06*fs_2x, image at 0.44*fs_2x.
+        constexpr int kSettleHi = 128;
+        constexpr int kMeasHi = 1000;
+        double imgRe = 0.0, imgIm = 0.0, sigRe = 0.0, sigIm = 0.0;
+        for (int i = 0; i < (kSettleHi + kMeasHi) / 2; ++i)
+        {
+            const double l = std::cos(2.0 * kPi * 0.12 * i);
+            const double r = std::sin(2.0 * kPi * 0.19 * i);
+            math::Double2 d0 {}, d1 {};
+            math::Float2 f0 {}, f1 {};
+            double sl0 = 0.0, sl1 = 0.0, sr0 = 0.0, sr1 = 0.0;
+            upD2->Upsample(math::Double2::Of(l, r), d0, d1);
+            upF2->Upsample(math::Float2::Of(static_cast<float>(l), static_cast<float>(r)), f0, f1);
+            upScalarL->Upsample(l, sl0, sl1);
+            upScalarR->Upsample(r, sr0, sr1);
+            maxStereoErr = std::fmax(maxStereoErr, std::fabs(d0[0] - sl0));
+            maxStereoErr = std::fmax(maxStereoErr, std::fabs(d1[0] - sl1));
+            maxStereoErr = std::fmax(maxStereoErr, std::fabs(d0[1] - sr0));
+            maxStereoErr = std::fmax(maxStereoErr, std::fabs(d1[1] - sr1));
+            CHECK(std::fabs(f0[0] - static_cast<float>(sl0)) < 1.0e-6f);
+            CHECK(std::fabs(f1[1] - static_cast<float>(sr1)) < 1.0e-6f);
+
+            const int h0 = 2 * i;
+            const int h1 = 2 * i + 1;
+            if (h0 >= kSettleHi)
+            {
+                const double wSig0 = 2.0 * kPi * 0.06 * h0;
+                const double wSig1 = 2.0 * kPi * 0.06 * h1;
+                const double wImg0 = 2.0 * kPi * 0.44 * h0;
+                const double wImg1 = 2.0 * kPi * 0.44 * h1;
+                sigRe += d0[0] * std::cos(wSig0) + d1[0] * std::cos(wSig1);
+                sigIm += d0[0] * std::sin(wSig0) + d1[0] * std::sin(wSig1);
+                imgRe += d0[0] * std::cos(wImg0) + d1[0] * std::cos(wImg1);
+                imgIm += d0[0] * std::sin(wImg0) + d1[0] * std::sin(wImg1);
+            }
+        }
+        CHECK(maxStereoErr < 1.0e-14);
+        const double sigMag = std::hypot(sigRe, sigIm);
+        const double imgMag = std::hypot(imgRe, imgIm);
+        const double imgDb = 20.0 * std::log10(std::fmax(1.0e-12, imgMag / std::fmax(1.0e-12, sigMag)));
+        CHECK(imgDb < -80.0);
+
+        // UpsampleBlock / UpsamplePlanar parity with kKaiser127Taps on 2 channels.
+        auto upBlk = std::make_unique<oversampling::KaiserHalfbandUpsampler2xN<32, float, 2>>();
+        auto upPln = std::make_unique<oversampling::KaiserHalfbandUpsampler2xN<32, float, 2>>();
+        upBlk->LoadOuterToInnerTaps(oversampling::kKaiser127Taps, 0.5000013751398048);
+        upPln->LoadOuterToInnerTaps(oversampling::kKaiser127Taps, 0.5000013751398048);
+        constexpr int kUpFrames = 64;
+        std::array<float, kUpFrames * 2> inInter {};
+        std::array<float, kUpFrames> inL {}, inR {};
+        for (int i = 0; i < kUpFrames; ++i)
+        {
+            inL[static_cast<std::size_t>(i)] = std::sin(0.11f * i);
+            inR[static_cast<std::size_t>(i)] = std::cos(0.17f * i);
+            inInter[static_cast<std::size_t>(2 * i)] = inL[static_cast<std::size_t>(i)];
+            inInter[static_cast<std::size_t>(2 * i + 1)] = inR[static_cast<std::size_t>(i)];
+        }
+        std::array<float, kUpFrames * 4> outInter {};
+        std::array<float, kUpFrames * 2> outL {}, outR {};
+        const float* inPtrs[2] { inL.data(), inR.data() };
+        float* outPtrs[2] { outL.data(), outR.data() };
+        upBlk->UpsampleBlock(inInter.data(), outInter.data(), kUpFrames);
+        upPln->UpsamplePlanar(inPtrs, outPtrs, kUpFrames);
+        for (int i = 0; i < kUpFrames * 2; ++i)
+        {
+            CHECK(outInter[static_cast<std::size_t>(2 * i)] == outL[static_cast<std::size_t>(i)]);
+            CHECK(outInter[static_cast<std::size_t>(2 * i + 1)] == outR[static_cast<std::size_t>(i)]);
+        }
+    }
+
+    // 5. Odd-tap symmetric IntegerFactorDecimator (Ceres/Acukoto 31-sample exact host delay
+    //    at 1x/2x/4x, 4-accumulator Double2 SIMD, Push/Output and Decimate/DecimateBlock).
+    {
+        auto decScalar = std::make_unique<oversampling::IntegerFactorDecimator<62, 4, double, 1>>();
+        auto decD2 = std::make_unique<oversampling::IntegerFactorDecimator<62, 4, math::Double2, 1>>();
+
+        for (int factor : { 1, 2, 4 })
+        {
+            decScalar->PrepareSymmetric(factor, 31, 10.0, 0.45, true);
+            decD2->PrepareSymmetric(factor, 31, 10.0, 0.45, true);
+            CHECK(decScalar->OutputDelaySamples() == 31.0);
+            CHECK(decD2->OutputDelaySamples() == 31.0);
+            if (factor > 1)
+                CHECK(decScalar->TotalTaps() == 62 * factor + 1);
+
+            // Impulse response: impulse at final subsample of host frame 0 hits exact centre tap
+            // at host frame 31, with symmetric skirts out[31 - k] == out[31 + k].
+            std::array<double, 64> impScalar {};
+            std::array<math::Double2, 64> impD2 {};
+            for (int frame = 0; frame < 64; ++frame)
+            {
+                for (int sub = 0; sub < factor; ++sub)
+                {
+                    const bool isImpulse = (frame == 0 && sub == factor - 1);
+                    decScalar->Push(isImpulse ? 1.0 : 0.0);
+                    decD2->Push(isImpulse ? math::Double2::Of(1.0, -0.5) : math::Double2::Splat(0.0));
+                }
+                impScalar[static_cast<std::size_t>(frame)] = decScalar->Output();
+                impD2[static_cast<std::size_t>(frame)] = decD2->Output();
+            }
+
+            int peakS = -1, peakD = -1;
+            double maxS = 0.0, maxD = 0.0;
+            for (int frame = 0; frame < 64; ++frame)
+            {
+                if (std::fabs(impScalar[static_cast<std::size_t>(frame)]) > maxS)
+                {
+                    maxS = std::fabs(impScalar[static_cast<std::size_t>(frame)]);
+                    peakS = frame;
+                }
+                if (std::fabs(impD2[static_cast<std::size_t>(frame)][0]) > maxD)
+                {
+                    maxD = std::fabs(impD2[static_cast<std::size_t>(frame)][0]);
+                    peakD = frame;
+                }
+                CHECK(std::fabs(impD2[static_cast<std::size_t>(frame)][0]
+                                - impScalar[static_cast<std::size_t>(frame)]) < 1.0e-15);
+                CHECK(std::fabs(impD2[static_cast<std::size_t>(frame)][1]
+                                + 0.5 * impScalar[static_cast<std::size_t>(frame)]) < 1.0e-15);
+            }
+            CHECK(peakS == 31 && peakD == 31);
+            if (factor == 1)
+            {
+                for (int frame = 0; frame < 64; ++frame)
+                    CHECK(impScalar[static_cast<std::size_t>(frame)] == (frame == 31 ? 1.0 : 0.0));
+            }
+            for (int k = 1; k <= 16; ++k)
+            {
+                CHECK(std::fabs(impScalar[static_cast<std::size_t>(31 - k)]
+                                - impScalar[static_cast<std::size_t>(31 + k)]) < 1.0e-15);
+            }
+
+            // DC unity + stopband (>90 dB for 2x/4x) + passband flatness via DecimateBlock.
+            decScalar->Reset();
+            decD2->Reset();
+            constexpr int kFrames = 224;
+            std::vector<double> dcInS(static_cast<std::size_t>(kFrames * factor), 1.0);
+            std::vector<double> dcOutS(kFrames, 0.0);
+            std::vector<math::Double2> dcInD(static_cast<std::size_t>(kFrames * factor), math::Double2::Of(1.0, -0.75));
+            std::vector<math::Double2> dcOutD(kFrames);
+            decScalar->DecimateBlock(dcInS.data(), dcOutS.data(), kFrames);
+            decD2->DecimateBlock(dcInD.data(), dcOutD.data(), kFrames);
+            CHECK(std::fabs(dcOutS[kFrames - 1] - 1.0) < 1.0e-12);
+            CHECK(std::fabs(dcOutD[kFrames - 1][0] - 1.0) < 1.0e-12);
+            CHECK(std::fabs(dcOutD[kFrames - 1][1] + 0.75) < 1.0e-12);
+
+            if (factor > 1)
+            {
+                decScalar->Reset();
+                decD2->Reset();
+                const double wPass = 2.0 * kPi * (0.10 / static_cast<double>(factor));
+                const double wStop = 2.0 * kPi * (0.65 / static_cast<double>(factor));
+                double passSq = 0.0, stopSq = 0.0;
+                for (int frame = 0; frame < kFrames; ++frame)
+                {
+                    for (int sub = 0; sub < factor; ++sub)
+                    {
+                        const int hi = frame * factor + sub;
+                        const double p = std::sin(wPass * hi);
+                        const double s = std::sin(wStop * hi);
+                        decScalar->Push(s);
+                        decD2->Push(math::Double2::Of(p, s));
+                    }
+                    const double outS = decScalar->Output();
+                    const math::Double2 outD = decD2->Output();
+                    CHECK(std::fabs(outD[1] - outS) < 1.0e-14);
+                    if (frame >= 64)
+                    {
+                        passSq += outD[0] * outD[0];
+                        stopSq += outD[1] * outD[1];
+                    }
+                }
+                const double passDb = 20.0 * std::log10(std::fmax(1.0e-12, std::sqrt(passSq / (kFrames - 64)) * std::sqrt(2.0)));
+                const double stopDb = 20.0 * std::log10(std::fmax(1.0e-12, std::sqrt(stopSq / (kFrames - 64)) * std::sqrt(2.0)));
+                CHECK(std::fabs(passDb) < 0.01);
+                CHECK(stopDb < -90.0);
+            }
         }
     }
 }

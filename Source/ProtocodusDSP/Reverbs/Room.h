@@ -23,6 +23,18 @@
 #include <cstdint>
 #include <type_traits>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define PROTOCODUSDSP_ROOM_FORCE_INLINE __attribute__((always_inline)) inline
+#define PROTOCODUSDSP_ROOM_NOINLINE __attribute__((noinline))
+#define PROTOCODUSDSP_ROOM_LIKELY(x) __builtin_expect(!!(x), 1)
+#define PROTOCODUSDSP_ROOM_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define PROTOCODUSDSP_ROOM_FORCE_INLINE inline
+#define PROTOCODUSDSP_ROOM_NOINLINE
+#define PROTOCODUSDSP_ROOM_LIKELY(x) (x)
+#define PROTOCODUSDSP_ROOM_UNLIKELY(x) (x)
+#endif
+
 namespace protocodus::dsp::reverbs {
 
 // Lossless 2x2 Cayley/half-angle scattering rotation pairs for FDN lines:
@@ -243,6 +255,22 @@ public:
     void DesignFixed(double lineSeconds, const double* rt60PerAnchor) noexcept
     {
         static_assert(Anchors >= 2 && Anchors <= kMaxAnchors, "Anchors must be in [2, 4]");
+        DesignFixedImpl<Anchors, false>(lineSeconds, rt60PerAnchor);
+    }
+
+    // Variant of DesignFixed that additionally relaxes unblocked non-reference
+    // intervals back toward the requested anchor targets (used by Remit).
+    template <int Anchors>
+    void DesignBoundFixed(double lineSeconds, const double* rt60PerAnchor) noexcept
+    {
+        static_assert(Anchors >= 2 && Anchors <= kMaxAnchors, "Anchors must be in [2, 4]");
+        DesignFixedImpl<Anchors, true>(lineSeconds, rt60PerAnchor);
+    }
+
+private:
+    template <int Anchors, bool RelaxUnblocked>
+    void DesignFixedImpl(double lineSeconds, const double* rt60PerAnchor) noexcept
+    {
         double decades[kMaxAnchors] {};
         for (int k = 0; k < Anchors; ++k)
         {
@@ -252,6 +280,9 @@ public:
         if (SolveFixed<Anchors, false>(decades, true))
             return;
 
+        // Where a request asks for a steeper tilt between two anchors than the
+        // shelves can hold without ringing in between, keep the midband exact
+        // and find the steepest slope that fits.
         double fits = 0.0;
         double fails = static_cast<double>(order_ * (Anchors - 1));
         double held[kMaxAnchors] {};
@@ -278,6 +309,50 @@ public:
             }
         }
         HoldFixed<Anchors>(decades, fits, held);
+        if constexpr (RelaxUnblocked)
+        {
+            // Try relaxing individual non-reference intervals back toward requested
+            // slopes without increasing downstream steepness beyond `fits`.
+            if constexpr (Anchors >= 3)
+            {
+                if (held[0] != decades[0])
+                {
+                    double cand[kMaxAnchors];
+                    for (int k = 0; k < Anchors; ++k)
+                        cand[k] = held[k];
+                    cand[0] = decades[0];
+                    if (SolveFixed<Anchors, true>(cand, false, &trialGain, trialShelf))
+                    {
+                        held[0] = cand[0];
+                        bestGain = trialGain;
+                        for (int j = 0; j < Anchors - 1; ++j)
+                            bestShelf[j] = trialShelf[j];
+                        haveBest = true;
+                    }
+                }
+            }
+            if constexpr (Anchors >= 4)
+            {
+                if ((held[2] - held[1]) != (decades[2] - decades[1]))
+                {
+                    double cand[kMaxAnchors];
+                    const double shift = (decades[2] - decades[1]) - (held[2] - held[1]);
+                    cand[0] = held[0];
+                    cand[1] = held[1];
+                    cand[2] = decades[2];
+                    cand[3] = held[3] + shift;
+                    if (SolveFixed<Anchors, true>(cand, false, &trialGain, trialShelf))
+                    {
+                        held[2] = cand[2];
+                        held[3] = cand[3];
+                        bestGain = trialGain;
+                        for (int j = 0; j < Anchors - 1; ++j)
+                            bestShelf[j] = trialShelf[j];
+                        haveBest = true;
+                    }
+                }
+            }
+        }
         if (haveBest)
         {
             gain_ = bestGain;
@@ -288,6 +363,8 @@ public:
             SolveFixed<Anchors, false>(held, true);
         }
     }
+
+public:
 
     double Process(double x) noexcept
     {
@@ -614,7 +691,8 @@ private:
     SecondOrder second_[kMaxAnchors - 1] {};
 };
 
-// Runs two multi-anchor AbsorptionFilter lanes concurrently in Double2 (alignof <= 8).
+// Runs two multi-anchor AbsorptionFilter lanes concurrently in Double2 (alignof <= 8)
+// with dual-bank crossfading, per-shelf flat bypass, and 2/4-pair interleaved blocks.
 template <int Anchors, int Order>
 class AbsorptionPair
 {
@@ -624,6 +702,54 @@ class AbsorptionPair
 public:
     static constexpr int kShelves = Anchors - 1;
 
+    struct FirstOrderPair
+    {
+        math::Double2 b0 = math::Double2::Splat(1.0);
+        math::Double2 b1 = math::Double2::Splat(0.0);
+        math::Double2 a1 = math::Double2::Splat(0.0);
+        math::Double2 s = math::Double2::Splat(0.0);
+
+        PROTOCODUSDSP_ROOM_FORCE_INLINE math::Double2 Process(math::Double2 x) noexcept
+        {
+            const math::Double2 y = math::MulAdd(s, b0, x);
+            s = math::FlushDenormal(math::MulSub(b1 * x, a1, y));
+            return y;
+        }
+
+        PROTOCODUSDSP_ROOM_FORCE_INLINE void Flush(double threshold = 1.0e-100) noexcept
+        {
+            s = math::FlushTiny(s, threshold);
+        }
+    };
+
+    struct SecondOrderPair
+    {
+        math::Double2 b0 = math::Double2::Splat(1.0);
+        math::Double2 b1 = math::Double2::Splat(0.0);
+        math::Double2 b2 = math::Double2::Splat(0.0);
+        math::Double2 a1 = math::Double2::Splat(0.0);
+        math::Double2 a2 = math::Double2::Splat(0.0);
+        math::Double2 s1 = math::Double2::Splat(0.0);
+        math::Double2 s2 = math::Double2::Splat(0.0);
+
+        PROTOCODUSDSP_ROOM_FORCE_INLINE math::Double2 Process(math::Double2 x) noexcept
+        {
+            const math::Double2 y = math::MulAdd(s1, b0, x);
+            s1 = math::FlushDenormal(
+                math::MulSub(math::MulAdd(s2, b1, x), a1, y));
+            s2 = math::FlushDenormal(math::MulSub(b2 * x, a2, y));
+            return y;
+        }
+
+        PROTOCODUSDSP_ROOM_FORCE_INLINE void Flush(double threshold = 1.0e-100) noexcept
+        {
+            s1 = math::FlushTiny(s1, threshold);
+            s2 = math::FlushTiny(s2, threshold);
+        }
+    };
+
+    using SectionPair = typename std::conditional<Order == 1, FirstOrderPair, SecondOrderPair>::type;
+
     struct Coeffs
     {
         math::Double2 gain = math::Double2::Splat(1.0);
@@ -632,6 +758,7 @@ public:
         math::Double2 b2[kShelves] {};
         math::Double2 a1[kShelves] {};
         math::Double2 a2[kShelves] {};
+        bool shelfFlat[kShelves] {};
         bool isFlat = false;
     };
 
@@ -639,65 +766,581 @@ public:
     {
         lane_[0].Prepare(rate, anchorsHz, Anchors, Order, cornersHz);
         lane_[1].Prepare(rate, anchorsHz, Anchors, Order, cornersHz);
-        coeffs_ = Packed();
+        to_ = 0;
+        unchanged_ = true;
+        const Coeffs c = Packed();
+        Load(set_[0], c);
+        Load(set_[1], c);
         Reset();
     }
 
     void Reset() noexcept
     {
-        for (int j = 0; j < kShelves; ++j)
+        for (Set& set : set_)
         {
-            s1_[j] = math::Double2::Splat(0.0);
-            s2_[j] = math::Double2::Splat(0.0);
+            for (SectionPair& s : set.shelf)
+                ResetSection(s);
         }
+        unchanged_ = true;
     }
 
     void Flush(double threshold = 1.0e-100) noexcept
     {
-        for (int j = 0; j < kShelves; ++j)
+        for (Set& set : set_)
         {
-            s1_[j] = math::FlushTiny(s1_[j], threshold);
-            s2_[j] = math::FlushTiny(s2_[j], threshold);
+            for (int j = 0; j < kShelves; ++j)
+                set.shelf[j].Flush(threshold);
         }
     }
 
-    Coeffs Design(double secondsA, double secondsB, const double* rt60PerAnchor) noexcept
+    // Computes packed coefficients without mutating active filter banks, for
+    // use with Take() crossfading.
+    Coeffs DesignCoeffs(double secondsA, double secondsB, const double* rt60PerAnchor) noexcept
     {
         lane_[0].template DesignFixed<Anchors>(secondsA, rt60PerAnchor);
         lane_[1].template DesignFixed<Anchors>(secondsB, rt60PerAnchor);
-        coeffs_ = Packed();
-        return coeffs_;
+        return Packed();
     }
 
-    math::Double2 Process(math::Double2 x) noexcept
+    // Ceiling-relaxed variant of DesignCoeffs() using DesignBoundFixed().
+    Coeffs DesignBoundCoeffs(double secondsA, double secondsB, const double* rt60PerAnchor) noexcept
     {
-        math::Double2 y = coeffs_.gain * x;
-        if (coeffs_.isFlat)
-            return y;
-        if constexpr (Order == 1)
+        lane_[0].template DesignBoundFixed<Anchors>(secondsA, rt60PerAnchor);
+        lane_[1].template DesignBoundFixed<Anchors>(secondsB, rt60PerAnchor);
+        return Packed();
+    }
+
+    // Designs and immediately applies coefficients to the active bank.
+    Coeffs Design(double secondsA, double secondsB, const double* rt60PerAnchor) noexcept
+    {
+        const Coeffs c = DesignCoeffs(secondsA, secondsB, rt60PerAnchor);
+        unchanged_ = true;
+        Load(set_[to_], c);
+        return c;
+    }
+
+    // Crossfades two independent filter banks on change so steep 1st/2nd-order
+    // shelving transitions never overshoot or produce zipper discontinuities.
+    // Callers must only pass started = true when no fade is currently in flight
+    // (w >= 1.0 or unchanged_).
+    void Take(const Coeffs& c, bool started, bool fading) noexcept
+    {
+        if (started)
         {
-            for (int j = 0; j < kShelves; ++j)
+            if (CoeffsEqual(set_[to_], c))
             {
-                const math::Double2 out = math::MulAdd(s1_[j], coeffs_.b0[j], y);
-                s1_[j] = math::FlushDenormal(math::MulSub(coeffs_.b1[j] * y, coeffs_.a1[j], out));
-                y = out;
+                unchanged_ = true;
+                return;
             }
+            unchanged_ = false;
+            const int from = to_;
+            to_ ^= 1;
+            set_[to_] = set_[from];
+            Load(set_[to_], c);
         }
-        else
+        else if (!fading)
         {
-            for (int j = 0; j < kShelves; ++j)
+            unchanged_ = true;
+            Load(set_[to_], c);
+        }
+    }
+
+    PROTOCODUSDSP_ROOM_FORCE_INLINE math::Double2 Process(math::Double2 x) noexcept
+    {
+        return ProcessSettled(x);
+    }
+
+    PROTOCODUSDSP_ROOM_FORCE_INLINE math::Double2 Process(math::Double2 x, double w) noexcept
+    {
+        return (w >= 1.0 || unchanged_) ? ProcessSettled(x) : ProcessFading(x, w);
+    }
+
+    PROTOCODUSDSP_ROOM_FORCE_INLINE math::Double2 ProcessSettled(math::Double2 x) noexcept
+    {
+        return Run(set_[to_], x);
+    }
+
+    PROTOCODUSDSP_ROOM_FORCE_INLINE math::Double2 ProcessFading(math::Double2 x, double w) noexcept
+    {
+        if (PROTOCODUSDSP_ROOM_LIKELY(unchanged_ || w >= 1.0))
+            return ProcessSettled(x);
+        const math::Double2 y = Run(set_[to_], x);
+        return Blend(Run(set_[to_ ^ 1], x), y, w);
+    }
+
+    static PROTOCODUSDSP_ROOM_FORCE_INLINE void ProcessFourSettled(AbsorptionPair (&ap)[4],
+                                                                   math::Double2& x0,
+                                                                   math::Double2& x1,
+                                                                   math::Double2& x2,
+                                                                   math::Double2& x3) noexcept
+    {
+        Set& s0 = ap[0].set_[ap[0].to_];
+        Set& s1 = ap[1].set_[ap[1].to_];
+        Set& s2 = ap[2].set_[ap[2].to_];
+        Set& s3 = ap[3].set_[ap[3].to_];
+        x0 = s0.gain * x0;
+        x1 = s1.gain * x1;
+        x2 = s2.gain * x2;
+        x3 = s3.gain * x3;
+        if (PROTOCODUSDSP_ROOM_UNLIKELY(s0.isFlat && s1.isFlat && s2.isFlat && s3.isFlat))
+            return;
+#if defined(__clang__)
+#pragma unroll
+#endif
+        for (int j = 0; j < kShelves; ++j)
+        {
+            if (PROTOCODUSDSP_ROOM_LIKELY(!s0.shelfFlat[j]))
+                x0 = s0.shelf[j].Process(x0);
+            if (PROTOCODUSDSP_ROOM_LIKELY(!s1.shelfFlat[j]))
+                x1 = s1.shelf[j].Process(x1);
+            if (PROTOCODUSDSP_ROOM_LIKELY(!s2.shelfFlat[j]))
+                x2 = s2.shelf[j].Process(x2);
+            if (PROTOCODUSDSP_ROOM_LIKELY(!s3.shelfFlat[j]))
+                x3 = s3.shelf[j].Process(x3);
+        }
+    }
+
+    PROTOCODUSDSP_ROOM_NOINLINE void ProcessBlockSettled(math::Double2* buf, int count) noexcept
+    {
+        RunSetBlock(set_[to_], buf, count);
+    }
+
+    static PROTOCODUSDSP_ROOM_NOINLINE void ProcessTwoBlockSettled(AbsorptionPair& a,
+                                                                   AbsorptionPair& b,
+                                                                   math::Double2* bufA,
+                                                                   math::Double2* bufB,
+                                                                   int count) noexcept
+    {
+        RunTwoSetBlock(a.set_[a.to_], b.set_[b.to_], bufA, bufB, count);
+    }
+
+    static PROTOCODUSDSP_ROOM_NOINLINE void ProcessFourBlockSettled(AbsorptionPair& a,
+                                                                    AbsorptionPair& b,
+                                                                    AbsorptionPair& c,
+                                                                    AbsorptionPair& d,
+                                                                    math::Double2* bufA,
+                                                                    math::Double2* bufB,
+                                                                    math::Double2* bufC,
+                                                                    math::Double2* bufD,
+                                                                    int count) noexcept
+    {
+        RunFourSetBlock(a.set_[a.to_], b.set_[b.to_], c.set_[c.to_], d.set_[d.to_],
+                        bufA, bufB, bufC, bufD, count);
+    }
+
+    static PROTOCODUSDSP_ROOM_NOINLINE void ProcessTwoBlockFading(AbsorptionPair& a,
+                                                                  AbsorptionPair& b,
+                                                                  math::Double2* bufA,
+                                                                  math::Double2* bufB,
+                                                                  const double* fadeW,
+                                                                  int count) noexcept
+    {
+        if (PROTOCODUSDSP_ROOM_LIKELY(a.unchanged_ && b.unchanged_))
+        {
+            RunTwoSetBlock(a.set_[a.to_], b.set_[b.to_], bufA, bufB, count);
+            return;
+        }
+        constexpr int kMaxFadeChunk = 64;
+        math::Double2 tmpA[kMaxFadeChunk];
+        math::Double2 tmpB[kMaxFadeChunk];
+        if (!a.unchanged_ && !b.unchanged_)
+        {
+            for (int off = 0; off < count; off += kMaxFadeChunk)
             {
-                const math::Double2 out = math::MulAdd(s1_[j], coeffs_.b0[j], y);
-                s1_[j] = math::FlushDenormal(
-                    math::MulSub(math::MulAdd(s2_[j], coeffs_.b1[j], y), coeffs_.a1[j], out));
-                s2_[j] = math::FlushDenormal(math::MulSub(coeffs_.b2[j] * y, coeffs_.a2[j], out));
-                y = out;
+                const int n = (count - off) < kMaxFadeChunk ? (count - off) : kMaxFadeChunk;
+                for (int i = 0; i < n; ++i)
+                {
+                    tmpA[i] = bufA[off + i];
+                    tmpB[i] = bufB[off + i];
+                }
+                RunTwoSetBlock(a.set_[a.to_ ^ 1], b.set_[b.to_ ^ 1], tmpA, tmpB, n);
+                RunTwoSetBlock(a.set_[a.to_], b.set_[b.to_], bufA + off, bufB + off, n);
+                for (int i = 0; i < n; ++i)
+                {
+                    const double w = fadeW[off + i];
+                    bufA[off + i] = Blend(tmpA[i], bufA[off + i], w);
+                    bufB[off + i] = Blend(tmpB[i], bufB[off + i], w);
+                }
             }
+            return;
+        }
+        auto processOne = [&](AbsorptionPair& ap, math::Double2* buf, math::Double2* tmp) noexcept {
+            if (ap.unchanged_)
+            {
+                RunSetBlock(ap.set_[ap.to_], buf, count);
+                return;
+            }
+            for (int off = 0; off < count; off += kMaxFadeChunk)
+            {
+                const int n = (count - off) < kMaxFadeChunk ? (count - off) : kMaxFadeChunk;
+                for (int i = 0; i < n; ++i)
+                    tmp[i] = buf[off + i];
+                RunSetBlock(ap.set_[ap.to_ ^ 1], tmp, n);
+                RunSetBlock(ap.set_[ap.to_], buf + off, n);
+                for (int i = 0; i < n; ++i)
+                    buf[off + i] = Blend(tmp[i], buf[off + i], fadeW[off + i]);
+            }
+        };
+        processOne(a, bufA, tmpA);
+        processOne(b, bufB, tmpB);
+    }
+
+    static PROTOCODUSDSP_ROOM_NOINLINE void ProcessFourBlockFading(AbsorptionPair& a,
+                                                                   AbsorptionPair& b,
+                                                                   AbsorptionPair& c,
+                                                                   AbsorptionPair& d,
+                                                                   math::Double2* bufA,
+                                                                   math::Double2* bufB,
+                                                                   math::Double2* bufC,
+                                                                   math::Double2* bufD,
+                                                                   const double* fadeW,
+                                                                   int count) noexcept
+    {
+        if (PROTOCODUSDSP_ROOM_LIKELY(a.unchanged_ && b.unchanged_ && c.unchanged_ && d.unchanged_))
+        {
+            RunFourSetBlock(a.set_[a.to_], b.set_[b.to_], c.set_[c.to_], d.set_[d.to_],
+                            bufA, bufB, bufC, bufD, count);
+            return;
+        }
+        constexpr int kMaxFadeChunk = 64;
+        if (!a.unchanged_ && !b.unchanged_ && !c.unchanged_ && !d.unchanged_)
+        {
+            math::Double2 tmpA[kMaxFadeChunk];
+            math::Double2 tmpB[kMaxFadeChunk];
+            math::Double2 tmpC[kMaxFadeChunk];
+            math::Double2 tmpD[kMaxFadeChunk];
+            for (int off = 0; off < count; off += kMaxFadeChunk)
+            {
+                const int n = (count - off) < kMaxFadeChunk ? (count - off) : kMaxFadeChunk;
+                for (int i = 0; i < n; ++i)
+                {
+                    tmpA[i] = bufA[off + i];
+                    tmpB[i] = bufB[off + i];
+                    tmpC[i] = bufC[off + i];
+                    tmpD[i] = bufD[off + i];
+                }
+                RunFourSetBlock(a.set_[a.to_ ^ 1], b.set_[b.to_ ^ 1], c.set_[c.to_ ^ 1], d.set_[d.to_ ^ 1],
+                                tmpA, tmpB, tmpC, tmpD, n);
+                RunFourSetBlock(a.set_[a.to_], b.set_[b.to_], c.set_[c.to_], d.set_[d.to_],
+                                bufA + off, bufB + off, bufC + off, bufD + off, n);
+                for (int i = 0; i < n; ++i)
+                {
+                    const double w = fadeW[off + i];
+                    bufA[off + i] = Blend(tmpA[i], bufA[off + i], w);
+                    bufB[off + i] = Blend(tmpB[i], bufB[off + i], w);
+                    bufC[off + i] = Blend(tmpC[i], bufC[off + i], w);
+                    bufD[off + i] = Blend(tmpD[i], bufD[off + i], w);
+                }
+            }
+            return;
+        }
+        ProcessTwoBlockFading(a, b, bufA, bufB, fadeW, count);
+        ProcessTwoBlockFading(c, d, bufC, bufD, fadeW, count);
+    }
+
+private:
+    struct Set
+    {
+        math::Double2 gain = math::Double2::Splat(1.0);
+        bool shelfFlat[kShelves] {};
+        bool isFlat = false;
+        SectionPair shelf[kShelves] {};
+    };
+
+    static void ResetSection(FirstOrderPair& f) noexcept { f.s = math::Double2::Splat(0.0); }
+    static void ResetSection(SecondOrderPair& s) noexcept
+    {
+        s.s1 = math::Double2::Splat(0.0);
+        s.s2 = math::Double2::Splat(0.0);
+    }
+
+    static PROTOCODUSDSP_ROOM_FORCE_INLINE math::Double2 Blend(math::Double2 a, math::Double2 b, double w) noexcept
+    {
+        return w >= 1.0 ? b : a + math::Double2::Splat(w) * (b - a);
+    }
+
+    static PROTOCODUSDSP_ROOM_FORCE_INLINE math::Double2 Run(Set& set, math::Double2 x) noexcept
+    {
+        math::Double2 y = set.gain * x;
+        if (PROTOCODUSDSP_ROOM_UNLIKELY(set.isFlat))
+            return y;
+#if defined(__clang__)
+#pragma unroll
+#endif
+        for (int j = 0; j < kShelves; ++j)
+        {
+            if (PROTOCODUSDSP_ROOM_UNLIKELY(set.shelfFlat[j]))
+                continue;
+            y = set.shelf[j].Process(y);
         }
         return y;
     }
 
-private:
+    static bool AnyShelfFlat(const Set& sa, const Set& sb, const Set& sc, const Set& sd) noexcept
+    {
+        if (sa.isFlat || sb.isFlat || sc.isFlat || sd.isFlat)
+            return true;
+        for (int j = 0; j < kShelves; ++j)
+        {
+            if (sa.shelfFlat[j] || sb.shelfFlat[j] || sc.shelfFlat[j] || sd.shelfFlat[j])
+                return true;
+        }
+        return false;
+    }
+
+    static PROTOCODUSDSP_ROOM_NOINLINE void RunSetBlock(Set& s, math::Double2* buf, int count) noexcept
+    {
+        const math::Double2 gain = s.gain;
+        if (PROTOCODUSDSP_ROOM_UNLIKELY(s.isFlat))
+        {
+            for (int i = 0; i < count; ++i)
+                buf[i] = gain * buf[i];
+            return;
+        }
+        bool appliedGain = false;
+        for (int j = 0; j < kShelves; ++j)
+        {
+            if (PROTOCODUSDSP_ROOM_UNLIKELY(s.shelfFlat[j]))
+                continue;
+            const math::Double2 g = appliedGain ? math::Double2::Splat(1.0) : gain;
+            appliedGain = true;
+            RunSingleShelf(s.shelf[j], g, buf, count);
+            s.shelf[j].Flush(1.0e-100);
+        }
+    }
+
+    static PROTOCODUSDSP_ROOM_NOINLINE void RunTwoSetBlock(Set& sa, Set& sb,
+                                                           math::Double2* bufA, math::Double2* bufB,
+                                                           int count) noexcept
+    {
+        const math::Double2 gainA = sa.gain;
+        const math::Double2 gainB = sb.gain;
+        if (PROTOCODUSDSP_ROOM_UNLIKELY(sa.isFlat && sb.isFlat))
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                bufA[i] = gainA * bufA[i];
+                bufB[i] = gainB * bufB[i];
+            }
+            return;
+        }
+        if (PROTOCODUSDSP_ROOM_UNLIKELY(sa.isFlat != sb.isFlat))
+        {
+            RunSetBlock(sa, bufA, count);
+            RunSetBlock(sb, bufB, count);
+            return;
+        }
+        bool appliedA = false;
+        bool appliedB = false;
+        for (int j = 0; j < kShelves; ++j)
+        {
+            const bool flatA = sa.shelfFlat[j];
+            const bool flatB = sb.shelfFlat[j];
+            if (PROTOCODUSDSP_ROOM_UNLIKELY(flatA && flatB))
+                continue;
+            const math::Double2 gA = (flatA || appliedA) ? math::Double2::Splat(1.0) : gainA;
+            const math::Double2 gB = (flatB || appliedB) ? math::Double2::Splat(1.0) : gainB;
+            if (!flatA)
+                appliedA = true;
+            if (!flatB)
+                appliedB = true;
+            if (PROTOCODUSDSP_ROOM_UNLIKELY(flatA))
+            {
+                RunSingleShelf(sb.shelf[j], gB, bufB, count);
+                continue;
+            }
+            if (PROTOCODUSDSP_ROOM_UNLIKELY(flatB))
+            {
+                RunSingleShelf(sa.shelf[j], gA, bufA, count);
+                continue;
+            }
+            if constexpr (Order == 1)
+            {
+                FirstOrderPair& fa = sa.shelf[j];
+                FirstOrderPair& fb = sb.shelf[j];
+                const math::Double2 b0a = fa.b0 * gA, b1a = fa.b1 * gA, a1a = fa.a1;
+                const math::Double2 b0b = fb.b0 * gB, b1b = fb.b1 * gB, a1b = fb.a1;
+                math::Double2 sta = fa.s, stb = fb.s;
+                for (int i = 0; i < count; ++i)
+                {
+                    const math::Double2 xa = bufA[i], xb = bufB[i];
+                    const math::Double2 ya = math::MulAdd(sta, b0a, xa);
+                    const math::Double2 yb = math::MulAdd(stb, b0b, xb);
+                    sta = math::MulSub(b1a * xa, a1a, ya);
+                    stb = math::MulSub(b1b * xb, a1b, yb);
+                    bufA[i] = ya;
+                    bufB[i] = yb;
+                }
+                fa.s = math::FlushTiny(sta, 1.0e-100);
+                fb.s = math::FlushTiny(stb, 1.0e-100);
+            }
+            else
+            {
+                SecondOrderPair& seca = sa.shelf[j];
+                SecondOrderPair& secb = sb.shelf[j];
+                const math::Double2 b0a = seca.b0 * gA, b1a = seca.b1 * gA, b2a = seca.b2 * gA;
+                const math::Double2 a1a = seca.a1, a2a = seca.a2;
+                const math::Double2 b0b = secb.b0 * gB, b1b = secb.b1 * gB, b2b = secb.b2 * gB;
+                const math::Double2 a1b = secb.a1, a2b = secb.a2;
+                math::Double2 s1a = seca.s1, s2a = seca.s2;
+                math::Double2 s1b = secb.s1, s2b = secb.s2;
+                for (int i = 0; i < count; ++i)
+                {
+                    const math::Double2 xa = bufA[i], xb = bufB[i];
+                    const math::Double2 ya = math::MulAdd(s1a, b0a, xa);
+                    const math::Double2 yb = math::MulAdd(s1b, b0b, xb);
+                    s1a = math::MulSub(math::MulAdd(s2a, b1a, xa), a1a, ya);
+                    s1b = math::MulSub(math::MulAdd(s2b, b1b, xb), a1b, yb);
+                    s2a = math::MulSub(b2a * xa, a2a, ya);
+                    s2b = math::MulSub(b2b * xb, a2b, yb);
+                    bufA[i] = ya;
+                    bufB[i] = yb;
+                }
+                seca.s1 = math::FlushTiny(s1a, 1.0e-100);
+                seca.s2 = math::FlushTiny(s2a, 1.0e-100);
+                secb.s1 = math::FlushTiny(s1b, 1.0e-100);
+                secb.s2 = math::FlushTiny(s2b, 1.0e-100);
+            }
+        }
+    }
+
+    static PROTOCODUSDSP_ROOM_NOINLINE void RunFourSetBlock(Set& sa, Set& sb, Set& sc, Set& sd,
+                                                            math::Double2* bufA, math::Double2* bufB,
+                                                            math::Double2* bufC, math::Double2* bufD,
+                                                            int count) noexcept
+    {
+        if (PROTOCODUSDSP_ROOM_UNLIKELY(AnyShelfFlat(sa, sb, sc, sd)))
+        {
+            RunTwoSetBlock(sa, sb, bufA, bufB, count);
+            RunTwoSetBlock(sc, sd, bufC, bufD, count);
+            return;
+        }
+        if constexpr (Order == 2)
+        {
+            const math::Double2 gainA = sa.gain, gainB = sb.gain, gainC = sc.gain, gainD = sd.gain;
+            for (int j = 0; j < kShelves; ++j)
+            {
+                const math::Double2 gA = j == 0 ? gainA : math::Double2::Splat(1.0);
+                const math::Double2 gB = j == 0 ? gainB : math::Double2::Splat(1.0);
+                const math::Double2 gC = j == 0 ? gainC : math::Double2::Splat(1.0);
+                const math::Double2 gD = j == 0 ? gainD : math::Double2::Splat(1.0);
+                SecondOrderPair& seca = sa.shelf[j];
+                SecondOrderPair& secb = sb.shelf[j];
+                SecondOrderPair& secc = sc.shelf[j];
+                SecondOrderPair& secd = sd.shelf[j];
+                const math::Double2 b0a = seca.b0 * gA, b1a = seca.b1 * gA, b2a = seca.b2 * gA;
+                const math::Double2 a1a = seca.a1, a2a = seca.a2;
+                const math::Double2 b0b = secb.b0 * gB, b1b = secb.b1 * gB, b2b = secb.b2 * gB;
+                const math::Double2 a1b = secb.a1, a2b = secb.a2;
+                const math::Double2 b0c = secc.b0 * gC, b1c = secc.b1 * gC, b2c = secc.b2 * gC;
+                const math::Double2 a1c = secc.a1, a2c = secc.a2;
+                const math::Double2 b0d = secd.b0 * gD, b1d = secd.b1 * gD, b2d = secd.b2 * gD;
+                const math::Double2 a1d = secd.a1, a2d = secd.a2;
+                math::Double2 s1a = seca.s1, s2a = seca.s2, s1b = secb.s1, s2b = secb.s2;
+                math::Double2 s1c = secc.s1, s2c = secc.s2, s1d = secd.s1, s2d = secd.s2;
+                for (int i = 0; i < count; ++i)
+                {
+                    const math::Double2 xa = bufA[i], xb = bufB[i], xc = bufC[i], xd = bufD[i];
+                    const math::Double2 ya = math::MulAdd(s1a, b0a, xa);
+                    const math::Double2 yb = math::MulAdd(s1b, b0b, xb);
+                    const math::Double2 yc = math::MulAdd(s1c, b0c, xc);
+                    const math::Double2 yd = math::MulAdd(s1d, b0d, xd);
+                    s1a = math::MulSub(math::MulAdd(s2a, b1a, xa), a1a, ya);
+                    s1b = math::MulSub(math::MulAdd(s2b, b1b, xb), a1b, yb);
+                    s1c = math::MulSub(math::MulAdd(s2c, b1c, xc), a1c, yc);
+                    s1d = math::MulSub(math::MulAdd(s2d, b1d, xd), a1d, yd);
+                    s2a = math::MulSub(b2a * xa, a2a, ya);
+                    s2b = math::MulSub(b2b * xb, a2b, yb);
+                    s2c = math::MulSub(b2c * xc, a2c, yc);
+                    s2d = math::MulSub(b2d * xd, a2d, yd);
+                    bufA[i] = ya;
+                    bufB[i] = yb;
+                    bufC[i] = yc;
+                    bufD[i] = yd;
+                }
+                seca.s1 = math::FlushTiny(s1a, 1.0e-100);
+                seca.s2 = math::FlushTiny(s2a, 1.0e-100);
+                secb.s1 = math::FlushTiny(s1b, 1.0e-100);
+                secb.s2 = math::FlushTiny(s2b, 1.0e-100);
+                secc.s1 = math::FlushTiny(s1c, 1.0e-100);
+                secc.s2 = math::FlushTiny(s2c, 1.0e-100);
+                secd.s1 = math::FlushTiny(s1d, 1.0e-100);
+                secd.s2 = math::FlushTiny(s2d, 1.0e-100);
+            }
+            return;
+        }
+        RunTwoSetBlock(sa, sb, bufA, bufB, count);
+        RunTwoSetBlock(sc, sd, bufC, bufD, count);
+    }
+
+    static PROTOCODUSDSP_ROOM_FORCE_INLINE void RunSingleShelf(SectionPair& sec, math::Double2 g,
+                                                               math::Double2* buf, int count) noexcept
+    {
+        if constexpr (Order == 1)
+        {
+            const math::Double2 b0 = sec.b0 * g, b1 = sec.b1 * g, a1 = sec.a1;
+            math::Double2 st = sec.s;
+            for (int i = 0; i < count; ++i)
+            {
+                const math::Double2 x = buf[i];
+                const math::Double2 y = math::MulAdd(st, b0, x);
+                st = math::MulSub(b1 * x, a1, y);
+                buf[i] = y;
+            }
+            sec.s = st;
+        }
+        else
+        {
+            const math::Double2 b0 = sec.b0 * g, b1 = sec.b1 * g, b2 = sec.b2 * g;
+            const math::Double2 a1 = sec.a1, a2 = sec.a2;
+            math::Double2 s1 = sec.s1, s2 = sec.s2;
+            for (int i = 0; i < count; ++i)
+            {
+                const math::Double2 x = buf[i];
+                const math::Double2 y = math::MulAdd(s1, b0, x);
+                s1 = math::MulSub(math::MulAdd(s2, b1, x), a1, y);
+                s2 = math::MulSub(b2 * x, a2, y);
+                buf[i] = y;
+            }
+            sec.s1 = s1;
+            sec.s2 = s2;
+        }
+    }
+
+    static void LoadSection(FirstOrderPair& f, const Coeffs& c, int j) noexcept
+    {
+        f.b0 = c.b0[j];
+        f.b1 = c.b1[j];
+        f.a1 = c.a1[j];
+    }
+
+    static void LoadSection(SecondOrderPair& s, const Coeffs& c, int j) noexcept
+    {
+        s.b0 = c.b0[j];
+        s.b1 = c.b1[j];
+        s.b2 = c.b2[j];
+        s.a1 = c.a1[j];
+        s.a2 = c.a2[j];
+    }
+
+    static void Load(Set& set, const Coeffs& c) noexcept
+    {
+        set.gain = c.gain;
+        set.isFlat = c.isFlat;
+        for (int j = 0; j < kShelves; ++j)
+        {
+            set.shelfFlat[j] = c.shelfFlat[j];
+            LoadSection(set.shelf[j], c, j);
+            if (c.shelfFlat[j])
+                ResetSection(set.shelf[j]);
+        }
+    }
+
+    static bool PairNear(math::Double2 v, double target) noexcept
+    {
+        return math::Abs(v[0] - target) < 1.0e-12 && math::Abs(v[1] - target) < 1.0e-12;
+    }
+
     Coeffs Packed() const noexcept
     {
         Coeffs c;
@@ -712,7 +1355,8 @@ private:
                 c.b0[j] = math::Double2::Of(l0.b0, l1.b0);
                 c.b1[j] = math::Double2::Of(l0.b1, l1.b1);
                 c.a1[j] = math::Double2::Of(l0.a1, l1.a1);
-                flat = flat && math::Abs(l0.b0 - 1.0) < 1.0e-12 && math::Abs(l1.b0 - 1.0) < 1.0e-12;
+                c.shelfFlat[j] = PairNear(c.b0[j], 1.0) && PairNear(c.b1[j], 0.0) && PairNear(c.a1[j], 0.0);
+                flat = flat && c.shelfFlat[j];
             }
         }
         else
@@ -726,17 +1370,52 @@ private:
                 c.b2[j] = math::Double2::Of(l0.b2, l1.b2);
                 c.a1[j] = math::Double2::Of(l0.a1, l1.a1);
                 c.a2[j] = math::Double2::Of(l0.a2, l1.a2);
-                flat = flat && math::Abs(l0.b0 - 1.0) < 1.0e-12 && math::Abs(l1.b0 - 1.0) < 1.0e-12;
+                c.shelfFlat[j] = PairNear(c.b0[j], 1.0) && PairNear(c.b1[j], 0.0) && PairNear(c.b2[j], 0.0)
+                              && PairNear(c.a1[j], 0.0) && PairNear(c.a2[j], 0.0);
+                flat = flat && c.shelfFlat[j];
             }
         }
         c.isFlat = flat;
         return c;
     }
 
+    static bool PairExact(math::Double2 a, math::Double2 b) noexcept
+    {
+        return a[0] == b[0] && a[1] == b[1];
+    }
+
+    static bool CoeffsEqual(const Set& s, const Coeffs& c) noexcept
+    {
+        if (!PairExact(s.gain, c.gain))
+            return false;
+        if constexpr (Order == 1)
+        {
+            for (int j = 0; j < kShelves; ++j)
+            {
+                const FirstOrderPair& f = s.shelf[j];
+                if (!PairExact(f.b0, c.b0[j]) || !PairExact(f.b1, c.b1[j]) || !PairExact(f.a1, c.a1[j]))
+                    return false;
+            }
+        }
+        else
+        {
+            for (int j = 0; j < kShelves; ++j)
+            {
+                const SecondOrderPair& q = s.shelf[j];
+                if (!PairExact(q.b0, c.b0[j]) || !PairExact(q.b1, c.b1[j]) || !PairExact(q.b2, c.b2[j])
+                    || !PairExact(q.a1, c.a1[j]) || !PairExact(q.a2, c.a2[j]))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    int to_ = 0;
+    bool unchanged_ = true;
+    Set set_[2] {};
     AbsorptionFilter lane_[2] {};
-    Coeffs coeffs_ {};
-    math::Double2 s1_[kShelves] {};
-    math::Double2 s2_[kShelves] {};
 };
 
 struct RoomReflection
@@ -1279,3 +1958,8 @@ private:
 };
 
 } // namespace protocodus::dsp::reverbs
+
+#undef PROTOCODUSDSP_ROOM_FORCE_INLINE
+#undef PROTOCODUSDSP_ROOM_NOINLINE
+#undef PROTOCODUSDSP_ROOM_LIKELY
+#undef PROTOCODUSDSP_ROOM_UNLIKELY

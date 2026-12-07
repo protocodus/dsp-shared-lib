@@ -10,6 +10,8 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <cstdlib>
+#include <limits>
 #include <vector>
 
 using namespace protocodus::dsp::oscillators;
@@ -17,6 +19,19 @@ using namespace protocodus::dsp::oscillators;
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+
+double BesselI0Ref(double x) noexcept
+{
+    double sum = 1.0;
+    double term = 1.0;
+    const double y = 0.25 * x * x;
+    for (int k = 1; term > 1.0e-16 * sum; ++k)
+    {
+        term *= y / static_cast<double>(k * k);
+        sum += term;
+    }
+    return sum;
+}
 
 void PolyBlepSawtoothSuppressesAliasing()
 {
@@ -191,6 +206,227 @@ void SincStepBufferIntegratesWithoutDrift()
     CHECK(std::fabs(out) < 1.0e-12);
 }
 
+void FixedPointSincStepBufferInvariantsAndExactSum()
+{
+    static_assert(alignof(FixedPointSincStepBuffer) <= 8, "FixedPointSincStepBuffer alignment > 8");
+    static_assert(FixedPointSincStepBuffer::kMaxFrames == 256);
+    static_assert(FixedPointSincStepBuffer::kSubBits == 14);
+    static_assert(FixedPointSincStepBuffer::kPhaseBits == 8);
+    static_assert(FixedPointSincStepBuffer::kFracBits == 6);
+    static_assert(FixedPointSincStepBuffer::kUnitBits == 20);
+    static_assert(FixedPointSincStepBuffer::kLevelBits == 16);
+
+    FixedPointSincStepBuffer buf;
+    CHECK(!buf.Pending());
+    CHECK(buf.Settled() == 0);
+
+    // Zero delta leaves buffer idle.
+    buf.Add(1234, 0);
+    CHECK(!buf.Pending());
+    CHECK(buf.Settled() == 0);
+
+    // 0. Verify every tap of kFixedBlepTable (257x33) against an independent
+    //    Kaiser-windowed sinc (beta = 10.0, cutoff = 0.5*fs, Q20 rounded) and
+    //    exact row sum == 2^kUnitBits (1048576).
+    const double invI0 = 1.0 / BesselI0Ref(10.0);
+    for (int phase = 0; phase <= detail::kFixedBlepPhases; ++phase)
+    {
+        const double frac = static_cast<double>(phase) / static_cast<double>(detail::kFixedBlepPhases);
+        double raw[detail::kFixedBlepTaps] {};
+        double rawSum = 0.0;
+        for (int tap = 0; tap < detail::kFixedBlepTaps; ++tap)
+        {
+            const double x = static_cast<double>(tap - detail::kFixedBlepDelay) - frac;
+            if (std::fabs(x) >= static_cast<double>(detail::kFixedBlepDelay))
+            {
+                raw[tap] = 0.0;
+                continue;
+            }
+            const double u = x / static_cast<double>(detail::kFixedBlepDelay);
+            const double w = BesselI0Ref(10.0 * std::sqrt(std::fmax(0.0, 1.0 - u * u))) * invI0;
+            const double sinc = std::fabs(x) < 1.0e-12 ? 1.0 : std::sin(kPi * x) / (kPi * x);
+            raw[tap] = w * sinc;
+            rawSum += raw[tap];
+        }
+        const double scale = static_cast<double>(1 << detail::kFixedBlepUnitBits) / rawSum;
+        std::int32_t expected[detail::kFixedBlepTaps] {};
+        std::int64_t expSum = 0;
+        int maxTap = 0;
+        for (int tap = 0; tap < detail::kFixedBlepTaps; ++tap)
+        {
+            expected[tap] = static_cast<std::int32_t>(std::llround(raw[tap] * scale));
+            expSum += expected[tap];
+            if (std::fabs(raw[tap]) > std::fabs(raw[maxTap]))
+                maxTap = tap;
+        }
+        expected[maxTap] += static_cast<std::int32_t>((1 << detail::kFixedBlepUnitBits) - expSum);
+
+        std::int64_t rowSum = 0;
+        for (int tap = 0; tap < detail::kFixedBlepTaps; ++tap)
+        {
+            const std::int32_t got = detail::kFixedBlepTable[phase][tap];
+            rowSum += got;
+            CHECK(std::abs(got - expected[tap]) <= 1);
+        }
+        CHECK(rowSum == (std::int64_t{1} << detail::kFixedBlepUnitBits));
+    }
+
+    // QuantizeLevel saturates cleanly without UB on NaN, Inf, or out-of-range magnitudes.
+    CHECK(FixedPointSincStepBuffer::QuantizeLevel(std::numeric_limits<float>::quiet_NaN()) == 0);
+    CHECK(FixedPointSincStepBuffer::QuantizeLevel(1.0e20f) == 2147483647);
+    CHECK(FixedPointSincStepBuffer::QuantizeLevel(-1.0e20f) == -2147483647);
+
+    // 1. Single fractional Q14 step (exercises both 8-bit phase and 6-bit frac interp).
+    const std::int32_t oneQ16 = FixedPointSincStepBuffer::QuantizeLevel(1.0f);
+    CHECK(oneQ16 == (1 << FixedPointSincStepBuffer::kLevelBits));
+    const std::int64_t fracPos = (static_cast<std::int64_t>(20) << FixedPointSincStepBuffer::kSubBits) + 4123;
+    buf.Add(fracPos, oneQ16);
+    CHECK(buf.Pending());
+    CHECK(buf.Settled() == oneQ16);
+
+    float out[64] {};
+    buf.Read(out, 10, 1.0); // still in flight (sample 20 + 33 taps)
+    CHECK(buf.Pending());
+    CHECK(buf.Settled() == oneQ16);
+    buf.Read(out + 10, 54, 1.0);
+    CHECK(!buf.Pending());
+    CHECK(buf.Settled() == oneQ16);
+    CHECK(out[63] == 1.0f);
+
+    // Reading with Pending() == false still emits settled level.
+    float tail[16] {};
+    buf.Read(tail, 16, 0.5);
+    for (float s : tail)
+        CHECK(s == 0.5f);
+
+    // 2. Integer step at position 0 produces exact Kronecker-delayed step at kDelay = 16.
+    buf.Reset();
+    CHECK(!buf.Pending() && buf.Settled() == 0);
+    buf.Add(0, FixedPointSincStepBuffer::QuantizeLevel(-0.75f));
+    float boundary[40] {};
+    buf.Read(boundary, 40, 1.0);
+    for (int n = 0; n < 40; ++n)
+        CHECK(boundary[n] == (n >= FixedPointSincStepBuffer::kDelay ? -0.75f : 0.0f));
+    CHECK(!buf.Pending());
+
+    // 3. Long train of sub-sample up/down steps returns to exact 0 with zero drift.
+    buf.Reset();
+    for (int k = 0; k < 500; ++k)
+    {
+        const std::int64_t upPos = 100 + ((k * 37) % 16000);
+        const std::int64_t downPos = (5 << FixedPointSincStepBuffer::kSubBits) + ((k * 53) % 16000);
+        buf.Add(upPos, oneQ16);
+        buf.Add(downPos, -oneQ16);
+        float block[16] {};
+        buf.Read(block, 16, 1.0);
+    }
+    float drain[64] {};
+    buf.Read(drain, 64, 1.0);
+    CHECK(!buf.Pending());
+    CHECK(buf.Settled() == 0);
+    CHECK(drain[63] == 0.0f);
+    CHECK(buf.Land() == 0.0);
+
+    // 4. Land() settles all steps in flight immediately and clears Pending().
+    buf.Reset();
+    buf.Add((12 << FixedPointSincStepBuffer::kSubBits) + 777, FixedPointSincStepBuffer::QuantizeLevel(0.25f));
+    buf.Add((30 << FixedPointSincStepBuffer::kSubBits) + 999, FixedPointSincStepBuffer::QuantizeLevel(0.5f));
+    CHECK(buf.Pending());
+    CHECK(buf.Settled() == FixedPointSincStepBuffer::QuantizeLevel(0.75f));
+    const double landed = buf.Land();
+    CHECK(!buf.Pending());
+    CHECK(std::fabs(landed - 0.75) < 1.0e-15);
+    CHECK(buf.Settled() == FixedPointSincStepBuffer::QuantizeLevel(0.75f));
+
+    // 5. ReadDelta() yields exact step impulse sum without integrating into sum_.
+    buf.Reset();
+    buf.Add((2 << FixedPointSincStepBuffer::kSubBits) + 2713, oneQ16);
+    float deltas[64] {};
+    for (float& d : deltas)
+        d = 99.0f; // verify overwrite
+    buf.ReadDelta(deltas, 64, 1.0);
+    CHECK(!buf.Pending());
+    double deltaSum = 0.0;
+    for (float d : deltas)
+        deltaSum += static_cast<double>(d);
+    CHECK(std::fabs(deltaSum - 1.0) < 1.0e-6);
+    CHECK(buf.Land() == 0.0);
+    CHECK(buf.Settled() == 0);
+}
+
+void FixedPointSincStepBufferSuppressesAliasing()
+{
+    // Band-limited square wave at prime bin 73 in N = 1024 (~3.42 kHz at 48 kHz).
+    constexpr int kN = 1024;
+    constexpr int kWarmup = 1024;
+    constexpr int kFundBin = 73;
+    constexpr double kHalfPeriodSamples = static_cast<double>(kN) / (2.0 * static_cast<double>(kFundBin));
+    const std::int32_t levelQ16 = FixedPointSincStepBuffer::QuantizeLevel(1.0f);
+
+    // 1. Naive zero-order-hold square wave sampled at host rate.
+    std::vector<double> naive(kN);
+    for (int n = 0; n < kN; ++n)
+    {
+        const double phase = std::fmod(static_cast<double>(n) * static_cast<double>(kFundBin) / static_cast<double>(kN), 1.0);
+        naive[static_cast<std::size_t>(n)] = phase < 0.5 ? 1.0 : -1.0;
+    }
+
+    // 2. FixedPointSincStepBuffer square wave rendered in 256-sample blocks.
+    FixedPointSincStepBuffer buf;
+    std::vector<float> rendered(kWarmup + kN, 0.0f);
+    double nextEdge = 0.0;
+    int sign = 1;
+    std::int32_t currentQ16 = 0;
+    for (int blockStart = 0; blockStart < kWarmup + kN; blockStart += FixedPointSincStepBuffer::kMaxFrames)
+    {
+        const int blockEnd = blockStart + FixedPointSincStepBuffer::kMaxFrames;
+        while (nextEdge < static_cast<double>(blockEnd))
+        {
+            const double localSample = nextEdge - static_cast<double>(blockStart);
+            const auto subPos = static_cast<std::int64_t>(std::llround(localSample * static_cast<double>(FixedPointSincStepBuffer::kSamples)));
+            if (subPos < (static_cast<std::int64_t>(FixedPointSincStepBuffer::kMaxFrames) << FixedPointSincStepBuffer::kSubBits))
+            {
+                const std::int32_t targetQ16 = sign * levelQ16;
+                buf.Add(subPos, targetQ16 - currentQ16);
+                currentQ16 = targetQ16;
+                sign = -sign;
+                nextEdge += kHalfPeriodSamples;
+            }
+            else
+            {
+                break;
+            }
+        }
+        buf.Read(rendered.data() + blockStart, FixedPointSincStepBuffer::kMaxFrames, 1.0);
+    }
+
+    auto measureAliasRatio = [&](const std::vector<double>& sig) {
+        double harmPower = 0.0;
+        double aliasPower = 0.0;
+        for (int k = 1; k <= kN / 2; ++k)
+        {
+            std::complex<double> dft(0.0, 0.0);
+            for (int n = 0; n < kN; ++n)
+                dft += sig[static_cast<std::size_t>(n)]
+                     * std::polar(1.0, -2.0 * kPi * static_cast<double>(k * n) / static_cast<double>(kN));
+            const double p = std::norm(dft);
+            if (k % kFundBin == 0 && (k / kFundBin) % 2 == 1)
+                harmPower += p;
+            else
+                aliasPower += p;
+        }
+        return aliasPower / harmPower;
+    };
+
+    std::vector<double> blepWindow(kN);
+    for (int n = 0; n < kN; ++n)
+        blepWindow[static_cast<std::size_t>(n)] = static_cast<double>(rendered[static_cast<std::size_t>(kWarmup + n)]);
+
+    const double naiveAlias = measureAliasRatio(naive);
+    const double blepAlias = measureAliasRatio(blepWindow);
+    CHECK(blepAlias < 1.0e-4 * naiveAlias);
+}
+
 } // namespace
 
 int main()
@@ -200,5 +436,7 @@ int main()
     EdgeLevelMatchesInverseSincSquaredTarget();
     PolyBlep4EndpointsAndContinuity();
     SincStepBufferIntegratesWithoutDrift();
+    FixedPointSincStepBufferInvariantsAndExactSum();
+    FixedPointSincStepBufferSuppressesAliasing();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Oscillators");
 }
