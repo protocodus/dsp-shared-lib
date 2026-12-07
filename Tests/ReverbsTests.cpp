@@ -12,6 +12,7 @@
 #include "ProtocodusDSP/Reverbs/ConcertHall.h"
 #include "ProtocodusDSP/Reverbs/HouseholderRoom.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
+#include "ProtocodusDSP/Reverbs/Room.h"
 #include "ProtocodusDSP/Reverbs/StudioRoom.h"
 
 #include <cmath>
@@ -866,6 +867,216 @@ void ConcertHallStereoBalanceAndWalshOrthogonality()
     }
 }
 
+void DiffuseRoomScatterAbsorptionAndDecay()
+{
+    static_assert(alignof(reverbs::CayleyScatter<8>) <= 8, "CayleyScatter alignment > 8");
+    static_assert(alignof(reverbs::AbsorptionFilter) <= 8, "AbsorptionFilter alignment > 8");
+    static_assert(alignof(reverbs::AbsorptionPair<4, 1>) <= 8, "AbsorptionPair alignment > 8");
+    static_assert(alignof(reverbs::DiffuseRoomConfig) <= 8, "DiffuseRoomConfig alignment > 8");
+    static_assert(alignof(reverbs::DiffuseRoom) <= 8, "DiffuseRoom alignment > 8");
+
+    // 1. CayleyScatter unitarity (c^2 + s^2 = 1) and exact energy preservation.
+    {
+        reverbs::CayleyScatter<6> scatter;
+        scatter.Configure(48000.0, 42u, 0.02, 1.0, 2.0);
+        const std::array<std::array<int, 2>, 6> pairs {{
+            {{0, 3}}, {{1, 6}}, {{2, 9}}, {{4, 7}}, {{5, 10}}, {{8, 11}}
+        }};
+        std::array<double, 12> vec {};
+        for (int i = 0; i < 12; ++i)
+            vec[static_cast<std::size_t>(i)] = 0.25 * std::sin(0.7 * (i + 1));
+        double e0 = 0.0;
+        for (double v : vec) e0 += v * v;
+
+        for (int step = 0; step < 64; ++step)
+        {
+            const auto coeffs = scatter.Next();
+            for (const auto& r : coeffs)
+                CHECK(std::fabs((r.cosine * r.cosine + r.sine * r.sine) - 1.0) < 1.0e-15);
+            reverbs::CayleyScatter<6>::Apply(vec.data(), pairs, coeffs);
+            double e1 = 0.0;
+            for (double v : vec) e1 += v * v;
+            CHECK(std::fabs(e1 - e0) < 1.0e-13);
+        }
+    }
+
+    // 2. AbsorptionFilter and AbsorptionPair<4, 1> match Jot's rule at all 4 anchors.
+    {
+        const double anchors[4] { 125.0, 500.0, 2000.0, 8000.0 };
+        const double rt60[4] { 1.4, 1.1, 0.75, 0.42 };
+        const double lineSecA = 0.041;
+        const double lineSecB = 0.067;
+
+        reverbs::AbsorptionFilter fA, fB;
+        fA.Prepare(48000.0, anchors, 4, 1);
+        fB.Prepare(48000.0, anchors, 4, 1);
+        fA.Design(lineSecA, rt60);
+        fB.Design(lineSecB, rt60);
+        for (int k = 0; k < 4; ++k)
+        {
+            const double wantA = std::pow(10.0, -3.0 * lineSecA / rt60[k]);
+            const double wantB = std::pow(10.0, -3.0 * lineSecB / rt60[k]);
+            CHECK(std::fabs(fA.MagnitudeAt(anchors[k]) / wantA - 1.0) < 0.02);
+            CHECK(std::fabs(fB.MagnitudeAt(anchors[k]) / wantB - 1.0) < 0.02);
+        }
+
+        reverbs::AbsorptionPair<4, 1> pair;
+        pair.Prepare(48000.0, anchors);
+        (void)pair.Design(lineSecA, lineSecB, rt60);
+        for (int n = 0; n < 128; ++n)
+        {
+            const double xa = std::sin(0.13 * n);
+            const double xb = std::cos(0.29 * n);
+            const math::Double2 yp = pair.Process(math::Double2::Of(xa, xb));
+            CHECK(std::fabs(yp[0] - fA.Process(xa)) < 1.0e-14);
+            CHECK(std::fabs(yp[1] - fB.Process(xb)) < 1.0e-14);
+        }
+    }
+
+    // 3. DiffuseRoom impulse decay, RT60 frequency shaping, zero-input sleep, and O(1) Reset().
+    {
+        auto room = std::make_unique<reverbs::DiffuseRoom>();
+        reverbs::DiffuseRoomConfig cfg;
+        cfg.rt60 = 0.90;
+        cfg.trebleShare = 0.30;
+        cfg.width = 0.75;
+        room->Prepare(cfg, kRate);
+        CHECK(room->IsResting());
+
+        constexpr int nSamples = 72000; // 1.5 s @ 48 kHz
+        std::vector<double> irL(nSamples, 0.0), irR(nSamples, 0.0);
+        for (int n = 0; n < nSamples; ++n)
+        {
+            const double in = (n == 0) ? 1.0 : 0.0;
+            room->Process(in, in, irL[static_cast<std::size_t>(n)], irR[static_cast<std::size_t>(n)]);
+        }
+
+        // Low-band vs high-band RT60 using 2nd-order bandpass filters.
+        auto measureBandRt60 = [&](double centerHz) {
+            const filters::Biquad bp = filters::Design(filters::Shape::BandPass, centerHz, 1.4, 0.0, kRate);
+            filters::Biquad f = bp;
+            std::vector<double> energy(nSamples, 0.0);
+            for (int n = 0; n < nSamples; ++n)
+            {
+                const double s = f.Process(irL[static_cast<std::size_t>(n)]);
+                energy[static_cast<std::size_t>(n)] = s * s;
+            }
+            return ReverberationTime(energy);
+        };
+        const double rtLow = measureBandRt60(250.0);
+        const double rtHigh = measureBandRt60(5000.0);
+        CHECK(rtLow > 0.65 && rtLow < 1.15);
+        CHECK(rtHigh > 0.20 && rtHigh < rtLow * 0.85);
+
+        // Tail energy decays monotonically across long silence and enters resting sleep.
+        double tailStartEnergy = 0.0, tailEndEnergy = 0.0;
+        for (int n = 4800; n < 9600; ++n)
+            tailStartEnergy += irL[static_cast<std::size_t>(n)] * irL[static_cast<std::size_t>(n)];
+        for (int n = nSamples - 4800; n < nSamples; ++n)
+            tailEndEnergy += irL[static_cast<std::size_t>(n)] * irL[static_cast<std::size_t>(n)];
+        CHECK(tailEndEnergy < tailStartEnergy * 1.0e-4);
+
+        // Continue feeding silence until resting state is reached (~11 s at rt60 = 0.85 s for -758 dB float floor + ring).
+        for (int n = 0; n < 720000 && !room->IsResting(); ++n)
+        {
+            double l = 0.0, r = 0.0;
+            room->Process(0.0, 0.0, l, r);
+        }
+        CHECK(room->IsResting());
+        double restL = 1.0, restR = 1.0;
+        room->Process(0.0, 0.0, restL, restR);
+        CHECK(restL == 0.0 && restR == 0.0);
+
+        // O(1) Reset() gives bit-for-bit identical impulse response.
+        room->Reset();
+        CHECK(room->IsResting());
+        for (int n = 0; n < 4096; ++n)
+        {
+            double l = 0.0, r = 0.0;
+            const double in = (n == 0) ? 1.0 : 0.0;
+            room->Process(in, in, l, r);
+            CHECK(l == irL[static_cast<std::size_t>(n)]);
+            CHECK(r == irR[static_cast<std::size_t>(n)]);
+        }
+    }
+
+    // 4. Rate scaling consistency (44.1 kHz vs 96 kHz), multi-anchor + Cayley + ear coherence.
+    {
+        auto measureRateRt60 = [](double fs) {
+            auto r = std::make_unique<reverbs::DiffuseRoom>();
+            reverbs::DiffuseRoomConfig cfg;
+            cfg.rt60 = 0.85;
+            cfg.trebleShare = 0.35;
+            cfg.scatterDepth = 0.5;
+            cfg.earCoherenceHz = 350.0;
+            cfg.useMultiAnchor = true;
+            cfg.anchorRt60 = { 0.95, 0.85, 0.65, 0.40 };
+            r->Prepare(cfg, fs);
+
+            const int total = static_cast<int>(1.2 * fs);
+            const filters::Biquad bp = filters::Design(filters::Shape::BandPass, 500.0, 1.4, 0.0, fs);
+            filters::Biquad f = bp;
+            std::vector<double> energy(static_cast<std::size_t>(total), 0.0);
+            double lowCorrSum = 0.0, lowL2 = 0.0, lowR2 = 0.0;
+            double highCorrSum = 0.0, highL2 = 0.0, highR2 = 0.0;
+            filters::Biquad loL = filters::Design(filters::Shape::LowPass, 200.0, 0.707, 0.0, fs);
+            filters::Biquad loR = loL;
+            filters::Biquad hiL = filters::Design(filters::Shape::HighPass, 2500.0, 0.707, 0.0, fs);
+            filters::Biquad hiR = hiL;
+
+            for (int n = 0; n < total; ++n)
+            {
+                double outL = 0.0, outR = 0.0;
+                const double in = (n == 0) ? 1.0 : 0.0;
+                r->Process(in, in, outL, outR);
+                const double band = f.Process(outL);
+                energy[static_cast<std::size_t>(n)] = band * band;
+
+                const double ll = loL.Process(outL), lr = loR.Process(outR);
+                const double hl = hiL.Process(outL), hr = hiR.Process(outR);
+                lowCorrSum += ll * lr;
+                lowL2 += ll * ll;
+                lowR2 += lr * lr;
+                highCorrSum += hl * hr;
+                highL2 += hl * hl;
+                highR2 += hr * hr;
+            }
+            const double lowCorr = lowCorrSum / std::sqrt(lowL2 * lowR2);
+            const double highCorr = highCorrSum / std::sqrt(highL2 * highR2);
+            CHECK(lowCorr > 0.75);
+            CHECK(std::fabs(highCorr) < lowCorr);
+
+            // Schroeder backward integral at native rate fs.
+            std::vector<double> rem(energy.size() + 1, 0.0);
+            for (std::size_t n = energy.size(); n-- > 0;)
+                rem[n] = rem[n + 1] + energy[n];
+            double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+            int count = 0;
+            for (std::size_t n = 0; n < energy.size(); ++n)
+            {
+                const double level = 10.0 * std::log10(rem[n] / rem[0]);
+                if (level <= -5.0 && level >= -25.0)
+                {
+                    const double t = static_cast<double>(n) / fs;
+                    sx += t;
+                    sy += level;
+                    sxx += t * t;
+                    sxy += t * level;
+                    ++count;
+                }
+            }
+            const double slope = (count * sxy - sx * sy) / (count * sxx - sx * sx);
+            return -60.0 / slope;
+        };
+
+        const double rt44 = measureRateRt60(44100.0);
+        const double rt96 = measureRateRt60(96000.0);
+        CHECK(rt44 > 0.55 && rt44 < 1.15);
+        CHECK(rt96 > 0.55 && rt96 < 1.15);
+        CHECK(std::fabs(rt44 - rt96) < 0.25);
+    }
+}
+
 } // namespace
 
 int main()
@@ -887,5 +1098,6 @@ int main()
     ConcertHallDecayAndSampleRates();
     ConcertHallBufferSplitAndGlideInvariance();
     ConcertHallStereoBalanceAndWalshOrthogonality();
+    DiffuseRoomScatterAbsorptionAndDecay();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");
 }

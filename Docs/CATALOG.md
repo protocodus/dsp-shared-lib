@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.21.0`)
+# Protocodus DSP Catalog (`v0.22.0`)
 
-Reference guide for choosing, placing, and integrating the 38 headers across 13 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 49 headers across 15 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -23,10 +23,25 @@ Reference guide for choosing, placing, and integrating the 38 headers across 13 
 
 | When to choose | Header | Key symbols |
 |---|---|---|
+| Arbitrary-order continuous `b(s)/a(s)` bilinear discretizer with prewarp and `< 1e-60` tail settling | `Filters/AnalogFilter.h` | `AnalogFilter<MaxOrder>` (`Design`, `Reset`, `Settled`, `CopyStateFrom`, `Process`) |
 | Static or live-modulated RBJ EQ / filter stages (`Biquad`, stereo `BiquadPair` on `Double2`, or staggered-wavefront serial cascades `BiquadCascade2` / `BiquadCascade4`) | `Filters/Biquad.h` | `Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `Shape` (`HighPass`, `LowPass`, `BandPass`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `SetCoefficients`, `SetBoth`, `Retune`, `RetuneBoth`, `Clear`, `FlushDenormals` |
 | Fixed-storage fractional delay line with linear / cubic Hermite / cubic B-spline / 5th-order Lagrange interpolation | `Filters/DelayLine.h` | `DelayLine<T, Capacity>`, `DelayInterpolation`, `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange5` |
 | Wideband 90-degree quadrature analytic signal `(inPhase, quadrature)` and ripple-free instantaneous envelope (`Double2` polyphase allpass) | `Filters/Hilbert.h` | `AnalyticSample`, `HilbertTransformer` (`Process`, `Envelope`, `Clear`) |
+| FP64 TPT one-pole, DF-II shelves/emphasis/reciprocal, Nyquist-matched poles, Vicanek difference-form LP, DC blocker, and rate scaling | `Filters/OnePole.h` | `OnePole`, `OnePolePair`, `OnePoleSection`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `DcBlocker`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance` |
+| Difference-form 2nd-order dispersion allpass with exact `H(1) = 1` across retuning | `Filters/SecondOrderAllpass.h` | `SecondOrderAllpass<T>`, `SecondOrderAllpassCoefficients`, `SecondOrderAllpassPhase` |
+| Waveguide string HF bending & constant-angle/viscous loss sections with exact `H(1) = 1` | `Filters/StringLoss.h` | `LossSectionDesign`, `DesignBendingLoss`, `DesignConstantLoss`, `UnitDcSection<T>` |
+| Difference-form 1st/2nd-order Thiran maximally-flat fractional-delay allpass (`H(1) = 1`) | `Filters/Thiran.h` | `Thiran1<T>`, `Thiran2<T>`, `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, `Thiran2PhaseLag` |
 | Zero-delay topology-preserving SVF with core bands and multi-mode trapezoidal EQ sections safe for audio-rate sweeps | `Filters/TptStateVariable.h` | `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>`, `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>` |
+
+### Control & Oversampling (`protocodus::dsp::control`, `protocodus::dsp::oversampling`)
+
+| When to choose | Header | Key symbols |
+|---|---|---|
+| Normalized `0..1` <-> physical unit mapping (`Linear`, `Log`, `Stepped`, `Sigmoid`) | `Control/ControlCurve.h` | `ControlCurve`, `ControlRange`, `Sigmoid`, `InverseSigmoid`, `FromNormalized`, `ToNormalized` |
+| Parameter ramps, settling glides, 3-pole S-curves, triangular FIR smoothers, quintic eases, and pending crossfaders | `Control/Smoother.h` | `LinearRamp`, `OnePoleSmoother`, `SettlingGlide`, `BatchGlide`, `TriangularSmoother<MaxHalfLength>`, `QuinticStep`, `QuinticDerivative`, `QuinticGlide`, `PendingCrossfader<T>` |
+| Linear-phase FIR halfband 2x..8x up/down-samplers (`0/31/37` integer latency, `Double2` `ProcessDualIn`, Kaiser 23/63/111-tap & Remez) | `Oversampling/LinearPhaseHalfband.h` | `LinearPhaseOversampler8x<T>`, `LinearPhaseDownsampler8x<T>`, `KaiserHalfband2x`, `kKaiser127Taps`, `StereoFirOversampler` |
+| Low-latency IIR polyphase halfband 2x..16x stages (`KeepStages`, `FlushTiny`, 12-pole elliptic, `Double2` 19th-order HIIR) | `Oversampling/PolyphaseHalfband.h` | `Fast2Halfband2x`, `PolyphaseDecimator`, `Elliptic12Halfband2x`, `AdaptivePolyphaseOversampler`, `Hiir19Halfband2x` |
+| Fixed-rate <-> host-rate conversion with exact 128-bit IEEE-754 grid tracking and windowed-sinc FIRs | `Oversampling/RateBridge.h` | `GridPosition`, `ComputeGridPosition`, `ExactLatencySamples`, `RateBridge<Outputs, EngineRate, Taps, MinHostRate>`, `WindowedSincResampler<Taps, Phases>` |
 
 > [!TIP]
 > For modulated parametric EQs, call `DesignPeakFromAmplitude` or `DesignShelfFromAmplitude` with `amplitudeSqrt` ($10^{\text{dB}/40}$) and apply coefficients via `SetCoefficients` / `SetBoth` so poles are preserved at 0 dB and delay state stays intact.
@@ -82,6 +97,7 @@ Reference guide for choosing, placing, and integrating the 38 headers across 13 
 | Small room with 6 early taps/side + 4 Dattorro input diffusers + 8-line Householder FDN | `Reverbs/HouseholderRoom.h` | `HouseholderRoom` |
 | Small acoustic capture room with 10 image paths to spaced cardioids + 8-line FDN | `Reverbs/AcousticCaptureRoom.h` | `AcousticCaptureRoomDesign`, `AcousticCaptureRoomCore`, `AcousticCaptureRoom` |
 | Native-grid long-decay acoustic room variant calibrated to match capture-room wet return balance | `Reverbs/LongCaptureRoom.h` | `LongCaptureRoom` |
+| Parameterized 16-line diffuse room + multi-anchor RT60 absorption + lossless Cayley scatter + LF ear coherence | `Reverbs/Room.h` | `DiffuseRoom`, `DiffuseRoomConfig`, `RoomReflection`, `AbsorptionFilter`, `AbsorptionPair<Anchors, Order>`, `CayleyScatter<Pairs>` |
 | Cruciform two-volume cathedral/church reverb with coupled 16+16 Hadamard FDN and M/S diffusers | `Reverbs/Church.h` | `ChurchNetwork<MaxStages>`, `Church` (up to 192 kHz), `Church48k` (`<= 48 kHz`) |
 | Golden-ratio / Fibonacci concert hall with 13 geometric reflections + 32-line modulated Hadamard FDN | `Reverbs/ConcertHall.h` | `ConcertHallSizing`, `ConcertHallGeometry`, `ConcertHallDesign`, `ConcertHallNetwork<...>`, `ConcertHall` (up to 192 kHz), `ConcertHall48k` (`<= 48 kHz`) |
 | Analog magnetic tape machine (Thru/Input/Sync/Repro, Jiles-Atherton hysteresis or p-norm, flutter, crosstalk, VU) | `Tape/TapeMachine.h` | `SignalPath`, `EngineMode`, `TapeSpeed`, `TapeFormulation`, `EmphasisStandard`, `Parameters`, `TapeMachine` |
@@ -94,10 +110,11 @@ Reference guide for choosing, placing, and integrating the 38 headers across 13 
 
 ---
 
-## 2. Six-Reverb Comparison
+## 2. Seven-Reverb Comparison
 
 | Reverb | Acoustic Space & Origin | Early Field | Late Network | Sample-Rate Variants / Decay |
 |---|---|---|---|---|
+| `Reverbs/Room.h` | Parameterized small-hall diffuse room (Respira, Remit, Binaurel, Maremba) | 5 geometric XY reflections + 2 kHz absorption | 4 Schroeder diffusers + 16-line golden-angle Householder FDN + optional Cayley scatter & multi-anchor RT60 | `8..192 kHz`; default `0.825 s` LF / `0.250` treble share, O(1) `Reset()` |
 | `Reverbs/StudioRoom.h` | `5 x 4 x 2.5 m` living room (paired with `Speakers::ConePath` & `AmpRig`) | 6 image-source first reflections | 8-line Hadamard FDN + ISO 9613-1 air loss | Arbitrary host/oversampled rate; `0.5 s` LF / `0.384 s` @ 8 kHz |
 | `Reverbs/HouseholderRoom.h` | Small acoustic room (Aculyre / Acukoto) | 6 early reflections per side | 4 Dattorro allpass diffusers + 8-line Householder FDN | Up to `192 kHz`; `1.1 s` low / `0.45 s` high RT60 |
 | `Reverbs/AcousticCaptureRoom.h` | `5.2 x 4.1 x 2.7 m` capture room (Acustra / Aculele) | 10 image paths to spaced cardioid pair | 4 allpasses + 8 prime-length FDN lines | `AcousticCaptureRoomDesign::Decay` (`Capture`, `Long`); up to `64 kHz` control design / oversampled buffer variants |
@@ -110,9 +127,11 @@ Reference guide for choosing, placing, and integrating the 38 headers across 13 
 ## 3. Placement, Latency & Real-Time Contract
 
 - **Alignment**: Every member in every header aligns to at most `8` bytes (`Double2` is `alignof == 8`; `Float2`, `Float4`, `Int4`, and `UInt4` are `alignof == 4`), compatible with Reason's 8-byte Rack heap allocator.
-- **Heap vs. Stack**: Heap-allocate (`std::make_unique`) large stateful processors once in `Prepare()` / construction: `AmpRig`, `AmpStage` (~300 KB inside `AmpRig`), `BassAmplifier`, `PushPullAmp`, `HotRodPreamp`, `ConcertHall` / `ConcertHall48k`, `Church` / `Church48k`, `TapeMachine`, `HouseholderRoom`, `AcousticCaptureRoom`, `LongCaptureRoom`, and large `DelayLine` / `ComplexFft` / `RealFft` instances. Small primitives (`Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `TptSvf`, `HilbertTransformer`, `Random`, `Microphone`, `StereoPeakGuard`, `OutputStage`) may live by value inside owning structs.
+- **Heap vs. Stack**: Heap-allocate (`std::make_unique`) large stateful processors once in `Prepare()` / construction: `AmpRig`, `AmpStage` (~300 KB inside `AmpRig`), `BassAmplifier`, `PushPullAmp`, `HotRodPreamp`, `DiffuseRoom`, `ConcertHall` / `ConcertHall48k`, `Church` / `Church48k`, `TapeMachine`, `HouseholderRoom`, `AcousticCaptureRoom`, `LongCaptureRoom`, `RateBridge`, `WindowedSincResampler`, and large `DelayLine` / `ComplexFft` / `RealFft` instances. Small primitives (`OnePole`, `Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `TptSvf`, `Thiran1`/`2`, `HilbertTransformer`, `Random`, `Microphone`, `StereoPeakGuard`, `OutputStage`, `PendingCrossfader`) may live by value inside owning structs.
 - **Latency**:
-  - Zero-latency: `Math/*`, `Filters/*` (including `BiquadCascade2`, `BiquadCascade4`, `TptSvf`, `HilbertTransformer`), `StereoPeakGuard`, `LinearCircuit`, `TubeCircuit`, `Microphone`, and direct `Reverbs/*` paths (except internal pre-delay where musical).
+  - Zero-latency: `Math/*`, `Filters/*` (including `BiquadCascade2`, `BiquadCascade4`, `TptSvf`, `HilbertTransformer`), `Control/*`, `StereoPeakGuard`, `LinearCircuit`, `TubeCircuit`, `Microphone`, and direct `Reverbs/*` paths (except internal pre-delay where musical).
+  - `Oversampling/LinearPhaseHalfband.h`: `StereoFirOversampler` adds exact `0 / 31 / 37` base-rate samples (`1x / 2x / 4x`).
+  - `Oversampling/RateBridge.h`: `ExactLatencySamples(hostRate, engineRate, nominalEngineTicks)` tracks exact rational group delay.
   - `Circuits/PiezoPreamp.h`: `PiezoPreamp::latencySamples` (`7` samples).
   - `Dynamics/OutputStage.h`: `OutputStage::DelaySamples()` = `DelayFor(sampleRate)` (`2 ms` rounded down to a multiple of 4 samples, clamped `[4, 1536]`). Same lookahead budget covers `kTruePeakLimiter` mode when active.
   - `Rigs/AmpStage.h`: Introduces halfband upsampler/decimator group delay when `hostRate < 88200` Hz (1x bypass at `>= 88200` Hz).

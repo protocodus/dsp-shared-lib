@@ -1,6 +1,6 @@
-# Protocodus DSP (`v0.21.0`)
+# Protocodus DSP (`v0.22.0`)
 
-> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 38 headers across 13 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
+> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 49 headers across 15 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
 Before writing custom math, filters, limiters, circuit solvers, tubes, amps, speakers, mics, rooms, or tape models, check this index and `Docs/CATALOG.md`.
 
@@ -9,7 +9,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 - **Include & namespace**: `#include "ProtocodusDSP/<Folder>/<Component>.h"` -> `namespace protocodus::dsp::<folder>`. `Dynamics/OutputStage.h` defines its types in `namespace protocodus::dsp::dynamics` and re-exports them via `using` in `namespace protocodus` for backward compatibility.
 - **Toolchain constraints**: Compiles with `-fno-builtin -fno-exceptions -fno-rtti` and warnings as errors (`ProtocodusDSPCxx17`). Zero `<cmath>` / `<cstring>` across `Source/ProtocodusDSP/` (use `Math/Builtins.h` and `Math/FastMath.h`). No `std::memcpy` (use `MemCopy` or bit casts in `Math/Builtins.h`).
 - **No load-time globals**: Every namespace-scope constant must be `constexpr` (`ProtocodusDSP.NoLoadTimeGlobals`, verified on `phdsp64`/`phdsp32`).
-- **Alignment & memory**: Member `alignof <= 8` (Rack heap is 8-byte aligned; e.g. `Double2` is `alignof == 8`, `Float2`/`Float4`/`Int4`/`UInt4` are `alignof == 4`). Heap-allocate (`std::make_unique`) large processors (`AmpRig`, `AmpStage`, `BassAmplifier`, `PushPullAmp`, `HotRodPreamp`, `ConcertHall`, `ConcertHall48k`, `Church`, `Church48k`, `TapeMachine`, `AcousticCaptureRoom`, `LongCaptureRoom`, large `DelayLine`/`ComplexFft`/`RealFft`).
+- **Alignment & memory**: Member `alignof <= 8` (Rack heap is 8-byte aligned; e.g. `Double2` is `alignof == 8`, `Float2`/`Float4`/`Int4`/`UInt4` are `alignof == 4`). Heap-allocate (`std::make_unique`) large processors (`AmpRig`, `AmpStage`, `BassAmplifier`, `PushPullAmp`, `HotRodPreamp`, `DiffuseRoom`, `ConcertHall`, `ConcertHall48k`, `Church`, `Church48k`, `TapeMachine`, `AcousticCaptureRoom`, `LongCaptureRoom`, large `DelayLine`/`ComplexFft`/`RealFft`).
 - **Setup vs. real-time contract**: `Prepare()` and `Settle()` allocate/solve setup state and are setup-time only. `Reset()` is O(1) audio-thread safe (tube amps restore saved idle snapshots). `Process()` has zero allocations, file I/O, locks, or exceptions.
 
 ## Need -> Header Quick Router
@@ -19,10 +19,15 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 - **Portable 2-float/4-float/2-double/4-int SIMD & Hadamard**: `Math/Simd.h` (`Double2`, `Float2`, `Float4`, `Int4`, `UInt4`, `Hadamard4`/`8`/`16`)
 - **Freestanding x86-64 AVX2/FMA3 detection**: `Math/CpuFeatures.h` (`HasAvx2`, `HasAvx2Fma`)
 - **Cubic Hermite lookup table / SplitMix64 + ziggurat Gaussian PRNG**: `Math/HermiteTable.h` / `Math/Random.h`
+- **First-order TPT / bilinear / Nyquist-matched / Vicanek 1-pole, DC blocker, & rate helpers**: `Filters/OnePole.h` (`OnePole`, `OnePolePair`, `OnePoleSection`, `MatchedPole`, `MatchedPolePair`, `VicanekOnePole`, `DcBlocker`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance`)
+- **Arbitrary-order S-domain bilinear discretizer**: `Filters/AnalogFilter.h` (`AnalogFilter<MaxOrder>`)
+- **Difference-form Thiran fractional delay, string HF loss, & dispersion allpass**: `Filters/Thiran.h` (`Thiran1`, `Thiran2`), `Filters/StringLoss.h` (`DesignBendingLoss`, `DesignConstantLoss`, `UnitDcSection`), `Filters/SecondOrderAllpass.h`
 - **Cookbook biquad (single, stereo `Double2`, or staggered serial cascades `x2`/`x4`), live 0 dB pole-retaining retune**: `Filters/Biquad.h` (`Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`)
 - **Zero-delay TPT state-variable filter (single/SIMD core + multi-mode Peak/Shelf/Notch/AllPass)**: `Filters/TptStateVariable.h`
 - **Fractional delay line (Linear, Hermite3, BSpline3, Lagrange5)**: `Filters/DelayLine.h`
 - **Wideband 90-degree quadrature analytic signal & envelope**: `Filters/Hilbert.h`
+- **Control smoothers, glides, pending crossfaders, & normalized curves**: `Control/Smoother.h`, `Control/ControlCurve.h`
+- **IIR polyphase & linear-phase FIR halfband oversamplers & IEEE-754 rate bridges**: `Oversampling/PolyphaseHalfband.h`, `Oversampling/LinearPhaseHalfband.h`, `Oversampling/RateBridge.h`
 - **Fixed-size zero-allocation complex/real FFT & unordered convolution**: `Spectral/Fft.h` (`ComplexFft`, `RealFft`)
 - **Master safety compressor + ceiling limiter (or 4x true-ISP limiter)**: `Dynamics/OutputStage.h` (`OutputStage<Channels>`, `kVuGuard`, `kTruePeakLimiter`)
 - **Zero-latency lookahead/windowed gain guard**: `Dynamics/StereoPeakGuard.h` + `Dynamics/SlidingMinimum.h`
@@ -32,10 +37,10 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 - **Guitar/bass amplifiers (preamp, push-pull power amp, complete rig)**: `Amps/HotRodPreamp.h`, `Amps/PowerAmp.h`, `Amps/BassAmp.h`, `Rigs/AmpRig.h`, `Rigs/AmpStage.h`
 - **Loudspeaker electrical load & off-axis piston radiation**: `Speakers/Loudspeaker.h`, `Speakers/Radiation.h`
 - **Measured studio microphone models (8 capsules/mics + pattern/proximity)**: `Microphones/Microphone.h`
-- **Room / hall reverberation (6 acoustic topologies)**: `Reverbs/StudioRoom.h`, `Reverbs/HouseholderRoom.h`, `Reverbs/AcousticCaptureRoom.h`, `Reverbs/LongCaptureRoom.h`, `Reverbs/Church.h`, `Reverbs/ConcertHall.h`
+- **Room / hall reverberation (7 acoustic topologies)**: `Reverbs/Room.h` (`DiffuseRoom`), `Reverbs/StudioRoom.h`, `Reverbs/HouseholderRoom.h`, `Reverbs/AcousticCaptureRoom.h`, `Reverbs/LongCaptureRoom.h`, `Reverbs/Church.h`, `Reverbs/ConcertHall.h`
 - **Analog magnetic tape machine**: `Tape/TapeMachine.h`
 
-## Complete 38-Header Index (by Folder)
+## Complete 49-Header Index (by Folder)
 
 - **`Math/`** (`protocodus::dsp::math`)
   - `Math/Builtins.h`: `Sqrt`, `Abs`, `Copysign`, `IsFinite`, `IsSubnormal`, `NextAfter`, `MemCopy`, `MemMove`, `MemSet`, `MemCmp`, `NarrowAbove`, `Sanitize`, bit casts (`BitsOf`, `DoubleFromBits`, `FloatFromBits`), rounding (`FloorToInt`, `CeilToInt`, `RoundToInt`, `RoundToInt64`, `Lround`, `Trunc`, `Floor`, `Ceil`, `Round`), `FlushDenormal`, `PowerOfTwo`, `Min`, `Max`, `Clamp`, `kPi`, `kTwoPi`, `kHalfPi`, `kLn2`, `kLog2e`, `kSqrt2`.
@@ -47,10 +52,22 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Math/Random.h`: `Random` (SplitMix64 `Uniform`, `Bipolar`, ziggurat `Gaussian`, `Skip`), `Ziggurat` (`Ziggurat::Gaussian` / `Sample` accepting any 64-bit uniform bit generator), `ZigguratProposal`.
   - `Math/Simd.h`: `Double2`, `Float2`, `Float4`, `Int4`, `UInt4`, comparisons + `Select`, `ToInt4`/`ToFloat4`, scalar-broadcast ops, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `FlushDenormal`, `FlushTiny`, `AnyMagBitsExceed`, `Sanitize`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom`, `TanhFast`, `Tanh`, `Exp2`, `Exp`, `Log2`, `DecibelsToGain`, `GainToDecibels`.
 - **`Filters/`** (`protocodus::dsp::filters`)
+  - `Filters/AnalogFilter.h`: `AnalogFilter<MaxOrder>` (arbitrary-order continuous `b(s)/a(s)` bilinear discretizer with `matchHz` prewarp, `Settled()`, denormal flush).
   - `Filters/Biquad.h`: `Biquad`, `BiquadPair`, `BiquadCascade2` (`Double2` serial 2x), `BiquadCascade4` (`Float4` serial 4x) with zero-latency in-place `ProcessBlock` (~2x speedup over scalar chains), `Shape` (`HighPass`, `LowPass`, `BandPass`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`.
   - `Filters/DelayLine.h`: `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange5`, `DelayInterpolation`, `DelayLine<T, Capacity>`.
   - `Filters/Hilbert.h`: `AnalyticSample`, `HilbertTransformer` (17th-order elliptic halfband polyphase quadrature network).
+  - `Filters/OnePole.h`: `OnePole`, `OnePolePair`, `OnePoleSection`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `DcBlocker`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance`.
+  - `Filters/SecondOrderAllpass.h`: `SecondOrderAllpass<T>` (`float`, `double`, `Float2`, `Double2`, exact `H(1) = 1`), `SecondOrderAllpassCoefficients`, `SecondOrderAllpassPhase`.
+  - `Filters/StringLoss.h`: `LossSectionDesign`, `StretchedPartial`, `BendingLossRate`, `DesignBendingLoss`, `DesignConstantLoss`, `UnitDcSection<T>`.
+  - `Filters/Thiran.h`: `Thiran1<T>`, `Thiran2<T>` (`float`, `double`, `Float2`, `Double2`, exact `H(1) = 1`), `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, `Thiran2PhaseLag`.
   - `Filters/TptStateVariable.h`: `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>`, `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>`.
+- **`Control/`** (`protocodus::dsp::control`)
+  - `Control/ControlCurve.h`: `ControlCurve` (`Linear`, `Log`, `Stepped`, `Sigmoid`), `ControlRange`, `Sigmoid`, `InverseSigmoid`, `FromNormalized`, `ToNormalized`.
+  - `Control/Smoother.h`: `LinearRamp`, `OnePoleSmoother`, `SettlingGlide`, `BatchGlide`, `TriangularSmoother<MaxHalfLength>`, `QuinticStep`, `QuinticDerivative`, `QuinticGlide`, `PendingCrossfader<Settings>`.
+- **`Oversampling/`** (`protocodus::dsp::oversampling`)
+  - `Oversampling/LinearPhaseHalfband.h`: `LinearPhaseOversampler8x<T>`, `LinearPhaseDownsampler8x<T>`, `KaiserHalfband2x`, `kKaiser127Taps`, `StereoFirOversampler` (`Double2`, `0/31/37` latency, `ProcessDualIn`).
+  - `Oversampling/PolyphaseHalfband.h`: `Fast2Halfband2x`, `PolyphaseDecimator` (1x..16x, `KeepStages`, `FlushTiny`), `Elliptic12Halfband2x`, `AdaptivePolyphaseOversampler`, `Hiir19Halfband2x` (`Double2`).
+  - `Oversampling/RateBridge.h`: `GridPosition`, `ComputeGridPosition`, `ExactLatencySamples`, `RateBridge<Outputs, EngineRate, Taps, MinHostRate>`, `WindowedSincResampler<Taps, Phases>`.
 - **`Dynamics/`** (`protocodus::dsp::dynamics`; `OutputStage.h` re-exported in `protocodus`)
   - `Dynamics/OutputStage.h`: `OutputStage<Channels>` (exact `<= ceiling` enforcement, configurable ceiling, `SetLinkMasks`/`SetGroupCeiling`/`ResetGroup`/`ResetChannel`, `<cmath>`-free), `CompressorSettings`, `kVuGuard`, `LimiterSettings`, `kTruePeakLimiter`.
   - `Dynamics/SlidingMinimum.h`: `SlidingMinimum<T, Capacity>` (O(1) monotonic deque).
@@ -79,18 +96,19 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Reverbs/HouseholderRoom.h`: `HouseholderRoom`.
   - `Reverbs/AcousticCaptureRoom.h`: `AcousticCaptureRoomDesign`, `AcousticCaptureRoomCore`, `AcousticCaptureRoom`.
   - `Reverbs/LongCaptureRoom.h`: `LongCaptureRoom`.
+  - `Reverbs/Room.h`: `CayleyScatter<Pairs>`, `AbsorptionFilter`, `AbsorptionPair<Anchors, Order>`, `RoomReflection`, `DiffuseRoomConfig`, `DiffuseRoom`.
   - `Reverbs/Church.h`: `ChurchNetwork<MaxStages>`, `Church = ChurchNetwork<4>`, `Church48k = ChurchNetwork<1>`.
   - `Reverbs/ConcertHall.h`: `ConcertHallSizing`, `ConcertHallConstants`, `ConcertHallGeometry`, `ConcertHallDesign`, `ConcertHallTankState`, `ConcertHallNetwork<...>`, `ConcertHall`, `ConcertHall48k`.
 - **`Rigs/`** (`protocodus::dsp::rigs`)
   - `Rigs/AmpRig.h`: `Amp`, `Cabinet`, `AmpControls`, `kMicrophoneTypes`, `kMicrophoneList`, `MicPlacement`, `AmpRig`.
-  - `Rigs/AmpStage.h`: `AmpStageConfig`, `AmpStageSettings`, `AmpStage` (stereo host-rate wrapper with 2x oversampling < 88.2 kHz, control smoothing, warmup, bypass crossfade).
+  - `Rigs/AmpStage.h`: `AmpStageConfig`, `AmpStageSettings`, `AmpStage` (stereo host-rate wrapper with 2x Kaiser oversampling < 88.2 kHz via `Oversampling/LinearPhaseHalfband.h`, control smoothing, warmup, bypass crossfade).
 - **`Tape/`** (`protocodus::dsp::tape`)
-  - `Tape/TapeMachine.h`: `SignalPath`, `EngineMode`, `TapeSpeed`, `TapeFormulation`, `EmphasisStandard`, `Parameters`, `FormulationSpec`, `ParamSmoother`, `Biquad`, `OnePole`, `Allpass1`, `Allpass2`, `kDenormalFloor`, `TapeMachine`.
+  - `Tape/TapeMachine.h`: `SignalPath`, `EngineMode`, `TapeSpeed`, `TapeFormulation`, `EmphasisStandard`, `Parameters`, `FormulationSpec`, `Biquad`, `Allpass1`, `Allpass2`, `kDenormalFloor`, `TapeMachine` (uses `Filters/OnePole.h`, `Control/Smoother.h`, and `Oversampling/PolyphaseHalfband.h`).
 - **`Spectral/`** (`protocodus::dsp::spectral`)
   - `Spectral/Fft.h`: `ComplexFft<T, Size>` (`Forward`, `Inverse`, `ForwardUnordered`, `InverseUnordered`, `BitReverse`, `Multiply`, `MultiplyAccumulate`), `RealFft<T, Size>` (`Forward`, `MultiplyBins`, non-`const` single-owner `Inverse(re, im, time)`, and thread-safe `const` `Inverse(re, im, time, workRe, workIm)`).
 
 ## Documentation Map
 
-- `Docs/CATALOG.md`: Decision matrices for all 13 folders, 6-reverb comparison, latency/placement/RT contracts, CMake & code recipes.
+- `Docs/CATALOG.md`: Decision matrices for all 15 folders, 7-reverb comparison, latency/placement/RT contracts, CMake & code recipes.
 - `README.md`: Overview, scope rules, indexed header table (`Tests/check_index.py`), planned components, build/test commands, version history.
 - `CLAUDE.md`: Contributor rules, Rack toolchain & constexpr constraints, test conventions.

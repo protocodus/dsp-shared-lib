@@ -8,9 +8,9 @@ Protocodus portfolio standard kept in the project, not in this repository.
 
 ## Quick orientation for agents
 
-- Start with `llms.txt` for a compact map of all 38 headers, namespaces,
+- Start with `llms.txt` for a compact map of all 49 headers, namespaces,
   presets, and hard real-time/Rack invariants.
-- Read `Docs/CATALOG.md` for domain decision matrices, the 6-reverb comparison
+- Read `Docs/CATALOG.md` for domain decision matrices, the 7-reverb comparison
   table, placement (`alignof <= 8` vs `std::make_unique`), latency, and
   copy-paste integration recipes.
 - Keep `README.md` (`## In the library` -> `## Planned`) synchronized whenever a
