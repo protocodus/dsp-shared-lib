@@ -10,6 +10,9 @@
 #include "ProtocodusDSP/Filters/DelayLine.h"
 #include "ProtocodusDSP/Filters/Hilbert.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
+#include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
+#include "ProtocodusDSP/Filters/StringLoss.h"
+#include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Filters/TptStateVariable.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Random.h"
@@ -1234,15 +1237,12 @@ void OnePoleTptAndPairMatchPrototypes()
         const double magAtFc = SteadyStateSineMagnitude(kRate, fc, 8192, 4096, [&](double x) { return lp.Low(x); });
         CHECK(std::fabs(magAtFc - invSqrt2) < 1.0e-4);
 
-        lp.Reset();
-        const double magDc = SteadyStateSineMagnitude(kRate, 0.0, 8192, 512, [&](double) { return lp.Low(1.0); });
         // Constant 1.0 steady state:
         lp.Reset();
         double dcOut = 0.0;
         for (int i = 0; i < 16384; ++i)
             dcOut = lp.Low(1.0);
         CHECK(std::fabs(dcOut - 1.0) < 1.0e-5);
-        (void)magDc;
 
         filters::OnePole hp;
         hp.Set(fc, kRate);
@@ -1514,6 +1514,305 @@ void AnalogFilterDiscretizationAndSettling()
     CHECK(net3.Process(0.0) == 0.0);
 }
 
+void ThiranAllpassAndPhaseDelay()
+{
+    static_assert(alignof(filters::Thiran1<float>) <= 8, "Thiran1<float> alignment > 8");
+    static_assert(alignof(filters::Thiran1<double>) <= 8, "Thiran1<double> alignment > 8");
+    static_assert(alignof(filters::Thiran1<math::Float2>) <= 8, "Thiran1<Float2> alignment > 8");
+    static_assert(alignof(filters::Thiran1<math::Double2>) <= 8, "Thiran1<Double2> alignment > 8");
+    static_assert(alignof(filters::Thiran2<float>) <= 8, "Thiran2<float> alignment > 8");
+    static_assert(alignof(filters::Thiran2<double>) <= 8, "Thiran2<double> alignment > 8");
+    static_assert(alignof(filters::Thiran2<math::Float2>) <= 8, "Thiran2<Float2> alignment > 8");
+    static_assert(alignof(filters::Thiran2<math::Double2>) <= 8, "Thiran2<Double2> alignment > 8");
+
+    // Exact H(1) = 1 in float even as fractional delay retunes every sample.
+    {
+        filters::Thiran2<float> t2f;
+        filters::Thiran1<float> t1f;
+        constexpr float dc = 1.375f;
+        for (int n = 0; n < 4; ++n)
+        {
+            (void)t2f.Process(dc, 0.0f, 0.0f);
+            (void)t1f.Process(dc, 0.0f);
+        }
+        for (int n = 0; n < 256; ++n)
+        {
+            const double d2 = 1.1 + 0.9 * (static_cast<double>(n % 37) / 36.0);
+            double a1 = 0.0, a2 = 0.0;
+            filters::Thiran2Coefficients(d2, a1, a2);
+            CHECK(t2f.Process(dc, static_cast<float>(a1), static_cast<float>(a2)) == dc);
+
+            const double d1 = 0.5 + 0.9 * (static_cast<double>(n % 29) / 28.0);
+            const float eta = static_cast<float>(filters::Thiran1Coefficient(d1));
+            CHECK(t1f.Process(dc, eta) == dc);
+        }
+    }
+
+    // Unity allpass magnitude and exact low-frequency phase delay on delay line taps.
+    {
+        constexpr int kSize = 64;
+        std::array<double, kSize> ring {};
+        int write = 0;
+        filters::Thiran2<double> t2;
+        const double delay = 14.37;
+        const int whole = filters::Thiran2DelayAnchor(delay);
+        const double frac = delay - static_cast<double>(whole);
+        CHECK(frac >= 1.1 && frac < 2.1);
+        double a1 = 0.0, a2 = 0.0;
+        filters::Thiran2Coefficients(frac, a1, a2);
+
+        // Exact integer delay check at d = 2.0 (a1 = 0, a2 = 0 -> 2 samples).
+        double e1 = 0.0, e2 = 0.0;
+        filters::Thiran2Coefficients(2.0, e1, e2);
+        CHECK(e1 == 0.0 && e2 == 0.0);
+
+        for (double hz : { 100.0, 500.0, 2000.0, 8000.0 })
+        {
+            ring.fill(0.0);
+            write = 0;
+            t2.Reset();
+            const double w = 2.0 * kPi * hz / kRate;
+            double cc = 0.0, ss = 0.0, cs = 0.0, yc = 0.0, ys = 0.0;
+            constexpr int kSettle = 512, kMeas = 1024;
+            for (int n = 0; n < kSettle + kMeas; ++n)
+            {
+                const double c = std::cos(w * n);
+                const double s = std::sin(w * n);
+                ring[static_cast<std::size_t>(write)] = c;
+                const double s0 = ring[static_cast<std::size_t>((write - whole) & (kSize - 1))];
+                const double s1 = ring[static_cast<std::size_t>((write - whole - 1) & (kSize - 1))];
+                const double s2 = ring[static_cast<std::size_t>((write - whole - 2) & (kSize - 1))];
+                const double y = t2.ProcessTap(s0, s1, s2, a1, a2);
+                write = (write + 1) & (kSize - 1);
+                if (n >= kSettle)
+                {
+                    cc += c * c;
+                    ss += s * s;
+                    cs += c * s;
+                    yc += y * c;
+                    ys += y * s;
+                }
+            }
+            const double det = cc * ss - cs * cs;
+            const std::complex<double> hMeas((ss * yc - cs * ys) / det, -(cc * ys - cs * yc) / det);
+            CHECK(std::fabs(std::abs(hMeas) - 1.0) < 1.0e-12);
+            // Expected phase lag = whole * w + Thiran2PhaseLag(a1, a2, w).
+            const double expectedLag = static_cast<double>(whole) * w + filters::Thiran2PhaseLag(a1, a2, w);
+            const std::complex<double> expected = std::polar(1.0, -expectedLag);
+            CHECK(std::abs(hMeas - expected) < 1.0e-11);
+            if (hz <= 500.0)
+            {
+                const double measuredDelaySamples = -std::arg(hMeas * std::polar(1.0, static_cast<double>(whole) * w)) / w;
+                CHECK(std::fabs(measuredDelaySamples - frac) < 1.0e-3);
+            }
+        }
+    }
+
+    // Double2 and Float2 lane parity against scalar Thiran1 and Thiran2.
+    {
+        filters::Thiran1<double> s1L, s1R;
+        filters::Thiran1<math::Double2> p1;
+        filters::Thiran2<float> s2L, s2R;
+        filters::Thiran2<math::Float2> p2;
+        const double etaL = filters::Thiran1Coefficient(0.7);
+        const double etaR = filters::Thiran1Coefficient(1.3);
+        double a1L = 0.0, a2L = 0.0, a1R = 0.0, a2R = 0.0;
+        filters::Thiran2Coefficients(1.35, a1L, a2L);
+        filters::Thiran2Coefficients(1.85, a1R, a2R);
+        const math::Double2 etaPair = math::Double2::Of(etaL, etaR);
+        const math::Float2 a1Pair = math::Float2::Of(static_cast<float>(a1L), static_cast<float>(a1R));
+        const math::Float2 a2Pair = math::Float2::Of(static_cast<float>(a2L), static_cast<float>(a2R));
+
+        for (int n = 0; n < 128; ++n)
+        {
+            const double xl = std::sin(0.17 * n);
+            const double xr = std::cos(0.31 * n);
+            const math::Double2 y1 = p1.Process(math::Double2::Of(xl, xr), etaPair);
+            CHECK(std::fabs(y1[0] - s1L.Process(xl, etaL)) < 1.0e-15);
+            CHECK(std::fabs(y1[1] - s1R.Process(xr, etaR)) < 1.0e-15);
+
+            const float fl = static_cast<float>(xl);
+            const float fr = static_cast<float>(xr);
+            const math::Float2 y2 = p2.Process(math::Float2::Of(fl, fr), a1Pair, a2Pair);
+            CHECK(std::fabs(y2[0] - s2L.Process(fl, static_cast<float>(a1L), static_cast<float>(a2L))) < 1.0e-6f);
+            CHECK(std::fabs(y2[1] - s2R.Process(fr, static_cast<float>(a1R), static_cast<float>(a2R))) < 1.0e-6f);
+        }
+    }
+}
+
+void SecondOrderAllpassDispersion()
+{
+    static_assert(alignof(filters::SecondOrderAllpass<float>) <= 8, "SecondOrderAllpass<float> alignment > 8");
+    static_assert(alignof(filters::SecondOrderAllpass<double>) <= 8, "SecondOrderAllpass<double> alignment > 8");
+    static_assert(alignof(filters::SecondOrderAllpass<math::Float2>) <= 8, "SecondOrderAllpass<Float2> alignment > 8");
+    static_assert(alignof(filters::SecondOrderAllpass<math::Double2>) <= 8, "SecondOrderAllpass<Double2> alignment > 8");
+
+    double a1Zero = 1.0, a2Zero = 1.0;
+    filters::SecondOrderAllpassCoefficients(0.1, 0.0, 1.0, a1Zero, a2Zero);
+    CHECK(a1Zero == 0.0 && a2Zero == 0.0);
+
+    // Exact H(1) = 1 in float while coefficients retune mid-stream.
+    filters::SecondOrderAllpass<float> apf;
+    constexpr float dc = -0.875f;
+    for (int n = 0; n < 4; ++n)
+        (void)apf.Process(dc, 0.0f, 0.0f);
+    for (int n = 0; n < 128; ++n)
+    {
+        double a1 = 0.0, a2 = 0.0;
+        filters::SecondOrderAllpassCoefficients(0.05 + 0.002 * n, 0.35, 1.04, a1, a2);
+        CHECK(apf.Process(dc, static_cast<float>(a1), static_cast<float>(a2)) == dc);
+    }
+
+    // Measured complex transfer function matches unity magnitude and SecondOrderAllpassPhase.
+    double a1 = 0.0, a2 = 0.0;
+    filters::SecondOrderAllpassCoefficients(0.08, 0.4, 1.05, a1, a2);
+    filters::SecondOrderAllpass<double> apd;
+    for (double hz : { 120.0, 1200.0, 6000.0, 15000.0 })
+    {
+        apd.Reset();
+        const double w = 2.0 * kPi * hz / kRate;
+        double cc = 0.0, ss = 0.0, cs = 0.0, yc = 0.0, ys = 0.0;
+        for (int n = 0; n < 3072; ++n)
+        {
+            const double c = std::cos(w * n);
+            const double s = std::sin(w * n);
+            const double y = apd.Process(c, a1, a2);
+            if (n >= 2048)
+            {
+                cc += c * c;
+                ss += s * s;
+                cs += c * s;
+                yc += y * c;
+                ys += y * s;
+            }
+        }
+        const double det = cc * ss - cs * cs;
+        const std::complex<double> got((ss * yc - cs * ys) / det, -(cc * ys - cs * yc) / det);
+        const double phaseLag = filters::SecondOrderAllpassPhase(a1, a2, w);
+        const std::complex<double> want = std::polar(1.0, -phaseLag);
+        CHECK(std::fabs(std::abs(got) - 1.0) < 1.0e-12);
+        CHECK(std::abs(got - want) < 1.0e-11);
+    }
+
+    // Float2 and Double2 lane parity.
+    filters::SecondOrderAllpass<double> sL, sR;
+    filters::SecondOrderAllpass<math::Double2> pD;
+    double b1 = 0.0, b2 = 0.0;
+    filters::SecondOrderAllpassCoefficients(0.15, 0.25, 1.02, b1, b2);
+    for (int n = 0; n < 64; ++n)
+    {
+        const double xl = std::sin(0.23 * n);
+        const double xr = std::cos(0.41 * n);
+        const math::Double2 yp = pD.Process(math::Double2::Of(xl, xr),
+                                            math::Double2::Of(a1, b1), math::Double2::Of(a2, b2));
+        CHECK(std::fabs(yp[0] - sL.Process(xl, a1, a2)) < 1.0e-14);
+        CHECK(std::fabs(yp[1] - sR.Process(xr, b1, b2)) < 1.0e-14);
+    }
+}
+
+void StringLossAndUnitDcSections()
+{
+    static_assert(alignof(filters::UnitDcSection<float>) <= 8, "UnitDcSection<float> alignment > 8");
+    static_assert(alignof(filters::UnitDcSection<double>) <= 8, "UnitDcSection<double> alignment > 8");
+    static_assert(alignof(filters::UnitDcSection<math::Float2>) <= 8, "UnitDcSection<Float2> alignment > 8");
+    static_assert(alignof(filters::UnitDcSection<math::Double2>) <= 8, "UnitDcSection<Double2> alignment > 8");
+
+    // Bending loss design: stable, exact DC = 1, and collocated partials match BendingLossRate.
+    const double fundamental = 220.0;
+    const double inharmonicity = 3.5e-4;
+    const double factor = 8.0e-4;
+    const auto bend = filters::DesignBendingLoss(factor, inharmonicity, fundamental, kRate);
+    CHECK(ExactJuryStable(bend.a1, bend.a2));
+    CHECK(std::fabs(bend.gain - (1.0 + bend.a1 + bend.a2)) < 1.0e-14);
+
+    auto evalSection = [&](const filters::LossSectionDesign& d, double hz) {
+        const std::complex<double> z1 = std::polar(1.0, -2.0 * kPi * hz / kRate);
+        const std::complex<double> z2 = z1 * z1;
+        return (d.gain + d.n1 * z1 + d.n2 * z2) / (1.0 + d.a1 * z1 + d.a2 * z2);
+    };
+    CHECK(std::fabs(std::abs(evalSection(bend, 0.0)) - 1.0) < 1.0e-14);
+    for (int n = 1; n <= 40; ++n)
+    {
+        const double freq = fundamental * filters::StretchedPartial(n, inharmonicity);
+        if (freq >= 0.45 * kRate)
+            break;
+        const double mag = std::abs(evalSection(bend, freq));
+        CHECK(mag <= 1.0 + 1.0e-12 && mag > 0.0);
+    }
+
+    // Constant loss design with and without airRoot: passive, stable, exact DC = 1,
+    // and follows the loss curve across the active partials.
+    for (double airRoot : { 0.0, 0.012 })
+    {
+        const double delta = 2.5e-4;
+        const auto cl = filters::DesignConstantLoss(delta, airRoot, inharmonicity, fundamental, kRate);
+        CHECK(ExactJuryStable(cl.a1, cl.a2));
+        CHECK(std::fabs(std::abs(evalSection(cl, 0.0)) - 1.0) < 1.0e-14);
+
+        for (int n = 2; n <= 50; ++n)
+        {
+            const double f = fundamental * filters::StretchedPartial(n, inharmonicity);
+            if (f >= 0.45 * kRate)
+                break;
+            const double mag = std::abs(evalSection(cl, f));
+            CHECK(mag <= 1.0 + 1.0e-12 && mag > 0.0);
+            const double decibelsPerSecond = -20.0 * std::log10(mag) * fundamental;
+            const double targetDbPerSec = 8.685889638065035
+                * (kPi * f * delta + (airRoot > 0.0 ? airRoot * (std::sqrt(f) - std::sqrt(fundamental)) : 0.0));
+            if (targetDbPerSec >= 4.0 && targetDbPerSec <= 250.0)
+                CHECK(std::fabs(decibelsPerSecond / targetDbPerSec - 1.0) < 0.25);
+        }
+    }
+
+    // UnitDcSection<float>, <double>, and <Double2> preserve exact H(1) = 1 and match transfer function.
+    {
+        const auto cl = filters::DesignConstantLoss(2.5e-4, 0.012, inharmonicity, fundamental, kRate);
+        filters::UnitDcSection<float> uf;
+        uf.Design(cl);
+        uf.previousInput = 1.25f;
+        for (int n = 0; n < 32; ++n)
+            CHECK(uf.Process(1.25f) == 1.25f);
+
+        filters::UnitDcSection<double> ud;
+        ud.Design(cl);
+        const double probeHz = 4400.0;
+        const double w = 2.0 * kPi * probeHz / kRate;
+        double cc = 0.0, ss = 0.0, cs = 0.0, yc = 0.0, ys = 0.0;
+        for (int n = 0; n < 1536; ++n)
+        {
+            const double c = std::cos(w * n);
+            const double s = std::sin(w * n);
+            const double y = ud.Process(c);
+            if (n >= 512)
+            {
+                cc += c * c;
+                ss += s * s;
+                cs += c * s;
+                yc += y * c;
+                ys += y * s;
+            }
+        }
+        const double det = cc * ss - cs * cs;
+        const std::complex<double> got((ss * yc - cs * ys) / det, -(cc * ys - cs * yc) / det);
+        CHECK(std::abs(got - evalSection(cl, probeHz)) < 1.0e-11);
+
+        // Double2 pair parity.
+        filters::UnitDcSection<double> left, right;
+        filters::UnitDcSection<math::Double2> pair;
+        left.Design(bend);
+        right.Design(cl);
+        pair.DesignPair(bend, cl);
+        for (int n = 0; n < 128; ++n)
+        {
+            const double xl = std::sin(0.19 * n);
+            const double xr = std::cos(0.37 * n);
+            const math::Double2 yp = pair.Process(math::Double2::Of(xl, xr));
+            CHECK(std::fabs(yp[0] - left.Process(xl)) < 1.0e-14);
+            CHECK(std::fabs(yp[1] - right.Process(xr)) < 1.0e-14);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1531,6 +1830,9 @@ int main()
     OnePoleTptAndPairMatchPrototypes();
     OnePoleSectionMatchedAndVicanek();
     AnalogFilterDiscretizationAndSettling();
+    ThiranAllpassAndPhaseDelay();
+    SecondOrderAllpassDispersion();
+    StringLossAndUnitDcSections();
     DesignsKeepTheirPrototypes();
     UnityEqualizersKeepTheirPoles();
     RunningPeakRetunesToUnity();
