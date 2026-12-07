@@ -740,6 +740,39 @@ void BassAmplifierModelsAndChannels()
     std::printf("BassAmplifier: TubeStudio/RockStack/SolidPunch Clean/OD/Dist and Contour verified\n");
 }
 
+void HotRodPreampResetRestoresSettledIdle()
+{
+    tubes::TriodeModel triode;
+    triode.Prepare(tubes::k12AX7EHX);
+    auto preamp = std::make_unique<amps::HotRodPreamp>();
+    preamp->Build(triode);
+    preamp->Prepare(96000.0, 345.0);
+    preamp->SetChannel(amps::HotRodPreamp::Channel::MoreDrive);
+    preamp->SetControls({0.9, 0.8, 0.6, 0.4, 0.7, 0.5});
+    preamp->Settle();
+    preamp->Settle();
+
+    // Fresh idle reference at the active controls.
+    auto fresh = std::make_unique<amps::HotRodPreamp>();
+    fresh->Build(triode);
+    fresh->Prepare(96000.0, 345.0);
+    fresh->SetChannel(amps::HotRodPreamp::Channel::MoreDrive);
+    fresh->SetControls({0.9, 0.8, 0.6, 0.4, 0.7, 0.5});
+    fresh->Settle();
+
+    // Drive preamp hard into grid/zener clipping, charging coupling capacitors.
+    for (int i = 0; i < 4000; ++i)
+        (void)preamp->Process(1.5 * std::sin(2.0 * kPi * 220.0 * i / 96000.0));
+
+    // O(1) Reset restores the settled operating point cleanly.
+    preamp->Reset();
+    const double got = preamp->Process(0.0);
+    const double want = fresh->Process(0.0);
+    CHECK(std::fabs(got - want) < 1.0e-6);
+    CHECK(std::fabs(preamp->V1APlate() - fresh->V1APlate()) < 1.0e-5);
+    CHECK(std::fabs(preamp->V2BPlate() - fresh->V2BPlate()) < 1.0e-5);
+}
+
 } // namespace
 
 int main()
@@ -758,5 +791,6 @@ int main()
     PreampChannelsAndZeners();
     PreampCost();
     BassAmplifierModelsAndChannels();
+    HotRodPreampResetRestoresSettledIdle();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Amps");
 }

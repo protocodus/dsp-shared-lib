@@ -4,21 +4,24 @@
 // resonator utilities:
 //   - ResonatorDenominatorAt / RateInvariantResonatorGain: Maremba sample-rate-
 //     invariant 2-pole resonator peak scaling.
-//   - ModalBank<MaxModes, Lanes, MaxCoordinates>: lanes=4 or lanes=8 SoA
-//     transposed DF-II resonator bank (b0*(1 - z^-2) / (1 + a1*z^-1 + a2*z^-2))
-//     with Float4 excitation/pull + Double2 recursive state, RunModesPrecise
-//     full-FP64 Nyquist-tail mode, GroupKind Sounding/Resting/Unheard run-skipping,
-//     and phase-preserving retune.
+//   - ModalBank<MaxModes, Lanes, MaxCoordinates, Outputs>: lanes=4 or lanes=8
+//     SoA transposed DF-II resonator bank (b0*(1 - z^-2) / (1 + a1*z^-1 + a2*z^-2))
+//     with Float4 excitation/pull + Double2 recursive state, runtime-dispatched
+//     x86-64 AVX2/FMA3 fused kernels, optional 4-output quadrature radiation
+//     (Outputs = 2 | 4), RunModesPrecise full-FP64 Nyquist-tail mode, GroupKind
+//     Sounding/Resting/Unheard run-skipping, and phase-preserving retune.
 //
-// Zero cmath/cstring/vector, alignof <= 8.
+// Zero cmath/cstring/vector, alignof <= 8, zero load-time globals.
 
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Simd.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace protocodus::dsp::modal {
 
@@ -92,23 +95,37 @@ enum class GroupKind : std::uint8_t
     Unheard = 2   // permanently unheard: skip state update and readout completely
 };
 
-// SoA SIMD modal resonator bank (Lanes = 4 or 8) with:
+// SoA SIMD modal resonator bank (Lanes = 4 or 8, Outputs = 2 or 4) with:
 // - Single-precision shape matrix for compact L1-friendly Float4 excitation/pull
-// - Double-precision recursive DF-II state (a1, a2, s1, s2) in Double2 lanes
+// - Double-precision recursive DF-II state (a1, a2, s1, s2) in Double2/AVX2 lanes
+// - Runtime-dispatched x86-64 AVX2/FMA3 fused kernels (HasAvx2Fma in setup)
+// - Optional 4-channel quadrature radiation (Outputs == 4)
 // - RunModesPrecise() full-double path eliminating float preload deadbands on tails
 // - GroupKind run-skipping (Sounding / Resting / Unheard)
 // - Phase-preserving per-mode or bank-wide retuning
-template <std::size_t MaxModes, std::size_t Lanes = 8, std::size_t MaxCoordinates = 10>
+template <std::size_t MaxModes, std::size_t Lanes = 8, std::size_t MaxCoordinates = 10, std::size_t Outputs = 2>
 class ModalBank
 {
     static_assert(MaxModes >= 1, "MaxModes must be >= 1");
     static_assert(Lanes == 4 || Lanes == 8, "Lanes must be 4 or 8");
     static_assert(MaxCoordinates >= 1, "MaxCoordinates must be >= 1");
+    static_assert(Outputs == 2 || Outputs == 4, "Outputs must be 2 or 4");
+
+    struct EmptyQuad
+    {
+    };
+
+    struct QuadRadiate
+    {
+        std::array<double, Lanes> leftQuad {};
+        std::array<double, Lanes> rightQuad {};
+    };
 
 public:
     static constexpr std::size_t kMaxModes = MaxModes;
     static constexpr std::size_t kLanes = Lanes;
     static constexpr std::size_t kMaxCoordinates = MaxCoordinates;
+    static constexpr std::size_t kOutputs = Outputs;
     static constexpr std::size_t kCapacity = ((MaxModes + Lanes - 1) / Lanes) * Lanes;
     static constexpr std::size_t kGroups = kCapacity / Lanes;
 
@@ -123,6 +140,7 @@ public:
         std::array<double, Lanes> radius {};
         std::array<double, Lanes> omega {};
         std::array<float, Lanes> s1Float {};
+        std::conditional_t<Outputs == 4, QuadRadiate, EmptyQuad> quad {};
     };
 
     ModalBank() noexcept { ClearAll(); }
@@ -133,6 +151,8 @@ public:
             g = Group {};
         for (auto& row : shape_)
             row.fill(0.0f);
+        if constexpr (Outputs == 4)
+            root_.fill(0.0);
         heard_.fill(false);
         groupKind_.fill(GroupKind::Unheard);
         runEnd_.fill(static_cast<std::uint16_t>(kGroups));
@@ -140,6 +160,7 @@ public:
         activeCoordinates_ = 0;
         activeGroups_ = 0;
         silent_ = true;
+        useAvx2Fma_ = math::HasAvx2Fma();
     }
 
     void Reset() noexcept
@@ -158,7 +179,15 @@ public:
         modeCount_ = math::Min(numModes, MaxModes);
         activeCoordinates_ = math::Min(numCoordinates, MaxCoordinates);
         activeGroups_ = (modeCount_ + Lanes - 1) / Lanes;
+        useAvx2Fma_ = math::HasAvx2Fma();
     }
+
+    void SetUseAvx2Fma(bool enable) noexcept
+    {
+        useAvx2Fma_ = enable && math::HasAvx2Fma();
+    }
+
+    bool UsingAvx2Fma() const noexcept { return useAvx2Fma_; }
 
     // Installs one mode's coefficients in transposed DF-II form.
     // `participation` has `activeCoordinates_` (or up to MaxCoordinates) entries.
@@ -179,6 +208,8 @@ public:
             activeCoordinates_ = coords;
 
         const double root = b0 > 0.0 ? math::Sqrt(b0) : 0.0;
+        if constexpr (Outputs == 4)
+            root_[index] = root;
         for (std::size_t c = 0; c < coords; ++c)
             shape_[c][index] = static_cast<float>(root * (participation != nullptr ? participation[c] : 0.0));
         for (std::size_t c = coords; c < MaxCoordinates; ++c)
@@ -190,6 +221,11 @@ public:
         g.a2[lane] = a2Value;
         g.left[lane] = root * radiatesLeft;
         g.right[lane] = root * radiatesRight;
+        if constexpr (Outputs == 4)
+        {
+            g.quad.leftQuad[lane] = 0.0;
+            g.quad.rightQuad[lane] = 0.0;
+        }
         if (radius > 0.0 && omega > 0.0)
         {
             g.radius[lane] = radius;
@@ -208,6 +244,22 @@ public:
             g.omega[lane] = 0.0;
         }
         heard_[index] = heard && (g.left[lane] != 0.0 || g.right[lane] != 0.0);
+    }
+
+    // Installs quadrature radiation weights for Outputs == 4 (scaled by sqrt(b0) from SetMode/ConfigureMode).
+    template <std::size_t O = Outputs, typename std::enable_if<O == 4, int>::type = 0>
+    void SetModeQuadrature(std::size_t index, double radiatesLeftQuad, double radiatesRightQuad,
+                           bool heard = true) noexcept
+    {
+        if (index >= MaxModes)
+            return;
+        Group& g = groups_[index / Lanes];
+        const std::size_t lane = index % Lanes;
+        const double root = root_[index];
+        g.quad.leftQuad[lane] = root * radiatesLeftQuad;
+        g.quad.rightQuad[lane] = root * radiatesRightQuad;
+        if (heard && (g.quad.leftQuad[lane] != 0.0 || g.quad.rightQuad[lane] != 0.0))
+            heard_[index] = true;
     }
 
     // Convenience setup from frequency (Hz), T60 (s), and sampleRate (Hz).
@@ -295,311 +347,40 @@ public:
         }
     }
 
-    // Fast SIMD step: Float4 shape excitation/pull + Double2 DF-II state update.
+    // Fast SIMD step: Float4 shape excitation/pull + Double2 (or AVX2/FMA3) DF-II state update.
     void Process(const double* force, double& outLeft, double& outRight,
                  double* outPull = nullptr) noexcept
     {
-        outLeft = 0.0;
-        outRight = 0.0;
-        if (outPull != nullptr)
-        {
-            for (std::size_t c = 0; c < activeCoordinates_; ++c)
-                outPull[c] = 0.0;
-        }
-        if (activeGroups_ == 0 || force == nullptr)
-            return;
+        double unusedLQ = 0.0;
+        double unusedRQ = 0.0;
+        StepDispatch<false, false>(force, outLeft, outRight, unusedLQ, unusedRQ, outPull);
+    }
 
-        if (silent_)
-        {
-            bool anyForce = false;
-            for (std::size_t c = 0; c < activeCoordinates_; ++c)
-            {
-                if (force[c] != 0.0)
-                {
-                    anyForce = true;
-                    break;
-                }
-            }
-            if (!anyForce)
-                return;
-            silent_ = false;
-        }
-
-        constexpr std::size_t kDoubleVecs = Lanes / 2;
-        constexpr std::size_t kFloatVecs = Lanes / 4;
-        std::array<math::Double2, kDoubleVecs> accLeft {};
-        std::array<math::Double2, kDoubleVecs> accRight {};
-        for (std::size_t v = 0; v < kDoubleVecs; ++v)
-        {
-            accLeft[v] = math::Double2::Splat(0.0);
-            accRight[v] = math::Double2::Splat(0.0);
-        }
-
-        std::array<math::Float4, kFloatVecs> pullAcc[MaxCoordinates] {};
-        if (outPull != nullptr)
-        {
-            for (std::size_t c = 0; c < activeCoordinates_; ++c)
-                for (std::size_t v = 0; v < kFloatVecs; ++v)
-                    pullAcc[c][v] = math::Float4::Splat(0.0f);
-        }
-
-        std::array<math::Float4, MaxCoordinates> forceF4 {};
-        for (std::size_t c = 0; c < activeCoordinates_; ++c)
-            forceF4[c] = math::Float4::Splat(static_cast<float>(force[c]));
-
-        std::size_t g = 0;
-        while (g < activeGroups_)
-        {
-            const GroupKind kind = groupKind_[g];
-            const std::size_t end = runEnd_[g];
-            if (kind == GroupKind::Unheard)
-            {
-                g = end;
-                continue;
-            }
-
-            const bool sounding = (kind == GroupKind::Sounding);
-            for (; g < end; ++g)
-            {
-                const std::size_t base = g * Lanes;
-                std::array<math::Float4, kFloatVecs> sumF {};
-                for (std::size_t v = 0; v < kFloatVecs; ++v)
-                    sumF[v] = math::Float4::Splat(0.0f);
-                for (std::size_t c = 0; c < activeCoordinates_; ++c)
-                {
-                    const float* row = shape_[c].data() + base;
-                    const math::Float4 fc = forceF4[c];
-                    for (std::size_t v = 0; v < kFloatVecs; ++v)
-                        sumF[v] = math::MulAdd(sumF[v], math::Float4::Load(row + 4 * v), fc);
-                }
-
-                Group& grp = groups_[g];
-                for (std::size_t fv = 0; fv < kFloatVecs; ++fv)
-                {
-                    const math::Float4 sf = sumF[fv];
-                    const math::Double2 sumLo = math::Double2::Of(static_cast<double>(sf[0]),
-                                                                  static_cast<double>(sf[1]));
-                    const math::Double2 sumHi = math::Double2::Of(static_cast<double>(sf[2]),
-                                                                  static_cast<double>(sf[3]));
-
-                    const std::size_t dIdx0 = 2 * fv;
-                    const std::size_t dIdx1 = dIdx0 + 1;
-
-                    const math::Double2 s1_0 = math::Double2::Load(grp.s1.data() + 2 * dIdx0);
-                    const math::Double2 s1_1 = math::Double2::Load(grp.s1.data() + 2 * dIdx1);
-                    const math::Double2 s2_0 = math::Double2::Load(grp.s2.data() + 2 * dIdx0);
-                    const math::Double2 s2_1 = math::Double2::Load(grp.s2.data() + 2 * dIdx1);
-                    const math::Double2 a1_0 = math::Double2::Load(grp.a1.data() + 2 * dIdx0);
-                    const math::Double2 a1_1 = math::Double2::Load(grp.a1.data() + 2 * dIdx1);
-                    const math::Double2 a2_0 = math::Double2::Load(grp.a2.data() + 2 * dIdx0);
-                    const math::Double2 a2_1 = math::Double2::Load(grp.a2.data() + 2 * dIdx1);
-
-                    const math::Double2 y0 = sumLo + s1_0;
-                    const math::Double2 y1 = sumHi + s1_1;
-                    const math::Double2 n0 = math::MulSub(s2_0, a1_0, y0);
-                    const math::Double2 n1 = math::MulSub(s2_1, a1_1, y1);
-                    math::MulSub(-sumLo, a2_0, y0).Store(grp.s2.data() + 2 * dIdx0);
-                    math::MulSub(-sumHi, a2_1, y1).Store(grp.s2.data() + 2 * dIdx1);
-                    n0.Store(grp.s1.data() + 2 * dIdx0);
-                    n1.Store(grp.s1.data() + 2 * dIdx1);
-
-                    const math::Float4 s1Pack = math::Float4::Of(
-                        static_cast<float>(n0[0]), static_cast<float>(n0[1]),
-                        static_cast<float>(n1[0]), static_cast<float>(n1[1]));
-                    s1Pack.Store(grp.s1Float.data() + 4 * fv);
-
-                    if (sounding)
-                    {
-                        accLeft[dIdx0] = math::MulAdd(accLeft[dIdx0],
-                            math::Double2::Load(grp.left.data() + 2 * dIdx0), y0);
-                        accLeft[dIdx1] = math::MulAdd(accLeft[dIdx1],
-                            math::Double2::Load(grp.left.data() + 2 * dIdx1), y1);
-                        accRight[dIdx0] = math::MulAdd(accRight[dIdx0],
-                            math::Double2::Load(grp.right.data() + 2 * dIdx0), y0);
-                        accRight[dIdx1] = math::MulAdd(accRight[dIdx1],
-                            math::Double2::Load(grp.right.data() + 2 * dIdx1), y1);
-                    }
-                }
-
-                if (sounding && outPull != nullptr)
-                {
-                    for (std::size_t c = 0; c < activeCoordinates_; ++c)
-                    {
-                        const float* row = shape_[c].data() + base;
-                        for (std::size_t fv = 0; fv < kFloatVecs; ++fv)
-                        {
-                            const math::Float4 s1f = math::Float4::Load(grp.s1Float.data() + 4 * fv);
-                            pullAcc[c][fv] = math::MulAdd(pullAcc[c][fv],
-                                math::Float4::Load(row + 4 * fv), s1f);
-                        }
-                    }
-                }
-            }
-        }
-
-        for (std::size_t v = 0; v < kDoubleVecs; ++v)
-        {
-            outLeft += math::Sum(accLeft[v]);
-            outRight += math::Sum(accRight[v]);
-        }
-        if (outPull != nullptr)
-        {
-            for (std::size_t c = 0; c < activeCoordinates_; ++c)
-            {
-                double sum = 0.0;
-                for (std::size_t v = 0; v < kFloatVecs; ++v)
-                {
-                    const math::Float4 p = pullAcc[c][v];
-                    sum += (static_cast<double>(p[0]) + static_cast<double>(p[1]))
-                         + (static_cast<double>(p[2]) + static_cast<double>(p[3]));
-                }
-                outPull[c] = sum;
-            }
-        }
+    // 4-channel fast SIMD step (in-phase + quadrature radiation) for Outputs == 4.
+    template <std::size_t O = Outputs, typename std::enable_if<O == 4, int>::type = 0>
+    void Process4(const double* force, double& outLeft, double& outRight,
+                  double& outLeftQuad, double& outRightQuad, double* outPull = nullptr) noexcept
+    {
+        StepDispatch<false, true>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull);
     }
 
     // Full double-precision step (RunModesPrecise): widens single-precision
-    // shapes to Double2 before summing excitation and pull. Eliminates the ~1e-7
+    // shapes to Double2/Double4 before summing excitation and pull. Eliminates the ~1e-7
     // float preload rounding floor so quiet Nyquist tails decay cleanly to sleep.
     void RunModesPrecise(const double* force, double& outLeft, double& outRight,
                          double* outPull = nullptr) noexcept
     {
-        outLeft = 0.0;
-        outRight = 0.0;
-        if (outPull != nullptr)
-        {
-            for (std::size_t c = 0; c < activeCoordinates_; ++c)
-                outPull[c] = 0.0;
-        }
-        if (activeGroups_ == 0 || force == nullptr)
-            return;
+        double unusedLQ = 0.0;
+        double unusedRQ = 0.0;
+        StepDispatch<true, false>(force, outLeft, outRight, unusedLQ, unusedRQ, outPull);
+    }
 
-        if (silent_)
-        {
-            bool anyForce = false;
-            for (std::size_t c = 0; c < activeCoordinates_; ++c)
-            {
-                if (force[c] != 0.0)
-                {
-                    anyForce = true;
-                    break;
-                }
-            }
-            if (!anyForce)
-                return;
-            silent_ = false;
-        }
-
-        constexpr std::size_t kDoubleVecs = Lanes / 2;
-        std::array<math::Double2, kDoubleVecs> accLeft {};
-        std::array<math::Double2, kDoubleVecs> accRight {};
-        for (std::size_t v = 0; v < kDoubleVecs; ++v)
-        {
-            accLeft[v] = math::Double2::Splat(0.0);
-            accRight[v] = math::Double2::Splat(0.0);
-        }
-
-        std::array<math::Double2, kDoubleVecs> pullAcc[MaxCoordinates] {};
-        if (outPull != nullptr)
-        {
-            for (std::size_t c = 0; c < activeCoordinates_; ++c)
-                for (std::size_t v = 0; v < kDoubleVecs; ++v)
-                    pullAcc[c][v] = math::Double2::Splat(0.0);
-        }
-
-        std::array<math::Double2, MaxCoordinates> forceD2 {};
-        for (std::size_t c = 0; c < activeCoordinates_; ++c)
-            forceD2[c] = math::Double2::Splat(force[c]);
-
-        std::size_t g = 0;
-        while (g < activeGroups_)
-        {
-            const GroupKind kind = groupKind_[g];
-            const std::size_t end = runEnd_[g];
-            if (kind == GroupKind::Unheard)
-            {
-                g = end;
-                continue;
-            }
-
-            const bool sounding = (kind == GroupKind::Sounding);
-            for (; g < end; ++g)
-            {
-                const std::size_t base = g * Lanes;
-                std::array<math::Double2, kDoubleVecs> sumD {};
-                for (std::size_t v = 0; v < kDoubleVecs; ++v)
-                    sumD[v] = math::Double2::Splat(0.0);
-
-                for (std::size_t c = 0; c < activeCoordinates_; ++c)
-                {
-                    const float* row = shape_[c].data() + base;
-                    const math::Double2 fc = forceD2[c];
-                    for (std::size_t v = 0; v < kDoubleVecs; ++v)
-                    {
-                        const math::Double2 sh = math::Double2::Of(
-                            static_cast<double>(row[2 * v]),
-                            static_cast<double>(row[2 * v + 1]));
-                        sumD[v] = math::MulAdd(sumD[v], sh, fc);
-                    }
-                }
-
-                Group& grp = groups_[g];
-                for (std::size_t v = 0; v < kDoubleVecs; ++v)
-                {
-                    const math::Double2 s1 = math::Double2::Load(grp.s1.data() + 2 * v);
-                    const math::Double2 s2 = math::Double2::Load(grp.s2.data() + 2 * v);
-                    const math::Double2 a1 = math::Double2::Load(grp.a1.data() + 2 * v);
-                    const math::Double2 a2 = math::Double2::Load(grp.a2.data() + 2 * v);
-
-                    const math::Double2 y = sumD[v] + s1;
-                    const math::Double2 next = math::MulSub(s2, a1, y);
-                    math::MulSub(-sumD[v], a2, y).Store(grp.s2.data() + 2 * v);
-                    next.Store(grp.s1.data() + 2 * v);
-                    grp.s1Float[2 * v] = static_cast<float>(next[0]);
-                    grp.s1Float[2 * v + 1] = static_cast<float>(next[1]);
-
-                    if (sounding)
-                    {
-                        accLeft[v] = math::MulAdd(accLeft[v],
-                            math::Double2::Load(grp.left.data() + 2 * v), y);
-                        accRight[v] = math::MulAdd(accRight[v],
-                            math::Double2::Load(grp.right.data() + 2 * v), y);
-                    }
-                }
-
-                if (sounding && outPull != nullptr)
-                {
-                    for (std::size_t c = 0; c < activeCoordinates_; ++c)
-                    {
-                        const float* row = shape_[c].data() + base;
-                        for (std::size_t v = 0; v < kDoubleVecs; ++v)
-                        {
-                            const math::Double2 sh = math::Double2::Of(
-                                static_cast<double>(row[2 * v]),
-                                static_cast<double>(row[2 * v + 1]));
-                            const math::Double2 s1 = math::Double2::Load(grp.s1.data() + 2 * v);
-                            pullAcc[c][v] = math::MulAdd(pullAcc[c][v], sh, s1);
-                        }
-                    }
-                }
-            }
-        }
-
-        for (std::size_t v = 0; v < kDoubleVecs; ++v)
-        {
-            outLeft += math::Sum(accLeft[v]);
-            outRight += math::Sum(accRight[v]);
-        }
-        if (outPull != nullptr)
-        {
-            for (std::size_t c = 0; c < activeCoordinates_; ++c)
-            {
-                double sum = 0.0;
-                for (std::size_t v = 0; v < kDoubleVecs; ++v)
-                    sum += math::Sum(pullAcc[c][v]);
-                outPull[c] = sum;
-            }
-        }
+    // 4-channel full double-precision step for Outputs == 4.
+    template <std::size_t O = Outputs, typename std::enable_if<O == 4, int>::type = 0>
+    void RunModesPrecise4(const double* force, double& outLeft, double& outRight,
+                          double& outLeftQuad, double& outRightQuad, double* outPull = nullptr) noexcept
+    {
+        StepDispatch<true, true>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull);
     }
 
     // Flushes sub-threshold states and sets silent_ if all active groups reach zero.
@@ -637,8 +418,479 @@ public:
     const Group& GetGroup(std::size_t group) const noexcept { return groups_[group]; }
 
 private:
+    template <bool Precise, bool QuadOutputs>
+    void StepDispatch(const double* force, double& outLeft, double& outRight,
+                      double& outLeftQuad, double& outRightQuad, double* outPull) noexcept
+    {
+        outLeft = 0.0;
+        outRight = 0.0;
+        if constexpr (QuadOutputs)
+        {
+            outLeftQuad = 0.0;
+            outRightQuad = 0.0;
+        }
+        if (outPull != nullptr)
+        {
+            for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                outPull[c] = 0.0;
+        }
+        if (activeGroups_ == 0 || force == nullptr)
+            return;
+
+        if (silent_)
+        {
+            bool anyForce = false;
+            for (std::size_t c = 0; c < activeCoordinates_; ++c)
+            {
+                if (force[c] != 0.0)
+                {
+                    anyForce = true;
+                    break;
+                }
+            }
+            if (!anyForce)
+                return;
+            silent_ = false;
+        }
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUS_DSP_SCALAR_LANES)
+        if constexpr (Lanes == 8)
+        {
+            if (useAvx2Fma_)
+            {
+                StepAvx2<Precise, QuadOutputs>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull);
+                return;
+            }
+        }
+#endif
+        StepPortable<Precise, QuadOutputs>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull);
+    }
+
+    template <bool Precise, bool QuadOutputs>
+    void StepPortable(const double* force, double& outLeft, double& outRight,
+                      double& outLeftQuad, double& outRightQuad, double* outPull) noexcept
+    {
+        constexpr std::size_t kDoubleVecs = Lanes / 2;
+        constexpr std::size_t kFloatVecs = Lanes / 4;
+        std::array<math::Double2, kDoubleVecs> accLeft {};
+        std::array<math::Double2, kDoubleVecs> accRight {};
+        std::array<math::Double2, kDoubleVecs> accLeftQ {};
+        std::array<math::Double2, kDoubleVecs> accRightQ {};
+        for (std::size_t v = 0; v < kDoubleVecs; ++v)
+        {
+            accLeft[v] = math::Double2::Splat(0.0);
+            accRight[v] = math::Double2::Splat(0.0);
+            if constexpr (QuadOutputs)
+            {
+                accLeftQ[v] = math::Double2::Splat(0.0);
+                accRightQ[v] = math::Double2::Splat(0.0);
+            }
+        }
+
+        std::array<math::Float4, kFloatVecs> pullAccF[MaxCoordinates] {};
+        std::array<math::Double2, kDoubleVecs> pullAccD[MaxCoordinates] {};
+        if (outPull != nullptr)
+        {
+            for (std::size_t c = 0; c < activeCoordinates_; ++c)
+            {
+                if constexpr (Precise)
+                    for (std::size_t v = 0; v < kDoubleVecs; ++v)
+                        pullAccD[c][v] = math::Double2::Splat(0.0);
+                else
+                    for (std::size_t v = 0; v < kFloatVecs; ++v)
+                        pullAccF[c][v] = math::Float4::Splat(0.0f);
+            }
+        }
+
+        std::array<math::Float4, MaxCoordinates> forceF4 {};
+        std::array<math::Double2, MaxCoordinates> forceD2 {};
+        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+        {
+            if constexpr (Precise)
+                forceD2[c] = math::Double2::Splat(force[c]);
+            else
+                forceF4[c] = math::Float4::Splat(static_cast<float>(force[c]));
+        }
+
+        std::size_t g = 0;
+        while (g < activeGroups_)
+        {
+            const GroupKind kind = groupKind_[g];
+            const std::size_t end = runEnd_[g];
+            if (kind == GroupKind::Unheard)
+            {
+                g = end;
+                continue;
+            }
+
+            const bool sounding = (kind == GroupKind::Sounding);
+            for (; g < end; ++g)
+            {
+                const std::size_t base = g * Lanes;
+                Group& grp = groups_[g];
+
+                if constexpr (Precise)
+                {
+                    std::array<math::Double2, kDoubleVecs> sumD {};
+                    for (std::size_t v = 0; v < kDoubleVecs; ++v)
+                        sumD[v] = math::Double2::Splat(0.0);
+                    for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                    {
+                        const float* row = shape_[c].data() + base;
+                        const math::Double2 fc = forceD2[c];
+                        for (std::size_t v = 0; v < kDoubleVecs; ++v)
+                        {
+                            const math::Double2 sh = math::Double2::Of(
+                                static_cast<double>(row[2 * v]),
+                                static_cast<double>(row[2 * v + 1]));
+                            sumD[v] = math::MulAdd(sumD[v], sh, fc);
+                        }
+                    }
+
+                    for (std::size_t v = 0; v < kDoubleVecs; ++v)
+                    {
+                        const math::Double2 s1 = math::Double2::Load(grp.s1.data() + 2 * v);
+                        const math::Double2 s2 = math::Double2::Load(grp.s2.data() + 2 * v);
+                        const math::Double2 a1 = math::Double2::Load(grp.a1.data() + 2 * v);
+                        const math::Double2 a2 = math::Double2::Load(grp.a2.data() + 2 * v);
+
+                        const math::Double2 y = sumD[v] + s1;
+                        const math::Double2 next = math::MulSub(s2, a1, y);
+                        math::MulSub(-sumD[v], a2, y).Store(grp.s2.data() + 2 * v);
+                        next.Store(grp.s1.data() + 2 * v);
+                        grp.s1Float[2 * v] = static_cast<float>(next[0]);
+                        grp.s1Float[2 * v + 1] = static_cast<float>(next[1]);
+
+                        if (sounding)
+                        {
+                            accLeft[v] = math::MulAdd(accLeft[v], math::Double2::Load(grp.left.data() + 2 * v), y);
+                            accRight[v] = math::MulAdd(accRight[v], math::Double2::Load(grp.right.data() + 2 * v), y);
+                            if constexpr (QuadOutputs)
+                            {
+                                accLeftQ[v] = math::MulAdd(accLeftQ[v], math::Double2::Load(grp.quad.leftQuad.data() + 2 * v), y);
+                                accRightQ[v] = math::MulAdd(accRightQ[v], math::Double2::Load(grp.quad.rightQuad.data() + 2 * v), y);
+                            }
+                        }
+                    }
+
+                    if (sounding && outPull != nullptr)
+                    {
+                        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                        {
+                            const float* row = shape_[c].data() + base;
+                            for (std::size_t v = 0; v < kDoubleVecs; ++v)
+                            {
+                                const math::Double2 sh = math::Double2::Of(
+                                    static_cast<double>(row[2 * v]),
+                                    static_cast<double>(row[2 * v + 1]));
+                                const math::Double2 s1 = math::Double2::Load(grp.s1.data() + 2 * v);
+                                pullAccD[c][v] = math::MulAdd(pullAccD[c][v], sh, s1);
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    std::array<math::Float4, kFloatVecs> sumF {};
+                    for (std::size_t v = 0; v < kFloatVecs; ++v)
+                        sumF[v] = math::Float4::Splat(0.0f);
+                    for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                    {
+                        const float* row = shape_[c].data() + base;
+                        const math::Float4 fc = forceF4[c];
+                        for (std::size_t v = 0; v < kFloatVecs; ++v)
+                            sumF[v] = math::MulAdd(sumF[v], math::Float4::Load(row + 4 * v), fc);
+                    }
+
+                    for (std::size_t fv = 0; fv < kFloatVecs; ++fv)
+                    {
+                        const math::Float4 sf = sumF[fv];
+                        const math::Double2 sumLo = math::Double2::Of(static_cast<double>(sf[0]),
+                                                                      static_cast<double>(sf[1]));
+                        const math::Double2 sumHi = math::Double2::Of(static_cast<double>(sf[2]),
+                                                                      static_cast<double>(sf[3]));
+
+                        const std::size_t dIdx0 = 2 * fv;
+                        const std::size_t dIdx1 = dIdx0 + 1;
+
+                        const math::Double2 s1_0 = math::Double2::Load(grp.s1.data() + 2 * dIdx0);
+                        const math::Double2 s1_1 = math::Double2::Load(grp.s1.data() + 2 * dIdx1);
+                        const math::Double2 s2_0 = math::Double2::Load(grp.s2.data() + 2 * dIdx0);
+                        const math::Double2 s2_1 = math::Double2::Load(grp.s2.data() + 2 * dIdx1);
+                        const math::Double2 a1_0 = math::Double2::Load(grp.a1.data() + 2 * dIdx0);
+                        const math::Double2 a1_1 = math::Double2::Load(grp.a1.data() + 2 * dIdx1);
+                        const math::Double2 a2_0 = math::Double2::Load(grp.a2.data() + 2 * dIdx0);
+                        const math::Double2 a2_1 = math::Double2::Load(grp.a2.data() + 2 * dIdx1);
+
+                        const math::Double2 y0 = sumLo + s1_0;
+                        const math::Double2 y1 = sumHi + s1_1;
+                        const math::Double2 n0 = math::MulSub(s2_0, a1_0, y0);
+                        const math::Double2 n1 = math::MulSub(s2_1, a1_1, y1);
+                        math::MulSub(-sumLo, a2_0, y0).Store(grp.s2.data() + 2 * dIdx0);
+                        math::MulSub(-sumHi, a2_1, y1).Store(grp.s2.data() + 2 * dIdx1);
+                        n0.Store(grp.s1.data() + 2 * dIdx0);
+                        n1.Store(grp.s1.data() + 2 * dIdx1);
+
+                        const math::Float4 s1Pack = math::Float4::Of(
+                            static_cast<float>(n0[0]), static_cast<float>(n0[1]),
+                            static_cast<float>(n1[0]), static_cast<float>(n1[1]));
+                        s1Pack.Store(grp.s1Float.data() + 4 * fv);
+
+                        if (sounding)
+                        {
+                            accLeft[dIdx0] = math::MulAdd(accLeft[dIdx0],
+                                math::Double2::Load(grp.left.data() + 2 * dIdx0), y0);
+                            accLeft[dIdx1] = math::MulAdd(accLeft[dIdx1],
+                                math::Double2::Load(grp.left.data() + 2 * dIdx1), y1);
+                            accRight[dIdx0] = math::MulAdd(accRight[dIdx0],
+                                math::Double2::Load(grp.right.data() + 2 * dIdx0), y0);
+                            accRight[dIdx1] = math::MulAdd(accRight[dIdx1],
+                                math::Double2::Load(grp.right.data() + 2 * dIdx1), y1);
+                            if constexpr (QuadOutputs)
+                            {
+                                accLeftQ[dIdx0] = math::MulAdd(accLeftQ[dIdx0],
+                                    math::Double2::Load(grp.quad.leftQuad.data() + 2 * dIdx0), y0);
+                                accLeftQ[dIdx1] = math::MulAdd(accLeftQ[dIdx1],
+                                    math::Double2::Load(grp.quad.leftQuad.data() + 2 * dIdx1), y1);
+                                accRightQ[dIdx0] = math::MulAdd(accRightQ[dIdx0],
+                                    math::Double2::Load(grp.quad.rightQuad.data() + 2 * dIdx0), y0);
+                                accRightQ[dIdx1] = math::MulAdd(accRightQ[dIdx1],
+                                    math::Double2::Load(grp.quad.rightQuad.data() + 2 * dIdx1), y1);
+                            }
+                        }
+                    }
+
+                    if (sounding && outPull != nullptr)
+                    {
+                        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                        {
+                            const float* row = shape_[c].data() + base;
+                            for (std::size_t fv = 0; fv < kFloatVecs; ++fv)
+                            {
+                                const math::Float4 s1f = math::Float4::Load(grp.s1Float.data() + 4 * fv);
+                                pullAccF[c][fv] = math::MulAdd(pullAccF[c][fv],
+                                    math::Float4::Load(row + 4 * fv), s1f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (std::size_t v = 0; v < kDoubleVecs; ++v)
+        {
+            outLeft += math::Sum(accLeft[v]);
+            outRight += math::Sum(accRight[v]);
+            if constexpr (QuadOutputs)
+            {
+                outLeftQuad += math::Sum(accLeftQ[v]);
+                outRightQuad += math::Sum(accRightQ[v]);
+            }
+        }
+        if (outPull != nullptr)
+        {
+            for (std::size_t c = 0; c < activeCoordinates_; ++c)
+            {
+                double sum = 0.0;
+                if constexpr (Precise)
+                {
+                    for (std::size_t v = 0; v < kDoubleVecs; ++v)
+                        sum += math::Sum(pullAccD[c][v]);
+                }
+                else
+                {
+                    for (std::size_t v = 0; v < kFloatVecs; ++v)
+                    {
+                        const math::Float4 p = pullAccF[c][v];
+                        sum += (static_cast<double>(p[0]) + static_cast<double>(p[1]))
+                             + (static_cast<double>(p[2]) + static_cast<double>(p[3]));
+                    }
+                }
+                outPull[c] = sum;
+            }
+        }
+    }
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUS_DSP_SCALAR_LANES)
+    template <bool Precise, bool QuadOutputs>
+    __attribute__((target("avx2,fma"))) void StepAvx2(const double* force, double& outLeft, double& outRight,
+                                                      double& outLeftQuad, double& outRightQuad,
+                                                      double* outPull) noexcept
+    {
+        using Double4 = double __attribute__((vector_size(32), aligned(8), may_alias));
+        using Float4Vec = float __attribute__((vector_size(16), aligned(4), may_alias));
+
+        constexpr std::size_t kD4 = Lanes / 4;
+        constexpr std::size_t kF4 = Lanes / 4;
+        Double4 accLeft[kD4] {};
+        Double4 accRight[kD4] {};
+        Double4 accLeftQ[kD4] {};
+        Double4 accRightQ[kD4] {};
+        Float4Vec pullAccF[MaxCoordinates][kF4] {};
+        Double4 pullAccD[MaxCoordinates][kD4] {};
+
+        Float4Vec forceF[MaxCoordinates] {};
+        Double4 forceD[MaxCoordinates] {};
+        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+        {
+            if constexpr (Precise)
+            {
+                const double fc = force[c];
+                forceD[c] = Double4 { fc, fc, fc, fc };
+            }
+            else
+            {
+                const float fc = static_cast<float>(force[c]);
+                forceF[c] = Float4Vec { fc, fc, fc, fc };
+            }
+        }
+
+        std::size_t g = 0;
+        while (g < activeGroups_)
+        {
+            const GroupKind kind = groupKind_[g];
+            const std::size_t end = runEnd_[g];
+            if (kind == GroupKind::Unheard)
+            {
+                g = end;
+                continue;
+            }
+
+            const bool sounding = (kind == GroupKind::Sounding);
+            for (; g < end; ++g)
+            {
+                const std::size_t base = g * Lanes;
+                Group& grp = groups_[g];
+                Double4* const s1 = reinterpret_cast<Double4*>(grp.s1.data());
+                Double4* const s2 = reinterpret_cast<Double4*>(grp.s2.data());
+                const Double4* const a1 = reinterpret_cast<const Double4*>(grp.a1.data());
+                const Double4* const a2 = reinterpret_cast<const Double4*>(grp.a2.data());
+                const Double4* const toLeft = reinterpret_cast<const Double4*>(grp.left.data());
+                const Double4* const toRight = reinterpret_cast<const Double4*>(grp.right.data());
+                Float4Vec* const s1f = reinterpret_cast<Float4Vec*>(grp.s1Float.data());
+
+                if constexpr (Precise)
+                {
+                    Double4 sumD[kD4] {};
+                    for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                    {
+                        const Float4Vec* const row = reinterpret_cast<const Float4Vec*>(shape_[c].data() + base);
+                        const Double4 fc = forceD[c];
+                        for (std::size_t v = 0; v < kD4; ++v)
+                            sumD[v] += __builtin_convertvector(row[v], Double4) * fc;
+                    }
+                    for (std::size_t v = 0; v < kD4; ++v)
+                    {
+                        const Double4 y = sumD[v] + s1[v];
+                        const Double4 next = s2[v] - a1[v] * y;
+                        s2[v] = -sumD[v] - a2[v] * y;
+                        s1[v] = next;
+                        s1f[v] = __builtin_convertvector(next, Float4Vec);
+                        if (sounding)
+                        {
+                            accLeft[v] += toLeft[v] * y;
+                            accRight[v] += toRight[v] * y;
+                            if constexpr (QuadOutputs)
+                            {
+                                const Double4* const toLQ = reinterpret_cast<const Double4*>(grp.quad.leftQuad.data());
+                                const Double4* const toRQ = reinterpret_cast<const Double4*>(grp.quad.rightQuad.data());
+                                accLeftQ[v] += toLQ[v] * y;
+                                accRightQ[v] += toRQ[v] * y;
+                            }
+                        }
+                    }
+                    if (sounding && outPull != nullptr)
+                    {
+                        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                        {
+                            const Float4Vec* const row = reinterpret_cast<const Float4Vec*>(shape_[c].data() + base);
+                            for (std::size_t v = 0; v < kD4; ++v)
+                                pullAccD[c][v] += __builtin_convertvector(row[v], Double4) * s1[v];
+                        }
+                    }
+                }
+                else
+                {
+                    Float4Vec sumF[kF4] {};
+                    for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                    {
+                        const Float4Vec* const row = reinterpret_cast<const Float4Vec*>(shape_[c].data() + base);
+                        const Float4Vec fc = forceF[c];
+                        for (std::size_t v = 0; v < kF4; ++v)
+                            sumF[v] += row[v] * fc;
+                    }
+                    for (std::size_t v = 0; v < kD4; ++v)
+                    {
+                        const Double4 sum = __builtin_convertvector(sumF[v], Double4);
+                        const Double4 y = sum + s1[v];
+                        const Double4 next = s2[v] - a1[v] * y;
+                        s2[v] = -sum - a2[v] * y;
+                        s1[v] = next;
+                        s1f[v] = __builtin_convertvector(next, Float4Vec);
+                        if (sounding)
+                        {
+                            accLeft[v] += toLeft[v] * y;
+                            accRight[v] += toRight[v] * y;
+                            if constexpr (QuadOutputs)
+                            {
+                                const Double4* const toLQ = reinterpret_cast<const Double4*>(grp.quad.leftQuad.data());
+                                const Double4* const toRQ = reinterpret_cast<const Double4*>(grp.quad.rightQuad.data());
+                                accLeftQ[v] += toLQ[v] * y;
+                                accRightQ[v] += toRQ[v] * y;
+                            }
+                        }
+                    }
+                    if (sounding && outPull != nullptr)
+                    {
+                        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                        {
+                            const Float4Vec* const row = reinterpret_cast<const Float4Vec*>(shape_[c].data() + base);
+                            for (std::size_t v = 0; v < kF4; ++v)
+                                pullAccF[c][v] += row[v] * s1f[v];
+                        }
+                    }
+                }
+            }
+        }
+
+        for (std::size_t v = 0; v < kD4; ++v)
+        {
+            outLeft += (accLeft[v][0] + accLeft[v][1]) + (accLeft[v][2] + accLeft[v][3]);
+            outRight += (accRight[v][0] + accRight[v][1]) + (accRight[v][2] + accRight[v][3]);
+            if constexpr (QuadOutputs)
+            {
+                outLeftQuad += (accLeftQ[v][0] + accLeftQ[v][1]) + (accLeftQ[v][2] + accLeftQ[v][3]);
+                outRightQuad += (accRightQ[v][0] + accRightQ[v][1]) + (accRightQ[v][2] + accRightQ[v][3]);
+            }
+        }
+        if (outPull != nullptr)
+        {
+            for (std::size_t c = 0; c < activeCoordinates_; ++c)
+            {
+                double sum = 0.0;
+                if constexpr (Precise)
+                {
+                    for (std::size_t v = 0; v < kD4; ++v)
+                        sum += (pullAccD[c][v][0] + pullAccD[c][v][1]) + (pullAccD[c][v][2] + pullAccD[c][v][3]);
+                }
+                else
+                {
+                    for (std::size_t v = 0; v < kF4; ++v)
+                    {
+                        const Float4Vec p = pullAccF[c][v];
+                        sum += (static_cast<double>(p[0]) + static_cast<double>(p[1]))
+                             + (static_cast<double>(p[2]) + static_cast<double>(p[3]));
+                    }
+                }
+                outPull[c] = sum;
+            }
+        }
+    }
+#endif
+
     std::array<Group, kGroups> groups_ {};
     std::array<std::array<float, kCapacity>, MaxCoordinates> shape_ {};
+    std::conditional_t<Outputs == 4, std::array<double, kCapacity>, EmptyQuad> root_ {};
     std::array<bool, kCapacity> heard_ {};
     std::array<GroupKind, kGroups> groupKind_ {};
     std::array<std::uint16_t, kGroups> runEnd_ {};
@@ -646,6 +898,7 @@ private:
     std::size_t activeCoordinates_ = 0;
     std::size_t activeGroups_ = 0;
     bool silent_ = true;
+    bool useAvx2Fma_ = false;
 };
 
 } // namespace protocodus::dsp::modal

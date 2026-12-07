@@ -56,6 +56,8 @@ void CheckAlignment()
     static_assert(alignof(oversampling::PolyphaseDecimator<float, 4>) <= 8, "alignment > 8");
     static_assert(alignof(oversampling::AdaptivePolyphaseOversampler<double>) <= 8, "alignment > 8");
     static_assert(alignof(oversampling::KaiserHalfband2x<6>) <= 8, "alignment > 8");
+    static_assert(alignof(oversampling::KaiserHalfband2xN<32, float, 3>) <= 8, "alignment > 8");
+    static_assert(alignof(oversampling::IntegerFactorDecimator<32, 8, float, 2>) <= 8, "alignment > 8");
     static_assert(alignof(oversampling::LinearPhaseDownsampler8x<math::Double2>) <= 8, "alignment > 8");
     static_assert(alignof(oversampling::LinearPhaseOversampler8x<math::Double2>) <= 8, "alignment > 8");
     static_assert(alignof(oversampling::StereoFirOversampler) <= 8, "alignment > 8");
@@ -477,6 +479,114 @@ void CheckRateBridgeAndResampler()
     }
 }
 
+void CheckGeneralKaiserDecimators()
+{
+    // 1. KaiserHalfband2xN<6, double, 1> matches KaiserHalfband2x<6> bit-for-bit.
+    {
+        oversampling::KaiserHalfband2x<6> ref;
+        oversampling::KaiserHalfband2xN<6, double, 1> gen;
+        ref.Design(7.5);
+        gen.Design(7.5);
+        for (int i = 0; i < 64; ++i)
+        {
+            const double a = std::sin(0.17 * i);
+            const double b = std::sin(0.17 * (i + 0.5));
+            CHECK(std::fabs(ref.Decimate(a, b) - gen.Decimate(a, b)) < 1.0e-15);
+        }
+    }
+
+    // 2. KaiserHalfband2xN<32, float, 3> with kKaiser127Taps (Aculele/Acustra 3-channel case):
+    //    exact impulse delay, block parity, and quiet-tail bypass.
+    {
+        auto dec3 = std::make_unique<oversampling::KaiserHalfband2xN<32, float, 3>>();
+        dec3->LoadOuterToInnerTaps(oversampling::kKaiser127Taps, 0.5000013751398048);
+        CHECK(dec3->LatencySamples() == 32);
+
+        std::array<float, 3 * 128> hi {};
+        std::array<float, 3 * 64> lo {};
+        hi[0] = 1.0f;
+        hi[1] = -0.5f;
+        hi[2] = 0.25f;
+        dec3->DecimateBlock(hi.data(), lo.data(), 64);
+        int peakFrame = -1;
+        float peakVal = 0.0f;
+        for (int i = 0; i < 64; ++i)
+        {
+            if (std::fabs(lo[static_cast<std::size_t>(3 * i)]) > peakVal)
+            {
+                peakVal = std::fabs(lo[static_cast<std::size_t>(3 * i)]);
+                peakFrame = i;
+            }
+        }
+        // Centre tap sits at high-rate offset 63 -> base frame 31 (half-sample symmetric around 31.5).
+        CHECK(peakFrame == 31 && peakVal > 0.45f && peakVal < 0.55f);
+        CHECK(std::fabs(lo[static_cast<std::size_t>(3 * 31 + 1)] + 0.5f * lo[static_cast<std::size_t>(3 * 31)]) < 1.0e-6f);
+        CHECK(std::fabs(lo[static_cast<std::size_t>(3 * 31 + 2)] - 0.25f * lo[static_cast<std::size_t>(3 * 31)]) < 1.0e-6f);
+
+        // Quiet bypass wakes immediately on signal and returns to zero after > kTaps silent samples.
+        dec3->SetQuietBypass(true, 1.0e-10);
+        dec3->Reset();
+        float f0[3] {}, f1[3] {}, out[3] { 1.0f, 1.0f, 1.0f };
+        dec3->Decimate(f0, f1, out);
+        CHECK(out[0] == 0.0f && out[1] == 0.0f && out[2] == 0.0f);
+        f0[0] = 0.5f;
+        dec3->Decimate(f0, f1, out); // wakes
+        for (int n = 0; n < 80; ++n)
+        {
+            f0[0] = 0.0f;
+            dec3->Decimate(f0, f1, out);
+        }
+        CHECK(out[0] == 0.0f && out[1] == 0.0f && out[2] == 0.0f);
+    }
+
+    // 3. IntegerFactorDecimator<32, 8, float, 2>: DC unity, passband/stopband for factor 3 & 4, and passthrough for 1.
+    {
+        auto dec = std::make_unique<oversampling::IntegerFactorDecimator<32, 8, float, 2>>();
+        dec->Prepare(1, 16, 8.0);
+        float in1[2] { 0.3f, -0.7f }, out1[2] {};
+        dec->Decimate(in1, out1);
+        CHECK(out1[0] == 0.3f && out1[1] == -0.7f);
+
+        for (int factor : { 3, 4 })
+        {
+            dec->Prepare(factor, 16, 9.0, 0.45);
+            // DC unity
+            std::vector<float> dcIn(static_cast<std::size_t>(64 * factor * 2), 1.0f);
+            std::vector<float> dcOut(64 * 2, 0.0f);
+            dec->DecimateBlock(dcIn.data(), dcOut.data(), 64);
+            CHECK(std::fabs(dcOut[static_cast<std::size_t>(63 * 2)] - 1.0f) < 1.0e-5f);
+            CHECK(std::fabs(dcOut[static_cast<std::size_t>(63 * 2 + 1)] - 1.0f) < 1.0e-5f);
+
+            // Planar block stopband attenuation above Nyquist/factor
+            dec->Reset();
+            const int frames = 128;
+            std::vector<float> pInL(static_cast<std::size_t>(frames * factor));
+            std::vector<float> pInR(static_cast<std::size_t>(frames * factor));
+            const double wStop = 2.0 * kPi * (0.70 / static_cast<double>(factor));
+            const double wPass = 2.0 * kPi * (0.10 / static_cast<double>(factor));
+            for (int i = 0; i < frames * factor; ++i)
+            {
+                pInL[static_cast<std::size_t>(i)] = static_cast<float>(std::sin(wStop * i));
+                pInR[static_cast<std::size_t>(i)] = static_cast<float>(std::sin(wPass * i));
+            }
+            std::vector<float> pOutL(frames), pOutR(frames);
+            const float* inPtrs[2] { pInL.data(), pInR.data() };
+            float* outPtrs[2] { pOutL.data(), pOutR.data() };
+            dec->DecimatePlanar(inPtrs, outPtrs, frames);
+            double stopSq = 0.0, passSq = 0.0;
+            for (int i = 32; i < frames; ++i)
+            {
+                stopSq += static_cast<double>(pOutL[static_cast<std::size_t>(i)]) * pOutL[static_cast<std::size_t>(i)];
+                passSq += static_cast<double>(pOutR[static_cast<std::size_t>(i)]) * pOutR[static_cast<std::size_t>(i)];
+            }
+            const double stopDb = 20.0 * std::log10(std::fmax(1.0e-12, std::sqrt(stopSq / (frames - 32)) * std::sqrt(2.0)));
+            const double passDb = 20.0 * std::log10(std::fmax(1.0e-12, std::sqrt(passSq / (frames - 32)) * std::sqrt(2.0)));
+            CHECK(stopDb < -70.0);
+            CHECK(std::fabs(passDb) < 0.05);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -485,5 +595,6 @@ int main()
     CheckPolyphaseHalfband();
     CheckLinearPhaseHalfband();
     CheckRateBridgeAndResampler();
+    CheckGeneralKaiserDecimators();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Oversampling");
 }

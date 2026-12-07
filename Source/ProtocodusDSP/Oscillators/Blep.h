@@ -14,6 +14,7 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/FastMath.h"
 
 #include <array>
 #include <cstddef>
@@ -131,7 +132,7 @@ public:
 
     void Prepare(double beta = 10.0) noexcept
     {
-        const double norm = BesselI0(beta);
+        const double norm = math::BesselI0(beta);
         const double half = static_cast<double>(HalfWidth);
         for (std::size_t p = 0; p <= Phases; ++p)
         {
@@ -143,7 +144,7 @@ public:
                                - frac;
                 const double r = x / half;
                 const double r2 = r * r;
-                const double window = r2 >= 1.0 ? 0.0 : BesselI0(beta * math::Sqrt(1.0 - r2)) / norm;
+                const double window = r2 >= 1.0 ? 0.0 : math::BesselI0(beta * math::Sqrt(1.0 - r2)) / norm;
                 const double sinc = math::Abs(x) < 1.0e-12 ? 1.0 : math::SinTurns(0.5 * x) / (math::kPi * x);
                 const double coeff = sinc * window;
                 table_[p][k] = coeff;
@@ -219,21 +220,6 @@ public:
     double CurrentLevel() const noexcept { return sum_; }
 
 private:
-    static double BesselI0(double x) noexcept
-    {
-        double term = 1.0;
-        double sum = 1.0;
-        for (int k = 1; k < 40; ++k)
-        {
-            const double halfXOverK = x / (2.0 * static_cast<double>(k));
-            term *= halfXOverK * halfXOverK;
-            sum += term;
-            if (term < sum * 1.0e-16)
-                break;
-        }
-        return sum;
-    }
-
     std::array<std::array<double, kTaps>, Phases + 1> table_ {};
     std::array<double, kRingSize> diff_ {};
     double sum_ = 0.0;

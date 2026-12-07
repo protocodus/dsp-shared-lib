@@ -80,26 +80,62 @@ inline constexpr std::array<double, 32> kKaiser127Taps {
 
 namespace detail {
 
-inline double BesselI0(double x) noexcept
+template <typename Sample>
+struct SampleScalarTrait
 {
-    const double halfSquare = 0.25 * x * x;
-    double term = 1.0;
-    double sum = 1.0;
-    for (int k = 1; k < 64 && term >= 1.0e-18 * sum; ++k)
-    {
-        term *= halfSquare / (static_cast<double>(k) * k);
-        sum += term;
-    }
-    return sum;
-}
+    using Type = Sample;
+};
+
+template <>
+struct SampleScalarTrait<math::Float2>
+{
+    using Type = float;
+};
+
+template <>
+struct SampleScalarTrait<math::Double2>
+{
+    using Type = double;
+};
 
 template <typename Sample>
 inline Sample ScaleScalar(double k, Sample s) noexcept
 {
     if constexpr (std::is_same_v<Sample, float>)
         return static_cast<float>(k) * s;
+    else if constexpr (std::is_same_v<Sample, math::Float2>)
+        return math::Float2::Splat(static_cast<float>(k)) * s;
+    else if constexpr (std::is_same_v<Sample, math::Double2>)
+        return math::Double2::Splat(k) * s;
     else
         return k * s;
+}
+
+template <typename Sample, typename Scalar>
+inline Sample ScaleByTap(Scalar k, Sample s) noexcept
+{
+    if constexpr (std::is_same_v<Sample, math::Float2> || std::is_same_v<Sample, math::Double2>)
+        return Sample::Splat(k) * s;
+    else
+        return k * s;
+}
+
+template <typename Sample>
+inline bool SampleExceeds(Sample s, double threshold) noexcept
+{
+    if constexpr (std::is_same_v<Sample, math::Float2>)
+    {
+        const float t = static_cast<float>(threshold);
+        return math::Abs(s[0]) > t || math::Abs(s[1]) > t;
+    }
+    else if constexpr (std::is_same_v<Sample, math::Double2>)
+    {
+        return math::Abs(s[0]) > threshold || math::Abs(s[1]) > threshold;
+    }
+    else
+    {
+        return math::Abs(static_cast<double>(s)) > threshold;
+    }
 }
 
 } // namespace detail
@@ -118,13 +154,13 @@ struct KaiserHalfbandKernel
     void Design(double beta = 7.5) noexcept
     {
         const double edge = static_cast<double>(2 * OddTaps);
-        const double denom = detail::BesselI0(beta);
+        const double denom = math::BesselI0(beta);
         double sum = 0.0;
         for (std::size_t m = 1; m <= OddTaps; ++m)
         {
             const double distance = static_cast<double>(2 * m - 1);
             const double ratio = distance / edge;
-            const double window = detail::BesselI0(beta * math::Sqrt(1.0 - ratio * ratio)) / denom;
+            const double window = math::BesselI0(beta * math::Sqrt(1.0 - ratio * ratio)) / denom;
             taps[m - 1] = window * ((m & 1u) ? 1.0 : -1.0) / (math::kPi * distance);
             sum += taps[m - 1];
         }
@@ -195,6 +231,352 @@ struct KaiserHalfband2x
             sum += taps[static_cast<std::size_t>(m - 1)] * (At(kSpan + 2 * m - 1) + At(kSpan - 2 * m + 1));
         return sum;
     }
+};
+
+// Multi-channel, float/double/Float2/Double2 Kaiser-windowed FIR 2x half-band
+// decimator with mirrored ring buffers, optional precomputed outer-to-inner
+// table loading (e.g. kKaiser127Taps), optional quiet-tail bypass, and block/planar
+// decimation APIs.
+template <int OddTaps = 6, typename Sample = double, int Channels = 1>
+class KaiserHalfband2xN
+{
+    static_assert(OddTaps >= 2 && (4 * OddTaps) <= 256, "KaiserHalfband2xN OddTaps out of range");
+    static_assert(Channels >= 1, "KaiserHalfband2xN requires Channels >= 1");
+    static_assert(std::is_same_v<Sample, float> || std::is_same_v<Sample, double>
+                      || std::is_same_v<Sample, math::Float2> || std::is_same_v<Sample, math::Double2>,
+                  "KaiserHalfband2xN supports float, double, Float2, and Double2");
+
+public:
+    using Scalar = typename detail::SampleScalarTrait<Sample>::Type;
+    static constexpr int kOddTaps = OddTaps;
+    static constexpr int kChannels = Channels;
+    static constexpr int kTaps = 4 * OddTaps - 1;
+    static constexpr int kCentre = 2 * OddTaps - 1;
+    static constexpr int kSpan = kCentre;
+    static constexpr int kHighRateDelay = kCentre;
+    static constexpr int kSize = (4 * OddTaps <= 32) ? 32
+                               : ((4 * OddTaps <= 64) ? 64
+                               : ((4 * OddTaps <= 128) ? 128 : 256));
+
+    static constexpr double BaseRateDelaySamples() noexcept
+    {
+        return 0.5 * static_cast<double>(kCentre);
+    }
+
+    static constexpr int LatencySamples() noexcept
+    {
+        return OddTaps;
+    }
+
+    void Design(double beta = 7.5) noexcept
+    {
+        KaiserHalfbandKernel<static_cast<std::size_t>(kOddTaps)> k;
+        k.Design(beta);
+        for (int m = 0; m < kOddTaps; ++m)
+            taps_[static_cast<std::size_t>(m)] = static_cast<Scalar>(k.taps[static_cast<std::size_t>(m)]);
+        centre_ = static_cast<Scalar>(0.5);
+        Reset();
+    }
+
+    void LoadOuterToInnerTaps(const std::array<double, static_cast<std::size_t>(OddTaps)>& outerToInner,
+                              double centre = 0.5) noexcept
+    {
+        for (int m = 0; m < kOddTaps; ++m)
+        {
+            taps_[static_cast<std::size_t>(m)] =
+                static_cast<Scalar>(outerToInner[static_cast<std::size_t>(kOddTaps - 1 - m)]);
+        }
+        centre_ = static_cast<Scalar>(centre);
+        Reset();
+    }
+
+    void SetQuietBypass(bool enable, double threshold = 1.0e-12) noexcept
+    {
+        quietBypassEnabled_ = enable;
+        quietThreshold_ = threshold > 0.0 ? threshold : 0.0;
+        if (!enable)
+        {
+            quietSamples_ = 0;
+            sleeping_ = false;
+        }
+    }
+
+    void Clear() noexcept { Reset(); }
+
+    void Reset() noexcept
+    {
+        for (auto& ring : history_)
+            ring.fill(Sample {});
+        write_ = 0;
+        quietSamples_ = quietBypassEnabled_ ? kTaps : 0;
+        sleeping_ = quietBypassEnabled_;
+    }
+
+    template <int C = Channels, typename std::enable_if<C == 1, int>::type = 0>
+    Sample Decimate(Sample first, Sample second) noexcept
+    {
+        Sample out {};
+        Decimate(&first, &second, &out);
+        return out;
+    }
+
+    void Decimate(const Sample* firstPerCh, const Sample* secondPerCh, Sample* outPerCh) noexcept
+    {
+        if (quietBypassEnabled_)
+        {
+            bool quiet = true;
+            for (int c = 0; c < Channels; ++c)
+            {
+                if (detail::SampleExceeds(firstPerCh[c], quietThreshold_)
+                    || detail::SampleExceeds(secondPerCh[c], quietThreshold_))
+                {
+                    quiet = false;
+                    break;
+                }
+            }
+            if (!quiet)
+            {
+                quietSamples_ = 0;
+                sleeping_ = false;
+            }
+            else if (sleeping_)
+            {
+                for (int c = 0; c < Channels; ++c)
+                    outPerCh[c] = Sample {};
+                return;
+            }
+            else
+            {
+                quietSamples_ += 2;
+                if (quietSamples_ >= kTaps)
+                {
+                    for (auto& ring : history_)
+                        ring.fill(Sample {});
+                    write_ = 0;
+                    sleeping_ = true;
+                    for (int c = 0; c < Channels; ++c)
+                        outPerCh[c] = Sample {};
+                    return;
+                }
+            }
+        }
+
+        const int w0 = write_;
+        const int w1 = (w0 + 1) & (kSize - 1);
+        const int wNext = (w1 + 1) & (kSize - 1);
+        const int centreIdx = wNext - 1 - kSpan + kSize;
+        for (int c = 0; c < Channels; ++c)
+        {
+            auto& ring = history_[static_cast<std::size_t>(c)];
+            ring[static_cast<std::size_t>(w0)] = ring[static_cast<std::size_t>(w0 + kSize)] = firstPerCh[c];
+            ring[static_cast<std::size_t>(w1)] = ring[static_cast<std::size_t>(w1 + kSize)] = secondPerCh[c];
+            Sample sum = detail::ScaleByTap<Sample>(centre_, ring[static_cast<std::size_t>(centreIdx)]);
+            for (int m = 1; m <= kOddTaps; ++m)
+            {
+                const int d = 2 * m - 1;
+                const Sample pairSum = ring[static_cast<std::size_t>(centreIdx - d)]
+                                     + ring[static_cast<std::size_t>(centreIdx + d)];
+                sum += detail::ScaleByTap<Sample>(taps_[static_cast<std::size_t>(m - 1)], pairSum);
+            }
+            outPerCh[c] = sum;
+        }
+        write_ = wNext;
+    }
+
+    void DecimateBlock(const Sample* inInterleaved, Sample* outInterleaved, int outFrames) noexcept
+    {
+        if (inInterleaved == nullptr || outInterleaved == nullptr || outFrames <= 0)
+            return;
+        for (int i = 0; i < outFrames; ++i)
+        {
+            const Sample* first = inInterleaved + static_cast<std::size_t>(2 * i) * Channels;
+            const Sample* second = first + Channels;
+            Sample* out = outInterleaved + static_cast<std::size_t>(i) * Channels;
+            Decimate(first, second, out);
+        }
+    }
+
+    void DecimatePlanar(const Sample* const* inPerCh, Sample* const* outPerCh, int outFrames) noexcept
+    {
+        if (inPerCh == nullptr || outPerCh == nullptr || outFrames <= 0)
+            return;
+        Sample first[Channels] {};
+        Sample second[Channels] {};
+        Sample out[Channels] {};
+        for (int i = 0; i < outFrames; ++i)
+        {
+            const std::size_t hi = static_cast<std::size_t>(2 * i);
+            for (int c = 0; c < Channels; ++c)
+            {
+                first[c] = inPerCh[c][hi];
+                second[c] = inPerCh[c][hi + 1];
+            }
+            Decimate(first, second, out);
+            for (int c = 0; c < Channels; ++c)
+                outPerCh[c][i] = out[c];
+        }
+    }
+
+private:
+    std::array<Scalar, kOddTaps> taps_ {};
+    Scalar centre_ = static_cast<Scalar>(0.5);
+    std::array<std::array<Sample, 2 * kSize>, Channels> history_ {};
+    int write_ = 0;
+    double quietThreshold_ = 1.0e-12;
+    int quietSamples_ = 0;
+    bool quietBypassEnabled_ = false;
+    bool sleeping_ = false;
+};
+
+// Arbitrary integer-factor Kaiser-windowed sinc FIR decimator (factor in 1..MaxFactor).
+// Designs its unit-DC kernel in Prepare(factor, tapsPerPhase, beta, cutoffRatio) without
+// libm calls and keeps zero heap allocations and alignof <= 8.
+template <int MaxTapsPerPhase, int MaxFactor = 8, typename Sample = double, int Channels = 1>
+class IntegerFactorDecimator
+{
+    static_assert(MaxTapsPerPhase >= 4, "IntegerFactorDecimator requires MaxTapsPerPhase >= 4");
+    static_assert(MaxFactor >= 1, "IntegerFactorDecimator requires MaxFactor >= 1");
+    static_assert(Channels >= 1, "IntegerFactorDecimator requires Channels >= 1");
+    static_assert(std::is_same_v<Sample, float> || std::is_same_v<Sample, double>
+                      || std::is_same_v<Sample, math::Float2> || std::is_same_v<Sample, math::Double2>,
+                  "IntegerFactorDecimator supports float, double, Float2, and Double2");
+
+public:
+    using Scalar = typename detail::SampleScalarTrait<Sample>::Type;
+    static constexpr int kMaxTotalTaps = MaxTapsPerPhase * MaxFactor;
+
+    void Prepare(int factor, int tapsPerPhase, double beta = 8.0, double cutoffRatio = 0.5) noexcept
+    {
+        factor_ = math::Clamp(factor, 1, MaxFactor);
+        tapsPerPhase_ = math::Clamp(tapsPerPhase, 4, MaxTapsPerPhase);
+        totalTaps_ = factor_ * tapsPerPhase_;
+
+        const double half = 0.5 * static_cast<double>(totalTaps_ - 1);
+        const double windowRadius = 0.5 * static_cast<double>(totalTaps_);
+        const double cutoff = math::Clamp(cutoffRatio / static_cast<double>(factor_), 0.01, 0.49);
+        const double denom = math::BesselI0(beta);
+        double raw[kMaxTotalTaps] {};
+        double sum = 0.0;
+        for (int k = 0; k < totalTaps_; ++k)
+        {
+            const double d = static_cast<double>(k) - half;
+            const double r = d / windowRadius;
+            const double r2 = r * r;
+            const double window = (r2 < 1.0) ? (math::BesselI0(beta * math::Sqrt(1.0 - r2)) / denom) : 0.0;
+            const double angle = math::kTwoPi * cutoff * d;
+            const double sinc = math::Abs(angle) < 1.0e-12 ? 1.0 : math::Sin(angle) / angle;
+            const double tap = sinc * window;
+            raw[static_cast<std::size_t>(k)] = tap;
+            sum += tap;
+        }
+        const double invSum = sum != 0.0 ? (1.0 / sum) : 1.0;
+        for (int k = 0; k < totalTaps_; ++k)
+            taps_[static_cast<std::size_t>(k)] = static_cast<Scalar>(raw[static_cast<std::size_t>(k)] * invSum);
+        Reset();
+    }
+
+    void Clear() noexcept { Reset(); }
+
+    void Reset() noexcept
+    {
+        for (auto& ring : history_)
+            ring.fill(Sample {});
+        write_ = 0;
+    }
+
+    int Factor() const noexcept { return factor_; }
+    int TapsPerPhase() const noexcept { return tapsPerPhase_; }
+    int TotalTaps() const noexcept { return totalTaps_; }
+    double HighRateDelaySamples() const noexcept
+    {
+        return factor_ <= 1 ? 0.0 : 0.5 * static_cast<double>(totalTaps_ - 1);
+    }
+    double OutputDelaySamples() const noexcept
+    {
+        return factor_ <= 1 ? 0.0 : HighRateDelaySamples() / static_cast<double>(factor_);
+    }
+
+    template <int C = Channels, typename std::enable_if<C == 1, int>::type = 0>
+    Sample Decimate(const Sample* inFactorSamples) noexcept
+    {
+        Sample out {};
+        Decimate(inFactorSamples, &out);
+        return out;
+    }
+
+    void Decimate(const Sample* inFactorSamplesPerCh, Sample* outPerCh) noexcept
+    {
+        if (factor_ <= 1)
+        {
+            for (int c = 0; c < Channels; ++c)
+                outPerCh[c] = inFactorSamplesPerCh[c];
+            return;
+        }
+
+        const int n = totalTaps_;
+        for (int c = 0; c < Channels; ++c)
+        {
+            auto& ring = history_[static_cast<std::size_t>(c)];
+            int w = write_;
+            for (int s = 0; s < factor_; ++s)
+            {
+                const Sample x = inFactorSamplesPerCh[static_cast<std::size_t>(s) * Channels + c];
+                ring[static_cast<std::size_t>(w)] = ring[static_cast<std::size_t>(w + n)] = x;
+                w = (w + 1 == n) ? 0 : (w + 1);
+            }
+            const Sample* newestFirstBase = &ring[static_cast<std::size_t>(w + n - 1)];
+            Sample acc {};
+            for (int k = 0; k < n; ++k)
+                acc += detail::ScaleByTap<Sample>(taps_[static_cast<std::size_t>(k)], newestFirstBase[-k]);
+            outPerCh[c] = acc;
+        }
+        write_ = (write_ + factor_) % n;
+    }
+
+    void DecimateBlock(const Sample* inInterleaved, Sample* outInterleaved, int outFrames) noexcept
+    {
+        if (inInterleaved == nullptr || outInterleaved == nullptr || outFrames <= 0)
+            return;
+        const std::size_t inStride = static_cast<std::size_t>(factor_) * Channels;
+        for (int i = 0; i < outFrames; ++i)
+        {
+            Decimate(inInterleaved + static_cast<std::size_t>(i) * inStride,
+                     outInterleaved + static_cast<std::size_t>(i) * Channels);
+        }
+    }
+
+    void DecimatePlanar(const Sample* const* inPerCh, Sample* const* outPerCh, int outFrames) noexcept
+    {
+        if (inPerCh == nullptr || outPerCh == nullptr || outFrames <= 0)
+            return;
+        if (factor_ <= 1)
+        {
+            for (int c = 0; c < Channels; ++c)
+                for (int i = 0; i < outFrames; ++i)
+                    outPerCh[c][i] = inPerCh[c][i];
+            return;
+        }
+        Sample chunk[MaxFactor * Channels] {};
+        Sample out[Channels] {};
+        for (int i = 0; i < outFrames; ++i)
+        {
+            const std::size_t base = static_cast<std::size_t>(i) * static_cast<std::size_t>(factor_);
+            for (int s = 0; s < factor_; ++s)
+                for (int c = 0; c < Channels; ++c)
+                    chunk[static_cast<std::size_t>(s) * Channels + c] = inPerCh[c][base + s];
+            Decimate(chunk, out);
+            for (int c = 0; c < Channels; ++c)
+                outPerCh[c][i] = out[c];
+        }
+    }
+
+private:
+    int factor_ = 1;
+    int tapsPerPhase_ = 4;
+    int totalTaps_ = 4;
+    int write_ = 0;
+    std::array<Scalar, kMaxTotalTaps> taps_ {};
+    std::array<std::array<Sample, 2 * kMaxTotalTaps>, Channels> history_ {};
 };
 
 // Downsample-only mirrored-ring linear-phase FIR half-band stage generic over scalar or Double2.

@@ -152,17 +152,22 @@ public:
         roomGain = room;
     }
 
-    // Clears room, microphones, cone history, and bass amp state without
+    // Clears room, microphones, cone history, and amp state without
     // reallocating or upsetting the settled tube operating point.
     void Reset() noexcept
     {
         SnapState(nextAmp, controls, nextCabinet);
-        bassAmp.Reset();
+        ResetAmp();
         ClearRoom();
         SnapMicrophones();
     }
 
-    void ResetAmp() noexcept { bassAmp.Reset(); }
+    void ResetAmp() noexcept
+    {
+        hotRodPreamp.Reset();
+        hotRodPower.Reset();
+        bassAmp.Reset();
+    }
 
     void ClearRoom() noexcept
     {

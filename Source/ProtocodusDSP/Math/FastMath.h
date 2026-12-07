@@ -876,6 +876,21 @@ inline void SinCos(float x, float& s, float& c) noexcept
     c = ((n + 1) & 2) ? -b : b;
 }
 
+// Modified Bessel function of the first kind, order zero: I_0(x).
+// Used by Kaiser-windowed FIR/interpolation table design at setup time.
+inline double BesselI0(double x) noexcept
+{
+    const double halfSquare = 0.25 * x * x;
+    double term = 1.0;
+    double sum = 1.0;
+    for (int k = 1; k < 64 && term >= 1.0e-18 * sum; ++k)
+    {
+        term *= halfSquare / (static_cast<double>(k) * static_cast<double>(k));
+        sum += term;
+    }
+    return sum;
+}
+
 inline float Atan2(float y, float x) noexcept
 {
     if (x != x || y != y)

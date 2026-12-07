@@ -4,6 +4,7 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Math/ConstexprMath.h"
 #include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
@@ -1245,6 +1246,54 @@ void CpuFeatures()
 #endif
 }
 
+void BesselI0AndComplex()
+{
+    // BesselI0 matches series reference values at key beta arguments.
+    CHECK(std::fabs(m::BesselI0(0.0) - 1.0) < 1.0e-15);
+    CHECK(std::fabs(m::BesselI0(5.0) - 27.239871823604442) < 1.0e-12);
+    CHECK(std::fabs(m::BesselI0(8.6) - 750.46115956316612) < 1.0e-10);
+    CHECK(std::fabs(m::BesselI0(-7.5) - m::BesselI0(7.5)) < 1.0e-12);
+
+    static_assert(alignof(m::Complex) <= 8, "Complex alignment > 8");
+    constexpr m::Complex z1(3.0, -4.0);
+    constexpr m::Complex z2(-1.5, 2.25);
+    constexpr m::Complex sum = z1 + z2;
+    constexpr m::Complex diff = z1 - z2;
+    constexpr m::Complex prod = z1 * z2;
+    constexpr m::Complex quot = z1 / z2;
+    CHECK(sum.re == 1.5 && sum.im == -1.75);
+    CHECK(diff.re == 4.5 && diff.im == -6.25);
+    CHECK(std::fabs(prod.re - 4.5) < 1.0e-14 && std::fabs(prod.im - 12.75) < 1.0e-14);
+    const m::Complex back = quot * z2;
+    CHECK(std::fabs(back.re - z1.re) < 1.0e-14 && std::fabs(back.im - z1.im) < 1.0e-14);
+
+    // Overflow-safe Smith's division at huge magnitudes where naive (a*conj(b))/(b*conj(b)) overflows.
+    const m::Complex huge(1.0e200, -2.0e200);
+    const m::Complex hugeQuot = (huge * m::Complex(2.0, 1.0)) / huge;
+    CHECK(m::IsFinite(hugeQuot));
+    CHECK(std::fabs(hugeQuot.re - 2.0) < 1.0e-14 && std::fabs(hugeQuot.im - 1.0) < 1.0e-14);
+
+    CHECK(std::fabs(m::Abs(z1) - 5.0) < 1.0e-14);
+    CHECK(std::fabs(m::Norm(z1) - 25.0) < 1.0e-14);
+    CHECK(std::fabs(m::Arg(m::Complex(-1.0, 1.0)) - 0.75 * std::acos(-1.0)) < 1.0e-14);
+
+    const m::Complex p = m::Polar(2.5, 1.1);
+    CHECK(std::fabs(m::Abs(p) - 2.5) < 1.0e-14);
+    CHECK(std::fabs(m::Arg(p) - 1.1) < 1.0e-14);
+
+    const m::Complex e = m::Exp(m::Complex(0.3, -0.7));
+    CHECK(std::fabs(e.re - std::exp(0.3) * std::cos(-0.7)) < 1.0e-14);
+    CHECK(std::fabs(e.im - std::exp(0.3) * std::sin(-0.7)) < 1.0e-14);
+
+    for (m::Complex w : {m::Complex(3.0, 4.0), m::Complex(-3.0, 4.0), m::Complex(-3.0, -4.0), m::Complex(0.0, 0.0)})
+    {
+        const m::Complex s = m::Sqrt(w);
+        const m::Complex sq = s * s;
+        CHECK(std::fabs(sq.re - w.re) < 1.0e-13 && std::fabs(sq.im - w.im) < 1.0e-13);
+        CHECK(s.re >= 0.0);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1263,5 +1312,6 @@ int main()
     Builtins();
     CpuFeatures();
     FloatOverloads();
+    BesselI0AndComplex();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }

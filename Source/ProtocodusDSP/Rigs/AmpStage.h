@@ -113,8 +113,7 @@ public:
             up.Clear();
             down.Clear();
             downDirect.Clear();
-            if (current.amp != Amp::HotRod)
-                rig.ResetAmp();
+            rig.ResetAmp();
         }
         if (cabWaking)
             rig.ClearRoom();

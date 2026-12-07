@@ -233,6 +233,111 @@ void PhasePreservingRetuneAndRateInvariance()
     CHECK(std::fabs(e1 - 1.0) < 1.0e-12);
 }
 
+void QuadratureAndAvx2DispatchParity()
+{
+    static_assert(alignof(ModalBank<24, 8, 4, 4>) <= 8, "ModalBank 4-ch alignment > 8");
+    auto bankA = std::make_unique<ModalBank<24, 8, 4, 4>>();
+    auto bankB = std::make_unique<ModalBank<24, 8, 4, 4>>();
+
+    constexpr double fs = 48000.0;
+    constexpr std::size_t kModes = 13;
+    constexpr std::size_t kCoords = 3;
+    bankA->SetActiveDimensions(kModes, kCoords);
+    bankB->SetActiveDimensions(kModes, kCoords);
+
+    struct QuadRef
+    {
+        double a1 = 0.0, a2 = 0.0, s1 = 0.0, s2 = 0.0;
+        double l = 0.0, r = 0.0, lq = 0.0, rq = 0.0;
+        std::array<float, kCoords> shape {};
+    };
+    std::array<QuadRef, kModes> ref {};
+
+    for (std::size_t m = 0; m < kModes; ++m)
+    {
+        const double hz = 210.0 + 310.0 * static_cast<double>(m);
+        const double t60 = 1.2 / (1.0 + 0.1 * static_cast<double>(m));
+        const double b0 = 0.015 / (1.0 + 0.15 * static_cast<double>(m));
+        const double part[kCoords] {
+            0.6 * std::sin(0.4 * static_cast<double>(m + 1)),
+            -0.5 * std::cos(0.3 * static_cast<double>(m + 1)),
+            0.35 * std::sin(0.9 * static_cast<double>(m + 2))
+        };
+        const double radL = 0.5 + 0.03 * static_cast<double>(m);
+        const double radR = -0.3 + 0.04 * static_cast<double>(m);
+        const double quadL = -0.25 + 0.02 * static_cast<double>(m);
+        const double quadR = 0.45 - 0.03 * static_cast<double>(m);
+
+        bankA->ConfigureMode(m, hz, t60, fs, b0, part, kCoords, radL, radR, true);
+        bankA->SetModeQuadrature(m, quadL, quadR, true);
+        bankB->ConfigureMode(m, hz, t60, fs, b0, part, kCoords, radL, radR, true);
+        bankB->SetModeQuadrature(m, quadL, quadR, true);
+
+        double r = 0.0, w = 0.0, a1 = 0.0, a2 = 0.0;
+        ModalResonatorPoles(hz, t60, fs, r, w, a1, a2);
+        const double root = std::sqrt(b0);
+        ref[m].a1 = a1;
+        ref[m].a2 = a2;
+        ref[m].l = root * radL;
+        ref[m].r = root * radR;
+        ref[m].lq = root * quadL;
+        ref[m].rq = root * quadR;
+        for (std::size_t c = 0; c < kCoords; ++c)
+            ref[m].shape[c] = static_cast<float>(root * part[c]);
+    }
+    bankA->FinalizeGroups();
+    bankB->FinalizeGroups();
+    bankA->SetUseAvx2Fma(false);
+    bankB->SetUseAvx2Fma(true); // active on x86_64 AVX2+FMA hosts, portable fallback elsewhere
+
+    for (int n = 0; n < 128; ++n)
+    {
+        const double force[kCoords] {
+            n == 0 ? 1.0 : 0.015 * std::sin(0.23 * n),
+            0.01 * std::cos(0.37 * n),
+            -0.02 * std::sin(0.51 * n)
+        };
+        double aL = 0.0, aR = 0.0, aLQ = 0.0, aRQ = 0.0, aPull[kCoords] {};
+        double bL = 0.0, bR = 0.0, bLQ = 0.0, bRQ = 0.0, bPull[kCoords] {};
+        bankA->Process4(force, aL, aR, aLQ, aRQ, aPull);
+        bankB->Process4(force, bL, bR, bLQ, bRQ, bPull);
+
+        double wantL = 0.0, wantR = 0.0, wantLQ = 0.0, wantRQ = 0.0;
+        for (std::size_t m = 0; m < kModes; ++m)
+        {
+            float sumF = 0.0f;
+            for (std::size_t c = 0; c < kCoords; ++c)
+                sumF += ref[m].shape[c] * static_cast<float>(force[c]);
+            const double sum = static_cast<double>(sumF);
+            const double y = sum + ref[m].s1;
+            const double next = ref[m].s2 - ref[m].a1 * y;
+            ref[m].s2 = -sum - ref[m].a2 * y;
+            ref[m].s1 = next;
+            wantL += ref[m].l * y;
+            wantR += ref[m].r * y;
+            wantLQ += ref[m].lq * y;
+            wantRQ += ref[m].rq * y;
+        }
+        CHECK(std::fabs(aL - wantL) < 1.0e-13 && std::fabs(aR - wantR) < 1.0e-13);
+        CHECK(std::fabs(aLQ - wantLQ) < 1.0e-13 && std::fabs(aRQ - wantRQ) < 1.0e-13);
+        CHECK(std::fabs(bL - aL) < 1.0e-13 && std::fabs(bR - aR) < 1.0e-13);
+        CHECK(std::fabs(bLQ - aLQ) < 1.0e-13 && std::fabs(bRQ - aRQ) < 1.0e-13);
+        for (std::size_t c = 0; c < kCoords; ++c)
+            CHECK(std::fabs(bPull[c] - aPull[c]) < 1.0e-7);
+    }
+
+    // Precise4 also matches across AVX2/portable paths.
+    bankA->Reset();
+    bankB->Reset();
+    const double imp[kCoords] { 1.0, -0.5, 0.25 };
+    double pAL = 0.0, pAR = 0.0, pALQ = 0.0, pARQ = 0.0;
+    double pBL = 0.0, pBR = 0.0, pBLQ = 0.0, pBRQ = 0.0;
+    bankA->RunModesPrecise4(imp, pAL, pAR, pALQ, pARQ);
+    bankB->RunModesPrecise4(imp, pBL, pBR, pBLQ, pBRQ);
+    CHECK(std::fabs(pAL - pBL) < 1.0e-13 && std::fabs(pAR - pBR) < 1.0e-13);
+    CHECK(std::fabs(pALQ - pBLQ) < 1.0e-13 && std::fabs(pARQ - pBRQ) < 1.0e-13);
+}
+
 } // namespace
 
 int main()
@@ -242,5 +347,6 @@ int main()
     RunModesPreciseEliminatesPreloadDeadband();
     RestingGroupKeepsStateWhileUnheardGroupSkips();
     PhasePreservingRetuneAndRateInvariance();
+    QuadratureAndAvx2DispatchParity();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Modal");
 }

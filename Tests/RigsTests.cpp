@@ -755,6 +755,29 @@ void IndependentAmpAndCabinetModes()
     CHECK(switchJump < 0.12f && steadyJump > 0.01f);
     std::printf("Independent Amp/Cab modes: ampOnly=%.3f, cabOnly=%.3f, gtrCab=%.3f, switchJump=%.4f (steady=%.4f)\n",
                 rmsAmpOnly, rmsCabOnly, gtrRms, switchJump, steadyJump);
+
+    // HotRod reset through AmpStage clears tube coupling-cap state cleanly in O(1).
+    auto hotStage = std::make_unique<rigs::AmpStage>();
+    hotStage->Prepare(48000.0, gtrCfg);
+    rigs::AmpStageSettings hotSettings;
+    hotSettings.on = true;
+    hotSettings.cabinetOn = true;
+    hotSettings.amp = rigs::Amp::HotRod;
+    hotSettings.controls.channel = 2;
+    hotSettings.controls.gain = 0.9;
+    hotSettings.controls.master = 0.8;
+    hotStage->SetSettings(hotSettings);
+    hotStage->Reset();
+    std::vector<float> pulse(2048, 0.0f);
+    for (int i = 0; i < 2048; ++i)
+        pulse[static_cast<std::size_t>(i)] = static_cast<float>(0.8 * std::sin(2.0 * kPi * 110.0 * i / 48000.0));
+    std::vector<float> oL(2048), oR(2048);
+    hotStage->Process(pulse.data(), oL.data(), oR.data(), 2048);
+    hotStage->Reset();
+    std::vector<float> zeroIn(512, 0.0f), zL(512), zR(512);
+    hotStage->Process(zeroIn.data(), zL.data(), zR.data(), 512);
+    for (int i = 0; i < 512; ++i)
+        CHECK(std::fabs(zL[static_cast<std::size_t>(i)]) < 1.0e-5f && std::fabs(zR[static_cast<std::size_t>(i)]) < 1.0e-5f);
 }
 
 } // namespace

@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.23.0`)
+# Protocodus DSP Catalog (`v0.24.0`)
 
-Reference guide for choosing, placing, and integrating the 55 headers across 18 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 56 headers across 18 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -12,8 +12,9 @@ Reference guide for choosing, placing, and integrating the 55 headers across 18 
 |---|---|---|
 | Libm-free scalar IEEE ops, bit casts (`-fno-builtin`-safe), memory ops, rounding, subnormal/sanitization, pi/ln constants | `Math/Builtins.h` | `Sqrt`, `Abs`, `Copysign`, `IsFinite`, `IsSubnormal`, `NextAfter`, `MemCopy`, `MemMove`, `MemSet`, `MemCmp`, `NarrowAbove`, `Sanitize`, `BitsOf`, `DoubleFromBits`, `FloatFromBits`, `FloorToInt`, `CeilToInt`, `RoundToInt`, `RoundToInt64`, `Lround`, `Trunc`, `Floor`, `Ceil`, `Round`, `FlushDenormal`, `PowerOfTwo`, `Min`, `Max`, `Clamp`, `kPi`, `kTwoPi`, `kHalfPi`, `kLn2`, `kLog2e`, `kSqrt2` |
 | Compile-time / `constexpr` square root, exponential, and natural log for static tables | `Math/ConstexprMath.h` | `ConstexprSqrt`, `ConstexprExp`, `ConstexprLog`, `kConstexprInfinity`, `kConstexprNaN` |
+| Libm-free complex arithmetic (`+`, `-`, `*`, Smith `/`, `Polar`, `Exp`, `Sqrt`, `Abs`, `Arg`) replacing `<complex>` | `Math/Complex.h` | `Complex`, `Conj`, `Norm`, `Abs`, `Arg`, `ExpI`, `Polar`, `Exp`, `Sqrt`, `IsFinite` |
 | Setup-time freestanding x86-64 AVX2 / FMA3 runtime feature detection | `Math/CpuFeatures.h` | `HasAvx2`, `HasAvx2Fma` |
-| High-throughput transcendental math, waveshaping, dB conversion (`double` + `float` overloads) | `Math/FastMath.h` | `Exp2`, `Exp`, `Expm1`, `Log`, `Log2`, `Log1p`, `Log10`, `Exp10`, `Pow`, `Softplus`, `Tanh`, `TanhFast`, `Sinh`, `Asinh`, `Atanh`, `Asin`, `Acos`, `Atan`, `Atan2`, `Cbrt`, `Hypot`, `Erfc`, `Sin`, `Cos`, `SinCos`, `SinTurns`, `CosTurns`, `SinCosTurns`, `SinTurnsFast`, `CosTurnsFast`, `Tan`, `DecibelsToGain`, `GainToDecibels`, `LogParts` |
+| High-throughput transcendental math, waveshaping, dB conversion (`double` + `float` overloads) | `Math/FastMath.h` | `Exp2`, `Exp`, `Expm1`, `Log`, `Log2`, `Log1p`, `Log10`, `Exp10`, `Pow`, `Softplus`, `Tanh`, `TanhFast`, `Sinh`, `Asinh`, `Atanh`, `Asin`, `Acos`, `Atan`, `Atan2`, `Cbrt`, `Hypot`, `Erfc`, `BesselI0`, `Sin`, `Cos`, `SinCos`, `SinTurns`, `CosTurns`, `SinCosTurns`, `SinTurnsFast`, `CosTurnsFast`, `Tan`, `DecibelsToGain`, `GainToDecibels`, `LogParts` |
 | Internal `constexpr` lookup tables backing `FastMath.h` (`math::detail`) | `Math/FastMathTables.h` | `kExp2Table`, `kLogTable`, `kLog2Table`, `kTanhFastFine`, `kTanhFastTail` |
 | Smooth $C^1$ cubic Hermite lookup table evaluated for `{value, slope}` at runtime | `Math/HermiteTable.h` | `HermiteTable<Size>` |
 | Deterministic SplitMix64 uniform/bipolar PRNG + decoupled ziggurat Gaussian noise with O(1) `Skip(n)` | `Math/Random.h` | `Random`, `Ziggurat` (`Gaussian`, `Sample`), `ZigguratProposal` |
@@ -25,7 +26,7 @@ Reference guide for choosing, placing, and integrating the 55 headers across 18 
 |---|---|---|
 | Arbitrary-order continuous `b(s)/a(s)` bilinear discretizer with prewarp and `< 1e-60` tail settling | `Filters/AnalogFilter.h` | `AnalogFilter<MaxOrder>` (`Design`, `Reset`, `Settled`, `CopyStateFrom`, `Process`) |
 | Static or live-modulated RBJ EQ / filter stages (`Biquad`, stereo `BiquadPair` on `Double2`, or staggered-wavefront serial cascades `BiquadCascade2` / `BiquadCascade4`) | `Filters/Biquad.h` | `Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `Shape` (`HighPass`, `LowPass`, `BandPass`, `BandPassConstSkirt`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `DesignResonator`, `SetCoefficients`, `SetBoth`, `Retune`, `RetuneBoth`, `Clear`, `FlushDenormals` |
-| Fixed-storage fractional delay line (`float`, `double`, `Double2`) with polynomial & Kaiser-sinc interpolation + smoothstep tap crossfader | `Filters/DelayLine.h` | `DelayLine<T, Capacity>`, `DelayInterpolation`, `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange5`, `KaiserSincTable<Taps, Phases>`, `CrossfadeTap` |
+| Fixed-storage fractional delay line (`float`, `double`, `Double2`) with polynomial & Kaiser-sinc interpolation + smoothstep tap crossfader | `Filters/DelayLine.h` | `DelayLine<T, Capacity>`, `DelayInterpolation`, `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `KaiserSincTable<Taps, Phases>`, `CrossfadeTap` |
 | Wideband 90-degree quadrature analytic signal `(inPhase, quadrature)` and ripple-free instantaneous envelope (`Double2` polyphase allpass) | `Filters/Hilbert.h` | `AnalyticSample`, `HilbertTransformer` (`Process`, `Envelope`, `Clear`) |
 | FP64 TPT one-pole, DF-II shelves/emphasis/reciprocal, Nyquist-matched poles, Vicanek difference-form LP, DC blocker, and rate scaling | `Filters/OnePole.h` | `OnePole`, `OnePolePair`, `OnePoleSection`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `DcBlocker`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance` |
 | Nonlinear trapezoidal 2-integrator OTA SVF (`tanh` Newton + bracketed fallback, prewarp decramping, `Double2` `ProcessPair`) | `Filters/OtaSvf.h` | `OtaSvfNetwork`, `OtaSvfOutputs`, `OtaSvf` |
@@ -40,7 +41,7 @@ Reference guide for choosing, placing, and integrating the 55 headers across 18 
 |---|---|---|
 | Normalized `0..1` <-> physical unit mapping (`Linear`, `Log`, `Stepped`, `Sigmoid`) | `Control/ControlCurve.h` | `ControlCurve`, `ControlRange`, `Sigmoid`, `InverseSigmoid`, `FromNormalized`, `ToNormalized` |
 | Parameter ramps, settling glides, 3-pole S-curves, triangular FIR smoothers, quintic eases, and pending crossfaders | `Control/Smoother.h` | `LinearRamp`, `OnePoleSmoother`, `SettlingGlide`, `BatchGlide`, `TriangularSmoother<MaxHalfLength>`, `QuinticStep`, `QuinticDerivative`, `QuinticGlide`, `PendingCrossfader<T>` |
-| Linear-phase FIR halfband 2x..8x up/down-samplers (`0/31/37` integer latency, `Double2` `ProcessDualIn`, Kaiser 23/63/111-tap & Remez) | `Oversampling/LinearPhaseHalfband.h` | `LinearPhaseOversampler8x<T>`, `LinearPhaseDownsampler8x<T>`, `KaiserHalfband2x`, `kKaiser127Taps`, `StereoFirOversampler` |
+| Linear-phase FIR halfband 2x..8x & integer-factor up/down-samplers (`0/31/37` latency, `Double2` `ProcessDualIn`, multi-channel `KaiserHalfband2xN`, `IntegerFactorDecimator`) | `Oversampling/LinearPhaseHalfband.h` | `LinearPhaseOversampler8x<T>`, `LinearPhaseDownsampler8x<T>`, `KaiserHalfband2x`, `KaiserHalfband2xN`, `IntegerFactorDecimator`, `kKaiser127Taps`, `StereoFirOversampler` |
 | Low-latency IIR polyphase halfband 2x..16x stages (`KeepStages`, `FlushTiny`, 12-pole elliptic, `Double2` 19th-order HIIR) | `Oversampling/PolyphaseHalfband.h` | `Fast2Halfband2x`, `PolyphaseDecimator`, `Elliptic12Halfband2x`, `AdaptivePolyphaseOversampler`, `Hiir19Halfband2x` |
 | Fixed-rate <-> host-rate conversion with exact 128-bit IEEE-754 grid tracking and windowed-sinc FIRs | `Oversampling/RateBridge.h` | `GridPosition`, `ComputeGridPosition`, `ExactLatencySamples`, `RateBridge<Outputs, EngineRate, Taps, MinHostRate>`, `WindowedSincResampler<Taps, Phases>` |
 
@@ -112,7 +113,7 @@ Reference guide for choosing, placing, and integrating the 55 headers across 18 
 | Fixed-capacity uniform partitioned overlap-save convolver | `Spectral/PartitionedConvolver.h` | `PartitionedConvolver<T, MaxBlockSize, MaxPartitions>` |
 | Tabulated ADAA1/ADAA2 waveshaping with `r = 2 - sqrt(3)` allpass droop compensator (`double` + `Double2`) | `Waveshapers/AdaaShaper.h` | `AdaaTable<MaxSize>`, `DroopCompensator<T>`, `Adaa1`, `Adaa1Pair`, `Adaa2`, `Adaa2Pair` |
 | Analytic PolyBLEP/PolyBLAMP, 3-tap `EdgeLevel`, 4-point Lagrange `PolyBlep4`, and fixed-ring `SincStepBuffer` | `Oscillators/Blep.h` | `PolyBlep`, `PolyBlamp`, `EdgeLevel`, `PolyBlep4`, `SincStepBuffer<HalfWidth, Phases>` |
-| SoA `lanes=4/8` SIMD modal resonator bank with `RunModesPrecise`, `GroupKind` run-skipping, phase-preserving retune, and rate-invariant gain | `Modal/ModalBank.h` | `ModalBank<MaxModes, Lanes, MaxCoordinates>`, `GroupKind`, `ResonatorDenominatorAt`, `RateInvariantResonatorGain`, `ModalResonatorPoles` |
+| SoA `lanes=4/8` SIMD modal resonator bank with AVX2/FMA3 dispatch, 4-ch quadrature, `RunModesPrecise`, `GroupKind` run-skipping, phase-preserving retune, and rate-invariant gain | `Modal/ModalBank.h` | `ModalBank<MaxModes, Lanes, MaxCoordinates, Outputs>`, `GroupKind`, `ResonatorDenominatorAt`, `RateInvariantResonatorGain`, `ModalResonatorPoles` |
 
 ---
 

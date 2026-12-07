@@ -2042,6 +2042,63 @@ void OtaSvfPrototypeNonlinearAndPairParity()
     }
 }
 
+void Lagrange3AndLagrange7Interpolation()
+{
+    // 1. Exact degree-3 polynomial reproduction + partition of unity for Lagrange3.
+    {
+        double w[4] {};
+        for (double t : {0.0, 0.25, 0.5, 0.875, 1.0})
+        {
+            filters::Lagrange3Weights(t, w);
+            CHECK(std::fabs((w[0] + w[1] + w[2] + w[3]) - 1.0) < 1.0e-14);
+            auto poly3 = [](double x) { return 0.4 * x * x * x - 1.2 * x * x + 0.7 * x + 2.3; };
+            const double got = filters::InterpolateLagrange3(poly3(-1.0), poly3(0.0), poly3(1.0), poly3(2.0), t);
+            CHECK(std::fabs(got - poly3(t)) < 1.0e-13);
+        }
+    }
+
+    // 2. Exact degree-7 polynomial reproduction + partition of unity for Lagrange7.
+    {
+        double w[8] {};
+        for (double t : {0.0, 0.125, 0.5, 0.73, 1.0})
+        {
+            filters::Lagrange7Weights(t, w);
+            double wSum = 0.0;
+            for (double v : w)
+                wSum += v;
+            CHECK(std::fabs(wSum - 1.0) < 1.0e-14);
+
+            auto poly7 = [](double x) {
+                return 0.01 * x * x * x * x * x * x * x - 0.05 * x * x * x * x * x
+                     + 0.2 * x * x * x - 0.4 * x * x + 1.3 * x - 0.8;
+            };
+            double y[8] {};
+            for (int k = 0; k < 8; ++k)
+                y[k] = poly7(static_cast<double>(k));
+            const double got = filters::InterpolateLagrange7(y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7], t);
+            CHECK(std::fabs(got - poly7(3.0 + t)) < 1.0e-11);
+        }
+    }
+
+    // 3. DelayLine ReadLagrange3 / ReadLagrange7 scalar & Double2 parity.
+    filters::DelayLine<double, 32> lineD;
+    filters::DelayLine<math::Double2, 32> lineD2;
+    for (int n = 0; n < 32; ++n)
+    {
+        const double s = std::sin(0.11 * n);
+        const double c = std::cos(0.07 * n);
+        lineD.Write(s);
+        lineD2.Write(math::Double2::Of(s, c));
+    }
+    const double g3 = lineD.Read(4.35, filters::DelayInterpolation::Lagrange3);
+    const double g7 = lineD.Read(6.62, filters::DelayInterpolation::Lagrange7);
+    const math::Double2 p3 = lineD2.Read(math::Double2::Of(4.35, 5.2), filters::DelayInterpolation::Lagrange3);
+    const math::Double2 p7 = lineD2.Read(math::Double2::Of(6.62, 7.1), filters::DelayInterpolation::Lagrange7);
+    CHECK(std::fabs(g3 - p3[0]) < 1.0e-14);
+    CHECK(std::fabs(g7 - p7[0]) < 1.0e-14);
+    CHECK(std::fabs(lineD2.ReadLagrange7(math::Double2::Of(6.0, 7.0))[0] - lineD.ReadTap(6)) < 1.0e-13);
+}
+
 } // namespace
 
 int main()
@@ -2065,6 +2122,7 @@ int main()
     TptSvfDouble2ParityAndIndependentLanes();
     BiquadConstSkirtAndResonatorDesigns();
     DelayLineDouble2KaiserSincAndCrossfadeTap();
+    Lagrange3AndLagrange7Interpolation();
     OtaSvfPrototypeNonlinearAndPairParity();
     DesignsKeepTheirPrototypes();
     UnityEqualizersKeepTheirPoles();

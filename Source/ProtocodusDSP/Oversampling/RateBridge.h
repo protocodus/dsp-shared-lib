@@ -394,7 +394,7 @@ private:
         const double half = 0.5 * kTaps;
         const double engineF = static_cast<double>(kEngineRate);
         const double corner = math::Min(passbandMaxHz, 0.5 * static_cast<double>(rate_) - 1900.0) / engineF;
-        const double denom = detail::BesselI0(kBeta);
+        const double denom = math::BesselI0(kBeta);
         for (int row = 0; row <= kPhases; ++row)
         {
             double taps[kTaps] {};
@@ -404,7 +404,7 @@ private:
                 const double d = static_cast<double>(k) - half + 1.0 -
                                  static_cast<double>(row) / static_cast<double>(kPhases);
                 const double edge = 1.0 - (d / half) * (d / half);
-                const double window = edge > 0.0 ? detail::BesselI0(kBeta * math::Sqrt(edge)) / denom : 0.0;
+                const double window = edge > 0.0 ? math::BesselI0(kBeta * math::Sqrt(edge)) / denom : 0.0;
                 const double turn = math::kTwoPi * corner * d;
                 taps[k] = window * (math::Abs(turn) < 1.0e-9 ? 1.0 : math::Sin(turn) / turn);
                 sum += taps[k];
@@ -474,7 +474,7 @@ public:
         const double cutoff = math::Min(0.5 * hostRate_ - 1300.0,
                                         math::Min(maxCutoffHz, 0.5 * engineRate_ - 500.0)) / engineRate_;
         const double clampedCutoff = math::Clamp(cutoff, 0.01, 0.49);
-        const double denom = detail::BesselI0(beta);
+        const double denom = math::BesselI0(beta);
         auto buildRow = [&](double frac, float* row) noexcept {
             double sum = 0.0;
             for (int i = 0; i < Taps; ++i)
@@ -483,7 +483,7 @@ public:
                 const double u = math::Clamp(x / static_cast<double>(kHalf), -1.0, 1.0);
                 const double angle = math::kTwoPi * clampedCutoff * x;
                 const double sinc = math::Abs(angle) < 1.0e-9 ? 1.0 : math::Sin(angle) / angle;
-                const double v = sinc * detail::BesselI0(beta * math::Sqrt(1.0 - u * u)) / denom;
+                const double v = sinc * math::BesselI0(beta * math::Sqrt(1.0 - u * u)) / denom;
                 row[i] = static_cast<float>(v);
                 sum += v;
             }

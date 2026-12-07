@@ -199,6 +199,29 @@ public:
         third.Settle();
         second.Settle();
         first.Settle();
+        idleFirst = first.SaveIdle();
+        idleSecond = second.SaveIdle();
+        idleThird = third.SaveIdle();
+        hasIdle = true;
+    }
+
+    // Restores the last settled idle tube operating point in O(1) without solving,
+    // then re-applies the active channel and control settings.
+    void Reset() noexcept
+    {
+        if (!hasIdle)
+            return;
+        first.RestoreIdle(idleFirst);
+        second.RestoreIdle(idleSecond);
+        third.RestoreIdle(idleThird);
+        first.SetCathode(v1bLoad, second.Output(v1bCathode));
+        second.SetCathode(v2aLoad, third.Output(v2aCathode));
+        ApplyChannel();
+        second.Circuit().SetReactance(secondMillerCap, secondMiller[channel == Channel::MoreDrive]);
+        ApplyControls();
+        first.Update();
+        second.Update();
+        third.Update();
     }
 
     // Test points, after a sample: TP2, TP4, TP5, TP7, TP8, TP10, TP11, TP13,
@@ -392,6 +415,11 @@ private:
     TubeCircuit<11, 5, 2, 4, 3> second;
     // V2A, V2B, the output and its zeners.
     TubeCircuit<18, 8, 4, 8, 6> third;
+
+    decltype(first)::IdleState idleFirst {};
+    decltype(second)::IdleState idleSecond {};
+    decltype(third)::IdleState idleThird {};
+    bool hasIdle = false;
 
     int firstIn = 0, firstSupply = 0, volumePot = 0, drivePot = 0, k1aNormal = 0, k1aDrive = 0;
     int firstMillerCap = 0, v1bLoad = 0, v1bGrid = 0, v1aPlate = 0, v1aCathode = 0, firstDraw = 0;
