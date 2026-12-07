@@ -61,6 +61,8 @@ constexpr double OpenUnit(std::uint64_t bits) noexcept
 // layers of equal area kArea under exp(-x^2/2), edge[0] = kArea / f(kTail),
 // edge[1] = kTail, each further edge where the layer above closes its area,
 // edge[128] = 0. kTail and kArea are the published pair for 128 layers.
+} // namespace detail
+
 struct Ziggurat
 {
     static constexpr int kLayers = 128;
@@ -69,7 +71,21 @@ struct Ziggurat
     double edge[kLayers + 1] = {};
     double density[kLayers + 1] = {}; // exp(-edge^2 / 2)
     double core[kLayers] = {};        // edge[i + 1] / edge[i]: below it a layer always accepts
+
+    // Standard normal (mean 0, variance 1) from any 64-bit uniform bit generator.
+    template <typename NextWord>
+    static double Gaussian(NextWord&& nextWord) noexcept;
+
+    template <typename NextWord>
+    static double Sample(NextWord&& nextWord) noexcept
+    {
+        return Gaussian(nextWord);
+    }
 };
+
+namespace detail {
+
+using math::Ziggurat;
 
 constexpr Ziggurat MakeZiggurat() noexcept
 {
@@ -103,27 +119,22 @@ constexpr ZigguratProposal Propose(std::uint64_t word) noexcept
             (static_cast<double>(static_cast<std::int64_t>(word) >> 11) + 0.5) * 0x1.0p-52};
 }
 
-// The ziggurat beyond a layer's core, about 1.2% of draws. The further words
-// it needs come from a SplitMix stream keyed by the first word, so a Gaussian
-// takes exactly one draw from its generator and Skip passes Gaussians too.
-// Each attempt is an independent trial of the exact method; after 8 rejected
-// attempts (probability below 1e-17) or 16 rejected tail proposals (below
-// 1e-19) the last proposal is returned, which bounds the work.
-PROTOCODUSDSP_NOINLINE inline double GaussianBeyondCore(std::uint64_t word) noexcept
+// The ziggurat beyond a layer's core, about 1.2% of draws, taking any further
+// 64-bit uniform words from `more`. Each attempt is an independent trial of
+// the exact method; after 8 rejected attempts (probability below 1e-17) or 16
+// rejected tail proposals (below 1e-19) the last proposal is returned, which
+// bounds the work.
+template <typename NextWord>
+PROTOCODUSDSP_NOINLINE inline double GaussianBeyondCore(std::uint64_t word, NextWord&& more) noexcept
 {
     const Ziggurat& z = kZiggurat;
-    std::uint64_t key = word;
-    const auto more = [&key]() noexcept {
-        key += kSplitMixGamma;
-        return SplitMix(key);
-    };
     ZigguratProposal p = Propose(word);
     double x = 0.0;
     for (int attempt = 0; attempt < 8; ++attempt)
     {
         if (attempt > 0)
         {
-            p = Propose(more());
+            p = Propose(static_cast<std::uint64_t>(more()));
             if (Abs(p.u) < z.core[p.layer])
                 return p.u * z.edge[p.layer];
         }
@@ -134,8 +145,8 @@ PROTOCODUSDSP_NOINLINE inline double GaussianBeyondCore(std::uint64_t word) noex
             double excess = 0.0;
             for (int proposal = 0; proposal < 16; ++proposal)
             {
-                excess = -Log(OpenUnit(more())) / Ziggurat::kTail;
-                if (-2.0 * Log(OpenUnit(more())) >= excess * excess)
+                excess = -Log(OpenUnit(static_cast<std::uint64_t>(more()))) / Ziggurat::kTail;
+                if (-2.0 * Log(OpenUnit(static_cast<std::uint64_t>(more()))) >= excess * excess)
                     break;
             }
             return Copysign(Ziggurat::kTail + excess, p.u);
@@ -144,7 +155,7 @@ PROTOCODUSDSP_NOINLINE inline double GaussianBeyondCore(std::uint64_t word) noex
         // within the layer, accepted under the curve.
         x = p.u * z.edge[p.layer];
         const double height = z.density[p.layer]
-                              + OpenUnit(more()) * (z.density[p.layer + 1] - z.density[p.layer]);
+                              + OpenUnit(static_cast<std::uint64_t>(more())) * (z.density[p.layer + 1] - z.density[p.layer]);
         if (height < Exp(-0.5 * x * x))
             return x;
     }
@@ -152,6 +163,16 @@ PROTOCODUSDSP_NOINLINE inline double GaussianBeyondCore(std::uint64_t word) noex
 }
 
 } // namespace detail
+
+template <typename NextWord>
+inline double Ziggurat::Gaussian(NextWord&& nextWord) noexcept
+{
+    const std::uint64_t word = static_cast<std::uint64_t>(nextWord());
+    const detail::ZigguratProposal p = detail::Propose(word);
+    if (Abs(p.u) < detail::kZiggurat.core[p.layer])
+        return p.u * detail::kZiggurat.edge[p.layer];
+    return detail::GaussianBeyondCore(word, nextWord);
+}
 
 class Random
 {
@@ -185,7 +206,11 @@ public:
         const detail::ZigguratProposal p = detail::Propose(word);
         if (Abs(p.u) < detail::kZiggurat.core[p.layer])
             return p.u * detail::kZiggurat.edge[p.layer];
-        return detail::GaussianBeyondCore(word);
+        std::uint64_t key = word;
+        return detail::GaussianBeyondCore(word, [&key]() noexcept {
+            key += detail::kSplitMixGamma;
+            return detail::SplitMix(key);
+        });
     }
 
 private:

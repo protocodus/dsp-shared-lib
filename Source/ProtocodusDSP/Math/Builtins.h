@@ -20,9 +20,12 @@
 // Gathered from Oregana's, Respira's and Aculyre's DspMath.h, Binaurel's
 // Builtins.h and Retra's RetraMath.h, which all carried the same rule.
 
-#include <cmath>
+#include <cstddef>
 #include <cstdint>
-#include <cstring>
+#if !defined(__GNUC__) && !defined(__clang__)
+#include <math.h>
+#include <string.h>
+#endif
 
 namespace protocodus::dsp::math {
 
@@ -50,19 +53,51 @@ inline std::uint64_t BitsOf(double x) noexcept { return __builtin_bit_cast(std::
 inline double DoubleFromBits(std::uint64_t bits) noexcept { return __builtin_bit_cast(double, bits); }
 inline std::uint32_t BitsOf(float x) noexcept { return __builtin_bit_cast(std::uint32_t, x); }
 inline float FloatFromBits(std::uint32_t bits) noexcept { return __builtin_bit_cast(float, bits); }
+inline void* MemCopy(void* dst, const void* src, std::size_t bytes) noexcept
+{
+    return bytes == 0 ? dst : __builtin_memcpy(dst, src, bytes);
+}
+inline void* MemMove(void* dst, const void* src, std::size_t bytes) noexcept
+{
+    return bytes == 0 ? dst : __builtin_memmove(dst, src, bytes);
+}
+inline void* MemSet(void* dst, int value, std::size_t bytes) noexcept
+{
+    return bytes == 0 ? dst : __builtin_memset(dst, value, bytes);
+}
+inline int MemCmp(const void* a, const void* b, std::size_t bytes) noexcept
+{
+    return bytes == 0 ? 0 : __builtin_memcmp(a, b, bytes);
+}
 #else
-inline float Sqrt(float x) noexcept { return std::sqrt(x); }
-inline double Sqrt(double x) noexcept { return std::sqrt(x); }
-inline float Abs(float x) noexcept { return std::fabs(x); }
-inline double Abs(double x) noexcept { return std::fabs(x); }
-inline float Copysign(float magnitude, float sign) noexcept { return std::copysign(magnitude, sign); }
-inline double Copysign(double magnitude, double sign) noexcept { return std::copysign(magnitude, sign); }
-inline bool IsFinite(float x) noexcept { return std::isfinite(x); }
-inline bool IsFinite(double x) noexcept { return std::isfinite(x); }
-inline std::uint64_t BitsOf(double x) noexcept { std::uint64_t b; std::memcpy(&b, &x, sizeof b); return b; }
-inline double DoubleFromBits(std::uint64_t bits) noexcept { double x; std::memcpy(&x, &bits, sizeof x); return x; }
-inline std::uint32_t BitsOf(float x) noexcept { std::uint32_t b; std::memcpy(&b, &x, sizeof b); return b; }
-inline float FloatFromBits(std::uint32_t bits) noexcept { float x; std::memcpy(&x, &bits, sizeof x); return x; }
+inline float Sqrt(float x) noexcept { return ::sqrtf(x); }
+inline double Sqrt(double x) noexcept { return ::sqrt(x); }
+inline float Abs(float x) noexcept { return ::fabsf(x); }
+inline double Abs(double x) noexcept { return ::fabs(x); }
+inline float Copysign(float magnitude, float sign) noexcept { return ::copysignf(magnitude, sign); }
+inline double Copysign(double magnitude, double sign) noexcept { return ::copysign(magnitude, sign); }
+inline bool IsFinite(float x) noexcept { return isfinite(x) != 0; }
+inline bool IsFinite(double x) noexcept { return isfinite(x) != 0; }
+inline std::uint64_t BitsOf(double x) noexcept { std::uint64_t b; ::memcpy(&b, &x, sizeof b); return b; }
+inline double DoubleFromBits(std::uint64_t bits) noexcept { double x; ::memcpy(&x, &bits, sizeof x); return x; }
+inline std::uint32_t BitsOf(float x) noexcept { std::uint32_t b; ::memcpy(&b, &x, sizeof b); return b; }
+inline float FloatFromBits(std::uint32_t bits) noexcept { float x; ::memcpy(&x, &bits, sizeof x); return x; }
+inline void* MemCopy(void* dst, const void* src, std::size_t bytes) noexcept
+{
+    return bytes == 0 ? dst : ::memcpy(dst, src, bytes);
+}
+inline void* MemMove(void* dst, const void* src, std::size_t bytes) noexcept
+{
+    return bytes == 0 ? dst : ::memmove(dst, src, bytes);
+}
+inline void* MemSet(void* dst, int value, std::size_t bytes) noexcept
+{
+    return bytes == 0 ? dst : ::memset(dst, value, bytes);
+}
+inline int MemCmp(const void* a, const void* b, std::size_t bytes) noexcept
+{
+    return bytes == 0 ? 0 : ::memcmp(a, b, bytes);
+}
 #endif
 
 template <typename T> constexpr T Min(T a, T b) noexcept { return a < b ? a : b; }
@@ -76,6 +111,13 @@ inline int FloorToInt(double x) noexcept
     return truncated - (x < static_cast<double>(truncated) ? 1 : 0);
 }
 
+// The smallest integer not below x, for |x| < 2^31.
+inline int CeilToInt(double x) noexcept
+{
+    const int truncated = static_cast<int>(x);
+    return truncated + (x > static_cast<double>(truncated) ? 1 : 0);
+}
+
 // The nearest integer, halves away from zero, for |x| < 2^31. Not x + 0.5
 // truncated: that sum rounds 0.49999999999999994 up to 1.
 inline int RoundToInt(double x) noexcept
@@ -83,6 +125,32 @@ inline int RoundToInt(double x) noexcept
     const int t = static_cast<int>(x);
     const double fraction = x - static_cast<double>(t); // exact
     return t + (fraction >= 0.5 ? 1 : 0) - (fraction <= -0.5 ? 1 : 0);
+}
+
+// The nearest 64-bit integer, halves away from zero, saturated outside [-2^63, 2^63).
+inline std::int64_t RoundToInt64(double x) noexcept
+{
+    if (x != x)
+        return 0;
+    if (!(Abs(x) < 4503599627370496.0)) // |x| >= 2^52 has no fraction
+    {
+        if (x >= 9223372036854775808.0)
+            return static_cast<std::int64_t>(0x7fffffffffffffffLL);
+        if (x <= -9223372036854775808.0)
+            return static_cast<std::int64_t>(-0x7fffffffffffffffLL - 1LL);
+        return static_cast<std::int64_t>(x);
+    }
+    const std::int64_t t = static_cast<std::int64_t>(x);
+    const double fraction = x - static_cast<double>(t); // exact
+    return t + (fraction >= 0.5 ? 1 : 0) - (fraction <= -0.5 ? 1 : 0);
+}
+
+inline long Lround(double x) noexcept
+{
+    if constexpr (sizeof(long) >= sizeof(std::int64_t))
+        return static_cast<long>(RoundToInt64(x));
+    else
+        return static_cast<long>(Clamp<std::int64_t>(RoundToInt64(x), -0x7fffffffL - 1L, 0x7fffffffL));
 }
 
 // trunc, floor, ceil and round (halves away from zero) of any double, bit
@@ -124,6 +192,87 @@ inline double Round(double x) noexcept
 // avoid denormal slowdowns on silent tails. 1e-100 is -2000 dBFS.
 inline double FlushDenormal(double x) noexcept { return Abs(x) < 1.0e-100 ? 0.0 : x; }
 inline float FlushDenormal(float x) noexcept { return Abs(x) < 1.0e-20f ? 0.0f : x; }
+
+// IEEE-754 subnormal predicates via bit inspection (safe under FTZ/DAZ).
+inline bool IsSubnormal(float x) noexcept
+{
+    const std::uint32_t mag = BitsOf(x) & 0x7fffffffu;
+    return mag != 0u && mag < 0x00800000u;
+}
+
+inline bool IsSubnormal(double x) noexcept
+{
+    const std::uint64_t mag = BitsOf(x) & 0x7fffffffffffffffull;
+    return mag != 0ull && mag < 0x0010000000000000ull;
+}
+
+// Portable IEEE-754 next representable value from `from` toward `to`.
+inline float NextAfter(float from, float to) noexcept
+{
+    if (from != from || to != to)
+        return from != from ? from : to;
+    if (from == to)
+        return to;
+    if (from == 0.0f)
+        return FloatFromBits((to < 0.0f ? 0x80000000u : 0u) | 1u);
+    std::uint32_t bits = BitsOf(from);
+    if ((from > 0.0f) == (to > from))
+        ++bits;
+    else
+        --bits;
+    return FloatFromBits(bits);
+}
+
+inline double NextAfter(double from, double to) noexcept
+{
+    if (from != from || to != to)
+        return from != from ? from : to;
+    if (from == to)
+        return to;
+    if (from == 0.0)
+        return DoubleFromBits((to < 0.0 ? 0x8000000000000000ull : 0ull) | 1ull);
+    std::uint64_t bits = BitsOf(from);
+    if ((from > 0.0) == (to > from))
+        ++bits;
+    else
+        --bits;
+    return DoubleFromBits(bits);
+}
+
+// Narrow `value` to float when |value| > threshold, returning 0.0f otherwise.
+// Masks the discarded candidate to +0.0 in a 64-bit vector lane before the
+// float narrowing conversion so branchless `fcvt + fcsel` codegen on AArch64
+// never converts a float-subnormal double and raises FE_UNDERFLOW.
+inline float NarrowAbove(double value, float threshold) noexcept
+{
+    const bool keep = Abs(value) > static_cast<double>(threshold);
+#if defined(__GNUC__) || defined(__clang__)
+    typedef std::uint64_t Bits64 __attribute__((vector_size(8), aligned(8)));
+    Bits64 bits;
+    __builtin_memcpy(&bits, &value, sizeof(bits));
+    bits &= keep ? Bits64{~0ull} : Bits64{0ull};
+    double safe;
+    __builtin_memcpy(&safe, &bits, sizeof(safe));
+    return static_cast<float>(safe);
+#else
+    return keep ? static_cast<float>(value) : 0.0f;
+#endif
+}
+
+// Zero NaN, Inf, and subnormals; clamp finite normal values to [-limit, limit].
+inline float Sanitize(float x, float limit) noexcept
+{
+    if (!IsFinite(x) || IsSubnormal(x) || !(limit >= 0.0f))
+        return 0.0f;
+    return Clamp(x, -limit, limit);
+}
+
+inline double Sanitize(double x, double limit) noexcept
+{
+    if (!IsFinite(x) || IsSubnormal(x) || !(limit >= 0.0))
+        return 0.0;
+    return Clamp(x, -limit, limit);
+}
 
 // 2^n exactly, for -1022 <= n <= 1023 (the normal range).
 inline double PowerOfTwo(int n) noexcept

@@ -5,6 +5,7 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/ConstexprMath.h"
+#include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/Simd.h"
@@ -389,6 +390,41 @@ void Randomness()
     CHECK(std::fabs(moments[0] / kGaussians) < 5.0 / std::sqrt(static_cast<double>(kGaussians)));
     CHECK(std::fabs(moments[1] / kGaussians - 1.0) < 5.0 * std::sqrt(2.0 / kGaussians));
     CHECK(std::fabs(moments[3] / kGaussians - 3.0) < 5.0 * std::sqrt(96.0 / kGaussians));
+
+    // Decoupled Ziggurat::Gaussian with an independent xorshift64* generator.
+    std::uint64_t xsState = 0x123456789abcdef0ull;
+    const auto xorshift64Star = [&xsState]() noexcept {
+        xsState ^= xsState >> 12;
+        xsState ^= xsState << 25;
+        xsState ^= xsState >> 27;
+        return xsState * 0x2545f4914f6cdd1dull;
+    };
+    double zigCounts[kBins] = {};
+    double zigMoments[2] = {};
+    for (int i = 0; i < kGaussians; ++i)
+    {
+        const double x = m::Ziggurat::Gaussian(xorshift64Star);
+        const int inner = 1 + std::min(89, static_cast<int>(std::floor((x + 4.5) * 10.0)));
+        zigCounts[x < -4.5 ? 0 : (x >= 4.5 ? kBins - 1 : inner)] += 1.0;
+        zigMoments[0] += x;
+        zigMoments[1] += x * x;
+    }
+    double zigChiSquare = 0.0;
+    for (int bin = 0; bin < kBins; ++bin)
+    {
+        const double below = bin == 0 ? 0.0 : NormalBelow(-4.5 + 0.1 * (bin - 1));
+        const double above = bin == kBins - 1 ? 1.0 : NormalBelow(-4.5 + 0.1 * bin);
+        const double expected = kGaussians * (above - below);
+        zigChiSquare += (zigCounts[bin] - expected) * (zigCounts[bin] - expected) / expected;
+    }
+    CHECK(zigChiSquare < 170.0);
+    CHECK(std::fabs(zigMoments[0] / kGaussians) < 5.0 / std::sqrt(static_cast<double>(kGaussians)));
+    CHECK(std::fabs(zigMoments[1] / kGaussians - 1.0) < 5.0 * std::sqrt(2.0 / kGaussians));
+
+    // Random::Gaussian deterministic reproduction.
+    m::Random g1(12345), g2(12345);
+    for (int i = 0; i < 64; ++i)
+        CHECK(m::BitsOf(g1.Gaussian()) == m::BitsOf(g2.Gaussian()));
 }
 
 // Simd: every lane bit for bit the scalar operation, infinities and signed
@@ -798,14 +834,133 @@ void Hadamard8Transforms()
     CheckHadamard8<float>(array);
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+float CallNarrowAbove(double x, float threshold) noexcept
+{
+    return m::NarrowAbove(x, threshold);
+}
+
 void Builtins()
 {
     CHECK(m::FloorToInt(-1.5) == -2 && m::FloorToInt(-1.0) == -1 && m::FloorToInt(1.5) == 1);
+    CHECK(m::CeilToInt(-1.5) == -1 && m::CeilToInt(-1.0) == -1 && m::CeilToInt(1.5) == 2 && m::CeilToInt(-0.5) == 0);
     CHECK(m::RoundToInt(2.5) == 3 && m::RoundToInt(-2.5) == -3 && m::RoundToInt(0.49) == 0);
     CHECK(m::PowerOfTwo(-1022) == std::ldexp(1.0, -1022) && m::PowerOfTwo(1023) == std::ldexp(1.0, 1023));
     CHECK(m::Sqrt(2.0) == std::sqrt(2.0) && m::Abs(-3.0f) == 3.0f);
     CHECK(m::DoubleFromBits(m::BitsOf(1.25)) == 1.25);
     CHECK(m::Clamp(5, 0, 3) == 3 && m::Min(2.0, 1.0) == 1.0);
+
+    // MemCopy, MemMove, MemSet, MemCmp
+    unsigned char buf[16] {};
+    m::MemSet(buf, 0x5a, sizeof(buf));
+    for (unsigned char byte : buf)
+        CHECK(byte == 0x5a);
+    const unsigned char src[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    m::MemCopy(buf, src, sizeof(src));
+    CHECK(m::MemCmp(buf, src, sizeof(src)) == 0);
+    CHECK(m::MemCmp(buf, src, 0) == 0);
+    unsigned char overlap[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    m::MemMove(overlap + 2, overlap, 6);
+    const unsigned char movedRight[10] = {0, 1, 0, 1, 2, 3, 4, 5, 8, 9};
+    CHECK(m::MemCmp(overlap, movedRight, sizeof(overlap)) == 0);
+    m::MemMove(overlap, overlap + 2, 6);
+    const unsigned char movedLeft[6] = {0, 1, 2, 3, 4, 5};
+    CHECK(m::MemCmp(overlap, movedLeft, sizeof(movedLeft)) == 0);
+    const unsigned char lo[2] = {1, 2}, hi[2] = {1, 3};
+    CHECK(m::MemCmp(lo, hi, 2) < 0 && m::MemCmp(hi, lo, 2) > 0);
+
+    // IsSubnormal
+    const float fInf = std::numeric_limits<float>::infinity();
+    const float fNan = std::numeric_limits<float>::quiet_NaN();
+    const float fMin = std::numeric_limits<float>::min();
+    const float fDenorm = std::numeric_limits<float>::denorm_min();
+    CHECK(!m::IsSubnormal(0.0f) && !m::IsSubnormal(-0.0f));
+    CHECK(m::IsSubnormal(fDenorm) && m::IsSubnormal(-fDenorm));
+    CHECK(m::IsSubnormal(std::nextafter(fMin, 0.0f)) && m::IsSubnormal(-std::nextafter(fMin, 0.0f)));
+    CHECK(!m::IsSubnormal(fMin) && !m::IsSubnormal(-fMin) && !m::IsSubnormal(1.0f));
+    CHECK(!m::IsSubnormal(fInf) && !m::IsSubnormal(-fInf) && !m::IsSubnormal(fNan));
+
+    const double dInf = std::numeric_limits<double>::infinity();
+    const double dNan = std::numeric_limits<double>::quiet_NaN();
+    const double dMin = std::numeric_limits<double>::min();
+    const double dDenorm = std::numeric_limits<double>::denorm_min();
+    CHECK(!m::IsSubnormal(0.0) && !m::IsSubnormal(-0.0));
+    CHECK(m::IsSubnormal(dDenorm) && m::IsSubnormal(-dDenorm));
+    CHECK(m::IsSubnormal(std::nextafter(dMin, 0.0)) && m::IsSubnormal(-std::nextafter(dMin, 0.0)));
+    CHECK(!m::IsSubnormal(dMin) && !m::IsSubnormal(-dMin) && !m::IsSubnormal(1.0));
+    CHECK(!m::IsSubnormal(dInf) && !m::IsSubnormal(-dInf) && !m::IsSubnormal(dNan));
+
+    // NextAfter bit-for-bit against std::nextafter
+    const float fCases[] = {0.0f, -0.0f, fDenorm, -fDenorm, std::nextafter(fMin, 0.0f), fMin,
+                            1.0f, -1.0f, std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(),
+                            fInf, -fInf, fNan};
+    for (float from : fCases)
+        for (float to : fCases)
+            CHECK(Same(m::NextAfter(from, to), std::nextafter(from, to)));
+
+    const double dCases[] = {0.0, -0.0, dDenorm, -dDenorm, std::nextafter(dMin, 0.0), dMin,
+                             1.0, -1.0, std::numeric_limits<double>::max(), -std::numeric_limits<double>::max(),
+                             dInf, -dInf, dNan};
+    for (double from : dCases)
+        for (double to : dCases)
+            CHECK(SameBits(m::NextAfter(from, to), std::nextafter(from, to)));
+
+    // RoundToInt64 / Lround
+    CHECK(m::RoundToInt64(0.0) == 0 && m::RoundToInt64(-0.0) == 0);
+    CHECK(m::RoundToInt64(0.49999999999999994) == 0 && m::RoundToInt64(-0.49999999999999994) == 0);
+    CHECK(m::RoundToInt64(0.5) == 1 && m::RoundToInt64(-0.5) == -1);
+    CHECK(m::RoundToInt64(4503599627370495.5) == 4503599627370496LL);
+    CHECK(m::RoundToInt64(-4503599627370495.5) == -4503599627370496LL);
+    CHECK(m::RoundToInt64(1.0e16) == 10000000000000000LL);
+    CHECK(m::RoundToInt64(1.0e20) == std::numeric_limits<std::int64_t>::max());
+    CHECK(m::RoundToInt64(-1.0e20) == std::numeric_limits<std::int64_t>::min());
+    CHECK(m::RoundToInt64(dInf) == std::numeric_limits<std::int64_t>::max());
+    CHECK(m::RoundToInt64(-dInf) == std::numeric_limits<std::int64_t>::min());
+    CHECK(m::RoundToInt64(dNan) == 0);
+    CHECK(m::Lround(2.5) == std::lround(2.5) && m::Lround(-2.5) == std::lround(-2.5));
+    CHECK(m::Lround(123456.49) == std::lround(123456.49));
+
+    // NarrowAbove: FE_UNDERFLOW/FE_OVERFLOW/FE_INVALID-free on float-subnormal doubles
+    {
+#if defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#endif
+        const volatile double subFloat = 1.0e-50;
+        const volatile double negSubFloat = -1.0e-100;
+        const volatile double tinyDenorm = dDenorm;
+        const volatile double nanInput = dNan;
+        std::feclearexcept(FE_UNDERFLOW | FE_OVERFLOW | FE_INVALID);
+        CHECK(CallNarrowAbove(subFloat, 1.0e-20f) == 0.0f);
+        CHECK(CallNarrowAbove(negSubFloat, 1.0e-20f) == 0.0f);
+        CHECK(CallNarrowAbove(tinyDenorm, 1.0e-20f) == 0.0f);
+        CHECK(CallNarrowAbove(nanInput, 1.0e-20f) == 0.0f);
+        CHECK(std::fetestexcept(FE_UNDERFLOW | FE_OVERFLOW | FE_INVALID) == 0);
+        CHECK(CallNarrowAbove(1.0e-10, 1.0e-20f) == 1.0e-10f);
+        CHECK(CallNarrowAbove(-0.25, 1.0e-20f) == -0.25f);
+    }
+
+    // Sanitize
+    CHECK(m::Sanitize(fNan, 1.0f) == 0.0f && m::Sanitize(fInf, 1.0f) == 0.0f && m::Sanitize(-fInf, 1.0f) == 0.0f);
+    CHECK(m::Sanitize(fDenorm, 1.0f) == 0.0f && m::Sanitize(-fDenorm, 1.0f) == 0.0f);
+    CHECK(m::Sanitize(2.5f, 1.5f) == 1.5f && m::Sanitize(-2.5f, 1.5f) == -1.5f && m::Sanitize(0.5f, 1.5f) == 0.5f);
+    CHECK(m::Sanitize(1.0f, -1.0f) == 0.0f);
+    CHECK(m::Sanitize(dNan, 1.0) == 0.0 && m::Sanitize(dInf, 1.0) == 0.0 && m::Sanitize(-dInf, 1.0) == 0.0);
+    CHECK(m::Sanitize(dDenorm, 1.0) == 0.0 && m::Sanitize(-dDenorm, 1.0) == 0.0);
+    CHECK(m::Sanitize(2.5, 1.5) == 1.5 && m::Sanitize(-2.5, 1.5) == -1.5 && m::Sanitize(0.5, 1.5) == 0.5);
+    CHECK(m::Sanitize(1.0, -1.0) == 0.0);
+}
+
+void CpuFeatures()
+{
+    const bool avx2 = m::HasAvx2();
+    const bool fma = m::HasAvx2Fma();
+    if (fma)
+        CHECK(avx2);
+#if !defined(__x86_64__) && !defined(_M_X64)
+    CHECK(!avx2 && !fma);
+#endif
 }
 
 } // namespace
@@ -823,5 +978,6 @@ int main()
     Float2DiscardedLaneExceptions();
     Hadamard8Transforms();
     Builtins();
+    CpuFeatures();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }
