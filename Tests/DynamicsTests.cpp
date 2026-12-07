@@ -1,7 +1,10 @@
 // The Rack portfolio output-stage contract, originally Tests/portfolio/ToyOutputStage.cpp.
 #include "Check.h"
 #include "ProtocodusDSP/Dynamics/OutputStage.h"
+#include "ProtocodusDSP/Dynamics/SlidingMinimum.h"
 #include "ProtocodusDSP/Dynamics/StereoPeakGuard.h"
+#include <algorithm>
+#include <functional>
 #include <limits>
 
 #include <cmath>
@@ -169,6 +172,42 @@ void CheckMinimum() {
     }
 }
 
+template <std::size_t capacity>
+void CheckMaximum() {
+    SlidingMaximum<double, capacity> maximum;
+    std::array<double, capacity> history{};
+    for (std::size_t window = 1; window <= capacity; ++window) {
+        maximum.Reset();
+        history.fill(0.0);
+        const auto start = std::numeric_limits<std::uint64_t>::max() - capacity;
+        for (std::size_t i = 0; i < 7 * capacity; ++i) {
+            const auto position = i % (3 * capacity);
+            const double value = position < capacity ? double(position) / capacity :
+                position < 2 * capacity ? double(2 * capacity - position) / capacity : 0.5;
+            history[i % window] = value;
+            CHECK(maximum.Push(value, start + i, window) ==
+                  *std::max_element(history.begin(), history.begin() + window));
+        }
+    }
+}
+
+void CheckCustomComparatorAndState() {
+    SlidingExtrema<int, 8, std::greater<int>> customMax;
+    static_assert(alignof(decltype(customMax)) <= 8, "Rack heap alignment");
+    CHECK(customMax.Empty());
+    CHECK(customMax.Count() == 0);
+    CHECK(customMax.Push(3, 0, 3) == 3);
+    CHECK(customMax.Push(7, 1, 3) == 7);
+    CHECK(customMax.Push(5, 2, 3) == 7);
+    CHECK(customMax.Current() == 7);
+    CHECK(customMax.Count() == 2);
+    CHECK(customMax.Push(2, 3, 3) == 7); // frame 0 (3) expired; frame 1 (7) still valid
+    CHECK(customMax.Push(4, 4, 3) == 5); // frame 1 (7) expired; frame 2 (5) now front
+    customMax.Reset();
+    CHECK(customMax.Empty());
+    CHECK(customMax.Count() == 0);
+}
+
 template <PeakRecovery recovery>
 void CheckStereoGuard(double release) {
     StereoPeakGuard<recovery> guard;
@@ -188,6 +227,9 @@ void CheckStereoGuard(double release) {
 int main() {
     CheckMinimum<7>();
     CheckMinimum<16>();
+    CheckMaximum<7>();
+    CheckMaximum<16>();
+    CheckCustomComparatorAndState();
     CheckStereoGuard<PeakRecovery::Decay>(0.75);
     CheckStereoGuard<PeakRecovery::Increment>(0.25);
     CheckExactCeiling();
