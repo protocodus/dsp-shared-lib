@@ -5,6 +5,7 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Circuits/LinearCircuit.h"
+#include "ProtocodusDSP/Circuits/StateSpaceCircuit.h"
 #include "PiezoPreampTestAccess.h"
 
 #include <array>
@@ -337,6 +338,197 @@ void PiezoOverloadAndRecovery()
         CHECK(std::fabs(circuit.Process(0.5)) < 1e-12);
 }
 
+void MatrixExpPade13Identities()
+{
+    using protocodus::dsp::circuits::MatrixExpPade13;
+    static_assert(alignof(MatrixExpPade13<6>) <= 8, "MatrixExpPade13 alignment > 8");
+
+    MatrixExpPade13<6> expm;
+    constexpr std::size_t kN = 4;
+    const std::array<double, kN * kN> a {
+        -1.5,  2.2, -0.7,  0.3,
+        -0.4, -3.1,  1.8, -0.9,
+         0.6, -1.3, -2.4,  2.1,
+         0.2,  0.5, -1.1, -4.0
+    };
+    std::array<double, kN * kN> negA {};
+    for (std::size_t i = 0; i < kN * kN; ++i)
+        negA[i] = -a[i];
+
+    std::array<double, kN * kN> expA {};
+    std::array<double, kN * kN> expNegA {};
+    CHECK(expm.Compute(a.data(), kN, expA.data()));
+    CHECK(expm.Compute(negA.data(), kN, expNegA.data()));
+
+    for (std::size_t r = 0; r < kN; ++r)
+    {
+        for (std::size_t c = 0; c < kN; ++c)
+        {
+            double prod = 0.0;
+            for (std::size_t k = 0; k < kN; ++k)
+                prod += expA[r * kN + k] * expNegA[k * kN + c];
+            const double expected = (r == c) ? 1.0 : 0.0;
+            CHECK(std::fabs(prod - expected) < 1.0e-12);
+        }
+    }
+
+    // Stiff scaling-and-squaring check (norm >> theta13): scaled nilpotent + diagonal.
+    const std::array<double, 4> stiff {
+        -1200.0, 400.0,
+            0.0, -50.0
+    };
+    std::array<double, 4> expStiff {};
+    CHECK(expm.Compute(stiff.data(), 2, expStiff.data()));
+    CHECK(std::fabs(expStiff[0] - std::exp(-1200.0)) < 1.0e-12);
+    CHECK(std::fabs(expStiff[2]) < 1.0e-15);
+    CHECK(std::fabs(expStiff[3] - std::exp(-50.0)) < 1.0e-15);
+}
+
+void StateSpaceRcStepAndRampExact()
+{
+    using protocodus::dsp::circuits::StateSpaceCircuit;
+    static_assert(alignof(StateSpaceCircuit<4, 2, 2>) <= 8, "StateSpaceCircuit alignment > 8");
+
+    // RC low-pass: dx/dt = -(1/(RC)) x + (1/(RC)) u.
+    constexpr double r = 4700.0;
+    constexpr double c = 22.0e-9;
+    constexpr double tau = r * c;
+    constexpr double invTau = 1.0 / tau;
+    constexpr double fs = 48000.0;
+    constexpr double h = 1.0 / fs;
+
+    StateSpaceCircuit<1, 1, 1> rc;
+    const double a[1] = { -invTau };
+    const double b[1] = { invTau };
+    CHECK(rc.Discretize(fs, a, b, 1, 1, 1));
+
+    // 1. Step response: u[n] = 1 for n >= 0 (note linear ramp from u[-1]=0 to u[0]=1 on step 0,
+    //    then constant u = 1 from n >= 1; or set u[0]=1 -> exact integral of ramp + step).
+    //    Test pure constant step by setting initial state = 0 and starting u[-1] = 1 via ramp-then-hold:
+    //    At n = 0 (u: 0 -> 1), x(h) = 1 - (tau/h) * (1 - exp(-h/tau)).
+    const double x0 = rc.Process(1.0);
+    const double exactRamp0 = 1.0 - (tau / h) * (1.0 - std::exp(-h / tau));
+    CHECK(std::fabs(x0 - exactRamp0) < 1.0e-13);
+
+    // Subsequent samples hold u = 1.0: x(t) = 1 - (1 - x0) * exp(-(t - h) / tau).
+    for (int n = 1; n <= 32; ++n)
+    {
+        const double xn = rc.Process(1.0);
+        const double tFromFirst = static_cast<double>(n) * h;
+        const double exact = 1.0 - (1.0 - x0) * std::exp(-tFromFirst / tau);
+        CHECK(std::fabs(xn - exact) < 1.0e-13);
+    }
+
+    // 2. Pure continuous linear ramp u(t) = slope * t from u(0) = 0:
+    //    exact solution x(t) = slope * (t - tau * (1 - exp(-t / tau))).
+    rc.Reset();
+    constexpr double slope = 1200.0;
+    for (int n = 1; n <= 40; ++n)
+    {
+        const double t = static_cast<double>(n) * h;
+        const double xn = rc.Process(slope * t);
+        const double exact = slope * (t - tau * (1.0 - std::exp(-t / tau)));
+        CHECK(std::fabs(xn - exact) < 1.0e-12);
+    }
+}
+
+void StateSpaceRlcDampedOscillation()
+{
+    using protocodus::dsp::circuits::StateSpaceCircuit;
+
+    // Series RLC driven by voltage u, states [i * sqrt(L/C), v_C]:
+    //   di/dt = -(R/L) i - (1/L) v_C + (1/L) u
+    //   dv_C/dt = (1/C) i
+    constexpr double r = 120.0;
+    constexpr double l = 0.05;
+    constexpr double c = 1.0e-7;
+    const double z0 = std::sqrt(l / c);
+    constexpr double fs = 48000.0;
+    constexpr double h = 1.0 / fs;
+
+    const double a[4] = {
+        -r / l, -z0 / l,
+        1.0 / (z0 * c), 0.0
+    };
+    const double b[2] = { z0 / l, 0.0 };
+    const double cMat[2] = { 0.0, 1.0 };
+
+    StateSpaceCircuit<2, 1, 1> rlc;
+    CHECK(rlc.Discretize(fs, a, b, 2, 1, 1));
+    rlc.SetOutputMatrices(cMat);
+
+    // Zero-input natural response from v_C(0) = 1.0, i(0) = 0.0:
+    // v_C(t) = e^(-alpha t) * (cos(wd t) + (alpha / wd) sin(wd t)).
+    rlc.SetState(1, 1.0);
+    const double alpha = r / (2.0 * l);
+    const double w0Sq = 1.0 / (l * c);
+    const double wd = std::sqrt(w0Sq - alpha * alpha);
+
+    for (int n = 1; n <= 400; ++n)
+    {
+        const double y = rlc.Process(0.0);
+        const double t = static_cast<double>(n) * h;
+        const double exact = std::exp(-alpha * t) * (std::cos(wd * t) + (alpha / wd) * std::sin(wd * t));
+        CHECK(std::fabs(y - exact) < 1.0e-12);
+    }
+}
+
+void StateSpaceStiffSwitchPoleAndSubspace()
+{
+    using protocodus::dsp::circuits::StateSpaceCircuit;
+
+    // Stiff 1-ohm switch contact into C = 100 pF (tau = 1e-10 s -> h/tau ~ 208 at 48 kHz)
+    // coupled to a slower 100k / 10nF load node (tau2 = 1e-3 s).
+    // Under bilinear transform, the fast pole rings at -0.981 (Nyquist oscillation);
+    // under Pade-13 ramp-invariant discretization it decays cleanly to zero with zero ringing.
+    constexpr double cFast = 100.0e-12;
+    constexpr double rSwitch = 1.0;
+    constexpr double cLoad = 10.0e-9;
+    constexpr double rLoad = 100.0e3;
+    constexpr double fs = 48000.0;
+
+    // dx0/dt = -(1/(rSwitch*cFast)) x0 + (1/(rSwitch*cFast)) u0
+    // dx1/dt = (1/(rSwitch*cLoad)) x0 - (1/(rSwitch*cLoad) + 1/(rLoad*cLoad)) x1 + ...
+    // Or uncoupled stiff + slow test + coupled stiff network:
+    const double a[4] = {
+        -1.0 / (rSwitch * cFast), 0.0,
+        0.0, -1.0 / (rLoad * cLoad)
+    };
+    const double b[4] = {
+        1.0 / (rSwitch * cFast), 0.0,
+        0.0, 1.0 / (rLoad * cLoad)
+    };
+
+    StateSpaceCircuit<3, 2, 2> circuit;
+    CHECK(circuit.Discretize(fs, a, b, 2, 2, 2));
+    // Fast pole phi(0,0) = exp(-208.33) ~ 0, no negative ringing pole!
+    CHECK(circuit.Phi(0, 0) >= 0.0 && circuit.Phi(0, 0) < 1.0e-15);
+
+    // Charge stiff node to 1.0 V, drive with 0 V: must settle to 0 immediately in 1 sample without alternating sign.
+    circuit.SetState(0, 1.0);
+    double in[2] = { 0.0, 0.0 };
+    double out[2] = {};
+    circuit.Process(in, out);
+    CHECK(out[0] >= 0.0 && out[0] < 1.0e-15);
+
+    // Verify active-subspace restriction updates only selected state/input while leaving inactive untouched.
+    circuit.Reset();
+    circuit.SetState(0, 0.5);
+    circuit.SetState(1, 0.75);
+    const std::size_t activeRows[1] = { 1 };
+    const std::size_t activeIns[1] = { 1 };
+    CHECK(circuit.SetActiveSubspace(activeRows, 1, activeIns, 1));
+    in[0] = 2.0;
+    in[1] = 2.0;
+    circuit.Process(in, out);
+    CHECK(out[0] == 0.5); // inactive state 0 held untouched
+    const double tauLoad = rLoad * cLoad;
+    const double hLoad = 1.0 / fs;
+    const double exactLoad = 0.75 * std::exp(-hLoad / tauLoad)
+                           + 2.0 * (1.0 - (tauLoad / hLoad) * (1.0 - std::exp(-hLoad / tauLoad)));
+    CHECK(out[1] > 0.75 && std::fabs(out[1] - exactLoad) < 1.0e-11);
+}
+
 } // namespace
 
 int main()
@@ -351,5 +543,9 @@ int main()
     ReactanceChanges();
     PiezoLoadedFrequencyResponse();
     PiezoOverloadAndRecovery();
+    MatrixExpPade13Identities();
+    StateSpaceRcStepAndRampExact();
+    StateSpaceRlcDampedOscillation();
+    StateSpaceStiffSwitchPoleAndSubspace();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Circuits");
 }
