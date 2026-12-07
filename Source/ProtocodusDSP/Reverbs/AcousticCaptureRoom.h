@@ -4,11 +4,12 @@
 // Aculele. Ten image paths reach a spaced cardioid pair. Eight prime-length
 // feedback lines and four allpasses describe the diffuse field. The host adapters
 // convert rates around one shared, energy-normalised wet processor.
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Simd.h"
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -57,15 +58,15 @@ struct AcousticCaptureRoomDesign
         // A fixed, gentle narrowing of the room below 150 Hz. Design at the
         // host rate because the side is observed after reconstruction. This
         // leaves the accepted room's feedback, diffusion and arrivals intact.
-        const double sideK = std::tan(kPi * 150.0 / hostRate);
-        const double sideNorm = 1.0 / (1.0 + std::sqrt(2.0) * sideK + sideK * sideK);
+        const double sideK = math::Tan(kPi * 150.0 / hostRate);
+        const double sideNorm = 1.0 / (1.0 + math::Sqrt(2.0) * sideK + sideK * sideK);
         sideHighpassCoefficients = { sideNorm, -2.0 * sideNorm, sideNorm,
             2.0 * (sideK * sideK - 1.0) * sideNorm,
-            (1.0 - std::sqrt(2.0) * sideK + sideK * sideK) * sideNorm };
+            (1.0 - math::Sqrt(2.0) * sideK + sideK * sideK) * sideNorm };
         const auto samples = [rate] (float milliseconds)
         {
-            return static_cast<int>(std::lround(static_cast<double>(milliseconds)
-                                                * 1.0e-3 * rate));
+            return static_cast<int>(math::Lround(static_cast<double>(milliseconds)
+                                                 * 1.0e-3 * rate));
         };
         for (std::size_t tap = 0; tap < roomTaps.size(); ++tap)
         {
@@ -94,7 +95,7 @@ struct AcousticCaptureRoomDesign
                 { 8.1, 1.5, 0.95, 0.75 },
                 { 8.1, 1.5, -0.95, 0.88 * 0.75 },
             }};
-            const double directDistance = std::sqrt(0.10 * 0.10 + 0.32 * 0.32);
+            const double directDistance = math::Sqrt(0.10 * 0.10 + 0.32 * 0.32);
             const double directivity = 0.5 * (1.0 + 0.32 / directDistance);
             for (std::size_t tap = 0; tap < images.size(); ++tap)
                 for (int channel = 0; channel < 2; ++channel)
@@ -103,11 +104,11 @@ struct AcousticCaptureRoomDesign
                     const double dx = source.x - (channel == 0 ? 2.2 : 2.4);
                     const double dy = source.y - 1.82;
                     const double dz = source.z - 0.95;
-                    const double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    const double distance = math::Sqrt(dx * dx + dy * dy + dz * dz);
                     const double delay = std::clamp((distance - directDistance) / 343.0
                         * rate - conversionDelay, 2.0, static_cast<double>(earlyCapacity - 3));
                     auto& arrival = channel == 0 ? arrivalsLeft[tap] : arrivalsRight[tap];
-                    const int integral = static_cast<int>(std::floor(delay));
+                    const int integral = static_cast<int>(math::Floor(delay));
                     const double fraction = delay - integral;
                     arrival.firstDelay = integral - 1;
                     arrival.weights = {
@@ -145,67 +146,67 @@ struct AcousticCaptureRoomDesign
                                + diffuserLengths[1] + diffuserLengths[2] + diffuserLengths[3]);
             // The lyre and koto specify their treble decay at 4 kHz.
             const double lowSeconds = decay == Decay::Long ? 1.1 : roomLowSeconds;
-            const double perLow = std::pow(10.0, -3.0 * length / (lowSeconds * rate));
+            const double perLow = math::Exp10(-3.0 * length / (lowSeconds * rate));
             double pole;
             if (decay == Decay::Long)
             {
-                const double high = std::pow(10.0, -3.0 * length / (0.45 * rate));
+                const double high = math::Exp10(-3.0 * length / (0.45 * rate));
                 const double ratio = (high / perLow) * (high / perLow);
-                const double a = 1.0 - ratio * std::cos(2.0 * kPi * 4000.0 / rate);
+                const double a = 1.0 - ratio * math::Cos(2.0 * kPi * 4000.0 / rate);
                 const double b = 1.0 - ratio;
-                pole = b / (a + std::sqrt(std::max(0.0, a * a - b * b)));
+                pole = b / (a + math::Sqrt(std::max(0.0, a * a - b * b)));
             }
             else if (rate == roomReferenceRate)
             {
                 // Keep the chosen reference room bit for bit, including its
                 // per-line decay spread and the normalisation measured below.
-                const double perHigh = std::pow(10.0,
+                const double perHigh = math::Exp10(
                     -3.0 * length / (roomNyquistSeconds * rate));
                 pole = (perLow - perHigh) / (perLow + perHigh);
             }
             else
             {
-                int referenceLength = static_cast<int>(std::lround(
+                int referenceLength = static_cast<int>(math::Lround(
                     static_cast<double>(roomLineMilliseconds[line])
                         * 1.0e-3 * roomReferenceRate));
                 while (!roomPrime(referenceLength))
                     ++referenceLength;
-                const double referenceLow = std::pow(10.0,
+                const double referenceLow = math::Exp10(
                     -3.0 * referenceLength / (roomLowSeconds * roomReferenceRate));
-                const double referenceHigh = std::pow(10.0,
+                const double referenceHigh = math::Exp10(
                     -3.0 * referenceLength / (roomNyquistSeconds * roomReferenceRate));
                 const double referencePole = (referenceLow - referenceHigh)
                                           / (referenceLow + referenceHigh);
                 const double frequency = std::min(roomAbsorptionFrequency, 0.25 * rate);
-                const double referenceCosine = std::cos(2.0 * kPi
+                const double referenceCosine = math::Cos(2.0 * kPi
                     * frequency / roomReferenceRate);
                 const double referenceMagnitude = referenceLow * (1.0 - referencePole)
-                    / std::sqrt(1.0 - 2.0 * referencePole * referenceCosine
-                                + referencePole * referencePole);
+                    / math::Sqrt(1.0 - 2.0 * referencePole * referenceCosine
+                                 + referencePole * referencePole);
                 // A line's attenuation is accumulated once per delay. Match
                 // its physical decay time, including prime rounding of both
                 // delays, rather than copying a gain per circulation.
                 const double periodRatio = (length / rate)
                     / (referenceLength / roomReferenceRate);
-                const double relativeMagnitude = std::pow(referenceMagnitude, periodRatio)
+                const double relativeMagnitude = math::Pow(referenceMagnitude, periodRatio)
                                                / perLow;
                 const double ratio = relativeMagnitude * relativeMagnitude;
-                const double cosine = std::cos(2.0 * kPi * frequency / rate);
+                const double cosine = math::Cos(2.0 * kPi * frequency / rate);
                 // ratio = (1-p)^2 / (1-2p*cos(w)+p^2). The smaller root
                 // below avoids subtracting nearly equal positive numbers.
                 const double a = 1.0 - ratio * cosine;
                 const double b = 1.0 - ratio;
-                pole = b / (a + std::sqrt(std::max(0.0, a * a - b * b)));
+                pole = b / (a + math::Sqrt(std::max(0.0, a * a - b * b)));
             }
             absorptionPole[line] = static_cast<float>(pole);
             absorptionGain[line] = static_cast<float>(perLow * (1.0 - pole));
         }
         // The established 9 kHz room pole belongs to the room's own grid. The
         // converter handles host-band anti-aliasing independently of that colour.
-        inputCoefficient = static_cast<float>(-std::expm1(-2.0 * kPi * 9000.0
+        inputCoefficient = static_cast<float>(-math::Expm1(-2.0 * kPi * 9000.0
             / (correctedRateConversion ? rate : hostRate)));
-        earlyCoefficient = static_cast<float>(-std::expm1(-2.0 * kPi
-                                                          * std::min(6500.0, 0.4 * rate) / rate));
+        earlyCoefficient = static_cast<float>(-math::Expm1(-2.0 * kPi
+                                                           * std::min(6500.0, 0.4 * rate) / rate));
     }
 
 private:
@@ -321,14 +322,7 @@ private:
     template<typename T>
     static T magnitude(T value) noexcept
     {
-#if defined(__clang__) || defined(__GNUC__)
-        if constexpr (sizeof(T) == sizeof(float))
-            return __builtin_fabsf(value);
-        else
-            return __builtin_fabs(value);
-#else
-        return std::abs(value);
-#endif
+        return math::Abs(value);
     }
 };
 
@@ -386,7 +380,7 @@ inline void AcousticCaptureRoomCore<LongDecay>::prepareWetCalibrated(double host
     // energies at the room's own rate, which a host-rate signal keeps too.
     outputScale = 1.0f;
     const int length = static_cast<int>(1.4 * rate);
-    const double weighting = -std::expm1(-2.0 * RoomDesign::kPi * 1000.0 / rate);
+    const double weighting = -math::Expm1(-2.0 * RoomDesign::kPi * 1000.0 / rate);
     double weightedEnergy = 0.0;
     {
         double value = weighting;
@@ -425,9 +419,9 @@ inline void AcousticCaptureRoomCore<LongDecay>::prepareWetCalibrated(double host
         tapRight = savedRight;
         (pass == 0 ? earlyEnergy : lateEnergy) = energy;
     }
-    lateInput = static_cast<float>(std::sqrt(RoomDesign::kLateShare * earlyEnergy
-                                             / std::max(lateEnergy, 1.0e-30)));
-    outputScale = static_cast<float>(std::sqrt(weightedEnergy / std::max(
+    lateInput = static_cast<float>(math::Sqrt(RoomDesign::kLateShare * earlyEnergy
+                                              / std::max(lateEnergy, 1.0e-30)));
+    outputScale = static_cast<float>(math::Sqrt(weightedEnergy / std::max(
         earlyEnergy * (1.0 + RoomDesign::kLateShare), 1.0e-30)));
     if constexpr (LongDecay)
         if (calibration)

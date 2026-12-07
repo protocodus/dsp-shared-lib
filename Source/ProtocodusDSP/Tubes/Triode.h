@@ -20,8 +20,6 @@
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/HermiteTable.h"
 
-#include <cmath>
-
 namespace protocodus::dsp::tubes {
 
 struct TriodeParameters
@@ -97,16 +95,16 @@ private:
     static constexpr double kCathodeTop = 12.0;
     static constexpr double kGridTop = 12.0;
 
-    // (softplus(c x)/c)^e and its slope; setup time, so libm is fine here.
+    // (softplus(c x)/c)^e and its slope.
     static Table::Sample PowerOfSoftplus(double x, double c, double e) noexcept
     {
         const double a = c * x;
-        const double softplus = (a > 0.0 ? a : 0.0) + std::log1p(std::exp(-std::fabs(a)));
+        const double softplus = math::Softplus(a);
         const double s = softplus / c;
         if (s <= 0.0)
             return {0.0, 0.0};
-        const double sigmoid = 1.0 / (1.0 + std::exp(-a));
-        const double value = std::pow(s, e);
+        const double sigmoid = 1.0 / (1.0 + math::Exp(-a));
+        const double value = math::Pow(s, e);
         return {value, e * value / s * sigmoid};
     }
 

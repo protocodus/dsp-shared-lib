@@ -1,10 +1,11 @@
 #pragma once
 
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Simd.h"
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 
 namespace protocodus::dsp::reverbs {
@@ -56,7 +57,7 @@ public:
         constexpr double diffuserMs[diffuserCount] { 4.771, 3.595, 12.735, 9.307 };
         for (int index = 0; index < diffuserCount; ++index)
             diffuserLengths[static_cast<std::size_t>(index)]
-                = static_cast<int>(std::lround(diffuserMs[index] * 1.0e-3 * sampleRate));
+                = static_cast<int>(math::Lround(diffuserMs[index] * 1.0e-3 * sampleRate));
         constexpr double milliseconds[lineCount] { 23.1, 29.7, 34.3, 39.9, 44.3, 51.7, 57.1, 63.7 };
         constexpr double lowT60 = 1.1;
         constexpr double highT60 = 0.45;
@@ -64,10 +65,10 @@ public:
         for (int index = 0; index < lineCount; ++index)
         {
             lengths[static_cast<std::size_t>(index)] = std::min(capacity - 1,
-                static_cast<int>(std::lround(milliseconds[index] * 1.0e-3 * sampleRate)));
+                static_cast<int>(math::Lround(milliseconds[index] * 1.0e-3 * sampleRate)));
             const double length = lengths[static_cast<std::size_t>(index)];
-            const double low = std::pow(10.0, -3.0 * length / (sampleRate * lowT60));
-            const double high = std::pow(10.0, -3.0 * length / (sampleRate * highT60));
+            const double low = math::Exp10(-3.0 * length / (sampleRate * lowT60));
+            const double high = math::Exp10(-3.0 * length / (sampleRate * highT60));
             const double ratio = high / low;
             const double omega = 2.0 * math::kPi * highHz / sampleRate;
             double lower = 0.0, upper = 0.999;
@@ -75,7 +76,7 @@ public:
             {
                 const double pole = 0.5 * (lower + upper);
                 const double magnitude = (1.0 - pole)
-                    / std::sqrt(1.0 - 2.0 * pole * std::cos(omega) + pole * pole);
+                    / math::Sqrt(1.0 - 2.0 * pole * math::Cos(omega) + pole * pole);
                 if (magnitude > ratio)
                     lower = pole;
                 else
@@ -122,7 +123,7 @@ public:
     }
     void Process(double input, double& left, double& right) noexcept
     {
-        if (std::abs(input) < 1.0e-20)
+        if (math::Abs(input) < 1.0e-20)
         {
             if (silentWrites >= capacity) { left = right = 0.0; return; }
             ProcessSample<true>(0.0, left, right);

@@ -13,9 +13,8 @@
 // saturation current and above it the resistance's slope, to within what
 // the caller's top allows.
 
+#include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/HermiteTable.h"
-
-#include <cmath>
 
 namespace protocodus::dsp::semiconductors {
 
@@ -55,7 +54,7 @@ public:
             for (int n = 0; n < 100; ++n)
             {
                 const double mid = 0.5 * (lo + hi);
-                (mid * r + p.emission * std::log1p(mid / is) > v ? hi : lo) = mid;
+                (mid * r + p.emission * math::Log1p(mid / is) > v ? hi : lo) = mid;
             }
             const double i = 0.5 * (lo + hi);
             return Table::Sample {i, 1.0 / (r + p.emission / (is + i))};

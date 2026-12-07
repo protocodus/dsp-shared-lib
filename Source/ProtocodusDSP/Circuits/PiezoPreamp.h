@@ -2,9 +2,9 @@
 
 #include "ProtocodusDSP/Circuits/PiezoBlampTable.h"
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
 
 #include <array>
-#include <cmath>
 #include <cstddef>
 
 namespace protocodus::dsp::circuits {
@@ -99,7 +99,7 @@ public:
             {
                 const double middle = 0.5 * (low + high);
                 const double balance = piezoDiodeScale_ * middle
-                    - std::expm1((drive - middle) / D::diodeThermalVoltage);
+                    - math::Expm1((drive - middle) / D::diodeThermalVoltage);
                 (balance > 0.0 ? high : low) = middle;
             }
             const double dump = 0.5 * (low + high);
@@ -317,7 +317,7 @@ private:
         // z = x - N Vt ln(1 + Ceq fs z / IS), by three fixed-point steps.
         double dump = excess;
         for (int step = 0; step < 3; ++step)
-            dump = excess - D::diodeThermalVoltage * std::log1p(piezoDiodeScale_ * dump);
+            dump = excess - D::diodeThermalVoltage * math::Log1p(piezoDiodeScale_ * dump);
         return dump;
     }
 

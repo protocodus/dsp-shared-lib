@@ -23,8 +23,6 @@
 #include "ProtocodusDSP/Math/HermiteTable.h"
 #include "ProtocodusDSP/Semiconductors/Diode.h"
 
-#include <cmath>
-
 namespace protocodus::dsp::tubes {
 
 struct PentodeParameters
@@ -80,11 +78,11 @@ public:
         // h(t) = softplus(Kp (1/mu + t))/Kp for t = Vg1k / Vg2k, then h^Ex.
         drive.Build([&](double t) {
             const double a = p.kp * (1.0 / p.mu + t);
-            const double h = ((a > 0.0 ? a : 0.0) + std::log1p(std::exp(-std::fabs(a)))) / p.kp;
+            const double h = math::Softplus(a) / p.kp;
             if (h <= 0.0)
                 return Table::Sample {0.0, 0.0};
-            const double sigmoid = 1.0 / (1.0 + std::exp(-a));
-            const double value = std::pow(h, p.ex);
+            const double sigmoid = 1.0 / (1.0 + math::Exp(-a));
+            const double value = math::Pow(h, p.ex);
             return Table::Sample {value, p.ex * value / h * sigmoid};
         }, -0.6, 0.3);
         // The grid diode: below -1 V the current is -Is; above 16 V, more

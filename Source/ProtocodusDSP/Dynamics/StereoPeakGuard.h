@@ -1,7 +1,8 @@
 #pragma once
 
+#include "ProtocodusDSP/Math/Builtins.h"
+
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 
 namespace protocodus::dsp::dynamics {
@@ -20,7 +21,7 @@ public:
     // Both samples must be finite. The caller owns trim, bypass, fault
     // handling, final rounding and the output buffers.
     double GainFor(double left, double right, double ceiling, double release) noexcept {
-        const double peak = std::max(std::abs(left), std::abs(right));
+        const double peak = std::max(math::Abs(left), math::Abs(right));
         const double required = peak > ceiling ? ceiling / peak : 1.0;
         if constexpr (Recovery == PeakRecovery::Decay)
             gain_ = std::min(required, 1.0 - (1.0 - gain_) * release);
