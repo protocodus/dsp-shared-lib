@@ -20,6 +20,7 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Oversampling/LinearPhaseHalfband.h"
 #include "ProtocodusDSP/Rigs/AmpRig.h"
 
 #include <array>
@@ -238,84 +239,7 @@ public:
 private:
     static constexpr int kControlStepSamples = 16;
 
-    // 23-tap Kaiser (beta 7.5) halfband interpolator/decimator, normalized to
-    // unity at DC (stopband > 80 dB).
-    struct KaiserHalfband2x
-    {
-        static constexpr int kOddTaps = 6;
-        static constexpr int kSpan = 2 * kOddTaps - 1;
-        static constexpr int kSize = 32;
-        std::array<double, kOddTaps> taps {};
-        std::array<double, 2 * kSize> history {};
-        int write = 0;
-
-        static double BesselI0(double x) noexcept
-        {
-            const double halfSquare = 0.25 * x * x;
-            double term = 1.0, sum = 1.0;
-            for (int k = 1; k < 64 && term >= 1.0e-18 * sum; ++k)
-            {
-                term *= halfSquare / (static_cast<double>(k) * k);
-                sum += term;
-            }
-            return sum;
-        }
-
-        void Design() noexcept
-        {
-            constexpr double kBeta = 7.5;
-            const double edge = kSpan + 1.0;
-            const double denom = BesselI0(kBeta);
-            double sum = 0.0;
-            for (int m = 1; m <= kOddTaps; ++m)
-            {
-                const double distance = 2.0 * m - 1.0;
-                const double ratio = distance / edge;
-                const double window = BesselI0(kBeta * math::Sqrt(1.0 - ratio * ratio)) / denom;
-                taps[static_cast<std::size_t>(m - 1)] =
-                    window * ((m & 1) ? 1.0 : -1.0) / (math::kPi * distance);
-                sum += taps[static_cast<std::size_t>(m - 1)];
-            }
-            const double scale = 0.25 / sum;
-            for (double& tap : taps)
-                tap *= scale;
-            Clear();
-        }
-
-        void Clear() noexcept
-        {
-            history.fill(0.0);
-            write = 0;
-        }
-
-        double At(int ago) const noexcept { return history[static_cast<std::size_t>(write - 1 - ago + kSize)]; }
-
-        void Push(double x) noexcept
-        {
-            history[static_cast<std::size_t>(write)] = history[static_cast<std::size_t>(write + kSize)] = x;
-            write = (write + 1) & (kSize - 1);
-        }
-
-        void Upsample(double x, double& first, double& second) noexcept
-        {
-            Push(x);
-            first = At(kOddTaps);
-            double sum = 0.0;
-            for (int m = 1; m <= kOddTaps; ++m)
-                sum += taps[static_cast<std::size_t>(m - 1)] * (At(kOddTaps + m - 1) + At(kOddTaps - m));
-            second = 2.0 * sum;
-        }
-
-        double Decimate(double first, double second) noexcept
-        {
-            Push(first);
-            Push(second);
-            double sum = 0.5 * At(kSpan);
-            for (int m = 1; m <= kOddTaps; ++m)
-                sum += taps[static_cast<std::size_t>(m - 1)] * (At(kSpan + 2 * m - 1) + At(kSpan - 2 * m + 1));
-            return sum;
-        }
-    };
+    using KaiserHalfband2x = oversampling::KaiserHalfband2x<6>;
 
     static double CleanUnit(double v, double fallback) noexcept
     {

@@ -1,0 +1,352 @@
+#pragma once
+
+// Low-latency IIR polyphase allpass half-band upsamplers and decimators:
+// - PolyphaseAllpass1<Sample>: 1st-order allpass section supporting float,
+//   double, and Double2 lanes (alignof <= 8).
+// - PolyphaseHalfband2x<Sample, OrderA, OrderB>: two-branch IIR allpass
+//   half-band 2x stage with upsampling, decimation, and denormal flush.
+// - Presets:
+//   * Fast2Halfband2x<Sample>: 2-pole (1+1 allpass) stage used by
+//     Respira/Maremba multi-stage 1x..16x decimators.
+//   * Elliptic12Halfband2x<Sample>: 12-pole (6+6 allpass) elliptic half-band
+//     (>159 dB stopband from 0.275*Fs_2x to Nyquist, used by TapeMachine).
+//   * Hiir19Halfband2x<Sample>: 19th-order (5+4 allpass) HIIR half-band
+//     (~115 dB rejection above 20 kHz @ 44.1 kHz, ~2.6..6.0 sample group delay).
+// - PolyphaseDecimator<Sample, MaxStages, Stage>: 1x..16x cascaded IIR
+//   decimator with KeepStages() history retention and FlushTiny().
+// - AdaptivePolyphaseOversampler<Sample, Stage>: sample-rate-adaptive 1x/2x/4x
+//   oversampler around nonlinear sample callbacks.
+
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/Simd.h"
+
+#include <array>
+#include <cstddef>
+#include <type_traits>
+
+namespace protocodus::dsp::oversampling {
+
+namespace detail {
+
+inline float FlushState(float x, float threshold) noexcept
+{
+    return math::Abs(x) < threshold ? 0.0f : x;
+}
+
+inline double FlushState(double x, double threshold) noexcept
+{
+    return math::Abs(x) < threshold ? 0.0 : x;
+}
+
+inline math::Double2 FlushState(math::Double2 x, double threshold) noexcept
+{
+    return math::FlushTiny(x, threshold);
+}
+
+inline double FlushDenorm(double x) noexcept { return math::FlushDenormal(x); }
+inline float FlushDenorm(float x) noexcept { return math::FlushDenormal(x); }
+inline math::Double2 FlushDenorm(math::Double2 x) noexcept { return math::FlushDenormal(x); }
+
+} // namespace detail
+
+// First-order allpass building block: y = a * (x - y1) + x1.
+template <typename Sample>
+struct PolyphaseAllpass1
+{
+    double a = 0.0;
+    Sample x1 {};
+    Sample y1 {};
+
+    void Reset() noexcept
+    {
+        x1 = Sample{};
+        y1 = Sample{};
+    }
+
+    void FlushTiny(double threshold = 1.0e-20) noexcept
+    {
+        if constexpr (std::is_same_v<Sample, float>)
+        {
+            x1 = detail::FlushState(x1, static_cast<float>(threshold));
+            y1 = detail::FlushState(y1, static_cast<float>(threshold));
+        }
+        else
+        {
+            x1 = detail::FlushState(x1, threshold);
+            y1 = detail::FlushState(y1, threshold);
+        }
+    }
+
+    Sample Process(Sample x) noexcept
+    {
+        Sample y {};
+        if constexpr (std::is_same_v<Sample, float>)
+            y = static_cast<float>(a) * (x - y1) + x1;
+        else
+            y = a * (x - y1) + x1;
+        x1 = x;
+        y1 = detail::FlushDenorm(y);
+        return y;
+    }
+};
+
+// Two-branch polyphase IIR half-band 2x stage.
+template <typename Sample, std::size_t OrderA, std::size_t OrderB>
+class PolyphaseHalfband2x
+{
+    static_assert(OrderA >= 1 && OrderB >= 1, "PolyphaseHalfband2x requires at least one allpass per branch");
+
+public:
+    PolyphaseHalfband2x() noexcept = default;
+
+    PolyphaseHalfband2x(const double (&coeffsA)[OrderA], const double (&coeffsB)[OrderB]) noexcept
+    {
+        SetCoefficients(coeffsA, coeffsB);
+    }
+
+    void SetCoefficients(const double (&coeffsA)[OrderA], const double (&coeffsB)[OrderB]) noexcept
+    {
+        for (std::size_t i = 0; i < OrderA; ++i)
+        {
+            upA_[i].a = coeffsA[i];
+            dnA_[i].a = coeffsA[i];
+        }
+        for (std::size_t i = 0; i < OrderB; ++i)
+        {
+            upB_[i].a = coeffsB[i];
+            dnB_[i].a = coeffsB[i];
+        }
+    }
+
+    void Reset() noexcept
+    {
+        for (auto& st : upA_) st.Reset();
+        for (auto& st : upB_) st.Reset();
+        for (auto& st : dnA_) st.Reset();
+        for (auto& st : dnB_) st.Reset();
+        dnDelay_ = Sample{};
+    }
+
+    void FlushTiny(double threshold = 1.0e-20) noexcept
+    {
+        for (auto& st : upA_) st.FlushTiny(threshold);
+        for (auto& st : upB_) st.FlushTiny(threshold);
+        for (auto& st : dnA_) st.FlushTiny(threshold);
+        for (auto& st : dnB_) st.FlushTiny(threshold);
+        if constexpr (std::is_same_v<Sample, float>)
+            dnDelay_ = detail::FlushState(dnDelay_, static_cast<float>(threshold));
+        else
+            dnDelay_ = detail::FlushState(dnDelay_, threshold);
+    }
+
+    void Upsample(Sample x, Sample& out0, Sample& out1) noexcept
+    {
+        Sample a = x;
+        Sample b = x;
+        for (std::size_t i = 0; i < OrderA; ++i)
+            a = upA_[i].Process(a);
+        for (std::size_t i = 0; i < OrderB; ++i)
+            b = upB_[i].Process(b);
+        out0 = a;
+        out1 = b;
+    }
+
+    Sample Downsample(Sample in0, Sample in1) noexcept
+    {
+        Sample a = in0;
+        Sample b = dnDelay_;
+        dnDelay_ = in1;
+        for (std::size_t i = 0; i < OrderA; ++i)
+            a = dnA_[i].Process(a);
+        for (std::size_t i = 0; i < OrderB; ++i)
+            b = dnB_[i].Process(b);
+        if constexpr (std::is_same_v<Sample, float>)
+            return 0.5f * (a + b);
+        else
+            return 0.5 * (a + b);
+    }
+
+    // Alias matching Decimator convention (two consecutive 2x samples -> one 1x sample).
+    Sample Decimate(Sample s0, Sample s1) noexcept { return Downsample(s0, s1); }
+
+    // Single-pass 2-branch split on a single input sample (used by parallel detector banks).
+    void Split(Sample x, Sample& even, Sample& odd) noexcept
+    {
+        Upsample(x, even, odd);
+    }
+
+private:
+    std::array<PolyphaseAllpass1<Sample>, OrderA> upA_ {};
+    std::array<PolyphaseAllpass1<Sample>, OrderB> upB_ {};
+    std::array<PolyphaseAllpass1<Sample>, OrderA> dnA_ {};
+    std::array<PolyphaseAllpass1<Sample>, OrderB> dnB_ {};
+    Sample dnDelay_ {};
+};
+
+// Lightweight 2-pole (1+1 allpass) polyphase half-band stage (Respira/Maremba).
+template <typename Sample = float>
+struct Fast2Halfband2x : PolyphaseHalfband2x<Sample, 1, 1>
+{
+    static constexpr double kCoeffsA[1] = { 0.165728 };
+    static constexpr double kCoeffsB[1] = { 0.590836 };
+
+    Fast2Halfband2x() noexcept : PolyphaseHalfband2x<Sample, 1, 1>(kCoeffsA, kCoeffsB) {}
+};
+
+// 12-pole (6+6 allpass) elliptic polyphase half-band (>159 dB stopband from 0.275*Fs_2x).
+template <typename Sample = double>
+struct Elliptic12Halfband2x : PolyphaseHalfband2x<Sample, 6, 6>
+{
+    static constexpr double kCoeffsA[6] = {
+        0.0167746667772356, 0.1390214881971781, 0.3325011117394730,
+        0.5376610531448797, 0.7214184024215798, 0.8821858402078163
+    };
+    static constexpr double kCoeffsB[6] = {
+        0.0650131927444596, 0.2309412999084093, 0.4364942348420355,
+        0.6329609551399350, 0.8037808679111226, 0.9599687404800676
+    };
+
+    Elliptic12Halfband2x() noexcept : PolyphaseHalfband2x<Sample, 6, 6>(kCoeffsA, kCoeffsB) {}
+};
+
+// 19th-order (5+4 allpass) HIIR polyphase half-band (115 dB image rejection above 20 kHz @ 44.1 kHz).
+template <typename Sample = math::Double2>
+struct Hiir19Halfband2x : PolyphaseHalfband2x<Sample, 5, 4>
+{
+    static constexpr double kCoeffsA[5] = {
+        0.0310303267907749, 0.2402256562366132, 0.5176106523471143,
+        0.7568244385161126, 0.9519548264546805
+    };
+    static constexpr double kCoeffsB[4] = {
+        0.1170549006872979, 0.3795013507633253, 0.6444065819179877, 0.8572522619229995
+    };
+
+    Hiir19Halfband2x() noexcept : PolyphaseHalfband2x<Sample, 5, 4>(kCoeffsA, kCoeffsB) {}
+};
+
+// Multi-stage 2^n -> 1 IIR polyphase decimator (n = 1..MaxStages, up to 16x).
+// Stage 0 outputs to host rate so KeepStages() preserves shared stage state on
+// downward rate changes without disturbing the remaining history.
+template <typename Sample = float, int MaxStages = 4, typename Stage = Fast2Halfband2x<Sample>>
+class PolyphaseDecimator
+{
+    static_assert(MaxStages >= 1 && MaxStages <= 8, "PolyphaseDecimator MaxStages out of range");
+
+public:
+    static constexpr int kMaxStages = MaxStages;
+
+    void Reset() noexcept
+    {
+        for (auto& st : stages_)
+            st.Reset();
+    }
+
+    void KeepStages(int count) noexcept
+    {
+        const int clamped = math::Clamp(count, 0, MaxStages);
+        for (int s = clamped; s < MaxStages; ++s)
+            stages_[static_cast<std::size_t>(s)].Reset();
+    }
+
+    // Decimates `2^stages` consecutive samples in `in` in-place, returning the decimated sample.
+    Sample Process(Sample* in, int stages) noexcept
+    {
+        const int active = math::Clamp(stages, 0, MaxStages);
+        if (active <= 0)
+            return in[0];
+        for (int s = active - 1, n = (1 << active); s >= 0; --s, n /= 2)
+        {
+            const int half = n / 2;
+            auto& st = stages_[static_cast<std::size_t>(s)];
+            for (int k = 0; k < half; ++k)
+                in[k] = st.Decimate(in[2 * k], in[2 * k + 1]);
+        }
+        return in[0];
+    }
+
+    void FlushTiny(double threshold = 1.0e-20) noexcept
+    {
+        for (auto& st : stages_)
+            st.FlushTiny(threshold);
+    }
+
+private:
+    std::array<Stage, MaxStages> stages_ {};
+};
+
+// Sample-rate-adaptive 1x / 2x / 4x polyphase IIR oversampler for nonlinear per-sample loops.
+template <typename Sample = double, typename Stage = Elliptic12Halfband2x<Sample>>
+struct AdaptivePolyphaseOversampler
+{
+    Stage stage1 {};
+    Stage stage2 {};
+    int factor = 2;
+
+    void Prepare(double hostFs, bool highQuality) noexcept
+    {
+        stage1.Reset();
+        stage2.Reset();
+        if (highQuality)
+        {
+            if (hostFs <= 50000.0)
+                factor = 4;
+            else if (hostFs <= 100000.0)
+                factor = 2;
+            else
+                factor = 1;
+        }
+        else
+        {
+            factor = (hostFs <= 60000.0) ? 2 : 1;
+        }
+    }
+
+    void Reset() noexcept
+    {
+        stage1.Reset();
+        stage2.Reset();
+    }
+
+    void FlushTiny(double threshold = 1.0e-20) noexcept
+    {
+        stage1.FlushTiny(threshold);
+        stage2.FlushTiny(threshold);
+    }
+
+    double InternalSampleRate(double hostFs) const noexcept
+    {
+        return hostFs * static_cast<double>(factor);
+    }
+
+    int LatencySamples() const noexcept
+    {
+        if (factor == 4) return 8;
+        if (factor == 2) return 6;
+        return 0;
+    }
+
+    template <typename SampleFn>
+    Sample ProcessSample(Sample x, SampleFn&& fn) noexcept
+    {
+        if (factor <= 1)
+            return fn(x);
+
+        if (factor == 2)
+        {
+            Sample u0 {}, u1 {};
+            stage1.Upsample(x, u0, u1);
+            return stage1.Downsample(fn(u0), fn(u1));
+        }
+
+        Sample u0 {}, u1 {};
+        stage1.Upsample(x, u0, u1);
+        Sample q0 {}, q1 {}, q2 {}, q3 {};
+        stage2.Upsample(u0, q0, q1);
+        stage2.Upsample(u1, q2, q3);
+        const Sample d0 = stage2.Downsample(fn(q0), fn(q1));
+        const Sample d1 = stage2.Downsample(fn(q2), fn(q3));
+        return stage1.Downsample(d0, d1);
+    }
+};
+
+} // namespace protocodus::dsp::oversampling

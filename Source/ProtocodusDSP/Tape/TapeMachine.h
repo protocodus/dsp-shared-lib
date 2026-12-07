@@ -19,6 +19,7 @@
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Random.h"
+#include "ProtocodusDSP/Oversampling/PolyphaseHalfband.h"
 
 #include <array>
 #include <cstdint>
@@ -282,138 +283,8 @@ struct EnvelopeFollower
     }
 };
 
-// 12-pole elliptic polyphase half-band upsampler/downsampler.
-// [spec] Elliptic pole design (passband edge 0.225 * Fs_2x = 21.6 kHz @ 48 kHz,
-// stopband rejection > 159 dB from 0.275 * Fs_2x to Nyquist, round-trip delay ~5.51 samples @ 1x).
-class HalfBand2x
-{
-public:
-    HalfBand2x() noexcept
-    {
-        constexpr double kCoeffsA[6] = {
-            0.0167746667772356, 0.1390214881971781, 0.3325011117394730,
-            0.5376610531448797, 0.7214184024215798, 0.8821858402078163
-        };
-        constexpr double kCoeffsB[6] = {
-            0.0650131927444596, 0.2309412999084093, 0.4364942348420355,
-            0.6329609551399350, 0.8037808679111226, 0.9599687404800676
-        };
-        for (int i = 0; i < 6; ++i)
-        {
-            upA[i].a = kCoeffsA[i];
-            dnA[i].a = kCoeffsA[i];
-            upB[i].a = kCoeffsB[i];
-            dnB[i].a = kCoeffsB[i];
-        }
-    }
-
-    void Reset() noexcept
-    {
-        for (auto& st : upA) st.Reset();
-        for (auto& st : upB) st.Reset();
-        for (auto& st : dnA) st.Reset();
-        for (auto& st : dnB) st.Reset();
-        dnDelay = 0.0;
-    }
-
-    inline void Upsample(double x, double& out0, double& out1) noexcept
-    {
-        double a = x;
-        double b = x;
-        for (int i = 0; i < 6; ++i)
-        {
-            a = upA[i].Process(a);
-            b = upB[i].Process(b);
-        }
-        out0 = a;
-        out1 = b;
-    }
-
-    inline double Downsample(double in0, double in1) noexcept
-    {
-        double a = in0;
-        double b = dnDelay;
-        dnDelay = in1;
-        for (int i = 0; i < 6; ++i)
-        {
-            a = dnA[i].Process(a);
-            b = dnB[i].Process(b);
-        }
-        return 0.5 * (a + b);
-    }
-
-private:
-    Allpass1 upA[6];
-    Allpass1 upB[6];
-    Allpass1 dnA[6];
-    Allpass1 dnB[6];
-    double dnDelay = 0.0;
-};
-
-// Sample-rate-adaptive oversampler (4x @ <=50 kHz, 2x @ <=100 kHz, 1x @ >100 kHz in Physical mode).
-struct AdaptiveOversampler
-{
-    HalfBand2x stage1;
-    HalfBand2x stage2;
-    int factor = 2;
-
-    void Prepare(double hostFs, bool highQuality) noexcept
-    {
-        stage1.Reset();
-        stage2.Reset();
-        if (highQuality)
-        {
-            if (hostFs <= 50000.0)       factor = 4;
-            else if (hostFs <= 100000.0) factor = 2;
-            else                         factor = 1;
-        }
-        else
-        {
-            factor = (hostFs <= 60000.0) ? 2 : 1;
-        }
-    }
-
-    void Reset() noexcept
-    {
-        stage1.Reset();
-        stage2.Reset();
-    }
-
-    double InternalSampleRate(double hostFs) const noexcept
-    {
-        return hostFs * static_cast<double>(factor);
-    }
-
-    int LatencySamples() const noexcept
-    {
-        if (factor == 4) return 8;
-        if (factor == 2) return 6;
-        return 0;
-    }
-
-    template <typename SampleFn>
-    inline double ProcessSample(double x, SampleFn&& fn) noexcept
-    {
-        if (factor == 1)
-            return fn(x);
-
-        if (factor == 2)
-        {
-            double u0 = 0.0, u1 = 0.0;
-            stage1.Upsample(x, u0, u1);
-            return stage1.Downsample(fn(u0), fn(u1));
-        }
-
-        double u0 = 0.0, u1 = 0.0;
-        stage1.Upsample(x, u0, u1);
-        double q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;
-        stage2.Upsample(u0, q0, q1);
-        stage2.Upsample(u1, q2, q3);
-        const double d0 = stage2.Downsample(fn(q0), fn(q1));
-        const double d1 = stage2.Downsample(fn(q2), fn(q3));
-        return stage1.Downsample(d0, d1);
-    }
-};
+using HalfBand2x = oversampling::Elliptic12Halfband2x<double>;
+using AdaptiveOversampler = oversampling::AdaptivePolyphaseOversampler<double, HalfBand2x>;
 
 // Fast p=4 asymmetric algebraic soft-clipper (two Sqrt calls, zero Pow).
 inline double SoftClipP4(double x, double threshold, double asym) noexcept
