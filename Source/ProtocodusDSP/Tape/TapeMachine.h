@@ -14,6 +14,7 @@
 // load-time globals. Members align to at most 8 bytes.
 
 #include "ProtocodusDSP/Filters/Biquad.h"
+#include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Random.h"
@@ -213,94 +214,6 @@ private:
         slope = math::Max(0.1, slope);
         const double q = 1.0 / math::Sqrt((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0);
         SetCoefficients(filters::DesignShelfFromAmplitude(shape, math::Clamp(freq, 5.0, fs * 0.45), q, a, fs));
-    }
-};
-
-// 1st-order IIR filter for shelving, DC blocking, and exact reciprocal emphasis curves.
-struct OnePole
-{
-    double b0 = 1.0, b1 = 0.0, a1 = 0.0;
-    double z1 = 0.0;
-
-    void Reset() noexcept { z1 = 0.0; }
-    void SetUnity() noexcept { b0 = 1.0; b1 = 0.0; a1 = 0.0; }
-
-    inline double Process(double x) noexcept
-    {
-        const double y = b0 * x + z1;
-        z1 = detail::FlushDenormal(b1 * x - a1 * y);
-        return y;
-    }
-
-    void SetHighShelf(double fs, double freq, double gainDb) noexcept
-    {
-        const double a = math::DecibelsToGain(gainDb);
-        const double wc = math::Tan(math::kPi * math::Clamp(freq, 5.0, fs * 0.45) / fs);
-        const double sqrtA = math::Sqrt(a);
-        const double denom = 1.0 + sqrtA * wc;
-        b0 = (a + sqrtA * wc) / denom;
-        b1 = (sqrtA * wc - a) / denom;
-        a1 = (sqrtA * wc - 1.0) / denom;
-    }
-
-    void SetLowShelf(double fs, double freq, double gainDb) noexcept
-    {
-        const double a = math::DecibelsToGain(gainDb);
-        const double wc = math::Tan(math::kPi * math::Clamp(freq, 5.0, fs * 0.45) / fs);
-        const double sqrtA = math::Sqrt(a);
-        const double denom = sqrtA + wc;
-        b0 = (sqrtA + a * wc) / denom;
-        b1 = (a * wc - sqrtA) / denom;
-        a1 = (wc - sqrtA) / denom;
-    }
-
-    void SetLowPass(double fs, double freq) noexcept
-    {
-        const double wc = math::Tan(math::kPi * math::Clamp(freq, 5.0, fs * 0.45) / fs);
-        const double d = 1.0 + wc;
-        b0 = wc / d;
-        b1 = b0;
-        a1 = (wc - 1.0) / d;
-    }
-
-    void SetHighPass(double fs, double freq) noexcept
-    {
-        const double wc = math::Tan(math::kPi * math::Clamp(freq, 5.0, fs * 0.45) / fs);
-        const double d = 1.0 + wc;
-        b0 = 1.0 / d;
-        b1 = -b0;
-        a1 = (wc - 1.0) / d;
-    }
-
-    void SetDcBlocker(double fs, double cutoffHz = 5.0) noexcept
-    {
-        const double r = math::Exp(-math::kTwoPi * cutoffHz / fs);
-        b0 = (1.0 + r) * 0.5;
-        b1 = -b0;
-        a1 = -r;
-    }
-
-    // H(s) = (1 + s / wz) / (1 + s / wp), prewarped at geometric mean sqrt(fz * fp).
-    void SetPreEmphasisPoleZero(double fs, double fz, double fp) noexcept
-    {
-        const double f0 = math::Sqrt(math::Max(1.0, fz) * math::Max(1.0, fp));
-        const double fClamped = math::Clamp(f0, 5.0, fs * 0.45);
-        const double alpha = (math::kTwoPi * fClamped) / math::Tan(math::kPi * fClamped / fs);
-        const double wz = math::kTwoPi * fz;
-        const double wp = math::kTwoPi * fp;
-        const double denom = 1.0 + alpha / wp;
-        b0 = (1.0 + alpha / wz) / denom;
-        b1 = (1.0 - alpha / wz) / denom;
-        a1 = (1.0 - alpha / wp) / denom;
-    }
-
-    // Exact algebraic inverse of another OnePole (guarantees Pre * De = 1.000000).
-    void SetReciprocalOf(const OnePole& other) noexcept
-    {
-        const double invB0 = 1.0 / other.b0;
-        b0 = invB0;
-        b1 = other.a1 * invB0;
-        a1 = other.b1 * invB0;
     }
 };
 
@@ -558,10 +471,10 @@ inline double PolyAtanClip(double x, double threshold, double c3, double c5) noe
 // 3-band shelf-weighted parallel asymmetric harmonic exciter with linear-term cancellation.
 struct ParallelHarmonicExciter
 {
-    OnePole subShelf;
-    OnePole lowShelf;
-    OnePole hfShelf;
-    OnePole dcBlock;
+    filters::OnePoleSection subShelf;
+    filters::OnePoleSection lowShelf;
+    filters::OnePoleSection hfShelf;
+    filters::OnePoleSection dcBlock;
 
     double threshold = 0.75;
     double asymmetry = 0.25; // [-0.5, +0.5]: 0 = odd harmonics, !=0 = adds even harmonics
@@ -605,8 +518,8 @@ struct ParallelHarmonicExciter
 // Discrete input electronics stage (transformer HPF -> harmonic exciter -> soft clip -> ultrasonic LPF).
 struct InputCircuitStage
 {
-    OnePole subsonicHpf;
-    OnePole ultrasonicLpf;
+    filters::OnePoleSection subsonicHpf;
+    filters::OnePoleSection ultrasonicLpf;
     ParallelHarmonicExciter exciter;
     double clipThreshold = 1.35; // [estimate] soft headroom above +18 VU
 
@@ -641,7 +554,7 @@ struct InputCircuitStage
 // Standard NAB (3180 us / 50 us), IEC1 (70 us @ 7.5 IPS, 35 us @ 15 IPS), and AES/IEC2 (17.5 us @ 30 IPS).
 struct EmphasisFilter
 {
-    OnePole preLF, preHF, deLF, deHF;
+    filters::OnePoleSection preLF, preHF, deLF, deHF;
     Biquad  hfRecordTrim;
 
     void Configure(double fsOs, TapeSpeed speed, EmphasisStandard std, double hfRecordDial) noexcept
@@ -752,9 +665,9 @@ struct JilesAthertonCore
 
     double m     = 0.0;
     double hPrev = 0.0;
-    OnePole dcBlock;
+    filters::OnePoleSection dcBlock;
     EnvelopeFollower envFollower;
-    OnePole dynHfShelf;
+    filters::OnePoleSection dynHfShelf;
     double fsOs        = 192000.0;
     double baseHfCutHz = 14000.0;
 
@@ -863,7 +776,7 @@ struct HeadContourFilter
 {
     Biquad  bumpPrimary;
     Biquad  bumpDip;
-    OnePole gapLoss;
+    filters::OnePoleSection gapLoss;
 
     void Configure(double fsOs, TapeSpeed speed, bool isSync, double bumpFreqScale = 1.0) noexcept
     {
@@ -1140,7 +1053,7 @@ private:
 
 struct StereoCrosstalk
 {
-    OnePole hpL, hpR;
+    filters::OnePoleSection hpL, hpR;
     double bleedGain = 0.0;
 
     void Prepare(double fs1x, double crosstalkDb = -58.0) noexcept

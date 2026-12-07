@@ -1,0 +1,612 @@
+#pragma once
+
+// First-order filters, smoothers, and rate-scaling utilities in double
+// precision (and Double2 stereo pairs, alignof <= 8):
+// - OnePole / OnePolePair: Zavalishin TPT 1-pole (low, high, allpass, shelf)
+//   for modulation-safe live corners and FP64-state DC/coupling poles.
+// - OnePoleSection: transposed DF-II 1st-order IIR for arbitrary
+//   pole-zero designs, prewarped emphasis, and exact algebraic reciprocals.
+// - MatchedPole / MatchedPolePair / MatchedPoleZero: Nyquist-matched
+//   1st-order magnitude fits following the analog prototype up to Nyquist.
+// - VicanekOnePole: Vicanek difference-form 1-pole low-pass preserving exact
+//   DC and zero small-gain subtraction noise when corner changes.
+// - DcBlocker: symmetric zero-DC / unity-Nyquist blocking filter.
+// - PoleAtRate / SmootherAtRate / CascadeVariance: sample-rate invariance and
+//   2-pole noise variance normalization.
+
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
+
+namespace protocodus::dsp::filters {
+
+// Zavalishin topology-preserving trapezoidal first-order filter.
+struct OnePole
+{
+    double G = 0.0;
+    double s = 0.0;
+
+    void Set(double hz, double rate, double minHz = 0.01, double maxRateFraction = 0.49) noexcept
+    {
+        if (!(rate > 0.0))
+        {
+            G = 0.0;
+            return;
+        }
+        const double clampedHz = math::Clamp(hz, minHz, rate * maxRateFraction);
+        const double g = math::Tan(math::kPi * clampedHz / rate);
+        G = g / (1.0 + g);
+    }
+
+    void SetPrewarped(double g) noexcept
+    {
+        G = g / (1.0 + g);
+    }
+
+    void SetStep(double bigG) noexcept
+    {
+        G = bigG;
+    }
+
+    void Reset() noexcept { s = 0.0; }
+
+    void Flush(double threshold = 1.0e-100) noexcept
+    {
+        if (math::Abs(s) < threshold)
+            s = 0.0;
+    }
+
+    static double StepLow(double x, double bigG, double& state) noexcept
+    {
+        const double v = (x - state) * bigG;
+        const double y = v + state;
+        state = math::FlushDenormal(y + v);
+        return y;
+    }
+
+    static double StepHigh(double x, double bigG, double& state) noexcept
+    {
+        return x - StepLow(x, bigG, state);
+    }
+
+    static double StepShelf(double x, double bigG, double& state,
+                            double lowGain, double highGain) noexcept
+    {
+        const double low = StepLow(x, bigG, state);
+        const double high = x - low;
+        return highGain * high + lowGain * low;
+    }
+
+    // FP64 TPT shelf stepped directly from prewarped tan(pi*fc/rate) with non-finite recovery.
+    static double ProcessShelfFromTan(double x, double& state, double g,
+                                      double lowGain, double highGain) noexcept
+    {
+        if (!math::IsFinite(state))
+            state = 0.0;
+        const double v = (x - state) * g / (1.0 + g);
+        const double low = v + state;
+        const double nextState = low + v;
+        if (!math::IsFinite(nextState))
+        {
+            state = 0.0;
+            return 0.0;
+        }
+        state = math::FlushDenormal(nextState);
+        const double high = x - low;
+        return highGain * high + lowGain * low;
+    }
+
+    double Low(double x) noexcept { return StepLow(x, G, s); }
+    double High(double x) noexcept { return x - Low(x); }
+    double Allpass(double x) noexcept { return 2.0 * Low(x) - x; }
+    double Shelf(double x, double lowGain, double highGain) noexcept
+    {
+        return StepShelf(x, G, s, lowGain, highGain);
+    }
+    double Process(double x) noexcept { return Low(x); }
+};
+
+// Two TPT one-pole channels stepped side by side in Double2 (alignof <= 8).
+struct OnePolePair
+{
+    math::Double2 G = math::Double2::Splat(0.0);
+    math::Double2 s = math::Double2::Splat(0.0);
+
+    void Set(double leftHz, double rightHz, double rate,
+             double minHz = 0.01, double maxRateFraction = 0.49) noexcept
+    {
+        OnePole a;
+        OnePole b;
+        a.Set(leftHz, rate, minHz, maxRateFraction);
+        b.Set(rightHz, rate, minHz, maxRateFraction);
+        G = math::Double2::Of(a.G, b.G);
+    }
+
+    void Set(double hz, double rate) noexcept
+    {
+        Set(hz, hz, rate);
+    }
+
+    void SetPrewarped(math::Double2 g) noexcept
+    {
+        G = g / (math::Double2::Splat(1.0) + g);
+    }
+
+    void SetStep(math::Double2 bigG) noexcept { G = bigG; }
+
+    void Reset() noexcept { s = math::Double2::Splat(0.0); }
+
+    void Flush(double threshold = 1.0e-100) noexcept
+    {
+        s = math::FlushTiny(s, threshold);
+    }
+
+    math::Double2 Low(math::Double2 x) noexcept
+    {
+        const math::Double2 v = (x - s) * G;
+        const math::Double2 y = v + s;
+        s = math::FlushDenormal(y + v);
+        return y;
+    }
+
+    math::Double2 High(math::Double2 x) noexcept { return x - Low(x); }
+
+    math::Double2 Allpass(math::Double2 x) noexcept
+    {
+        return Low(x) * 2.0 - x;
+    }
+
+    math::Double2 Shelf(math::Double2 x, math::Double2 lowGain, math::Double2 highGain) noexcept
+    {
+        const math::Double2 low = Low(x);
+        const math::Double2 high = x - low;
+        return highGain * high + lowGain * low;
+    }
+
+    math::Double2 Process(math::Double2 x) noexcept { return Low(x); }
+};
+
+// Transposed direct-form II first-order IIR section for bilinear shelves,
+// prewarped pole-zero emphasis curves, and exact algebraic reciprocals.
+struct OnePoleSection
+{
+    double b0 = 1.0, b1 = 0.0, a1 = 0.0;
+    double z1 = 0.0;
+
+    void Reset() noexcept { z1 = 0.0; }
+
+    void Flush(double threshold = 1.0e-100) noexcept
+    {
+        if (math::Abs(z1) < threshold)
+            z1 = 0.0;
+    }
+
+    void SetUnity() noexcept
+    {
+        b0 = 1.0;
+        b1 = 0.0;
+        a1 = 0.0;
+    }
+
+    void SetCoefficients(double b0In, double b1In, double a1In) noexcept
+    {
+        b0 = b0In;
+        b1 = b1In;
+        a1 = a1In;
+    }
+
+    double Process(double x) noexcept
+    {
+        const double y = b0 * x + z1;
+        z1 = math::FlushDenormal(b1 * x - a1 * y);
+        return y;
+    }
+
+    void SetHighShelf(double fs, double freq, double gainDb) noexcept
+    {
+        if (!(fs > 0.0))
+        {
+            SetUnity();
+            return;
+        }
+        const double a = math::DecibelsToGain(gainDb);
+        const double wc = math::Tan(math::kPi * math::Clamp(freq, 5.0, fs * 0.45) / fs);
+        const double sqrtA = math::Sqrt(a);
+        const double denom = 1.0 + sqrtA * wc;
+        b0 = (a + sqrtA * wc) / denom;
+        b1 = (sqrtA * wc - a) / denom;
+        a1 = (sqrtA * wc - 1.0) / denom;
+    }
+
+    void SetLowShelf(double fs, double freq, double gainDb) noexcept
+    {
+        if (!(fs > 0.0))
+        {
+            SetUnity();
+            return;
+        }
+        const double a = math::DecibelsToGain(gainDb);
+        const double wc = math::Tan(math::kPi * math::Clamp(freq, 5.0, fs * 0.45) / fs);
+        const double sqrtA = math::Sqrt(a);
+        const double denom = sqrtA + wc;
+        b0 = (sqrtA + a * wc) / denom;
+        b1 = (a * wc - sqrtA) / denom;
+        a1 = (wc - sqrtA) / denom;
+    }
+
+    void SetLowPass(double fs, double freq) noexcept
+    {
+        if (!(fs > 0.0))
+        {
+            SetUnity();
+            return;
+        }
+        const double wc = math::Tan(math::kPi * math::Clamp(freq, 5.0, fs * 0.45) / fs);
+        const double d = 1.0 + wc;
+        b0 = wc / d;
+        b1 = b0;
+        a1 = (wc - 1.0) / d;
+    }
+
+    void SetHighPass(double fs, double freq) noexcept
+    {
+        if (!(fs > 0.0))
+        {
+            SetUnity();
+            return;
+        }
+        const double wc = math::Tan(math::kPi * math::Clamp(freq, 5.0, fs * 0.45) / fs);
+        const double d = 1.0 + wc;
+        b0 = 1.0 / d;
+        b1 = -b0;
+        a1 = (wc - 1.0) / d;
+    }
+
+    void SetDcBlocker(double fs, double cutoffHz = 5.0) noexcept
+    {
+        if (!(fs > 0.0))
+        {
+            SetUnity();
+            return;
+        }
+        const double r = math::Exp(-math::kTwoPi * cutoffHz / fs);
+        b0 = (1.0 + r) * 0.5;
+        b1 = -b0;
+        a1 = -r;
+    }
+
+    // H(s) = (1 + s / wz) / (1 + s / wp), prewarped at geometric mean sqrt(fz * fp).
+    void SetPreEmphasisPoleZero(double fs, double fz, double fp) noexcept
+    {
+        if (!(fs > 0.0) || !(fz > 0.0) || !(fp > 0.0))
+        {
+            SetUnity();
+            return;
+        }
+        const double f0 = math::Sqrt(math::Max(1.0, fz) * math::Max(1.0, fp));
+        const double fClamped = math::Clamp(f0, 5.0, fs * 0.45);
+        const double alpha = (math::kTwoPi * fClamped) / math::Tan(math::kPi * fClamped / fs);
+        const double wz = math::kTwoPi * fz;
+        const double wp = math::kTwoPi * fp;
+        const double denom = 1.0 + alpha / wp;
+        b0 = (1.0 + alpha / wz) / denom;
+        b1 = (1.0 - alpha / wz) / denom;
+        a1 = (1.0 - alpha / wp) / denom;
+    }
+
+    // Exact algebraic inverse of another OnePoleSection (H_inv(z) * H(z) = 1).
+    void SetReciprocalOf(const OnePoleSection& other) noexcept
+    {
+        if (other.b0 == 0.0)
+        {
+            SetUnity();
+            return;
+        }
+        const double invB0 = 1.0 / other.b0;
+        b0 = invB0;
+        b1 = other.a1 * invB0;
+        a1 = other.b1 * invB0;
+    }
+};
+
+// One-pole low-pass matching the analog prototype at DC, Nyquist, and the
+// corner (or quarter-rate when the corner exceeds half-Nyquist). Uses direct
+// signal history (x1, y1) so retuning between blocks does not click.
+struct MatchedPole
+{
+    double b0 = 1.0, b1 = 0.0, a1 = 0.0;
+    double x1 = 0.0, y1 = 0.0;
+
+    void Set(double hz, double rate) noexcept
+    {
+        if (!(rate > 0.0) || !math::IsFinite(hz))
+        {
+            b0 = 1.0;
+            b1 = 0.0;
+            a1 = 0.0;
+            return;
+        }
+        hz = hz < 1.0 ? 1.0 : hz;
+        if (hz >= 100.0 * rate)
+        {
+            b0 = 1.0;
+            b1 = 0.0;
+            a1 = 0.0;
+            return;
+        }
+        const double nyquist = 0.5 * rate;
+        const double match = hz < 0.5 * nyquist ? hz : 0.5 * nyquist;
+        const double rn = nyquist / hz;
+        const double rm = match / hz;
+        const double top = 1.0 / (1.0 + rn * rn);
+        const double sine = math::Sin(math::kPi * match / rate);
+        const double phi = sine * sine;
+        const double q = math::Sqrt((1.0 - phi) * rm * rm * (1.0 + rn * rn) / (phi * (rn * rn - rm * rm)));
+        a1 = (1.0 - q) / (1.0 + q);
+        const double sum = 1.0 + a1;
+        const double difference = math::Sqrt(top) * (1.0 - a1);
+        b0 = 0.5 * (sum + difference);
+        b1 = 0.5 * (sum - difference);
+    }
+
+    void Reset() noexcept
+    {
+        x1 = 0.0;
+        y1 = 0.0;
+    }
+
+    void Flush(double threshold = 1.0e-100) noexcept
+    {
+        if (math::Abs(x1) < threshold)
+            x1 = 0.0;
+        if (math::Abs(y1) < threshold)
+            y1 = 0.0;
+    }
+
+    double Low(double x) noexcept
+    {
+        y1 = math::FlushDenormal(b0 * x + b1 * x1 - a1 * y1);
+        x1 = x;
+        return y1;
+    }
+
+    double Process(double x) noexcept { return Low(x); }
+};
+
+// Two MatchedPole filters stepped side by side in Double2 (alignof <= 8).
+struct MatchedPolePair
+{
+    math::Double2 b0 = math::Double2::Splat(1.0);
+    math::Double2 b1 = math::Double2::Splat(0.0);
+    math::Double2 a1 = math::Double2::Splat(0.0);
+    math::Double2 x1 = math::Double2::Splat(0.0);
+    math::Double2 y1 = math::Double2::Splat(0.0);
+
+    void Set(double leftHz, double rightHz, double rate) noexcept
+    {
+        MatchedPole a;
+        MatchedPole b;
+        a.Set(leftHz, rate);
+        b.Set(rightHz, rate);
+        b0 = math::Double2::Of(a.b0, b.b0);
+        b1 = math::Double2::Of(a.b1, b.b1);
+        a1 = math::Double2::Of(a.a1, b.a1);
+    }
+
+    void Set(double hz, double rate) noexcept { Set(hz, hz, rate); }
+
+    void Reset() noexcept
+    {
+        x1 = math::Double2::Splat(0.0);
+        y1 = math::Double2::Splat(0.0);
+    }
+
+    void Flush(double threshold = 1.0e-100) noexcept
+    {
+        x1 = math::FlushTiny(x1, threshold);
+        y1 = math::FlushTiny(y1, threshold);
+    }
+
+    math::Double2 Low(math::Double2 x) noexcept
+    {
+        y1 = math::FlushDenormal(math::MulSub(math::MulAdd(b1 * x1, b0, x), a1, y1));
+        x1 = x;
+        return y1;
+    }
+
+    math::Double2 Process(math::Double2 x) noexcept { return Low(x); }
+};
+
+// Closed-form first-order section matching |(1 + s tz) / (1 + s tp)|^2 at DC
+// (unity) and at two frequencies f1, f2 (0 < f1 < f2 < rate/2).
+inline void MatchedPoleZero(double tz, double tp, double f1, double f2, double rate,
+                            double& b0, double& b1, double& a1) noexcept
+{
+    if (!(rate > 0.0) || !(f1 > 0.0) || !(f2 > f1) || !(f2 < 0.5 * rate))
+    {
+        b0 = 1.0;
+        b1 = 0.0;
+        a1 = 0.0;
+        return;
+    }
+    const double s1 = math::Sin(math::kPi * f1 / rate);
+    const double phi1 = s1 * s1;
+    const double s2 = math::Sin(math::kPi * f2 / rate);
+    const double phi2 = s2 * s2;
+    const double w1 = math::kTwoPi * f1;
+    const double w2 = math::kTwoPi * f2;
+    const double g1 = (1.0 + (w1 * tz) * (w1 * tz)) / (1.0 + (w1 * tp) * (w1 * tp));
+    const double g2 = (1.0 + (w2 * tz) * (w2 * tz)) / (1.0 + (w2 * tp) * (w2 * tp));
+    if (math::Abs(g1 - g2) < 1.0e-15)
+    {
+        b0 = 1.0;
+        b1 = 0.0;
+        a1 = 0.0;
+        return;
+    }
+    const double r1 = (g1 - 1.0) / phi1;
+    const double r2 = (g2 - 1.0) / phi2;
+    const double v = (r1 - r2) / (g1 - g2);
+    const double u = v * g1 - r1;
+    const auto rootFrom = [](double x) noexcept {
+        const double q = math::Sqrt(1.0 - x > 1.0e-15 ? 1.0 - x : 1.0e-15);
+        return (1.0 - q) / (1.0 + q);
+    };
+    a1 = rootFrom(v);
+    const double zRatio = rootFrom(u);
+    b0 = (1.0 + a1) / (1.0 + zRatio);
+    b1 = b0 * zRatio;
+}
+
+// Vicanek (2019) magnitude-matched one-pole low-pass in difference form:
+// y = x + d, d = (b0 - 1)*(x - x_prev) - a1*d_prev.
+// Exact unity DC, exact low-frequency curvature, matched at min(maxMatchHz, 0.9*Nyquist).
+struct VicanekOnePole
+{
+    struct Coefficients
+    {
+        double a1 = 0.0;
+        double correction = 0.0; // b0 - 1
+    };
+
+    Coefficients coeffs {};
+    double previousInput = 0.0;
+    double difference = 0.0;
+
+    static Coefficients DesignLowPass(double cornerHz, double sampleRate,
+                                      double maxMatchHz = 20000.0) noexcept
+    {
+        if (!(cornerHz > 0.0) || !(sampleRate > 0.0) || !(maxMatchHz > 0.0))
+            return {};
+        const double wm = math::Min(0.9 * math::kPi, math::kTwoPi * maxMatchHz / sampleRate);
+        const double oneMinusCos = 1.0 - math::Cos(wm);
+        if (!(wm > 0.0) || !(oneMinusCos > 0.0))
+            return {};
+        const double beta = 2.0 / (wm * wm) - 1.0 / oneMinusCos;
+        const double wc = math::kTwoPi * cornerHz / sampleRate;
+        const double alpha = beta + 2.0 / (wc * wc);
+        const auto root = [](double value) noexcept {
+            return -value / (1.0 + value + math::Sqrt(1.0 + 2.0 * value));
+        };
+        const double a1 = root(alpha);
+        const double b = root(beta);
+        return { a1, (a1 - b) / (1.0 + b) };
+    }
+
+    void SetLowPass(double cornerHz, double sampleRate, double maxMatchHz = 20000.0) noexcept
+    {
+        coeffs = DesignLowPass(cornerHz, sampleRate, maxMatchHz);
+    }
+
+    void Set(double cornerHz, double sampleRate, double maxMatchHz = 20000.0) noexcept
+    {
+        SetLowPass(cornerHz, sampleRate, maxMatchHz);
+    }
+
+    void Reset() noexcept
+    {
+        previousInput = 0.0;
+        difference = 0.0;
+    }
+
+    void Flush(double threshold = 1.0e-100) noexcept
+    {
+        if (math::Abs(previousInput) < threshold)
+            previousInput = 0.0;
+        if (math::Abs(difference) < threshold)
+            difference = 0.0;
+    }
+
+    double Process(double input, const Coefficients& c) noexcept
+    {
+        difference = math::FlushDenormal(c.correction * (input - previousInput) - c.a1 * difference);
+        previousInput = input;
+        return input + difference;
+    }
+
+    double Process(double input) noexcept { return Process(input, coeffs); }
+};
+
+// Symmetric DC-blocking high-pass filter: H(z) = ((1 + r) / 2) * (1 - z^-1) / (1 - r * z^-1).
+// Zero gain at DC, exact unity magnitude at Nyquist.
+struct DcBlocker
+{
+    double r = 0.0;
+    double gain = 1.0;
+    double x1 = 0.0;
+    double y1 = 0.0;
+
+    void Set(double sampleRate, double cutoffHz = 5.0) noexcept
+    {
+        if (!(sampleRate > 0.0) || !(cutoffHz > 0.0))
+        {
+            r = 0.0;
+            gain = 1.0;
+            return;
+        }
+        const double clampedHz = math::Clamp(cutoffHz, 0.05, sampleRate * 0.45);
+        r = math::Exp(-math::kTwoPi * clampedHz / sampleRate);
+        gain = 0.5 * (1.0 + r);
+    }
+
+    void SetCutoff(double sampleRate, double cutoffHz = 5.0) noexcept
+    {
+        Set(sampleRate, cutoffHz);
+    }
+
+    void Reset() noexcept
+    {
+        x1 = 0.0;
+        y1 = 0.0;
+    }
+
+    void Flush(double threshold = 1.0e-100) noexcept
+    {
+        if (math::Abs(x1) < threshold)
+            x1 = 0.0;
+        if (math::Abs(y1) < threshold)
+            y1 = 0.0;
+    }
+
+    double Process(double x) noexcept
+    {
+        const double y = gain * (x - x1) + r * y1;
+        x1 = x;
+        y1 = math::FlushDenormal(y);
+        return y;
+    }
+};
+
+// Per-sample decay multiplier (y *= pole) voiced at refRate, converted to sampleRate
+// with the same exponential time constant.
+inline double PoleAtRate(double poleAtRef, double sampleRate, double refRate = 88200.0) noexcept
+{
+    if (!(sampleRate > 0.0) || !(refRate > 0.0) || !(poleAtRef > 0.0))
+        return 0.0;
+    return math::Pow(poleAtRef, refRate / sampleRate);
+}
+
+// One-pole smoother coefficient (y += alpha * (x - y)) voiced at refRate,
+// converted to sampleRate with the same exponential time constant.
+inline double SmootherAtRate(double alphaAtRef, double sampleRate, double refRate = 88200.0) noexcept
+{
+    if (!(sampleRate > 0.0) || !(refRate > 0.0))
+        return 1.0;
+    const double oneMinusAlpha = 1.0 - alphaAtRef;
+    if (!(oneMinusAlpha > 0.0))
+        return 1.0;
+    return 1.0 - math::Pow(oneMinusAlpha, refRate / sampleRate);
+}
+
+// Variance left by two cascaded one-pole low-passes y += c * (x - y) driven
+// by unit-variance white noise: c^4 * (1 + r^2) / (1 - r^2)^3, r = 1 - c.
+inline double CascadeVariance(double c) noexcept
+{
+    const double r = 1.0 - c;
+    const double d = 1.0 - r * r;
+    if (!(d > 0.0))
+        return 0.0;
+    return (c * c * c * c) * (1.0 + r * r) / (d * d * d);
+}
+
+} // namespace protocodus::dsp::filters

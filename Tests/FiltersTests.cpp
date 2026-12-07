@@ -5,11 +5,14 @@
 
 #include "Check.h"
 
+#include "ProtocodusDSP/Filters/AnalogFilter.h"
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Filters/DelayLine.h"
 #include "ProtocodusDSP/Filters/Hilbert.h"
+#include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Filters/TptStateVariable.h"
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/Random.h"
 
 #include <array>
 #include <cmath>
@@ -1187,6 +1190,330 @@ void HilbertTransformerQuadratureAndEnvelope()
     CHECK(reset.inPhase == 0.0 && reset.quadrature == 0.0);
 }
 
+template <typename ProcessFn>
+double SteadyStateSineMagnitude(double rate, double hz, int settleSamples, int measureSamples, ProcessFn&& fn)
+{
+    const double w = 2.0 * kPi * hz / rate;
+    double cc = 0.0, ss = 0.0, cs = 0.0, yc = 0.0, ys = 0.0;
+    for (int i = 0; i < settleSamples + measureSamples; ++i)
+    {
+        const double angle = w * static_cast<double>(i);
+        const double x = std::sin(angle);
+        const double y = fn(x);
+        if (i >= settleSamples)
+        {
+            const double c = std::cos(angle);
+            cc += c * c;
+            ss += x * x;
+            cs += c * x;
+            yc += y * c;
+            ys += y * x;
+        }
+    }
+    const double det = cc * ss - cs * cs;
+    const double a = (ss * yc - cs * ys) / det;
+    const double b = (cc * ys - cs * yc) / det;
+    return std::hypot(a, b);
+}
+
+void OnePoleTptAndPairMatchPrototypes()
+{
+    static_assert(alignof(filters::OnePole) <= 8, "OnePole alignment exceeds 8 bytes");
+    static_assert(alignof(filters::OnePolePair) <= 8, "OnePolePair alignment exceeds 8 bytes");
+    static_assert(alignof(filters::OnePoleSection) <= 8, "OnePoleSection alignment exceeds 8 bytes");
+    static_assert(alignof(filters::MatchedPole) <= 8, "MatchedPole alignment exceeds 8 bytes");
+    static_assert(alignof(filters::MatchedPolePair) <= 8, "MatchedPolePair alignment exceeds 8 bytes");
+    static_assert(alignof(filters::VicanekOnePole) <= 8, "VicanekOnePole alignment exceeds 8 bytes");
+    static_assert(alignof(filters::DcBlocker) <= 8, "DcBlocker alignment exceeds 8 bytes");
+
+    const double invSqrt2 = 1.0 / std::sqrt(2.0);
+    for (double fc : { 35.0, 440.0, 5000.0, 14000.0 })
+    {
+        filters::OnePole lp;
+        lp.Set(fc, kRate);
+        const double magAtFc = SteadyStateSineMagnitude(kRate, fc, 8192, 4096, [&](double x) { return lp.Low(x); });
+        CHECK(std::fabs(magAtFc - invSqrt2) < 1.0e-4);
+
+        lp.Reset();
+        const double magDc = SteadyStateSineMagnitude(kRate, 0.0, 8192, 512, [&](double) { return lp.Low(1.0); });
+        // Constant 1.0 steady state:
+        lp.Reset();
+        double dcOut = 0.0;
+        for (int i = 0; i < 16384; ++i)
+            dcOut = lp.Low(1.0);
+        CHECK(std::fabs(dcOut - 1.0) < 1.0e-5);
+        (void)magDc;
+
+        filters::OnePole hp;
+        hp.Set(fc, kRate);
+        const double hpMagAtFc = SteadyStateSineMagnitude(kRate, fc, 8192, 4096, [&](double x) { return hp.High(x); });
+        CHECK(std::fabs(hpMagAtFc - invSqrt2) < 1.0e-4);
+
+        filters::OnePole ap;
+        ap.Set(fc, kRate);
+        const double apMag = SteadyStateSineMagnitude(kRate, fc, 8192, 4096, [&](double x) { return ap.Allpass(x); });
+        CHECK(std::fabs(apMag - 1.0) < 1.0e-4);
+    }
+
+    // FP64 TPT shelf matches YouKnow HighPass semantics and recovers from NaN state.
+    {
+        filters::OnePole sh;
+        sh.Set(180.0, kRate);
+        const double g = std::tan(kPi * 180.0 / kRate);
+        double extState = 0.0;
+        const double lowGain = 1.8;
+        const double highGain = 0.65;
+        for (int i = 0; i < 2048; ++i)
+        {
+            const double x = std::sin(0.07 * i);
+            const double y1 = sh.Shelf(x, lowGain, highGain);
+            const double y2 = filters::OnePole::ProcessShelfFromTan(x, extState, g, lowGain, highGain);
+            CHECK(std::fabs(y1 - y2) < 1.0e-6);
+        }
+        extState = std::numeric_limits<double>::quiet_NaN();
+        const double recovered = filters::OnePole::ProcessShelfFromTan(0.5, extState, g, 0.0, 1.0);
+        CHECK(std::isfinite(recovered) && std::isfinite(extState));
+    }
+
+    // OnePolePair exact lane-by-lane parity with two scalar OnePoles + Flush.
+    {
+        filters::OnePole left, right, leftH, rightH;
+        filters::OnePolePair pair, pairH;
+        left.Set(320.0, kRate);
+        right.Set(4200.0, kRate);
+        leftH.Set(320.0, kRate);
+        rightH.Set(4200.0, kRate);
+        pair.Set(320.0, 4200.0, kRate);
+        pairH.Set(320.0, 4200.0, kRate);
+        for (int i = 0; i < 512; ++i)
+        {
+            const double xl = std::sin(0.05 * i);
+            const double xr = std::cos(0.11 * i);
+            const auto yp = pair.Low(math::Double2::Of(xl, xr));
+            const double yl = left.Low(xl);
+            const double yr = right.Low(xr);
+            CHECK(yp[0] == yl && yp[1] == yr);
+
+            const auto hp = pairH.High(math::Double2::Of(xl, xr));
+            CHECK(hp[0] == leftH.High(xl) && hp[1] == rightH.High(xr));
+            CHECK(std::fabs(hp[0] - (xl - yl)) < 1.0e-12);
+        }
+        pair.s = math::Double2::Of(1.0e-120, -2.5);
+        pair.Flush();
+        CHECK(pair.s[0] == 0.0 && pair.s[1] == -2.5);
+    }
+}
+
+void OnePoleSectionMatchedAndVicanek()
+{
+    // OnePoleSection reciprocal pre/de-emphasis cancellation to 1e-12.
+    {
+        filters::OnePoleSection pre, de;
+        pre.SetPreEmphasisPoleZero(192000.0, 3183.1, 38000.0);
+        de.SetReciprocalOf(pre);
+        for (double f : { 50.0, 1000.0, 12000.0 })
+        {
+            pre.Reset();
+            de.Reset();
+            const double g = SteadyStateSineMagnitude(192000.0, f, 4096, 4096,
+                                                      [&](double x) { return de.Process(pre.Process(x)); });
+            CHECK(std::fabs(g - 1.0) < 1.0e-11);
+        }
+    }
+
+    // MatchedPole & MatchedPolePair against analog 1/(1 + s/wc) up to 20 kHz.
+    {
+        constexpr double kSpacingA = 0.449;
+        constexpr double kSpacingB = 1.506;
+        const double f0s[2] = { 43000.0, 7000.0 };
+        const double boundsDb[2] = { 0.5, 1.6 };
+        for (int k = 0; k < 2; ++k)
+        {
+            filters::MatchedPolePair a, b;
+            a.Set(kSpacingA * f0s[k], kRate);
+            b.Set(kSpacingB * f0s[k], kRate);
+            double worstDb = 0.0;
+            for (double hz = 1000.0; hz <= 20000.0; hz += 1000.0)
+            {
+                a.Reset();
+                b.Reset();
+                const double mag = SteadyStateSineMagnitude(kRate, hz, 2048, 2048, [&](double x) {
+                    return b.Low(a.Low(math::Double2::Splat(x)))[0];
+                });
+                const double gotDb = 20.0 * std::log10(std::fmax(1.0e-12, mag));
+                const double xa = hz / (kSpacingA * f0s[k]);
+                const double xb = hz / (kSpacingB * f0s[k]);
+                const double analogDb = -10.0 * std::log10((1.0 + xa * xa) * (1.0 + xb * xb));
+                worstDb = std::fmax(worstDb, std::fabs(gotDb - analogDb));
+            }
+            CHECK(worstDb < boundsDb[k]);
+        }
+
+        // MatchedPolePair matches scalar MatchedPole lane-by-lane and handles ultrasonic corners.
+        filters::MatchedPole ml, mr;
+        filters::MatchedPolePair mp;
+        ml.Set(900.0, kRate);
+        mr.Set(14000.0, kRate);
+        mp.Set(900.0, 14000.0, kRate);
+        for (int i = 0; i < 256; ++i)
+        {
+            const double xl = std::sin(0.1 * i);
+            const double xr = std::cos(0.2 * i);
+            const auto ym = mp.Low(math::Double2::Of(xl, xr));
+            const double yl = ml.Low(xl);
+            const double yr = mr.Low(xr);
+            CHECK(std::fabs(ym[0] - yl) < 1.0e-14 && std::fabs(ym[1] - yr) < 1.0e-14);
+        }
+
+        filters::MatchedPolePair ultrasonic;
+        ultrasonic.Set(1.5e6, kRate);
+        const auto uOut = ultrasonic.Low(math::Double2::Of(0.5, -0.25));
+        CHECK(std::isfinite(uOut[0]) && std::isfinite(uOut[1]));
+        CHECK(std::fabs(uOut[0] - 0.5) < 0.05 && std::fabs(uOut[1] + 0.25) < 0.05);
+    }
+
+    // MatchedPoleZero on RIAA treble (75 us / 3.18 us) matches analog within 0.45 dB up to 20 kHz.
+    for (double rate : { 44100.0, 48000.0 })
+    {
+        const double tz = 75.0e-6;
+        const double tp = 3.18e-6;
+        const double f1 = 5000.0 < 0.2 * rate ? 5000.0 : 0.2 * rate;
+        const double f2 = 19000.0 < 0.43 * rate ? 19000.0 : 0.43 * rate;
+        double b0 = 1.0, b1 = 0.0, a1 = 0.0;
+        filters::MatchedPoleZero(tz, tp, f1, f2, rate, b0, b1, a1);
+        double worstDb = 0.0;
+        for (double hz : { 20.0, 100.0, 500.0, 1000.0, 5000.0, 10000.0, 15000.0, 20000.0 })
+        {
+            const std::complex<double> z1 = std::polar(1.0, -2.0 * kPi * hz / rate);
+            const double digMag = std::abs((b0 + b1 * z1) / (1.0 + a1 * z1));
+            const double w = 2.0 * kPi * hz;
+            const double anaMag = std::sqrt((1.0 + (w * tz) * (w * tz)) / (1.0 + (w * tp) * (w * tp)));
+            const double errDb = std::fabs(20.0 * std::log10(digMag / anaMag));
+            worstDb = std::fmax(worstDb, errDb);
+        }
+        CHECK(worstDb < 0.45);
+    }
+
+    // VicanekOnePole matches analog 1/(1 + s/wc) at DC, 1 kHz, and 20 kHz, and preserves constants.
+    {
+        const double cornerHz = 28000.0;
+        filters::VicanekOnePole vic;
+        vic.Set(cornerHz, 44100.0);
+        const double matchHz = std::min(20000.0, 0.45 * 44100.0);
+        const double magAtMatch = SteadyStateSineMagnitude(44100.0, matchHz, 1024, 1024,
+                                                           [&](double x) { return vic.Process(x); });
+        const double analogMatch = 1.0 / std::sqrt(1.0 + (matchHz / cornerHz) * (matchHz / cornerHz));
+        CHECK(std::fabs(magAtMatch - analogMatch) < 1.0e-3);
+
+        // Constant input converges to exact constant and stays exact across coefficient changes.
+        vic.Reset();
+        double dc = 0.0;
+        for (int i = 0; i < 2048; ++i)
+            dc = vic.Process(0.75);
+        CHECK(std::fabs(dc - 0.75) < 1.0e-12);
+        vic.Set(8000.0, 44100.0);
+        CHECK(vic.Process(0.75) == 0.75);
+    }
+
+    // DcBlocker removes DC, preserves Nyquist unity, and Rate helpers scale time constants.
+    {
+        filters::DcBlocker dc;
+        dc.SetCutoff(kRate, 15.0);
+        double out = 1.0;
+        for (int i = 0; i < 48000; ++i)
+            out = dc.Process(1.0);
+        CHECK(std::fabs(out) < 1.0e-12);
+        dc.Reset();
+        double nyqErr = 0.0;
+        for (int i = 0; i < 10256; ++i)
+        {
+            const double x = (i & 1) ? -1.0 : 1.0;
+            const double y = dc.Process(x);
+            if (i >= 10000)
+                nyqErr = std::fmax(nyqErr, std::fabs(std::fabs(y) - 1.0));
+        }
+        CHECK(nyqErr < 1.0e-6);
+
+        const double pRef = 0.995;
+        const double pDouble = filters::PoleAtRate(pRef, 176400.0, 88200.0);
+        CHECK(std::fabs(pDouble * pDouble - pRef) < 1.0e-12);
+        const double aRef = 0.05;
+        const double aHalf = filters::SmootherAtRate(aRef, 44100.0, 88200.0);
+        CHECK(std::fabs((1.0 - aHalf) - (1.0 - aRef) * (1.0 - aRef)) < 1.0e-12);
+
+        // CascadeVariance against white noise passed through two cascaded y += c * (x - y) poles.
+        const double c = 0.025;
+        math::Random rng(1234567ULL);
+        double y1 = 0.0, y2 = 0.0, sumSq = 0.0;
+        constexpr int kWarm = 5000, kMeas = 200000;
+        for (int i = 0; i < kWarm + kMeas; ++i)
+        {
+            const double x = rng.Gaussian();
+            y1 += c * (x - y1);
+            y2 += c * (y1 - y2);
+            if (i >= kWarm)
+                sumSq += y2 * y2;
+        }
+        const double ratio = (sumSq / kMeas) / filters::CascadeVariance(c);
+        CHECK(std::fabs(ratio - 1.0) < 0.05);
+    }
+}
+
+void AnalogFilterDiscretizationAndSettling()
+{
+    static_assert(alignof(filters::AnalogFilter<1>) <= 8, "AnalogFilter<1> alignment exceeds 8 bytes");
+    static_assert(alignof(filters::AnalogFilter<4>) <= 8, "AnalogFilter<4> alignment exceeds 8 bytes");
+
+    // 2nd-order Butterworth lowpass H(s) = 1 / (1 + sqrt(2)*(s/wc) + (s/wc)^2).
+    const double fc = 2500.0;
+    const double wc = 2.0 * kPi * fc;
+    filters::AnalogFilter<2> lpf;
+    lpf.Design({ 1.0, 0.0, 0.0 }, { 1.0, std::sqrt(2.0) / wc, 1.0 / (wc * wc) }, kRate, fc);
+
+    // At matchHz == fc, digital response equals analog response (-3.0103 dB) within double rounding.
+    const auto analogEval2 = [&](double hz) {
+        const std::complex<double> s(0.0, 2.0 * kPi * hz);
+        return std::abs(1.0 / (1.0 + std::sqrt(2.0) * (s / wc) + (s * s) / (wc * wc)));
+    };
+    const double magMatch = SteadyStateSineMagnitude(kRate, fc, 4096, 2048,
+                                                     [&](double x) { return lpf.Process(x); });
+    CHECK(std::fabs(magMatch - analogEval2(fc)) < 1.0e-6);
+    lpf.Reset();
+    const double magLow = SteadyStateSineMagnitude(kRate, 200.0, 4096, 2048,
+                                                   [&](double x) { return lpf.Process(x); });
+    CHECK(std::fabs(magLow - analogEval2(200.0)) < 1.0e-3);
+
+    // 3rd-order lead/lag network H(s) = (1 + 2e-4 s + 1e-9 s^2 + 0 s^3) / (1 + 1e-4 s + 5e-9 s^2 + 2e-14 s^3)
+    // prewarped at 6000 Hz matches analog exact at DC and 6000 Hz.
+    filters::AnalogFilter<3> net3;
+    const std::array<double, 4> b3 { 1.0, 2.0e-4, 1.0e-9, 0.0 };
+    const std::array<double, 4> a3 { 1.0, 1.0e-4, 5.0e-9, 2.0e-14 };
+    net3.Design(b3, a3, 96000.0, 6000.0);
+    const auto analogEval3 = [&](double hz) {
+        const std::complex<double> s(0.0, 2.0 * kPi * hz);
+        const std::complex<double> num = b3[0] + b3[1] * s + b3[2] * s * s + b3[3] * s * s * s;
+        const std::complex<double> den = a3[0] + a3[1] * s + a3[2] * s * s + a3[3] * s * s * s;
+        return std::abs(num / den);
+    };
+    const double mag6k = SteadyStateSineMagnitude(96000.0, 6000.0, 4096, 2048,
+                                                  [&](double x) { return net3.Process(x); });
+    CHECK(std::fabs(mag6k - analogEval3(6000.0)) < 1.0e-6);
+
+    // Settled() / CopyStateFrom() / zero-tail flush check.
+    net3.Reset();
+    CHECK(net3.Settled());
+    (void)net3.Process(1.0);
+    CHECK(!net3.Settled());
+    filters::AnalogFilter<3> copy;
+    copy.Design(b3, a3, 96000.0, 6000.0);
+    copy.CopyStateFrom(net3);
+    CHECK(copy.Process(0.25) == net3.Process(0.25));
+    for (int i = 0; i < 40000; ++i)
+        (void)net3.Process(0.0);
+    CHECK(net3.Settled());
+    CHECK(net3.Process(0.0) == 0.0);
+}
+
 } // namespace
 
 int main()
@@ -1201,6 +1528,9 @@ int main()
     TptSvfMultiModeMatchesAnalogPrototypes<double>();
     DelayLineInterpolatorsAndBounds();
     HilbertTransformerQuadratureAndEnvelope();
+    OnePoleTptAndPairMatchPrototypes();
+    OnePoleSectionMatchedAndVicanek();
+    AnalogFilterDiscretizationAndSettling();
     DesignsKeepTheirPrototypes();
     UnityEqualizersKeepTheirPoles();
     RunningPeakRetunesToUnity();
