@@ -137,6 +137,8 @@ Every header, what it gives you, where it came from and who uses it.
 | `Tape/TapeMachine.h` | `TapeMachine`: stereo and mono magnetic tape machine processor with `Thru`/`Input`/`Sync`/`Repro` paths, adaptive 12-pole elliptic halfband oversampling, prewarped NAB/IEC1/IEC2 emphasis and exact reciprocal de-emphasis, AC-biased Jiles-Atherton hysteresis plus a fast allpass-split p-norm behavioral engine, speed-dependent head contour, modulation and cubic oxide noise, quadrature hum, Hermite wow/flutter, AM flutter, crosstalk and VU ballistics | new | — |
 | `Spectral/Fft.h` | Fixed-size zero-allocation `ComplexFft<T, Size>` and packed `RealFft<T, Size>` (`ForwardUnordered`/`InverseUnordered`), runtime `RealPairFft<MaxSize>` with `Double2` radix-4 butterflies & dual-real packing, and WOLA windows (`BuildHannWindow`, `BuildSqrtHannWindow`, `BuildSkewedHannWindow`) | Unrest `Fft.h` / `SpectralEngine`, Reform `Fft.h` | — |
 | `Spectral/PartitionedConvolver.h` | Fixed-capacity zero-allocation uniform partitioned overlap-save convolver (`PartitionedConvolver<T, MaxBlockSize, MaxPartitions>`) with runtime `Prepare(blockSize)` and `alignof <= 8` | Maremba `CloseCapture.h`, Binaurel | — |
+| `Waveshapers/AdaaShaper.h` | Tabulated ADAA1/ADAA2 waveshapers (`AdaaTable<MaxSize>`, `Adaa1`/`Adaa1Pair`, `Adaa2`/`Adaa2Pair`, `DroopCompensator`) with Simpson + Hermite F1/F2 tables, `r = 2 - sqrt(3)` allpass droop compensator, and `Double2` SIMD lanes | Retra `Shaper.h`, Unrest `AnalogStage.cpp` | — |
+| `Oscillators/Blep.h` | Analytic 2-sample `PolyBlep`/`PolyBlamp`, 3-tap minimum-phase `1/sinc^2` `EdgeLevel` compensator, 4-point Lagrange `PolyBlep4`, and fixed-ring Kaiser-sinc `SincStepBuffer<HalfWidth, Phases>` | Ceres `ceres.cpp`, YouKnow `YouKnowChorus.cpp`, Reboot `StepBuffer.h` | — |
 
 ## Planned
 
@@ -147,8 +149,6 @@ when the better copy changes its sound), and delete the product's copy.
 
 | File | What it will give you | Today in |
 | --- | --- | --- |
-| `Oscillators/Blep.h` | analytic `blep`/`blamp`, 3-tap `1/sinc^2` `EdgeLevel`, `BandlimitedTrack`/`bbdPolyBlepResidual`, and `StepBuffer` | Ceres `ceres.cpp` (`blep`/`blamp`/`EdgeLevel`), YouKnow (`BandlimitedTrack`, `bbdPolyBlepResidual`), Reboot (`StepBuffer`) |
-| `Waveshapers/AdaaShaper.h` | tabulated ADAA1/ADAA2 waveshapers (`Adaa1`/`Adaa`/`AdaaPair`) on fixed/caller storage with Simpson+Hermite F1/F2 tables, `r = 2 - sqrt(3)` droop compensation, and `Double2` lanes | Retra `Shaper.h`, Unrest `AnalogStage.cpp` |
 | `Modal/ModalBank.h` | SoA SIMD modal resonator bank with Nyquist `runModesPrecise` deadband fix, AVX2/FMA3 kernels, `GroupKind` run-skipping, and `RateInvariantResonatorGain` | Aculyre `ModeBank.h`, Aculele `AculeleEngine.cpp`, Maremba `DspMath.h`, Acukoto, Acustra, Keyra |
 | `Pickups/MagneticPickup.h` | a magnetic pickup reading a string by the flux law | Electry, Basstra's copy |
 | `Amps/` | the other two preamps and power amps, and three guitar amp models with clean, overdrive and distortion channels | new, for Electry; Basstra adds its bass amps |

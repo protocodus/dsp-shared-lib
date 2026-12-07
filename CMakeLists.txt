@@ -106,6 +106,8 @@ protocodusdsp_suite(Microphones)
 protocodusdsp_suite(Reverbs)
 protocodusdsp_suite(Rigs)
 protocodusdsp_suite(Spectral)
+protocodusdsp_suite(Waveshapers)
+protocodusdsp_suite(Oscillators)
 
 # Speed against the C library, for choosing between implementations. A
 # development-machine figure, never a pass or fail.
