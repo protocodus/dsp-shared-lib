@@ -10,6 +10,7 @@
 #include "ProtocodusDSP/Filters/DelayLine.h"
 #include "ProtocodusDSP/Filters/Hilbert.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
+#include "ProtocodusDSP/Filters/OtaSvf.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
@@ -1813,6 +1814,234 @@ void StringLossAndUnitDcSections()
     }
 }
 
+void TptSvfDouble2ParityAndIndependentLanes()
+{
+    static_assert(alignof(filters::TptSvfCoefficients<math::Double2>) <= 8, "TptSvfCoefficients<Double2> align > 8");
+    static_assert(alignof(filters::TptSvfSection<math::Double2>) <= 8, "TptSvfSection<Double2> align > 8");
+    static_assert(alignof(filters::TptSvf<math::Double2>) <= 8, "TptSvf<Double2> align > 8");
+
+    const double g0 = std::tan(kPi * 800.0 / kRate);
+    const double g1 = std::tan(kPi * 4200.0 / kRate);
+    const double d0 = 1.0 / 0.7;
+    const double d1 = 1.0 / 2.5;
+    const auto c0 = filters::TptSvfCoefficients<double>::FromPrewarped(g0, d0);
+    const auto c1 = filters::TptSvfCoefficients<double>::FromPrewarped(g1, d1);
+    const auto cPair = filters::TptSvfCoefficients<math::Double2>::FromPrewarped(
+        math::Double2::Of(g0, g1), math::Double2::Of(d0, d1));
+
+    double ic10 = 0.0, ic20 = 0.0, ic11 = 0.0, ic21 = 0.0;
+    math::Double2 pIc1 = math::Double2::Splat(0.0);
+    math::Double2 pIc2 = math::Double2::Splat(0.0);
+    for (int n = 0; n < 128; ++n)
+    {
+        const double x0 = std::sin(0.17 * n);
+        const double x1 = std::cos(0.41 * n);
+        const auto o0 = c0.Process(x0, ic10, ic20, [](double s) noexcept { return math::FlushDenormal(s); });
+        const auto o1 = c1.Process(x1, ic11, ic21, [](double s) noexcept { return math::FlushDenormal(s); });
+        const auto oP = cPair.Process(math::Double2::Of(x0, x1), pIc1, pIc2,
+                                      [](math::Double2 s) noexcept { return math::FlushDenormal(s); });
+        CHECK(std::fabs(oP.high[0] - o0.high) < 1.0e-14);
+        CHECK(std::fabs(oP.band[0] - o0.band) < 1.0e-14);
+        CHECK(std::fabs(oP.low[0] - o0.low) < 1.0e-14);
+        CHECK(std::fabs(oP.high[1] - o1.high) < 1.0e-14);
+        CHECK(std::fabs(oP.band[1] - o1.band) < 1.0e-14);
+        CHECK(std::fabs(oP.low[1] - o1.low) < 1.0e-14);
+    }
+
+    for (filters::TptSvfMode mode : {
+             filters::TptSvfMode::LowPass, filters::TptSvfMode::BandPass, filters::TptSvfMode::HighPass,
+             filters::TptSvfMode::Notch, filters::TptSvfMode::AllPass, filters::TptSvfMode::Peak,
+             filters::TptSvfMode::LowShelf, filters::TptSvfMode::HighShelf })
+    {
+        filters::TptSvf<double> sL, sR;
+        filters::TptSvf<math::Double2> sPair;
+        sL.SetCoefficients(filters::TptSvfSection<double>::Design(mode, 650.0, 1.4, 5.5, kRate));
+        sR.SetCoefficients(filters::TptSvfSection<double>::Design(mode, 5200.0, 0.85, -4.0, kRate));
+        sPair.SetCoefficients(filters::TptSvfSection<math::Double2>::Design(
+            mode, math::Double2::Of(650.0, 5200.0), math::Double2::Of(1.4, 0.85),
+            math::Double2::Of(5.5, -4.0), kRate));
+        for (int n = 0; n < 128; ++n)
+        {
+            const double xl = 0.7 * std::sin(0.23 * n);
+            const double xr = 0.6 * std::cos(0.51 * n);
+            const math::Double2 yp = sPair.Process(math::Double2::Of(xl, xr));
+            CHECK(std::fabs(yp[0] - sL.Process(xl)) < 1.0e-14);
+            CHECK(std::fabs(yp[1] - sR.Process(xr)) < 1.0e-14);
+        }
+    }
+}
+
+void BiquadConstSkirtAndResonatorDesigns()
+{
+    for (double hz : { 120.0, 1200.0, 7500.0 })
+    {
+        for (double q : { 0.5, 2.5, 12.0 })
+        {
+            const Biquad skirt = filters::Design(Shape::BandPassConstSkirt, hz, q, 0.0, kRate);
+            CHECK(std::fabs(Gain(skirt, hz) - q) < 1.0e-11);
+            CHECK(DcGain(skirt) < 1.0e-13);
+            CHECK(NyqGain(skirt) < 1.0e-13);
+
+            const double peakGain = 0.37;
+            const Biquad res = filters::DesignResonator(hz, q, peakGain, kRate);
+            CHECK(std::fabs(Gain(res, hz) - peakGain) < 1.0e-11);
+            CHECK(DcGain(res) < 1.0e-13);
+            CHECK(NyqGain(res) < 1.0e-13);
+        }
+    }
+}
+
+void DelayLineDouble2KaiserSincAndCrossfadeTap()
+{
+    static_assert(alignof(filters::DelayLine<math::Double2, 64>) <= 8, "DelayLine<Double2> align > 8");
+    static_assert(alignof(filters::KaiserSincTable<16, 256>) <= 8, "KaiserSincTable align > 8");
+    static_assert(alignof(filters::CrossfadeTap) <= 8, "CrossfadeTap align > 8");
+
+    filters::DelayLine<double, 64> dL, dR;
+    filters::DelayLine<math::Double2, 64> dPair;
+    dL.Clear();
+    dR.Clear();
+    dPair.Clear();
+
+    for (int n = 0; n < 48; ++n)
+    {
+        const double xl = std::sin(0.21 * n);
+        const double xr = std::cos(0.39 * n);
+        dL.Write(xl);
+        dR.Write(xr);
+        dPair.Write(math::Double2::Of(xl, xr));
+    }
+
+    const double delayL = 7.35;
+    const double delayR = 13.82;
+    for (filters::DelayInterpolation mode : {
+             filters::DelayInterpolation::Linear,
+             filters::DelayInterpolation::Hermite3,
+             filters::DelayInterpolation::BSpline3,
+             filters::DelayInterpolation::Lagrange5 })
+    {
+        const math::Double2 yp = dPair.Read(math::Double2::Of(delayL, delayR), mode);
+        CHECK(std::fabs(yp[0] - dL.Read(delayL, mode)) < 1.0e-14);
+        CHECK(std::fabs(yp[1] - dR.Read(delayR, mode)) < 1.0e-14);
+    }
+
+    // KaiserSincTable: integer delay identity and fractional sine reconstruction <= -46 dB at 0.35*fs.
+    auto kaiser = std::make_unique<filters::KaiserSincTable<16, 256>>();
+    filters::DelayLine<double, 64> kLine;
+    kLine.Clear();
+    const double testFreq = 16800.0; // 0.35 * 48000
+    for (int n = 0; n < 64; ++n)
+    {
+        const double s = std::sin(2.0 * kPi * testFreq * static_cast<double>(n) / kRate);
+        kLine.Write(s);
+    }
+    for (double d : { 10.0, 14.0, 21.0 })
+    {
+        const double exact = kLine.ReadTap(static_cast<std::size_t>(d));
+        CHECK(std::fabs(kLine.ReadKaiser(*kaiser, d) - exact) < 1.0e-12);
+    }
+    for (double frac : { 0.13, 0.37, 0.5, 0.81 })
+    {
+        const double d = 15.0 + frac;
+        const double expected = std::sin(2.0 * kPi * testFreq * (63.0 - d) / kRate);
+        const double got = kLine.ReadKaiser(*kaiser, d);
+        CHECK(std::fabs(got - expected) < 0.0055);
+    }
+
+    // ReadKaiser Double2 parity against scalar DelayLine::ReadKaiser.
+    const math::Double2 kPair = dPair.ReadKaiser(*kaiser, math::Double2::Of(11.4, 18.65));
+    CHECK(std::fabs(kPair[0] - dL.ReadKaiser(*kaiser, 11.4)) < 1.0e-14);
+    CHECK(std::fabs(kPair[1] - dR.ReadKaiser(*kaiser, 18.65)) < 1.0e-14);
+
+    // CrossfadeTap: smoothstep fade and mid-fade pending retarget queuing.
+    filters::DelayLine<double, 32> tapLine;
+    for (int n = 0; n < 32; ++n)
+        tapLine.Write(static_cast<double>(n)); // ReadTap(d) == 31 - d
+
+    filters::CrossfadeTap tap;
+    tap.Jump(4);
+    CHECK(tap.Read(tapLine, 0.25) == tapLine.ReadTap(4));
+    tap.Retarget(12);
+    const double step0 = tap.Read(tapLine, 0.25); // mix = 0 -> w = 0 -> tap(4)
+    CHECK(std::fabs(step0 - tapLine.ReadTap(4)) < 1.0e-12);
+    // Mid-fade retarget queues 20 without aborting 4->12.
+    tap.Retarget(20);
+    const double step1 = tap.Read(tapLine, 0.25); // mix = 0.25 -> w = 0.15625
+    const double expected1 = tapLine.ReadTap(4) + 0.15625 * (tapLine.ReadTap(12) - tapLine.ReadTap(4));
+    CHECK(std::fabs(step1 - expected1) < 1.0e-12);
+    (void)tap.Read(tapLine, 0.25); // mix = 0.5
+    (void)tap.Read(tapLine, 0.25); // mix = 0.75 -> reaches 1.0, switches to 12->20
+    const double startQueued = tap.Read(tapLine, 0.25); // mix = 0 on 12->20
+    CHECK(std::fabs(startQueued - tapLine.ReadTap(12)) < 1.0e-12);
+    for (int i = 0; i < 4; ++i)
+        (void)tap.Read(tapLine, 0.25);
+    CHECK(std::fabs(tap.Read(tapLine, 0.25) - tapLine.ReadTap(20)) < 1.0e-12);
+}
+
+void OtaSvfPrototypeNonlinearAndPairParity()
+{
+    static_assert(alignof(filters::OtaSvfNetwork) <= 8, "OtaSvfNetwork align > 8");
+    static_assert(alignof(filters::OtaSvf) <= 8, "OtaSvf align > 8");
+
+    filters::OtaSvfNetwork net;
+    net.Configure(kRate);
+    net.SetResonance(0.5);
+
+    // 1. Small-signal low-pass and high-pass behavior at 1.5 kHz.
+    filters::OtaSvf lp, hp;
+    const double fc = 1500.0;
+    const double drive = 1.0e-4;
+    auto measureGain = [&](filters::OtaSvf& svf, bool isHp, double probeHz) {
+        svf.Reset();
+        const int settle = 2400;
+        const int length = 1200;
+        double sumSq = 0.0;
+        for (int n = 0; n < settle + length; ++n)
+        {
+            const double x = drive * std::sin(2.0 * kPi * probeHz * n / kRate);
+            const double y = svf.Process(x, fc, isHp, net);
+            if (n >= settle)
+                sumSq += y * y;
+        }
+        return std::sqrt(2.0 * sumSq / static_cast<double>(length)) / drive;
+    };
+    const double passGain = 2.0 * net.ratio;
+    CHECK(std::fabs(measureGain(lp, false, 100.0) - passGain) < 0.02 * passGain);
+    CHECK(std::fabs(measureGain(lp, false, fc) - passGain / net.damping) < 0.03 * (passGain / net.damping));
+    CHECK(measureGain(lp, false, 12000.0) < 0.02 * passGain);
+    CHECK(measureGain(hp, true, 12000.0) > 0.80 * passGain && measureGain(hp, true, 12000.0) <= passGain);
+    CHECK(std::fabs(measureGain(hp, true, fc) - passGain / net.damping) < 0.03 * (passGain / net.damping));
+    CHECK(measureGain(hp, true, 50.0) < 0.01 * passGain);
+
+    // 2. Extreme drive + high resonance + high cutoff (exercises bracketed fallback) and floor cutoff.
+    net.SetResonance(1.0);
+    filters::OtaSvf extreme;
+    for (int n = 0; n < 512; ++n)
+    {
+        const double x = 4.0 * std::sin(0.37 * n);
+        const double f = (n < 256) ? 35000.0 : 10.0; // both above-knee decramped and below-floor linear
+        const double y = extreme.Process(x, f, (n & 1) != 0, net);
+        CHECK(std::isfinite(y) && std::fabs(y) < 50.0);
+    }
+
+    // 3. Double2 ProcessPair exact parity with scalar Process.
+    net.SetResonance(0.95);
+    filters::OtaSvf s0, s1, p0, p1;
+    for (int n = 0; n < 256; ++n)
+    {
+        const double x0 = 1.5 * std::sin(0.19 * n);
+        const double x1 = 2.2 * std::cos(0.43 * n);
+        const double f0 = (n < 200) ? 2400.0 : 12.0;
+        const double f1 = (n < 200) ? 18000.0 : 32000.0;
+        const double r0 = s0.Process(x0, f0, false, net);
+        const double r1 = s1.Process(x1, f1, false, net);
+        const math::Double2 rp = filters::OtaSvf::ProcessPair(
+            p0, p1, math::Double2::Of(x0, x1), math::Double2::Of(f0, f1), false, net);
+        CHECK(std::fabs(rp[0] - r0) < 1.0e-13);
+        CHECK(std::fabs(rp[1] - r1) < 1.0e-13);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1833,6 +2062,10 @@ int main()
     ThiranAllpassAndPhaseDelay();
     SecondOrderAllpassDispersion();
     StringLossAndUnitDcSections();
+    TptSvfDouble2ParityAndIndependentLanes();
+    BiquadConstSkirtAndResonatorDesigns();
+    DelayLineDouble2KaiserSincAndCrossfadeTap();
+    OtaSvfPrototypeNonlinearAndPairParity();
     DesignsKeepTheirPrototypes();
     UnityEqualizersKeepTheirPoles();
     RunningPeakRetunesToUnity();

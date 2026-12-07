@@ -479,10 +479,11 @@ enum class Shape
 {
     HighPass,
     LowPass,
-    Peak,      // its gain at the centre, Q its width
-    HighShelf, // its gain above the corner, Q its slope
-    BandPass,  // 0 dB at the centre
-    LowShelf,  // its gain below the corner, Q its slope
+    Peak,               // its gain at the centre, Q its width
+    HighShelf,          // its gain above the corner, Q its slope
+    BandPass,           // 0 dB at the centre
+    LowShelf,           // its gain below the corner, Q its slope
+    BandPassConstSkirt, // constant skirt gain, Q at the centre
 };
 
 // One section as a design: what a fitted curve is written as.
@@ -893,6 +894,13 @@ PROTOCODUSDSP_BIQUAD_FORCE_INLINE Biquad DesignFilter(double hertz, double q, do
         f.b1 = alive ? (-2.0 * b0) : 0.0;
         f.b2 = alive ? b0 : 0.0;
     }
+    else if constexpr (S == Shape::BandPassConstSkirt)
+    {
+        const double b0 = alive ? (poleMoved ? math::Min(0.5, qClean * 0.5 * (1.0 - a2)) : sc * inv) : 0.0;
+        f.b0 = b0;
+        f.b1 = 0.0;
+        f.b2 = -b0;
+    }
     else // BandPass
     {
         const double b0 = alive ? (0.5 * (1.0 - a2)) : 0.0;
@@ -1044,13 +1052,25 @@ PROTOCODUSDSP_BIQUAD_FORCE_INLINE Biquad Design(Shape shape, double hertz, doubl
 {
     switch (shape)
     {
-    case Shape::HighPass:  return detail::DesignFilter<Shape::HighPass>(hertz, q, sampleRate);
-    case Shape::LowPass:   return detail::DesignFilter<Shape::LowPass>(hertz, q, sampleRate);
-    case Shape::Peak:      return detail::DesignPeak(hertz, q, decibels, sampleRate);
-    case Shape::HighShelf: return detail::DesignShelf<Shape::HighShelf>(hertz, q, decibels, sampleRate);
-    case Shape::LowShelf:  return detail::DesignShelf<Shape::LowShelf>(hertz, q, decibels, sampleRate);
-    default:               return detail::DesignFilter<Shape::BandPass>(hertz, q, sampleRate);
+    case Shape::HighPass:           return detail::DesignFilter<Shape::HighPass>(hertz, q, sampleRate);
+    case Shape::LowPass:            return detail::DesignFilter<Shape::LowPass>(hertz, q, sampleRate);
+    case Shape::Peak:               return detail::DesignPeak(hertz, q, decibels, sampleRate);
+    case Shape::HighShelf:          return detail::DesignShelf<Shape::HighShelf>(hertz, q, decibels, sampleRate);
+    case Shape::LowShelf:           return detail::DesignShelf<Shape::LowShelf>(hertz, q, decibels, sampleRate);
+    case Shape::BandPassConstSkirt: return detail::DesignFilter<Shape::BandPassConstSkirt>(hertz, q, sampleRate);
+    default:                        return detail::DesignFilter<Shape::BandPass>(hertz, q, sampleRate);
     }
+}
+
+// Bilinear-prewarped constant-peak modal resonator biquad: |H(hertz)| = peakGain,
+// zero at DC and Nyquist, with poles matching Shape::BandPass at (hertz, q).
+inline Biquad DesignResonator(double hertz, double q, double peakGain, double sampleRate) noexcept
+{
+    Biquad f = detail::DesignFilter<Shape::BandPass>(hertz, q, sampleRate);
+    const double g = detail::IsNotNaN(peakGain) && math::IsFinite(peakGain) ? peakGain : 0.0;
+    f.b0 *= g;
+    f.b2 = -f.b0;
+    return f;
 }
 
 inline Biquad Design(const Section& s, double sampleRate) noexcept

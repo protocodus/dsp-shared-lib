@@ -2,13 +2,15 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
 
 #include <type_traits>
 
 namespace protocodus::dsp::filters {
 
 // Zavalishin's topology-preserving trapezoidal state-variable filter.
-// T retains the caller's sample precision throughout the recurrence.
+// T retains the caller's sample precision throughout the recurrence,
+// supporting scalar (float, double) and packed Double2 stereo lanes.
 template <typename T>
 struct TptSvfBands
 {
@@ -16,13 +18,24 @@ struct TptSvfBands
 };
 
 namespace detail {
+
 struct DefaultTptProducts {};
+
+template <typename T>
+inline T TptSplat(double x) noexcept
+{
+    if constexpr (std::is_same<T, math::Double2>::value)
+        return math::Double2::Splat(x);
+    else
+        return static_cast<T>(x);
+}
+
 } // namespace detail
 
-// Sample may be a scalar or a SIMD sample. Coefficients may be shared by
-// the lanes or supplied per lane. ic1 and ic2 are distinct state values.
-// SIMD wrappers with an explicit multiply-add may pass their splatted two
-// and addProduct(addend, a, b) to retain their contraction boundaries.
+// Sample may be a scalar or a SIMD sample (e.g. Double2, Float4). Coefficients
+// may be shared by the lanes or supplied per lane. ic1 and ic2 are distinct
+// state values. SIMD wrappers with an explicit multiply-add may pass their
+// splatted two and addProduct(addend, a, b) to retain their contraction boundaries.
 template <typename Sample, typename Coefficient, typename Two = int,
           typename AddProduct = detail::DefaultTptProducts>
 inline TptSvfBands<Sample> TptSvfStep(Sample input, Coefficient a1, Coefficient a2,
@@ -41,8 +54,17 @@ inline TptSvfBands<Sample> TptSvfStep(Sample input, Coefficient a1, Coefficient 
         out.band = addProduct(a1 * ic1, a2, v3);
         out.low = addProduct(ic2, a2, ic1) + a3 * v3;
     }
-    ic1 = two * out.band - ic1;
-    ic2 = two * out.low - ic2;
+    if constexpr (std::is_same<Sample, math::Double2>::value && std::is_same<Two, int>::value)
+    {
+        const math::Double2 twoVec = math::Double2::Splat(static_cast<double>(two));
+        ic1 = twoVec * out.band - ic1;
+        ic2 = twoVec * out.low - ic2;
+    }
+    else
+    {
+        ic1 = two * out.band - ic1;
+        ic2 = two * out.low - ic2;
+    }
     return out;
 }
 
@@ -55,8 +77,17 @@ inline Sample TptBandpassStep(Sample input, Coefficient a1, Coefficient a2,
     const Sample v3 = input - ic2;
     const Sample band = a1 * ic1 + a2 * v3;
     const Sample increment = a2 * ic1 + a3 * v3;
-    ic1 = 2 * band - ic1;
-    ic2 += 2 * increment;
+    if constexpr (std::is_same<Sample, math::Double2>::value)
+    {
+        const math::Double2 twoVec = math::Double2::Splat(2.0);
+        ic1 = twoVec * band - ic1;
+        ic2 += twoVec * increment;
+    }
+    else
+    {
+        ic1 = 2 * band - ic1;
+        ic2 += 2 * increment;
+    }
     return band;
 }
 
@@ -83,9 +114,17 @@ struct TptSvfCoefficients
     // cutoff clamping, prewarping and control-rate coefficient updates.
     static TptSvfCoefficients FromPrewarped(T g, T damping) noexcept
     {
-        const T a1 = T(1) / (T(1) + g * (g + damping));
+        const T one = detail::TptSplat<T>(1.0);
+        const T a1 = one / (one + g * (g + damping));
         const T a2 = g * a1;
         return { damping, a1, a2, g * a2 };
+    }
+
+    // Broadcast scalar prewarped parameters when T is a SIMD lane type (e.g. Double2).
+    template <typename U = T, typename std::enable_if<std::is_same<U, math::Double2>::value, int>::type = 0>
+    static TptSvfCoefficients FromPrewarped(double g, double damping) noexcept
+    {
+        return FromPrewarped(math::Double2::Splat(g), math::Double2::Splat(damping));
     }
 
     // Coefficients may be shared across channels. Each channel supplies its
@@ -114,20 +153,33 @@ enum class TptSvfMode
 
 // Multi-mode trapezoidal state-variable filter coefficients and mixer weights.
 // Coefficients are safe to update every sample without resetting integrator state.
+// Supports float, double, and packed Double2 (with shared or per-lane parameters).
 template <typename T>
 struct TptSvfSection
 {
-    T a1 = T(0);
-    T a2 = T(0);
-    T a3 = T(0);
-    T m0 = T(1);
-    T m1 = T(0);
-    T m2 = T(0);
+    T a1 = detail::TptSplat<T>(0.0);
+    T a2 = detail::TptSplat<T>(0.0);
+    T a3 = detail::TptSplat<T>(0.0);
+    T m0 = detail::TptSplat<T>(1.0);
+    T m1 = detail::TptSplat<T>(0.0);
+    T m2 = detail::TptSplat<T>(0.0);
 
-    static TptSvfSection FromPrewarped(TptSvfMode mode, T g, T q, T amplitudeSqrt = T(1)) noexcept
+    static TptSvfSection FromPrewarped(TptSvfMode mode, T g, T q,
+                                       T amplitudeSqrt = detail::TptSplat<T>(1.0)) noexcept
     {
-        return FromPrewarpedDouble(mode, static_cast<double>(g), static_cast<double>(q),
-                                   static_cast<double>(amplitudeSqrt));
+        if constexpr (std::is_same<T, math::Double2>::value)
+        {
+            const TptSvfSection<double> s0 = TptSvfSection<double>::FromPrewarped(
+                mode, g[0], q[0], amplitudeSqrt[0]);
+            const TptSvfSection<double> s1 = TptSvfSection<double>::FromPrewarped(
+                mode, g[1], q[1], amplitudeSqrt[1]);
+            return FromPair(s0, s1);
+        }
+        else
+        {
+            return FromPrewarpedDouble(mode, static_cast<double>(g), static_cast<double>(q),
+                                       static_cast<double>(amplitudeSqrt));
+        }
     }
 
     static TptSvfSection DesignFromAmplitude(TptSvfMode mode, double hertz, double q, double amplitudeSqrt,
@@ -137,13 +189,35 @@ struct TptSvfSection
             return {};
         const double ratio = math::Clamp(hertz / sampleRate, 1.0e-6, 0.49);
         const double g = math::Tan(math::kPi * ratio);
-        return FromPrewarpedDouble(mode, g, q, amplitudeSqrt);
+        if constexpr (std::is_same<T, math::Double2>::value)
+            return Broadcast(TptSvfSection<double>::FromPrewarped(mode, g, q, amplitudeSqrt));
+        else
+            return FromPrewarpedDouble(mode, g, q, amplitudeSqrt);
     }
 
     static TptSvfSection Design(TptSvfMode mode, double hertz, double q, double decibels, double sampleRate) noexcept
     {
         const double a = math::IsFinite(decibels) ? math::DecibelsToGain(0.5 * math::Clamp(decibels, -120.0, 120.0)) : 1.0;
         return DesignFromAmplitude(mode, hertz, q, a, sampleRate);
+    }
+
+    // Per-lane Double2 designs when left/right channels have independent frequency, Q, or gain.
+    template <typename U = T, typename std::enable_if<std::is_same<U, math::Double2>::value, int>::type = 0>
+    static TptSvfSection DesignFromAmplitude(TptSvfMode mode, math::Double2 hertz, math::Double2 q,
+                                             math::Double2 amplitudeSqrt, double sampleRate) noexcept
+    {
+        return FromPair(
+            TptSvfSection<double>::DesignFromAmplitude(mode, hertz[0], q[0], amplitudeSqrt[0], sampleRate),
+            TptSvfSection<double>::DesignFromAmplitude(mode, hertz[1], q[1], amplitudeSqrt[1], sampleRate));
+    }
+
+    template <typename U = T, typename std::enable_if<std::is_same<U, math::Double2>::value, int>::type = 0>
+    static TptSvfSection Design(TptSvfMode mode, math::Double2 hertz, math::Double2 q,
+                                math::Double2 decibels, double sampleRate) noexcept
+    {
+        return FromPair(
+            TptSvfSection<double>::Design(mode, hertz[0], q[0], decibels[0], sampleRate),
+            TptSvfSection<double>::Design(mode, hertz[1], q[1], decibels[1], sampleRate));
     }
 
     template <typename Flush>
@@ -161,6 +235,35 @@ struct TptSvfSection
     }
 
 private:
+    friend struct TptSvfSection<math::Double2>;
+
+    static TptSvfSection Broadcast(const TptSvfSection<double>& s) noexcept
+    {
+        return {
+            detail::TptSplat<T>(s.a1), detail::TptSplat<T>(s.a2), detail::TptSplat<T>(s.a3),
+            detail::TptSplat<T>(s.m0), detail::TptSplat<T>(s.m1), detail::TptSplat<T>(s.m2)
+        };
+    }
+
+    static TptSvfSection FromPair(const TptSvfSection<double>& s0, const TptSvfSection<double>& s1) noexcept
+    {
+        if constexpr (std::is_same<T, math::Double2>::value)
+        {
+            return {
+                math::Double2::Of(s0.a1, s1.a1),
+                math::Double2::Of(s0.a2, s1.a2),
+                math::Double2::Of(s0.a3, s1.a3),
+                math::Double2::Of(s0.m0, s1.m0),
+                math::Double2::Of(s0.m1, s1.m1),
+                math::Double2::Of(s0.m2, s1.m2)
+            };
+        }
+        else
+        {
+            return Broadcast(s0);
+        }
+    }
+
     static TptSvfSection FromPrewarpedDouble(TptSvfMode mode, double gRaw, double qRaw, double aRaw) noexcept
     {
         if (!math::IsFinite(gRaw) || !(gRaw > 0.0))
@@ -250,10 +353,20 @@ private:
             };
         }
 
-        return {
-            static_cast<T>(ca1), static_cast<T>(ca2), static_cast<T>(ca3),
-            static_cast<T>(cm0), static_cast<T>(cm1), static_cast<T>(cm2)
-        };
+        if constexpr (std::is_same<T, math::Double2>::value)
+        {
+            return {
+                math::Double2::Splat(ca1), math::Double2::Splat(ca2), math::Double2::Splat(ca3),
+                math::Double2::Splat(cm0), math::Double2::Splat(cm1), math::Double2::Splat(cm2)
+            };
+        }
+        else
+        {
+            return {
+                static_cast<T>(ca1), static_cast<T>(ca2), static_cast<T>(ca3),
+                static_cast<T>(cm0), static_cast<T>(cm1), static_cast<T>(cm2)
+            };
+        }
     }
 };
 
@@ -262,8 +375,8 @@ template <typename T>
 struct TptSvf
 {
     TptSvfSection<T> coeffs {};
-    T ic1 {};
-    T ic2 {};
+    T ic1 = detail::TptSplat<T>(0.0);
+    T ic2 = detail::TptSplat<T>(0.0);
 
     void SetCoefficients(const TptSvfSection<T>& next) noexcept { coeffs = next; }
 
@@ -275,8 +388,8 @@ struct TptSvf
 
     void Clear() noexcept
     {
-        ic1 = T(0);
-        ic2 = T(0);
+        ic1 = detail::TptSplat<T>(0.0);
+        ic2 = detail::TptSplat<T>(0.0);
     }
 
     T Process(T input) noexcept { return coeffs.Process(input, ic1, ic2); }

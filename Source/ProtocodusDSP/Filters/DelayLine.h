@@ -2,14 +2,47 @@
 
 // Fixed-storage power-of-two delay line with fractional-delay polynomial
 // interpolators (linear, cubic Hermite, cubic B-spline, and 5th-order
-// six-point Lagrange).
+// six-point Lagrange), packed Double2 interpolation, Kaiser-windowed sinc
+// table (KaiserSincTable<Taps, Phases>), and smoothstep integer CrossfadeTap.
 
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
 
 #include <array>
 #include <cstddef>
+#include <type_traits>
 
 namespace protocodus::dsp::filters {
+
+namespace detail {
+
+template <typename T>
+inline T DelaySplat(double x) noexcept
+{
+    if constexpr (std::is_same<T, math::Double2>::value)
+        return math::Double2::Splat(x);
+    else if constexpr (std::is_same<T, math::Float2>::value)
+        return math::Float2::Splat(static_cast<float>(x));
+    else if constexpr (std::is_same<T, math::Float4>::value)
+        return math::Float4::Splat(static_cast<float>(x));
+    else
+        return static_cast<T>(x);
+}
+
+template <typename T>
+struct DelayScalarTrait
+{
+    using Type = T;
+};
+
+template <>
+struct DelayScalarTrait<math::Double2>
+{
+    using Type = double;
+};
+
+} // namespace detail
 
 template <typename T>
 inline T InterpolateLinear(T y0, T y1, T t) noexcept
@@ -21,38 +54,40 @@ template <typename T>
 inline T InterpolateHermite3(T ym1, T y0, T y1, T y2, T t) noexcept
 {
     const T c0 = y0;
-    const T c1 = T(0.5) * (y1 - ym1);
-    const T c2 = ym1 - T(2.5) * y0 + T(2.0) * y1 - T(0.5) * y2;
-    const T c3 = T(0.5) * (y2 - ym1) + T(1.5) * (y0 - y1);
+    const T c1 = detail::DelaySplat<T>(0.5) * (y1 - ym1);
+    const T c2 = ym1 - detail::DelaySplat<T>(2.5) * y0 + detail::DelaySplat<T>(2.0) * y1
+               - detail::DelaySplat<T>(0.5) * y2;
+    const T c3 = detail::DelaySplat<T>(0.5) * (y2 - ym1) + detail::DelaySplat<T>(1.5) * (y0 - y1);
     return ((c3 * t + c2) * t + c1) * t + c0;
 }
 
 template <typename T>
 inline T InterpolateBSpline3(T ym1, T y0, T y1, T y2, T t) noexcept
 {
-    const T c0 = (ym1 + T(4.0) * y0 + y1) * (T(1.0) / T(6.0));
-    const T c1 = T(0.5) * (y1 - ym1);
-    const T c2 = T(0.5) * (ym1 - T(2.0) * y0 + y1);
-    const T c3 = (y2 - T(3.0) * y1 + T(3.0) * y0 - ym1) * (T(1.0) / T(6.0));
+    const T oneSixth = detail::DelaySplat<T>(1.0 / 6.0);
+    const T c0 = (ym1 + detail::DelaySplat<T>(4.0) * y0 + y1) * oneSixth;
+    const T c1 = detail::DelaySplat<T>(0.5) * (y1 - ym1);
+    const T c2 = detail::DelaySplat<T>(0.5) * (ym1 - detail::DelaySplat<T>(2.0) * y0 + y1);
+    const T c3 = (y2 - detail::DelaySplat<T>(3.0) * y1 + detail::DelaySplat<T>(3.0) * y0 - ym1) * oneSixth;
     return ((c3 * t + c2) * t + c1) * t + c0;
 }
 
 template <typename T>
 inline T InterpolateLagrange5(T ym2, T ym1, T y0, T y1, T y2, T y3, T t) noexcept
 {
-    const T dm2 = t + T(2.0);
-    const T dm1 = t + T(1.0);
+    const T dm2 = t + detail::DelaySplat<T>(2.0);
+    const T dm1 = t + detail::DelaySplat<T>(1.0);
     const T d0 = t;
-    const T d1 = t - T(1.0);
-    const T d2 = t - T(2.0);
-    const T d3 = t - T(3.0);
+    const T d1 = t - detail::DelaySplat<T>(1.0);
+    const T d2 = t - detail::DelaySplat<T>(2.0);
+    const T d3 = t - detail::DelaySplat<T>(3.0);
 
-    const T wm2 = (T(-1.0) / T(120.0)) * dm1 * d0 * d1 * d2 * d3;
-    const T wm1 = (T(1.0) / T(24.0)) * dm2 * d0 * d1 * d2 * d3;
-    const T w0 = (T(-1.0) / T(12.0)) * dm2 * dm1 * d1 * d2 * d3;
-    const T w1 = (T(1.0) / T(12.0)) * dm2 * dm1 * d0 * d2 * d3;
-    const T w2 = (T(-1.0) / T(24.0)) * dm2 * dm1 * d0 * d1 * d3;
-    const T w3 = (T(1.0) / T(120.0)) * dm2 * dm1 * d0 * d1 * d2;
+    const T wm2 = detail::DelaySplat<T>(-1.0 / 120.0) * dm1 * d0 * d1 * d2 * d3;
+    const T wm1 = detail::DelaySplat<T>(1.0 / 24.0) * dm2 * d0 * d1 * d2 * d3;
+    const T w0 = detail::DelaySplat<T>(-1.0 / 12.0) * dm2 * dm1 * d1 * d2 * d3;
+    const T w1 = detail::DelaySplat<T>(1.0 / 12.0) * dm2 * dm1 * d0 * d2 * d3;
+    const T w2 = detail::DelaySplat<T>(-1.0 / 24.0) * dm2 * dm1 * d0 * d1 * d3;
+    const T w3 = detail::DelaySplat<T>(1.0 / 120.0) * dm2 * dm1 * d0 * d1 * d2;
 
     return wm2 * ym2 + wm1 * ym1 + w0 * y0 + w1 * y1 + w2 * y2 + w3 * y3;
 }
@@ -65,18 +100,168 @@ enum class DelayInterpolation
     Lagrange5
 };
 
+// Kaiser-windowed sinc fractional interpolation table (default 16 taps x 256 phases,
+// beta = 5.0), using zero libm calls and Double2 SIMD accumulation.
+template <std::size_t Taps = 16, std::size_t Phases = 256>
+class KaiserSincTable
+{
+    static_assert(Taps >= 4 && (Taps & 1u) == 0, "Taps must be an even integer >= 4");
+    static_assert(Phases >= 1, "Phases must be >= 1");
+
+public:
+    static constexpr std::size_t kTaps = Taps;
+    static constexpr std::size_t kPhases = Phases;
+    static constexpr std::size_t kBefore = Taps / 2 - 1;
+
+    explicit KaiserSincTable(double beta = 5.0) noexcept { Prepare(beta); }
+
+    void Prepare(double beta = 5.0) noexcept
+    {
+        const double besselBeta = BesselI0(beta);
+        const double halfSpan = static_cast<double>(Taps / 2);
+        for (std::size_t p = 0; p <= Phases; ++p)
+        {
+            const double fraction = static_cast<double>(p) / static_cast<double>(Phases);
+            double total = 0.0;
+            for (std::size_t t = 0; t < Taps; ++t)
+            {
+                const double x = static_cast<double>(static_cast<std::ptrdiff_t>(t) - static_cast<std::ptrdiff_t>(kBefore))
+                               - fraction;
+                const double r = x / halfSpan;
+                const double r2 = r * r;
+                const double window = r2 >= 1.0 ? 0.0 : BesselI0(beta * math::Sqrt(1.0 - r2)) / besselBeta;
+                const double sinc = math::Abs(x) < 1.0e-12 ? 1.0 : math::SinTurns(0.5 * x) / (math::kPi * x);
+                const double coeff = sinc * window;
+                rows_[p][t] = coeff;
+                total += coeff;
+            }
+            const double invTotal = total != 0.0 ? (1.0 / total) : 1.0;
+            for (std::size_t t = 0; t < Taps; ++t)
+                rows_[p][t] *= invTotal;
+        }
+        for (std::size_t p = 0; p <= Phases; ++p)
+        {
+            const std::size_t nextP = p < Phases ? (p + 1) : p;
+            for (std::size_t t = 0; t < Taps; ++t)
+                delta_[p][t] = rows_[nextP][t] - rows_[p][t];
+        }
+    }
+
+    void TapsOut(double fraction, double* out) const noexcept
+    {
+        if (out == nullptr)
+            return;
+        const double f = math::Clamp(fraction, 0.0, 1.0);
+        const double p = f * static_cast<double>(Phases);
+        const std::size_t i = math::Min(static_cast<std::size_t>(p), Phases);
+        const double t = p - static_cast<double>(i);
+        const double* a = rows_[i].data();
+        const double* d = delta_[i].data();
+        for (std::size_t k = 0; k < Taps; ++k)
+            out[k] = a[k] + d[k] * t;
+    }
+
+    // Convolve `Taps` chronological samples (samples[kBefore] is just before read point)
+    // at fractional offset `fraction` in [0, 1].
+    double Read(double fraction, const double* samples) const noexcept
+    {
+        const double f = math::Clamp(fraction, 0.0, 1.0);
+        const double p = f * static_cast<double>(Phases);
+        const std::size_t i = math::Min(static_cast<std::size_t>(p), Phases);
+        const math::Double2 t = math::Double2::Splat(p - static_cast<double>(i));
+        const double* a = rows_[i].data();
+        const double* d = delta_[i].data();
+        double sum = 0.0;
+        for (std::size_t k = 0; k < Taps; k += 2)
+        {
+            const math::Double2 tap = math::Double2::Load(a + k) + math::Double2::Load(d + k) * t;
+            sum += tap[0] * samples[k];
+            sum += tap[1] * samples[k + 1];
+        }
+        return sum;
+    }
+
+    // Two independent reads in Double2 lanes.
+    math::Double2 ReadPair(double fractionLeft, const double* left,
+                           double fractionRight, const double* right) const noexcept
+    {
+        const double fl = math::Clamp(fractionLeft, 0.0, 1.0);
+        const double fr = math::Clamp(fractionRight, 0.0, 1.0);
+        const double p = fl * static_cast<double>(Phases);
+        const double q = fr * static_cast<double>(Phases);
+        const std::size_t i = math::Min(static_cast<std::size_t>(p), Phases);
+        const std::size_t j = math::Min(static_cast<std::size_t>(q), Phases);
+        const math::Double2 t = math::Double2::Splat(p - static_cast<double>(i));
+        const math::Double2 u = math::Double2::Splat(q - static_cast<double>(j));
+        const double* a = rows_[i].data();
+        const double* b = delta_[i].data();
+        const double* c = rows_[j].data();
+        const double* d = delta_[j].data();
+        math::Double2 sum = math::Double2::Splat(0.0);
+        for (std::size_t k = 0; k < Taps; k += 2)
+        {
+            const math::Double2 tapL = math::Double2::Load(a + k) + math::Double2::Load(b + k) * t;
+            const math::Double2 tapR = math::Double2::Load(c + k) + math::Double2::Load(d + k) * u;
+            const math::Double2 sL = math::Double2::Load(left + k);
+            const math::Double2 sR = math::Double2::Load(right + k);
+            sum += math::Low(tapL, tapR) * math::Low(sL, sR);
+            sum += math::High(tapL, tapR) * math::High(sL, sR);
+        }
+        return sum;
+    }
+
+    // Two channels read at the same fractional offset: interpolates taps once.
+    math::Double2 ReadBoth(double fraction, const double* left, const double* right) const noexcept
+    {
+        const double f = math::Clamp(fraction, 0.0, 1.0);
+        const double p = f * static_cast<double>(Phases);
+        const std::size_t i = math::Min(static_cast<std::size_t>(p), Phases);
+        const math::Double2 t = math::Double2::Splat(p - static_cast<double>(i));
+        const double* a = rows_[i].data();
+        const double* b = delta_[i].data();
+        math::Double2 sum = math::Double2::Splat(0.0);
+        for (std::size_t k = 0; k < Taps; k += 2)
+        {
+            const math::Double2 tap = math::Double2::Load(a + k) + math::Double2::Load(b + k) * t;
+            const math::Double2 sL = math::Double2::Load(left + k);
+            const math::Double2 sR = math::Double2::Load(right + k);
+            sum += math::Double2::Splat(tap[0]) * math::Low(sL, sR);
+            sum += math::Double2::Splat(tap[1]) * math::High(sL, sR);
+        }
+        return sum;
+    }
+
+private:
+    static double BesselI0(double x) noexcept
+    {
+        double sum = 1.0;
+        double term = 1.0;
+        for (int k = 1; k < 30; ++k)
+        {
+            const double halfXOverK = x / (2.0 * static_cast<double>(k));
+            term *= halfXOverK * halfXOverK;
+            sum += term;
+        }
+        return sum;
+    }
+
+    std::array<std::array<double, Taps>, Phases + 1> rows_ {};
+    std::array<std::array<double, Taps>, Phases + 1> delta_ {};
+};
+
 template <typename T, std::size_t Capacity>
 class DelayLine
 {
     static_assert(Capacity >= 8 && (Capacity & (Capacity - 1)) == 0, "Capacity must be a power of two >= 8");
 
 public:
+    using ScalarDelay = typename detail::DelayScalarTrait<T>::Type;
     static constexpr std::size_t kCapacity = Capacity;
     static constexpr std::size_t kMask = Capacity - 1;
 
     void Clear() noexcept
     {
-        buffer_.fill(T(0));
+        buffer_.fill(detail::DelaySplat<T>(0.0));
         writeIndex_ = 0;
     }
 
@@ -93,44 +278,47 @@ public:
         return buffer_[(writeIndex_ - 1 - clamped) & kMask];
     }
 
-    T ReadLinear(T delaySamples) const noexcept
+    T ReadLinear(ScalarDelay delaySamples) const noexcept
     {
         constexpr std::size_t maxBase = Capacity - 2;
-        const T safe = ClampDelay(delaySamples, T(0), static_cast<T>(maxBase));
+        const ScalarDelay safe = ClampDelay(delaySamples, ScalarDelay(0), static_cast<ScalarDelay>(maxBase));
         const std::size_t base = math::Min(static_cast<std::size_t>(safe), maxBase);
-        const T frac = safe - static_cast<T>(base);
-        return InterpolateLinear(ReadTap(base), ReadTap(base + 1), frac);
+        const ScalarDelay frac = safe - static_cast<ScalarDelay>(base);
+        return InterpolateLinear(ReadTap(base), ReadTap(base + 1), detail::DelaySplat<T>(static_cast<double>(frac)));
     }
 
-    T ReadHermite3(T delaySamples) const noexcept
+    T ReadHermite3(ScalarDelay delaySamples) const noexcept
     {
         constexpr std::size_t maxBase = Capacity - 3;
-        const T safe = ClampDelay(delaySamples, T(1), static_cast<T>(maxBase));
+        const ScalarDelay safe = ClampDelay(delaySamples, ScalarDelay(1), static_cast<ScalarDelay>(maxBase));
         const std::size_t base = math::Clamp(static_cast<std::size_t>(safe), std::size_t(1), maxBase);
-        const T frac = safe - static_cast<T>(base);
-        return InterpolateHermite3(ReadTap(base - 1), ReadTap(base), ReadTap(base + 1), ReadTap(base + 2), frac);
+        const ScalarDelay frac = safe - static_cast<ScalarDelay>(base);
+        return InterpolateHermite3(ReadTap(base - 1), ReadTap(base), ReadTap(base + 1), ReadTap(base + 2),
+                                   detail::DelaySplat<T>(static_cast<double>(frac)));
     }
 
-    T ReadBSpline3(T delaySamples) const noexcept
+    T ReadBSpline3(ScalarDelay delaySamples) const noexcept
     {
         constexpr std::size_t maxBase = Capacity - 3;
-        const T safe = ClampDelay(delaySamples, T(1), static_cast<T>(maxBase));
+        const ScalarDelay safe = ClampDelay(delaySamples, ScalarDelay(1), static_cast<ScalarDelay>(maxBase));
         const std::size_t base = math::Clamp(static_cast<std::size_t>(safe), std::size_t(1), maxBase);
-        const T frac = safe - static_cast<T>(base);
-        return InterpolateBSpline3(ReadTap(base - 1), ReadTap(base), ReadTap(base + 1), ReadTap(base + 2), frac);
+        const ScalarDelay frac = safe - static_cast<ScalarDelay>(base);
+        return InterpolateBSpline3(ReadTap(base - 1), ReadTap(base), ReadTap(base + 1), ReadTap(base + 2),
+                                   detail::DelaySplat<T>(static_cast<double>(frac)));
     }
 
-    T ReadLagrange5(T delaySamples) const noexcept
+    T ReadLagrange5(ScalarDelay delaySamples) const noexcept
     {
         constexpr std::size_t maxBase = Capacity - 4;
-        const T safe = ClampDelay(delaySamples, T(2), static_cast<T>(maxBase));
+        const ScalarDelay safe = ClampDelay(delaySamples, ScalarDelay(2), static_cast<ScalarDelay>(maxBase));
         const std::size_t base = math::Clamp(static_cast<std::size_t>(safe), std::size_t(2), maxBase);
-        const T frac = safe - static_cast<T>(base);
+        const ScalarDelay frac = safe - static_cast<ScalarDelay>(base);
         return InterpolateLagrange5(ReadTap(base - 2), ReadTap(base - 1), ReadTap(base), ReadTap(base + 1),
-                                    ReadTap(base + 2), ReadTap(base + 3), frac);
+                                    ReadTap(base + 2), ReadTap(base + 3),
+                                    detail::DelaySplat<T>(static_cast<double>(frac)));
     }
 
-    T Read(T delaySamples, DelayInterpolation mode = DelayInterpolation::Hermite3) const noexcept
+    T Read(ScalarDelay delaySamples, DelayInterpolation mode = DelayInterpolation::Hermite3) const noexcept
     {
         switch (mode)
         {
@@ -146,16 +334,204 @@ public:
         return ReadHermite3(delaySamples);
     }
 
+    // Per-lane independent delays on a packed Double2 stereo DelayLine.
+    template <typename U = T, typename std::enable_if<std::is_same<U, math::Double2>::value, int>::type = 0>
+    math::Double2 ReadLinear(math::Double2 delaySamples) const noexcept
+    {
+        constexpr std::size_t maxBase = Capacity - 2;
+        const double s0 = ClampDelay(delaySamples[0], 0.0, static_cast<double>(maxBase));
+        const double s1 = ClampDelay(delaySamples[1], 0.0, static_cast<double>(maxBase));
+        const std::size_t b0 = math::Min(static_cast<std::size_t>(s0), maxBase);
+        const std::size_t b1 = math::Min(static_cast<std::size_t>(s1), maxBase);
+        const math::Double2 frac = math::Double2::Of(s0 - static_cast<double>(b0), s1 - static_cast<double>(b1));
+        return InterpolateLinear(math::Double2::Of(ReadTap(b0)[0], ReadTap(b1)[1]),
+                                 math::Double2::Of(ReadTap(b0 + 1)[0], ReadTap(b1 + 1)[1]), frac);
+    }
+
+    template <typename U = T, typename std::enable_if<std::is_same<U, math::Double2>::value, int>::type = 0>
+    math::Double2 ReadHermite3(math::Double2 delaySamples) const noexcept
+    {
+        constexpr std::size_t maxBase = Capacity - 3;
+        const double s0 = ClampDelay(delaySamples[0], 1.0, static_cast<double>(maxBase));
+        const double s1 = ClampDelay(delaySamples[1], 1.0, static_cast<double>(maxBase));
+        const std::size_t b0 = math::Clamp(static_cast<std::size_t>(s0), std::size_t(1), maxBase);
+        const std::size_t b1 = math::Clamp(static_cast<std::size_t>(s1), std::size_t(1), maxBase);
+        const math::Double2 frac = math::Double2::Of(s0 - static_cast<double>(b0), s1 - static_cast<double>(b1));
+        return InterpolateHermite3(
+            math::Double2::Of(ReadTap(b0 - 1)[0], ReadTap(b1 - 1)[1]),
+            math::Double2::Of(ReadTap(b0)[0], ReadTap(b1)[1]),
+            math::Double2::Of(ReadTap(b0 + 1)[0], ReadTap(b1 + 1)[1]),
+            math::Double2::Of(ReadTap(b0 + 2)[0], ReadTap(b1 + 2)[1]),
+            frac);
+    }
+
+    template <typename U = T, typename std::enable_if<std::is_same<U, math::Double2>::value, int>::type = 0>
+    math::Double2 ReadBSpline3(math::Double2 delaySamples) const noexcept
+    {
+        constexpr std::size_t maxBase = Capacity - 3;
+        const double s0 = ClampDelay(delaySamples[0], 1.0, static_cast<double>(maxBase));
+        const double s1 = ClampDelay(delaySamples[1], 1.0, static_cast<double>(maxBase));
+        const std::size_t b0 = math::Clamp(static_cast<std::size_t>(s0), std::size_t(1), maxBase);
+        const std::size_t b1 = math::Clamp(static_cast<std::size_t>(s1), std::size_t(1), maxBase);
+        const math::Double2 frac = math::Double2::Of(s0 - static_cast<double>(b0), s1 - static_cast<double>(b1));
+        return InterpolateBSpline3(
+            math::Double2::Of(ReadTap(b0 - 1)[0], ReadTap(b1 - 1)[1]),
+            math::Double2::Of(ReadTap(b0)[0], ReadTap(b1)[1]),
+            math::Double2::Of(ReadTap(b0 + 1)[0], ReadTap(b1 + 1)[1]),
+            math::Double2::Of(ReadTap(b0 + 2)[0], ReadTap(b1 + 2)[1]),
+            frac);
+    }
+
+    template <typename U = T, typename std::enable_if<std::is_same<U, math::Double2>::value, int>::type = 0>
+    math::Double2 ReadLagrange5(math::Double2 delaySamples) const noexcept
+    {
+        constexpr std::size_t maxBase = Capacity - 4;
+        const double s0 = ClampDelay(delaySamples[0], 2.0, static_cast<double>(maxBase));
+        const double s1 = ClampDelay(delaySamples[1], 2.0, static_cast<double>(maxBase));
+        const std::size_t b0 = math::Clamp(static_cast<std::size_t>(s0), std::size_t(2), maxBase);
+        const std::size_t b1 = math::Clamp(static_cast<std::size_t>(s1), std::size_t(2), maxBase);
+        const math::Double2 frac = math::Double2::Of(s0 - static_cast<double>(b0), s1 - static_cast<double>(b1));
+        return InterpolateLagrange5(
+            math::Double2::Of(ReadTap(b0 - 2)[0], ReadTap(b1 - 2)[1]),
+            math::Double2::Of(ReadTap(b0 - 1)[0], ReadTap(b1 - 1)[1]),
+            math::Double2::Of(ReadTap(b0)[0], ReadTap(b1)[1]),
+            math::Double2::Of(ReadTap(b0 + 1)[0], ReadTap(b1 + 1)[1]),
+            math::Double2::Of(ReadTap(b0 + 2)[0], ReadTap(b1 + 2)[1]),
+            math::Double2::Of(ReadTap(b0 + 3)[0], ReadTap(b1 + 3)[1]),
+            frac);
+    }
+
+    template <typename U = T, typename std::enable_if<std::is_same<U, math::Double2>::value, int>::type = 0>
+    math::Double2 Read(math::Double2 delaySamples, DelayInterpolation mode = DelayInterpolation::Hermite3) const noexcept
+    {
+        switch (mode)
+        {
+            case DelayInterpolation::Linear:
+                return ReadLinear(delaySamples);
+            case DelayInterpolation::Hermite3:
+                return ReadHermite3(delaySamples);
+            case DelayInterpolation::BSpline3:
+                return ReadBSpline3(delaySamples);
+            case DelayInterpolation::Lagrange5:
+                return ReadLagrange5(delaySamples);
+        }
+        return ReadHermite3(delaySamples);
+    }
+
+    // Windowed-sinc read on a scalar DelayLine using a KaiserSincTable.
+    // Requires Capacity >= Taps + 2.
+    template <std::size_t Taps, std::size_t Phases,
+              typename U = T, typename std::enable_if<!std::is_same<U, math::Double2>::value, int>::type = 0>
+    double ReadKaiser(const KaiserSincTable<Taps, Phases>& table, double delaySamples) const noexcept
+    {
+        static_assert(Capacity >= Taps + 2, "DelayLine Capacity must exceed KaiserSincTable Taps");
+        constexpr std::size_t kBefore = KaiserSincTable<Taps, Phases>::kBefore;
+        constexpr std::size_t maxBase = Capacity - 2 - kBefore;
+        const double safe = ClampDelayDouble(delaySamples, static_cast<double>(kBefore), static_cast<double>(maxBase));
+        const std::size_t whole = math::Clamp(static_cast<std::size_t>(safe), kBefore, maxBase);
+        const double fraction = 1.0 - (safe - static_cast<double>(whole));
+        double window[Taps] {};
+        for (std::size_t t = 0; t < Taps; ++t)
+            window[t] = static_cast<double>(ReadTap(whole + 1 + kBefore - t));
+        return table.Read(fraction, window);
+    }
+
+    // Dual-channel windowed-sinc read on a packed Double2 DelayLine.
+    template <std::size_t Taps, std::size_t Phases,
+              typename U = T, typename std::enable_if<std::is_same<U, math::Double2>::value, int>::type = 0>
+    math::Double2 ReadKaiser(const KaiserSincTable<Taps, Phases>& table, math::Double2 delaySamples) const noexcept
+    {
+        static_assert(Capacity >= Taps + 2, "DelayLine Capacity must exceed KaiserSincTable Taps");
+        constexpr std::size_t kBefore = KaiserSincTable<Taps, Phases>::kBefore;
+        constexpr std::size_t maxBase = Capacity - 2 - kBefore;
+        const double s0 = ClampDelayDouble(delaySamples[0], static_cast<double>(kBefore), static_cast<double>(maxBase));
+        const double s1 = ClampDelayDouble(delaySamples[1], static_cast<double>(kBefore), static_cast<double>(maxBase));
+        const std::size_t w0 = math::Clamp(static_cast<std::size_t>(s0), kBefore, maxBase);
+        const std::size_t w1 = math::Clamp(static_cast<std::size_t>(s1), kBefore, maxBase);
+        double left[Taps] {};
+        double right[Taps] {};
+        for (std::size_t t = 0; t < Taps; ++t)
+        {
+            left[t] = ReadTap(w0 + 1 + kBefore - t)[0];
+            right[t] = ReadTap(w1 + 1 + kBefore - t)[1];
+        }
+        return table.ReadPair(1.0 - (s0 - static_cast<double>(w0)), left,
+                              1.0 - (s1 - static_cast<double>(w1)), right);
+    }
+
 private:
-    static T ClampDelay(T delaySamples, T minDelay, T maxDelay) noexcept
+    static double ClampDelayDouble(double delaySamples, double minDelay, double maxDelay) noexcept
     {
         if (!math::IsFinite(delaySamples))
-            return delaySamples > T(0) ? maxDelay : minDelay;
+            return delaySamples > 0.0 ? maxDelay : minDelay;
+        return math::Clamp(delaySamples, minDelay, maxDelay);
+    }
+
+    static ScalarDelay ClampDelay(ScalarDelay delaySamples, ScalarDelay minDelay, ScalarDelay maxDelay) noexcept
+    {
+        if (!math::IsFinite(delaySamples))
+            return delaySamples > ScalarDelay(0) ? maxDelay : minDelay;
         return math::Clamp(delaySamples, minDelay, maxDelay);
     }
 
     std::array<T, Capacity> buffer_ {};
     std::size_t writeIndex_ = 0;
+};
+
+// Smoothstep integer delay tap crossfader: changing delay crossfades cleanly
+// between old and new integer tap positions without pitch-shifting. A retarget
+// arriving mid-fade is queued as pending and starts once the current fade ends.
+struct CrossfadeTap
+{
+    std::size_t from = 1;
+    std::size_t to = 1;
+    std::size_t pending = 1;
+    double mix = 1.0;
+    bool hasPending = false;
+
+    void Jump(std::size_t delay) noexcept
+    {
+        from = delay;
+        to = delay;
+        pending = delay;
+        mix = 1.0;
+        hasPending = false;
+    }
+
+    void Retarget(std::size_t delay) noexcept
+    {
+        if (mix < 1.0)
+        {
+            pending = delay;
+            hasPending = (delay != to);
+        }
+        else if (delay != to)
+        {
+            from = to;
+            to = delay;
+            mix = 0.0;
+        }
+    }
+
+    template <typename T, std::size_t Capacity>
+    T Read(const DelayLine<T, Capacity>& line, double fadeStep) noexcept
+    {
+        if (mix >= 1.0)
+            return line.ReadTap(to);
+        const T a = line.ReadTap(from);
+        const double w = mix * mix * (3.0 - 2.0 * mix);
+        const T y = a + (line.ReadTap(to) - a) * detail::DelaySplat<T>(w);
+        const double step = (fadeStep > 0.0 && math::IsFinite(fadeStep)) ? fadeStep : 1.0;
+        mix = math::Min(1.0, mix + step);
+        if (mix >= 1.0 && hasPending)
+        {
+            from = to;
+            to = pending;
+            mix = 0.0;
+            hasPending = false;
+        }
+        return y;
+    }
 };
 
 } // namespace protocodus::dsp::filters
