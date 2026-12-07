@@ -34,6 +34,16 @@ namespace detail {
 
 constexpr double kInfinity = std::numeric_limits<double>::infinity();
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+constexpr float kInfinityF = std::numeric_limits<float>::infinity();
+constexpr float kNaNF = std::numeric_limits<float>::quiet_NaN();
+constexpr float kPiF = 3.14159265358979323846f;
+constexpr float kHalfPiF = 1.57079632679489661923f;
+constexpr double kLog10_2Hi = 0x1.3441350000000p-2;
+constexpr double kLog10_2Lo = 0x1.3ef3fde623e25p-31;
+constexpr double kLog10_2_128Hi = 0x1.3441350a00000p-9;
+constexpr double kLog10_2_128Lo = -0x1.0c0219dc1da99p-46;
+constexpr double kLog2_10 = 0x1.a934f0979a371p+1;
+constexpr double kInvSqrtPi = 0.56418958354775628695;
 
 // k = round(y 2^s) for |y| < 2^(50 - s), halves to even, by adding 1.5
 // 2^(52 - s): the sum keeps no bits below 2^-s, and its low bits hold k.
@@ -168,6 +178,51 @@ inline double TwiceAtanh(double s) noexcept
     return 2.0 * s * (1.0 + z * (1.0 / 3.0 + z * (1.0 / 5.0 + z * (1.0 / 7.0 + z * (1.0 / 9.0
                      + z * (1.0 / 11.0 + z * (1.0 / 13.0 + z * (1.0 / 15.0 + z * (1.0 / 17.0
                      + z * (1.0 / 19.0 + z * (1.0 / 21.0)))))))))));
+}
+
+// Single-precision atan(|x|) on [0, +inf), within 2 ulp.
+inline float AtanPositiveF(float a) noexcept
+{
+    float base = 0.0f;
+    float t = a;
+    if (a > 2.41421356f)
+    {
+        base = kHalfPiF;
+        t = -1.0f / a;
+    }
+    else if (a > 0.41421356f)
+    {
+        base = 0.25f * kPiF;
+        t = (a - 1.0f) / (a + 1.0f);
+    }
+    const float u = t * t;
+    const float poly = 0.9999999993712282f + u * (-0.33333306893048514f + u * (0.19998183041083206f
+                     + u * (-0.14239532669648974f + u * (0.10569828806414448f + u * -0.06026305227658459f))));
+    return base + t * poly;
+}
+
+inline float LogEdgeF(float x) noexcept { return x == 0.0f ? -kInfinityF : (x > 0.0f ? x : kNaNF); }
+
+inline int LogNaturalPartsF(float x, float& logM) noexcept
+{
+    int e = 0;
+    if (x < 1.17549435e-38f)
+    {
+        x *= 16777216.0f;
+        e = -24;
+    }
+    const std::uint32_t bits = BitsOf(x);
+    e += static_cast<int>(bits >> 23) - 127;
+    float m = FloatFromBits((bits & 0x007fffffu) | 0x3f800000u);
+    if (m >= 1.41421356f)
+    {
+        m *= 0.5f;
+        ++e;
+    }
+    const float u = (m - 1.0f) / (m + 1.0f);
+    const float z = u * u;
+    logM = 2.0f * u * (1.0f + z * ((1.0f / 3.0f) + z * (0.2f + z * ((1.0f / 7.0f) + z * (1.0f / 9.0f)))));
+    return e;
 }
 
 } // namespace detail
@@ -459,6 +514,386 @@ inline double DecibelsToGain(double decibels) noexcept
 inline double GainToDecibels(double gain) noexcept
 {
     return Log2(gain) * 6.0205999132796239042; // 20 / log2(10)
+}
+
+// e^x - 1, preserving precision near 0 (within 2 ulp everywhere).
+inline double Expm1(double x) noexcept
+{
+    if (x != x || x == 0.0)
+        return x;
+    if (x <= -40.0)
+        return -1.0;
+    if (x >= 709.782712893384)
+        return detail::kInfinity;
+    const double a = Abs(x);
+    if (a < 0.003)
+    {
+        const double x2 = x * x;
+        return x + x2 * (0.5 + x * ((1.0 / 6.0) + x * ((1.0 / 24.0)
+               + x * ((1.0 / 120.0) + x * ((1.0 / 720.0) + x * (1.0 / 5040.0))))));
+    }
+    if (a < 0.35)
+    {
+        double kf = 0.0;
+        const std::int64_t k = detail::RoundScaled<0>(x * (128.0 * kLog2e), kf);
+        const double r = (x - kf * (detail::kLn2Hi / 128.0)) - kf * (detail::kLn2Lo / 128.0);
+        const double r2 = r * r;
+        const double p = r + r2 * ((0.5 + r * (1.0 / 6.0)) + r2 * (1.0 / 24.0 + r * (1.0 / 120.0)));
+        const detail::Exp2Entry& t = detail::kExp2Table[k & 127];
+        const double s = PowerOfTwo(static_cast<int>(k >> 7));
+        return (t.hi * s - 1.0) + (t.hi * p + t.lo) * s;
+    }
+    return Exp(x) - 1.0;
+}
+
+// Base-10 logarithm and exponential, within 1 ulp across the normal range.
+inline double Log10(double x) noexcept
+{
+    if (!(x > 0.0 && x < detail::kInfinity))
+        return detail::LogEdge(x);
+    const double y = Log2(x);
+    const double yHi = DoubleFromBits(BitsOf(y) & 0xfffffffff8000000ull);
+    return yHi * detail::kLog10_2Hi + ((y - yHi) * detail::kLog10_2Hi + y * detail::kLog10_2Lo);
+}
+
+inline double Exp10(double x) noexcept
+{
+    if (!(x > -307.65265556858878))
+        return x == x ? 0.0 : x;
+    if (!(x < 308.2535))
+        return detail::kInfinity;
+    double kf = 0.0;
+    const std::int64_t k = detail::RoundScaled<0>(x * (128.0 * detail::kLog2_10), kf);
+    const double r = ((x - kf * detail::kLog10_2_128Hi) - kf * detail::kLog10_2_128Lo) * detail::kLog2_10;
+    const double r2 = r * r;
+    const double p = r * ((6.93147180559945309417e-01 + r * 2.40226506959100710066e-01)
+                          + r2 * ((5.55041086648215799531e-02 + r * 9.61812910762847723198e-03)
+                                  + r2 * 1.33335581464284434234e-03));
+    return detail::FromExp2Table(k, p);
+}
+
+// Hyperbolic sine, within 2 ulp across the finite range.
+inline double Sinh(double x) noexcept
+{
+    if (x != x || x == 0.0)
+        return x;
+    const double a = Abs(x);
+    if (a < 1.0e-4)
+    {
+        const double z = x * x;
+        return x + x * z * ((1.0 / 6.0) + z * ((1.0 / 120.0) + z * (1.0 / 5040.0)));
+    }
+    if (a < 20.0)
+    {
+        const double t = Expm1(a);
+        return Copysign(0.5 * (t + t / (1.0 + t)), x);
+    }
+    if (a <= 709.0)
+        return Copysign(0.5 * Exp(a), x);
+    const double half = Exp(0.5 * a);
+    return Copysign((0.5 * half) * half, x);
+}
+
+// Inverse hyperbolic sine, within 2 ulp.
+inline double Asinh(double x) noexcept
+{
+    if (x != x || x == 0.0)
+        return x;
+    const double a = Abs(x);
+    if (a < 3.725290298461914e-9) // 2^-28
+        return x;
+    double result = 0.0;
+    if (a < 0.5)
+        result = Log1p(a + (a * a) / (1.0 + Sqrt(1.0 + a * a)));
+    else if (a < 268435456.0) // 2^28
+        result = Log(a + Sqrt(a * a + 1.0));
+    else
+        result = Log(a) + kLn2;
+    return Copysign(result, x);
+}
+
+// Inverse hyperbolic tangent for |x| <= 1, within 2 ulp.
+inline double Atanh(double x) noexcept
+{
+    if (x != x || x == 0.0)
+        return x;
+    const double a = Abs(x);
+    if (a > 1.0)
+        return detail::kNaN;
+    if (a == 1.0)
+        return Copysign(detail::kInfinity, x);
+    if (a <= 0.1716)
+        return 0.5 * detail::TwiceAtanh(x);
+    return Copysign(0.5 * Log1p((2.0 * a) / (1.0 - a)), x);
+}
+
+// Arcsine on [-1, 1], within 3 ulp.
+inline double Asin(double x) noexcept
+{
+    if (x != x || x == 0.0)
+        return x;
+    const double a = Abs(x);
+    if (a > 1.0)
+        return detail::kNaN;
+    if (a < 7.450580596923828e-9) // 2^-27
+        return x;
+    if (a <= 0.5)
+        return Copysign(Atan(a / Sqrt((1.0 - a) * (1.0 + a))), x);
+    return Copysign(kHalfPi - 2.0 * Atan(Sqrt((1.0 - a) / (1.0 + a))), x);
+}
+
+// Arccosine on [-1, 1], within 3 ulp.
+inline double Acos(double x) noexcept
+{
+    if (x != x)
+        return x;
+    const double a = Abs(x);
+    if (a > 1.0)
+        return detail::kNaN;
+    if (x > 0.5)
+        return 2.0 * Atan(Sqrt((1.0 - x) / (1.0 + x)));
+    if (x < -0.5)
+        return kPi - 2.0 * Atan(Sqrt((1.0 + x) / (1.0 - x)));
+    return kHalfPi - Asin(x);
+}
+
+// Cube root, within 1 ulp across subnormals, normals, +-0, +-inf, and NaN.
+inline double Cbrt(double x) noexcept
+{
+    if (x == 0.0 || !IsFinite(x))
+        return x;
+    double a = Abs(x);
+    double scale = 1.0;
+    if (a < 1.1833164345101138e-271) // 2^-900
+    {
+        a *= 0x1.0p900;
+        scale = 0x1.0p-300;
+    }
+    else if (a > 8.450824938605136e+270) // 2^900
+    {
+        a *= 0x1.0p-900;
+        scale = 0x1.0p300;
+    }
+    double y = DoubleFromBits(BitsOf(a) / 3u + 0x2a9f7893e2e3d000ull);
+    for (int i = 0; i < 2; ++i)
+    {
+        const double y3 = y * y * y;
+        y *= (y3 + 2.0 * a) / (2.0 * y3 + a);
+    }
+    const double y3 = y * y * y;
+    y += y * (a - y3) / (2.0 * y3 + a);
+    return Copysign(y * scale, x);
+}
+
+// Euclidean hypotenuse sqrt(x^2 + y^2) without intermediate overflow or underflow.
+inline double Hypot(double x, double y) noexcept
+{
+    const double ax = Abs(x), ay = Abs(y);
+    if (ax == detail::kInfinity || ay == detail::kInfinity)
+        return detail::kInfinity;
+    if (ax != ax || ay != ay)
+        return detail::kNaN;
+    double hi = Max(ax, ay);
+    double lo = Min(ax, ay);
+    if (hi == 0.0)
+        return 0.0;
+    if (hi > 0x1.0p500)
+    {
+        hi *= 0x1.0p-600;
+        lo *= 0x1.0p-600;
+        return Sqrt(hi * hi + lo * lo) * 0x1.0p600;
+    }
+    if (hi < 0x1.0p-500)
+    {
+        hi *= 0x1.0p600;
+        lo *= 0x1.0p600;
+        return Sqrt(hi * hi + lo * lo) * 0x1.0p-600;
+    }
+    return Sqrt(hi * hi + lo * lo);
+}
+
+// Complementary error function erfc(x), within ~1e-15 relative error across
+// (-inf, +inf) via centered Chebyshev fits (mpmath 50-digit precision).
+inline double Erfc(double x) noexcept
+{
+    if (x != x)
+        return x;
+    if (x <= -6.0)
+        return 2.0;
+    if (x >= 28.0)
+        return 0.0;
+    const double a = Abs(x);
+    if (a < 0.875)
+    {
+        const double u = a * a;
+        const double erfVal = a * (1.1283791670955126 + u * (-0.3761263890318374 + u * (0.11283791670954353
+                            + u * (-0.026866170644942594 + u * (0.005223977623059443 + u * (-0.0008548326845690305
+                            + u * (0.00012055324561705379 + u * (-1.492538720169797e-05 + u * (1.6456607597388118e-06
+                            + u * (-1.6289242608284092e-07 + u * (1.4122777660357666e-08 + u * -8.666276629203472e-10)))))))))));
+        return x < 0.0 ? 1.0 + erfVal : 1.0 - erfVal;
+    }
+    const double z = DoubleFromBits(BitsOf(a) & 0xffffffff00000000ull);
+    const double h = Exp(-0.5 * z * z);
+    const double e = Exp((z - a) * (z + a));
+    double pos = 0.0;
+    if (a < 1.6)
+    {
+        const double s = (a - 1.2375) * 2.7586206896551726;
+        const double scaled = 0.37044997533270424 + s * (-0.07667436082831279 + s * (0.014283803018232968
+                            + s * (-0.0024452436449216406 + s * (0.00039002998708096207 + s * (-5.854211329864226e-05
+                            + s * (8.33025020809414e-06 + s * (-1.1302574469722234e-06 + s * (1.4690629913255248e-07
+                            + s * (-1.8360603423143687e-08 + s * (2.211873077414064e-09 + s * (-2.5794849508611704e-10
+                            + s * (3.040653860419037e-11 + s * -3.332002928944344e-12))))))))))));
+        pos = h * (h * (e * scaled));
+    }
+    else
+    {
+        const double t = 1.0 / a;
+        double asym = 0.0;
+        if (a < 3.2)
+        {
+            const double s = (t - 0.46875) * 6.4;
+            asym = 0.9145457513872228 + s * (-0.04557406356023333 + s * (-0.0020959432092700183
+                 + s * (0.0008988801469603235 + s * (-0.00012115472892805729 + s * (5.3695070648046e-06
+                 + s * (1.7277716796459338e-06 + s * (-5.55868791108653e-07 + s * (9.127471993200305e-08
+                 + s * (-7.216547600689812e-09 + s * (-9.720058403461202e-10 + s * (5.303163322801884e-10
+                 + s * (-1.2541810004951879e-10 + s * (1.884562139003724e-11 + s * (-3.5141584904533826e-13
+                 + s * -5.519099519638651e-13))))))))))))));
+        }
+        else if (a < 7.0)
+        {
+            const double s = (t - 0.22767857142857142) * 11.789473684210526;
+            asym = 0.9758741159872013 + s * (-0.016782303950790355 + s * (-0.0023277639361166903
+                 + s * (0.0002385818279387702 + s * (5.003322973175708e-07 + s * (-2.5553466577655912e-06
+                 + s * (2.739996705198798e-07 + s * (3.149610793870297e-09 + s * (-4.8616193457248694e-09
+                 + s * (6.587489347247596e-10 + s * (-9.759894570634912e-12 + s * (-1.2054167371351775e-11
+                 + s * (2.2375597581998792e-12 + s * -1.2108334028652766e-13))))))))))));
+        }
+        else
+        {
+            const double s = (t - 0.08928571428571429) * 18.666666666666668;
+            asym = 0.9960607701284331 + s * (-0.004672067969835649 + s * (-0.0013368720007246324
+                 + s * (3.7375641935525746e-05 + s * (4.547561061956972e-06 + s * (-3.44146020629588e-07
+                 + s * (-1.7474798928519047e-08 + s * (3.4932113819349964e-09 + s * (-1.3013360896531422e-11
+                 + s * (-3.547414521141251e-11 + s * (2.1666264080731624e-12 + s * 2.943533110107007e-13))))))))));
+        }
+        pos = h * (h * (e * asym * t * detail::kInvSqrtPi));
+    }
+    return x < 0.0 ? 2.0 - pos : pos;
+}
+
+// Single-precision fast overloads (within 1.5 ulp in float).
+inline float Exp2(float x) noexcept
+{
+    if (!(x >= -150.0f))
+        return x == x ? 0.0f : x;
+    if (!(x < 128.0f))
+        return detail::kInfinityF;
+    const float shifted = x + 12582912.0f; // 1.5 * 2^23
+    const float kf = shifted - 12582912.0f;
+    const int k = static_cast<int>(kf);
+    const float r = x - kf;
+    const float p = 1.0f + r * (0.6931472067028326f + r * (0.24022650922288757f + r * (0.05550327226670302f
+                  + r * (0.009618056678524637f + r * (0.0013400428177615838f + r * 0.0001546144469856913f)))));
+    const int k1 = k >> 1;
+    const int k2 = k - k1;
+    const float s1 = FloatFromBits(static_cast<std::uint32_t>(k1 + 127) << 23);
+    const float s2 = FloatFromBits(static_cast<std::uint32_t>(k2 + 127) << 23);
+    return (p * s1) * s2;
+}
+
+inline float Exp(float x) noexcept
+{
+    if (!(x > -104.0f))
+        return x == x ? 0.0f : x;
+    if (!(x < 88.722839f))
+        return detail::kInfinityF;
+    const float shifted = x * 1.4426950408889634f + 12582912.0f;
+    const float kf = shifted - 12582912.0f;
+    const int k = static_cast<int>(kf);
+    const float r = (x - kf * 0.693145751953125f) - kf * 1.4286068203094173e-06f;
+    const float p = 1.0f + r * (1.000000037716214f + r * (0.5000000047117757f + r * (0.16666415514653277f
+                  + r * (0.04166635289677516f + r * (0.008375126398153335f + r * 0.0013941108433972674f)))));
+    const int k1 = k >> 1;
+    const int k2 = k - k1;
+    const float s1 = FloatFromBits(static_cast<std::uint32_t>(k1 + 127) << 23);
+    const float s2 = FloatFromBits(static_cast<std::uint32_t>(k2 + 127) << 23);
+    return (p * s1) * s2;
+}
+
+inline float Log(float x) noexcept
+{
+    if (!(x > 0.0f && x < detail::kInfinityF))
+        return detail::LogEdgeF(x);
+    float logM = 0.0f;
+    const float ef = static_cast<float>(detail::LogNaturalPartsF(x, logM));
+    return ef * 0.693145751953125f + (ef * 1.4286068203094173e-06f + logM);
+}
+
+inline float Log2(float x) noexcept
+{
+    if (!(x > 0.0f && x < detail::kInfinityF))
+        return detail::LogEdgeF(x);
+    float logM = 0.0f;
+    const float ef = static_cast<float>(detail::LogNaturalPartsF(x, logM));
+    return ef + logM * static_cast<float>(kLog2e);
+}
+
+inline void SinCos(float x, float& s, float& c) noexcept
+{
+    if (!IsFinite(x))
+    {
+        s = detail::kNaNF;
+        c = detail::kNaNF;
+        return;
+    }
+    if (x == 0.0f)
+    {
+        s = x;
+        c = 1.0f;
+        return;
+    }
+    if (Abs(x) > 1024.0f)
+    {
+        double ds = 0.0, dc = 0.0;
+        SinCos(static_cast<double>(x), ds, dc);
+        s = static_cast<float>(ds);
+        c = static_cast<float>(dc);
+        return;
+    }
+    const float shifted = x * 0.63661977236758134308f + 12582912.0f;
+    const float nf = shifted - 12582912.0f;
+    const int n = static_cast<int>(nf);
+    const float r = ((x - nf * 1.57080078125f) - nf * -4.410743713378906e-06f) - nf * -4.3711390001862426e-08f;
+    const float z = r * r;
+    const float sine = r * (0.9999999969177036f + z * (-0.16666650673996775f
+                     + z * (0.00833203578559731f + z * -0.000195039042508408f)));
+    const float cosine = 0.9999999999524894f + z * (-0.4999999961485761f + z * (0.041666616692532826f
+                       + z * (-0.0013886617999647076f + z * 2.4379831251175367e-05f)));
+    const float a = (n & 1) ? cosine : sine;
+    const float b = (n & 1) ? sine : cosine;
+    s = (n & 2) ? -a : a;
+    c = ((n + 1) & 2) ? -b : b;
+}
+
+inline float Atan2(float y, float x) noexcept
+{
+    if (x != x || y != y)
+        return detail::kNaNF;
+    const float ax = Abs(x), ay = Abs(y);
+    const int gap = static_cast<int>(BitsOf(ay) >> 23) - static_cast<int>(BitsOf(ax) >> 23);
+    if (gap > 30)
+        return Copysign(detail::kHalfPiF, y);
+    if (gap < -30)
+    {
+        if (x < 0.0f)
+            return Copysign(detail::kPiF, y);
+        return gap < -150 ? Copysign(0.0f, y) : y / ax;
+    }
+    if (ay > ax)
+        return Copysign(detail::kHalfPiF - Copysign(detail::AtanPositiveF(ax / ay), x), y);
+    const float angle = ax == ay ? (ax == 0.0f ? 0.0f : 0.25f * detail::kPiF) : detail::AtanPositiveF(ay / ax);
+    return Copysign(Copysign(1.0f, x) < 0.0f ? detail::kPiF - angle : angle, y);
 }
 
 } // namespace protocodus::dsp::math

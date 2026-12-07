@@ -66,6 +66,16 @@ double LibPow15(double x) { return std::pow(x, 1.5); }
 double LibSin(double x) { return std::sin(x); }
 double LibCos(double x) { return std::cos(x); }
 double LibTan(double x) { return std::tan(x); }
+double LibExpm1(double x) { return std::expm1(x); }
+double LibLog10(double x) { return std::log10(x); }
+double LibExp10(double x) { return std::pow(10.0, x); }
+double LibSinh(double x) { return std::sinh(x); }
+double LibAsinh(double x) { return std::asinh(x); }
+double LibAtanh(double x) { return std::atanh(x); }
+double LibAsin(double x) { return std::asin(x); }
+double LibAcos(double x) { return std::acos(x); }
+double LibCbrt(double x) { return std::cbrt(x); }
+double LibErfc(double x) { return std::erfc(x); }
 // In long double, with exact quarter-turn reduction first so 2 pi p's rounding
 // stays below the bounds even on platforms where long double is 64-bit.
 double LibSinTurns(double p)
@@ -135,6 +145,26 @@ void Accuracy()
     CHECK(WorstError("SinTurnsF", m::SinTurnsFast, LibSinTurns, {-3.0, 3.0, 400003}, 1.0, 7.0e-9) <= 7.0e-9);
     CHECK(WorstError("CosTurnsF", m::CosTurnsFast, LibCosTurns, {-3.0, 3.0, 400003}, 1.0, 7.0e-9) <= 7.0e-9);
     CHECK(WorstError("Atan", m::Atan, LibAtan, {-50.0, 50.0, 400003}, 1.0e-300, 4.5e-16) <= 4.5e-16);
+    CHECK(WorstError("Expm1", m::Expm1, LibExpm1, {-45.0, 45.0, 400003}, 1.0e-300, 6.0e-16) <= 6.0e-16);
+    CHECK(WorstError("Expm1", m::Expm1, LibExpm1, {-0.35, 0.35, 400003}, 1.0e-300, 6.0e-16) <= 6.0e-16);
+    CHECK(WorstError("Expm1", m::Expm1, LibExpm1, {-1.0e-9, 1.0e-9, 4003}, 1.0e-300, 6.0e-16) <= 6.0e-16);
+    CHECK(WorstError("Log10", m::Log10, LibLog10, {1.0e-6, 1.0e6, 400003}, 1.0e-300, 4.0e-16) <= 4.0e-16);
+    CHECK(WorstError("Log10", m::Log10, LibLog10, {0.5, 2.0, 400003}, 1.0e-300, 4.0e-16) <= 4.0e-16);
+    CHECK(WorstError("Exp10", m::Exp10, LibExp10, {-300.0, 300.0, 400003}, 0.0, 5.0e-16) <= 5.0e-16);
+    CHECK(WorstError("Exp10", m::Exp10, LibExp10, {-1.0, 1.0, 400003}, 0.0, 5.0e-16) <= 5.0e-16);
+    CHECK(WorstError("Sinh", m::Sinh, LibSinh, {-25.0, 25.0, 400003}, 1.0e-300, 8.0e-16) <= 8.0e-16);
+    CHECK(WorstError("Sinh", m::Sinh, LibSinh, {-1.0e-9, 1.0e-9, 4003}, 1.0e-300, 6.0e-16) <= 6.0e-16);
+    CHECK(WorstError("Asinh", m::Asinh, LibAsinh, {-50.0, 50.0, 400003}, 1.0e-300, 8.0e-16) <= 8.0e-16);
+    CHECK(WorstError("Asinh", m::Asinh, LibAsinh, {-1.0e-9, 1.0e-9, 4003}, 1.0e-300, 6.0e-16) <= 6.0e-16);
+    CHECK(WorstError("Atanh", m::Atanh, LibAtanh, {-0.999, 0.999, 400003}, 1.0e-300, 1.0e-15) <= 1.0e-15);
+    CHECK(WorstError("Atanh", m::Atanh, LibAtanh, {-0.2, 0.2, 400003}, 1.0e-300, 6.0e-16) <= 6.0e-16);
+    CHECK(WorstError("Asin", m::Asin, LibAsin, {-1.0, 1.0, 400003}, 1.0e-300, 1.0e-15) <= 1.0e-15);
+    CHECK(WorstError("Asin", m::Asin, LibAsin, {-1.0e-9, 1.0e-9, 4003}, 1.0e-300, 6.0e-16) <= 6.0e-16);
+    CHECK(WorstError("Acos", m::Acos, LibAcos, {-1.0, 1.0, 400003}, 1.0e-300, 1.0e-15) <= 1.0e-15);
+    CHECK(WorstError("Acos", m::Acos, LibAcos, {0.99, 1.0, 40003}, 1.0e-300, 1.0e-15) <= 1.0e-15);
+    CHECK(WorstError("Cbrt", m::Cbrt, LibCbrt, {-1000.0, 1000.0, 400003}, 1.0e-300, 4.0e-16) <= 4.0e-16);
+    CHECK(WorstError("Erfc", m::Erfc, LibErfc, {-7.0, 7.0, 400003}, 1.0e-300, 2.0e-15) <= 2.0e-15);
+    CHECK(WorstError("Erfc", m::Erfc, LibErfc, {0.0, 26.5, 400003}, 1.0e-300, 3.0e-15) <= 3.0e-15);
 }
 
 void EdgeCases()
@@ -177,6 +207,38 @@ void EdgeCases()
     CHECK(m::Softplus(-800.0) == 0.0 && m::Softplus(800.0) == 800.0);
     CHECK(std::fabs(m::DecibelsToGain(-6.0205999132796239) - 0.5) < 1.0e-15);
     CHECK(std::fabs(m::GainToDecibels(10.0) - 20.0) < 1.0e-13);
+
+    // Expm1, Log10, Exp10, Sinh, Asinh, Atanh, Asin, Acos, Cbrt, Hypot, Erfc edges
+    CHECK(m::Expm1(0.0) == 0.0 && std::signbit(m::Expm1(-0.0)));
+    CHECK(m::Expm1(-50.0) == -1.0 && m::Expm1(-800.0) == -1.0 && m::Expm1(710.0) == inf && std::isnan(m::Expm1(nan)));
+    CHECK(m::Log10(0.0) == -inf && std::isnan(m::Log10(-1.0)) && m::Log10(inf) == inf && std::isnan(m::Log10(nan)));
+    CHECK(std::fabs(m::Log10(1000.0) - 3.0) < 1.0e-15 && std::fabs(m::Log10(4.9e-320) - std::log10(4.9e-320)) < 1.0e-12);
+    CHECK(m::Exp10(0.0) == 1.0 && m::Exp10(-400.0) == 0.0 && m::Exp10(400.0) == inf && std::isnan(m::Exp10(nan)));
+    CHECK(std::fabs(m::Exp10(308.0) / std::pow(10.0, 308.0) - 1.0) < 5.0e-16);
+    CHECK(m::Sinh(0.0) == 0.0 && std::signbit(m::Sinh(-0.0)) && m::Sinh(inf) == inf && m::Sinh(-inf) == -inf && std::isnan(m::Sinh(nan)));
+    CHECK(std::fabs(m::Sinh(710.4) / std::sinh(710.4) - 1.0) < 1.0e-15 && m::Sinh(711.0) == inf && m::Sinh(-711.0) == -inf);
+    CHECK(m::Asinh(0.0) == 0.0 && std::signbit(m::Asinh(-0.0)) && m::Asinh(inf) == inf && m::Asinh(-inf) == -inf && std::isnan(m::Asinh(nan)));
+    CHECK(std::fabs(m::Asinh(1.0e200) / std::asinh(1.0e200) - 1.0) < 1.0e-15 && std::fabs(m::Asinh(-1.0e200) / std::asinh(-1.0e200) - 1.0) < 1.0e-15);
+    CHECK(m::Atanh(0.0) == 0.0 && std::signbit(m::Atanh(-0.0)) && m::Atanh(1.0) == inf && m::Atanh(-1.0) == -inf);
+    CHECK(std::isnan(m::Atanh(1.5)) && std::isnan(m::Atanh(-1.5)) && std::isnan(m::Atanh(nan)));
+    CHECK(m::Asin(0.0) == 0.0 && std::signbit(m::Asin(-0.0)) && std::fabs(m::Asin(1.0) - m::kHalfPi) < 1.0e-16);
+    CHECK(std::fabs(m::Asin(-1.0) + m::kHalfPi) < 1.0e-16 && std::isnan(m::Asin(1.1)) && std::isnan(m::Asin(-1.1)) && std::isnan(m::Asin(nan)));
+    CHECK(m::Acos(1.0) == 0.0 && std::fabs(m::Acos(-1.0) - m::kPi) < 1.0e-16 && m::Acos(0.0) == m::kHalfPi);
+    CHECK(std::isnan(m::Acos(1.1)) && std::isnan(m::Acos(-1.1)) && std::isnan(m::Acos(nan)));
+    CHECK(m::Cbrt(0.0) == 0.0 && std::signbit(m::Cbrt(-0.0)) && m::Cbrt(inf) == inf && m::Cbrt(-inf) == -inf && std::isnan(m::Cbrt(nan)));
+    CHECK(std::fabs(m::Cbrt(27.0) - 3.0) < 1.0e-15 && std::fabs(m::Cbrt(-8.0) + 2.0) < 1.0e-15);
+    CHECK(std::fabs(m::Cbrt(std::numeric_limits<double>::denorm_min()) / std::cbrt(std::numeric_limits<double>::denorm_min()) - 1.0) < 1.0e-15);
+    CHECK(std::fabs(m::Cbrt(std::numeric_limits<double>::max()) / std::cbrt(std::numeric_limits<double>::max()) - 1.0) < 1.0e-15);
+    CHECK(m::Hypot(0.0, 0.0) == 0.0 && m::Hypot(-0.0, 0.0) == 0.0 && m::Hypot(3.0, -4.0) == 5.0);
+    CHECK(m::Hypot(inf, nan) == inf && m::Hypot(nan, -inf) == inf && std::isnan(m::Hypot(1.0, nan)));
+    CHECK(std::fabs(m::Hypot(1.0e300, 1.0e300) / std::hypot(1.0e300, 1.0e300) - 1.0) < 1.0e-15);
+    CHECK(std::fabs(m::Hypot(1.0e-300, 1.0e-300) / std::hypot(1.0e-300, 1.0e-300) - 1.0) < 1.0e-15);
+    CHECK(std::fabs(m::Hypot(std::numeric_limits<double>::denorm_min(), std::numeric_limits<double>::denorm_min())
+                    / std::hypot(std::numeric_limits<double>::denorm_min(), std::numeric_limits<double>::denorm_min()) - 1.0) < 1.0e-15);
+    CHECK(m::Hypot(std::numeric_limits<double>::max(), std::numeric_limits<double>::max()) == inf);
+    CHECK(m::Erfc(0.0) == 1.0 && m::Erfc(-10.0) == 2.0 && m::Erfc(30.0) == 0.0);
+    CHECK(m::Erfc(-inf) == 2.0 && m::Erfc(inf) == 0.0 && std::isnan(m::Erfc(nan)));
+    CHECK(std::fabs(m::Erfc(27.0) / std::erfc(27.0) - 1.0) < 1.0e-12); // subnormal erfc tail
 }
 
 bool SameBits(double a, double b) { return (a != a && b != b) || m::BitsOf(a) == m::BitsOf(b); }
@@ -952,6 +1014,63 @@ void Builtins()
     CHECK(m::Sanitize(1.0, -1.0) == 0.0);
 }
 
+void FloatOverloads()
+{
+    const float fInf = std::numeric_limits<float>::infinity();
+    const float fNan = std::numeric_limits<float>::quiet_NaN();
+    const auto checkRel = [](float got, float want, float tol) {
+        const float scale = std::fabs(want) > 1.0e-35f ? std::fabs(want) : 1.0f;
+        return std::fabs(got - want) <= tol * scale;
+    };
+
+    for (int i = 0; i <= 10000; ++i)
+    {
+        const float xExp2 = -145.0f + (272.5f * i) / 10000.0f;
+        CHECK(checkRel(m::Exp2(xExp2), std::exp2(xExp2), 1.0e-6f));
+        const float xExp = -100.0f + (188.5f * i) / 10000.0f;
+        CHECK(checkRel(m::Exp(xExp), std::exp(xExp), 1.0e-6f));
+        const float xLog = std::exp(-80.0f + (160.0f * i) / 10000.0f);
+        CHECK(checkRel(m::Log(xLog), std::log(xLog), 1.0e-6f));
+        CHECK(checkRel(m::Log2(xLog), std::log2(xLog), 1.0e-6f));
+        const float xTrig = -2000.0f + (4000.0f * i) / 10000.0f;
+        float s = 0.0f, c = 0.0f;
+        m::SinCos(xTrig, s, c);
+        CHECK(std::fabs(s - std::sin(xTrig)) < 5.0e-7f && std::fabs(c - std::cos(xTrig)) < 5.0e-7f);
+    }
+    CHECK(m::Exp2(0.0f) == 1.0f && m::Exp2(-200.0f) == 0.0f && m::Exp2(200.0f) == fInf && std::isnan(m::Exp2(fNan)));
+    CHECK(m::Exp(0.0f) == 1.0f && m::Exp(-120.0f) == 0.0f && m::Exp(100.0f) == fInf && std::isnan(m::Exp(fNan)));
+    CHECK(m::Log(1.0f) == 0.0f && m::Log(0.0f) == -fInf && m::Log(fInf) == fInf && std::isnan(m::Log(-1.0f)) && std::isnan(m::Log(fNan)));
+    CHECK(m::Log2(1.0f) == 0.0f && m::Log2(8.0f) == 3.0f && m::Log2(0.0f) == -fInf && std::isnan(m::Log2(-1.0f)));
+    CHECK(checkRel(m::Log(1.4e-44f), std::log(1.4e-44f), 1.0e-6f));
+    CHECK(checkRel(m::Log2(1.4e-44f), std::log2(1.4e-44f), 1.0e-6f));
+
+    float s0 = 0.0f, c0 = 0.0f;
+    m::SinCos(-0.0f, s0, c0);
+    CHECK(s0 == 0.0f && std::signbit(s0) && c0 == 1.0f);
+    m::SinCos(fInf, s0, c0);
+    CHECK(std::isnan(s0) && std::isnan(c0));
+
+    const float axes[] = {-fInf, -1.0f, -0.0f, 0.0f, 1.0f, fInf, fNan};
+    for (float y : axes)
+        for (float x : axes)
+        {
+            const float got = m::Atan2(y, x), want = std::atan2(y, x);
+            if (std::isnan(want))
+                CHECK(std::isnan(got));
+            else if (want == 0.0f)
+                CHECK(Same(got, want));
+            else
+                CHECK(std::fabs(got - want) <= 2.5e-7f && std::signbit(got) == std::signbit(want));
+        }
+    m::Random rng(77);
+    for (int i = 0; i < 20000; ++i)
+    {
+        const float y = static_cast<float>(rng.Bipolar());
+        const float x = static_cast<float>(rng.Bipolar());
+        CHECK(std::fabs(m::Atan2(y, x) - std::atan2(y, x)) < 1.0e-6f);
+    }
+}
+
 void CpuFeatures()
 {
     const bool avx2 = m::HasAvx2();
@@ -979,5 +1098,6 @@ int main()
     Hadamard8Transforms();
     Builtins();
     CpuFeatures();
+    FloatOverloads();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }
