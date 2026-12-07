@@ -389,6 +389,17 @@ void Randomness()
     jumped.Skip(100000);
     CHECK(gaussians.Next() == jumped.Next());
 
+    // GaussianOf is Gaussian on a word from any stream: the same word, the
+    // same value, bit for bit.
+    m::Random viaWords(11), viaGaussian(11);
+    bool same = true;
+    for (int i = 0; i < 100000; ++i)
+    {
+        const double a = m::GaussianOf(viaWords.Next()), b = viaGaussian.Gaussian();
+        same = same && m::MemCmp(&a, &b, sizeof a) == 0;
+    }
+    CHECK(same);
+
     // Uniform and Bipolar: open ranges, mean and variance within 5 sigma.
     constexpr int kUniforms = 1000000;
     m::Random uniforms(3);

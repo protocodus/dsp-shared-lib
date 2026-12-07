@@ -174,6 +174,25 @@ inline double Ziggurat::Gaussian(NextWord&& nextWord) noexcept
     return detail::GaussianBeyondCore(word, nextWord);
 }
 
+// Standard normal (mean 0, variance 1) from one 64-bit word whose bits are
+// uniform and independent, for a product that keeps its own stream of words
+// and needs each Gaussian to take exactly one of them (so skipping n words
+// passes n Gaussians). The ziggurat's rare further words come from a
+// SplitMix stream keyed by this word, not from the product's stream; that is
+// what Ziggurat::Gaussian(nextWord) does instead. Random::Gaussian is this
+// on Next().
+inline double GaussianOf(std::uint64_t word) noexcept
+{
+    const detail::ZigguratProposal p = detail::Propose(word);
+    if (Abs(p.u) < detail::kZiggurat.core[p.layer])
+        return p.u * detail::kZiggurat.edge[p.layer];
+    std::uint64_t key = word;
+    return detail::GaussianBeyondCore(word, [&key]() noexcept {
+        key += detail::kSplitMixGamma;
+        return detail::SplitMix(key);
+    });
+}
+
 class Random
 {
 public:
@@ -200,18 +219,7 @@ public:
     constexpr double Bipolar() noexcept { return 2.0 * Uniform() - 1.0; }
 
     // Standard normal (mean 0, variance 1), from one draw.
-    double Gaussian() noexcept
-    {
-        const std::uint64_t word = Next();
-        const detail::ZigguratProposal p = detail::Propose(word);
-        if (Abs(p.u) < detail::kZiggurat.core[p.layer])
-            return p.u * detail::kZiggurat.edge[p.layer];
-        std::uint64_t key = word;
-        return detail::GaussianBeyondCore(word, [&key]() noexcept {
-            key += detail::kSplitMixGamma;
-            return detail::SplitMix(key);
-        });
-    }
+    double Gaussian() noexcept { return GaussianOf(Next()); }
 
 private:
     std::uint64_t state;
