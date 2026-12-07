@@ -49,9 +49,9 @@ bool Exact(const Frames& in, const Frames& out, int delay, std::size_t from, std
             return false;
     return true;
 }
-// This isolated peak rounded one ULP above the nominal ceiling in the
-// portfolio implementation. A future inward rounding of the gain also passes.
-void CheckRoundoffAtCeiling() {
+// Exact inward ceiling enforcement: post-limit sample peaks never exceed
+// ceiling (even by 1 ULP).
+void CheckExactCeiling() {
     Stage stage;
     stage.Prepare(48000.0);
     std::array<float, 2> frame {1.4375f, -0.71875f};
@@ -61,9 +61,87 @@ void CheckRoundoffAtCeiling() {
         stage.Process(frame);
     }
     const float lower = std::nextafter(Stage::kCeiling, 0.0f);
-    const float upper = std::nextafter(Stage::kCeiling, 1.0f);
-    CHECK(frame[0] >= lower && frame[0] <= upper);
-    CHECK(frame[1] >= -0.5f * upper && frame[1] <= -0.5f * lower);
+    CHECK(frame[0] >= lower && frame[0] <= Stage::kCeiling);
+    CHECK(frame[1] >= -0.5f * Stage::kCeiling && frame[1] <= -0.5f * lower);
+}
+
+void CheckCustomCeilingAndMultiBus() {
+    namespace dyn = protocodus::dsp::dynamics;
+    // 1. Custom ceiling (-0.5 dBFS)
+    const float customCeiling = static_cast<float>(std::pow(10.0, -0.5 / 20.0));
+    dyn::OutputStage<2> customStage;
+    dyn::LimiterSettings lim;
+    lim.ceiling = customCeiling;
+    customStage.Prepare(48000.0, {}, lim);
+    CHECK(customStage.Ceiling() == customCeiling);
+    Frames hot = Tone(48000.0, 0.2, 1.5);
+    for (auto& f : hot)
+        customStage.Process(f);
+    float peak = 0.0f;
+    for (const auto& f : hot)
+        for (float s : f)
+            peak = std::max(peak, std::abs(s));
+    CHECK(peak <= customCeiling && peak >= customCeiling * 0.98f);
+
+    // 2. Multi-bus independent link groups + ResetGroup / ResetChannel
+    dyn::OutputStage<4> multi;
+    const std::array<std::uint64_t, 2> masks { 0b0011ull, 0b1100ull };
+    multi.Prepare(48000.0, {}, {}, masks);
+    CHECK(multi.GroupCount() == 2);
+    const float bus1Ceil = 0.5f;
+    multi.SetGroupCeiling(1, bus1Ceil);
+
+    const int delay = multi.DelaySamples();
+    std::vector<std::array<float, 4>> out(static_cast<std::size_t>(delay + 64));
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        // Bus 0 (ch 0,1) receives an overload spike at frame 0; bus 1 (ch 2,3) receives quiet 0.25f.
+        std::array<float, 4> f {
+            i == 0 ? 2.0f : 0.25f,
+            0.25f,
+            0.25f,
+            -0.25f
+        };
+        multi.Process(f);
+        out[i] = f;
+    }
+    const std::size_t d = static_cast<std::size_t>(delay);
+    CHECK(std::abs(out[d][0]) <= dyn::OutputStage<4>::kCeiling);
+    CHECK(out[d][1] < 0.25f); // ch 1 linked with ch 0
+    CHECK(out[d][2] == 0.25f && out[d][3] == -0.25f); // bus 1 unaffected, bit-exact
+
+    // ResetChannel clears only that channel's audio delay while preserving group gain;
+    // ResetGroup resets only that group's gain state and channels.
+    multi.Reset();
+    std::array<float, 4> spike { 2.0f, 0.4f, 1.5f, -0.3f };
+    multi.Process(spike);
+    multi.ResetChannel(0);
+    for (int i = 0; i < delay; ++i) {
+        std::array<float, 4> zero {};
+        multi.Process(zero);
+        if (i == delay - 1) {
+            CHECK(zero[0] == 0.0f); // ch 0 cleared
+            CHECK(zero[1] > 0.0f && zero[1] < 0.4f); // ch 1 retained audio AND group 0 reduction
+            CHECK(zero[2] <= bus1Ceil && zero[2] > 0.0f); // bus 1 limited to custom bus1Ceil
+        }
+    }
+
+    // Now overload both groups, ResetGroup(0), and verify bus 1 stays limited while bus 0 is clean.
+    multi.Reset();
+    std::array<float, 4> bothHot { 2.0f, 2.0f, 1.5f, 1.5f };
+    multi.Process(bothHot);
+    multi.ResetGroup(0);
+    std::array<float, 4> quietBoth { 0.2f, 0.2f, 0.2f, 0.2f };
+    for (int i = 0; i <= delay; ++i) {
+        auto step = quietBoth;
+        multi.Process(step);
+        if (i == delay - 1) {
+            CHECK(step[0] == 0.0f && step[1] == 0.0f); // group 0 delayed buffer cleared
+            CHECK(step[2] <= bus1Ceil && step[2] > 0.0f); // group 1 still active on prior spike
+        }
+        if (i == delay) {
+            CHECK(step[0] == 0.2f && step[1] == 0.2f); // group 0 passthrough at unity gain
+        }
+    }
 }
 } // namespace
 
@@ -112,7 +190,8 @@ int main() {
     CheckMinimum<16>();
     CheckStereoGuard<PeakRecovery::Decay>(0.75);
     CheckStereoGuard<PeakRecovery::Increment>(0.25);
-    CheckRoundoffAtCeiling();
+    CheckExactCeiling();
+    CheckCustomCeilingAndMultiBus();
     for (const double rate : { 44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0 }) {
         const int delay = Stage::DelayFor(rate);
         Expect(delay % 4 == 0 && delay <= 0.002 * rate && delay > 0.002 * rate - 4.0,
@@ -133,8 +212,8 @@ int main() {
         bool underCeiling = true;
         for (const auto& frame : output)
             for (const float sample : frame)
-                underCeiling = underCeiling && std::abs(sample) <= Stage::kCeiling * (1.0f + 1.0e-6f);
-        Expect(underCeiling, "peak within float rounding tolerance of the ceiling", rate);
+                underCeiling = underCeiling && std::abs(sample) <= Stage::kCeiling;
+        Expect(underCeiling, "post-limit peak strictly <= ceiling", rate);
         Expect(Exact(input, output, delay, 0, hotStart), "bit-exact passthrough before the peak", rate);
         Expect(Exact(input, output, delay, static_cast<std::size_t>(1.5 * rate), output.size()),
                "bit-exact passthrough 1.25 s after it", rate);

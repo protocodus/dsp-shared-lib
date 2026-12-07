@@ -8,7 +8,7 @@ Protocodus portfolio standard kept in the project, not in this repository.
 
 ## Quick orientation for agents
 
-- Start with `llms.txt` for a compact map of all 37 headers, namespaces,
+- Start with `llms.txt` for a compact map of all 38 headers, namespaces,
   presets, and hard real-time/Rack invariants.
 - Read `Docs/CATALOG.md` for domain decision matrices, the 6-reverb comparison
   table, placement (`alignof <= 8` vs `std::make_unique`), latency, and
@@ -38,17 +38,17 @@ Protocodus portfolio standard kept in the project, not in this repository.
 ## Code rules
 
 - Header-only, C++17, JUCE-free. `Source/ProtocodusDSP/<Folder>/<Component>.h`,
-  `namespace protocodus::dsp::<folder>` (exception: `Dynamics/OutputStage.h`
-  defines its symbols in `namespace protocodus` and re-exports them via `using`
-  in `namespace protocodus::dsp::dynamics`); include by the path under
+  `namespace protocodus::dsp::<folder>` (`Dynamics/OutputStage.h` defines its
+  symbols in `namespace protocodus::dsp::dynamics` and re-exports them via
+  `using` in `namespace protocodus`); include by the path under
   `Source/`. Never name a header after a C library header (`Math.h`, `Complex.h`):
   a disk that ignores case would serve it for `<math.h>` if a folder were ever
   put on an include path.
 - It compiles the way the Rack builds a device: `-fno-builtin
-  -fno-exceptions -fno-rtti`, warnings as errors (`ProtocodusDSPCxx17`). No
-  libm call on the per-sample path: use `Math/Builtins.h` and
-  `Math/FastMath.h`. No `memcpy` (a call under `-fno-builtin`): bit casts are
-  in `Builtins.h`.
+  -fno-exceptions -fno-rtti`, warnings as errors (`ProtocodusDSPCxx17`). Zero
+  `<cmath>` or `<cstring>` across `Source/ProtocodusDSP/`: use `Math/Builtins.h`
+  and `Math/FastMath.h`. No `memcpy` (a call under `-fno-builtin`): `MemCopy`
+  and bit casts are in `Builtins.h`.
 - Every namespace-scope constant is `constexpr`: the Rack refuses a global
   whose value is computed when the device loads
   (`ProtocodusDSP.NoLoadTimeGlobals`).

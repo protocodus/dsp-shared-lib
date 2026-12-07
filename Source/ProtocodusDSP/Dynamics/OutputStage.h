@@ -1,13 +1,14 @@
 #pragma once
 
 // The portfolio's output stage: an optional guard compressor, then a
-// linked look-ahead peak limiter with a nominal ceiling of -1.5 dBFS.
-// Float rounding can take a limited peak one ULP above kCeiling. While
-// neither processor needs to act, the delayed input passes bit for bit.
+// linked look-ahead peak limiter with a configurable ceiling (nominal -1.5 dBFS)
+// and optional multi-bus channel link groups. While neither processor needs to
+// act, the delayed input passes bit for bit. When limiting acts, inward gain
+// rounding and output clamping guarantee |sample| <= ceiling (never 1 ULP over).
 //
 // From reason-rack-extensions, Tools/portfolio/Source/DSP/OutputStage.h
-// at 2f700bd06. The original public names keep their type identity for
-// products that include this shared implementation.
+// at 2f700bd06. Types live in `protocodus::dsp::dynamics` and are re-exported
+// into `protocodus` for backward compatibility.
 //
 // The limiter: each frame's needed gain (ceiling over its peak, or 1) is held
 // at the lowest within the window, released exponentially toward 1, then
@@ -23,20 +24,18 @@
 // soft knee is Giannoulis, Massberg and Reiss, "Digital Dynamic Range
 // Compressor Design", JAES 60(6), 2012.
 //
-// JUCE-free C++17 with no allocation. Process() calls the maths library only
-// once every kControlPeriod frames, and only while the compressor is over its
-// knee, so it suits the Rack toolchain's -fno-builtin; Prepare() calls it.
+// Header-only, JUCE-free C++17, zero allocation, libm-free (uses
+// Math/Builtins.h and Math/FastMath.h).
 
 #include "ProtocodusDSP/Dynamics/SlidingMinimum.h"
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
 
-#include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
-namespace protocodus {
+namespace protocodus::dsp::dynamics {
 
 namespace detail {
 
@@ -88,6 +87,8 @@ inline constexpr CompressorSettings kVuGuard { -15.0, 16.0, 10.0, 0.3, 0.01, 0.3
 
 template <std::size_t Channels>
 class OutputStage {
+    static_assert(Channels >= 1 && Channels <= 64, "OutputStage channel count must be in [1, 64]");
+
 public:
     static constexpr float kCeiling = 0.84139514f; // -1.5 dBFS
     static constexpr double kReleaseSeconds = 0.08;
@@ -104,7 +105,7 @@ public:
     // wrapper reports, DelayFor(rate * factor) / factor, is the same at every
     // factor.
     [[nodiscard]] static int DelayFor(double sampleRate) noexcept {
-        return std::clamp(4 * static_cast<int>(sampleRate / 2000.0), 4, kMaximumDelay);
+        return math::Clamp(4 * static_cast<int>(sampleRate / 2000.0), 4, kMaximumDelay);
     }
 
     void Prepare(double sampleRate, const CompressorSettings& compressor = {}) noexcept {
@@ -115,49 +116,117 @@ public:
                  const LimiterSettings& limiter) noexcept {
         delay_ = DelayFor(sampleRate);
         window_ = delay_ + 1;
-        ceiling_ = std::max(limiter.ceiling, 1.0e-6f);
-        const double releaseSeconds = std::max(limiter.releaseSeconds, 1.0e-6);
-        decay_ = static_cast<float>(std::exp(-1.0 / (releaseSeconds * sampleRate)));
-        holdFrames_ = limiter.holdSeconds > 0.0 ? static_cast<int>(std::ceil(limiter.holdSeconds * sampleRate)) : 0;
+        ceiling_ = math::Max(limiter.ceiling, 1.0e-6f);
+        const double releaseSeconds = math::Max(limiter.releaseSeconds, 1.0e-6);
+        decay_ = static_cast<float>(math::Exp(-1.0 / (releaseSeconds * sampleRate)));
+        holdFrames_ = limiter.holdSeconds > 0.0 ? static_cast<int>(math::Ceil(limiter.holdSeconds * sampleRate)) : 0;
         truePeak_ = limiter.truePeak;
-        gainWindow_ = truePeak_ ? std::max(1, window_ - (detail::kTruePeakTaps - 1)) : window_;
+        gainWindow_ = truePeak_ ? math::Max(1, window_ - (detail::kTruePeakTaps - 1)) : window_;
         firSkipThreshold_ = static_cast<float>(static_cast<double>(ceiling_) / detail::kTruePeakMaximumL1);
         compressing_ = compressor.ratio > 1.0;
-        slope_ = 1.0 - 1.0 / std::max(compressor.ratio, 1.0);
+        slope_ = 1.0 - 1.0 / math::Max(compressor.ratio, 1.0);
         thresholdDb_ = compressor.thresholdDb;
-        kneeDb_ = std::max(compressor.kneeDb, 0.0);
-        kneeStart_ = static_cast<float>(std::pow(10.0, (thresholdDb_ - 0.5 * kneeDb_) / 10.0));
+        kneeDb_ = math::Max(compressor.kneeDb, 0.0);
+        kneeStart_ = static_cast<float>(math::Exp10((thresholdDb_ - 0.5 * kneeDb_) / 10.0));
         const auto follow = [sampleRate](double seconds) {
-            return seconds > 0.0 ? static_cast<float>(1.0 - std::exp(-1.0 / (seconds * sampleRate))) : 1.0f;
+            return seconds > 0.0 ? static_cast<float>(1.0 - math::Exp(-1.0 / (seconds * sampleRate))) : 1.0f;
         };
         average_ = follow(compressor.averageSeconds);
         attack_ = follow(compressor.attackSeconds);
         release_ = follow(compressor.releaseSeconds);
+
+        groupCount_ = 1;
+        channelGroup_.fill(0);
+        for (auto& group : groups_) {
+            group.ceiling = ceiling_;
+            group.firSkipThreshold = firSkipThreshold_;
+        }
         Reset();
+    }
+
+    template <std::size_t Groups>
+    void Prepare(double sampleRate, const CompressorSettings& compressor,
+                 const LimiterSettings& limiter,
+                 const std::array<std::uint64_t, Groups>& linkMasks) noexcept {
+        Prepare(sampleRate, compressor, limiter);
+        SetLinkMasks(linkMasks.data(), linkMasks.size());
+    }
+
+    // Configures independent limiter link groups from channel bitmasks (bit c
+    // assigns channel c to that group; unassigned channels fall back to group 0).
+    void SetLinkMasks(const std::uint64_t* linkMasks, std::size_t groupCount) noexcept {
+        if (linkMasks == nullptr || groupCount == 0) {
+            groupCount_ = 1;
+            channelGroup_.fill(0);
+        } else {
+            groupCount_ = math::Clamp<std::size_t>(groupCount, 1, Channels);
+            channelGroup_.fill(0);
+            for (std::size_t ch = 0; ch < Channels; ++ch) {
+                const std::uint64_t bit = 1ull << ch;
+                for (std::size_t g = 0; g < groupCount_; ++g) {
+                    if ((linkMasks[g] & bit) != 0ull) {
+                        channelGroup_[ch] = g;
+                        break;
+                    }
+                }
+            }
+        }
+        for (std::size_t g = 0; g < Channels; ++g)
+            ResetGroupState(groups_[g]);
+    }
+
+    template <std::size_t Groups>
+    void SetLinkMasks(const std::array<std::uint64_t, Groups>& linkMasks) noexcept {
+        SetLinkMasks(linkMasks.data(), linkMasks.size());
+    }
+
+    void SetGroupCeiling(std::size_t group, float ceiling) noexcept {
+        if (group >= groupCount_)
+            return;
+        const float clamped = math::Max(ceiling, 1.0e-6f);
+        groups_[group].ceiling = clamped;
+        groups_[group].firSkipThreshold = static_cast<float>(static_cast<double>(clamped) / detail::kTruePeakMaximumL1);
+    }
+
+    // Resets a single channel's delay and detector history while preserving
+    // its link group's queued gain reduction (safe when another channel in the
+    // same bus group still has a queued peak in its look-ahead delay).
+    void ResetChannel(std::size_t channel) noexcept {
+        if (channel >= Channels)
+            return;
+        delayed_[channel].fill(0.0f);
+        previous1_[channel] = 0.0;
+        previous2_[channel] = 0.0;
+        firHistory_[channel].fill(0.0f);
+        firHotFrames_[channel] = 0;
+    }
+
+    // Resets one link group's limiter gain state and all channels assigned to it.
+    void ResetGroup(std::size_t group) noexcept {
+        if (group >= groupCount_)
+            return;
+        ResetGroupState(groups_[group]);
+        for (std::size_t ch = 0; ch < Channels; ++ch) {
+            if (channelGroup_[ch] == group)
+                ResetChannel(ch);
+        }
     }
 
     void Reset() noexcept {
         averaged_ = envelope_ = 0.0f;
         from_ = to_ = 1.0f;
         phase_ = 0;
-        for (auto& channel : delayed_)
-            channel.fill(0.0f);
-        gains_.fill(1.0f);
-        held_.Reset();
-        reduction_ = 0.0f;
-        sum_ = static_cast<double>(gainWindow_);
-        reduced_ = 0;
+        for (std::size_t ch = 0; ch < Channels; ++ch)
+            ResetChannel(ch);
+        for (std::size_t g = 0; g < Channels; ++g)
+            ResetGroupState(groups_[g]);
         frame_ = 0;
         delayIndex_ = windowIndex_ = firWrite_ = 0;
-        holdRemaining_ = 0;
-        previous1_.fill(0.0);
-        previous2_.fill(0.0);
-        for (auto& channel : firHistory_)
-            channel.fill(0.0f);
-        firHotFrames_.fill(0);
     }
 
     [[nodiscard]] int DelaySamples() const noexcept { return delay_; }
+    [[nodiscard]] std::size_t GroupCount() const noexcept { return groupCount_; }
+    [[nodiscard]] float Ceiling() const noexcept { return ceiling_; }
 
     // Processes one frame in place, returning it DelaySamples() late.
     void Process(std::array<float, Channels>& frame) noexcept {
@@ -167,10 +236,30 @@ public:
     }
 
 private:
+    struct LimiterGroup {
+        SlidingMinimum<float, 2048> held; // power of two above kMaximumDelay
+        std::array<float, kMaximumDelay + 1> gains {};
+        float ceiling = kCeiling;
+        float firSkipThreshold = 0.3555145f;
+        float reduction = 0.0f;
+        double sum = 2.0;
+        int reduced = 0;
+        int holdRemaining = 0;
+    };
+
+    void ResetGroupState(LimiterGroup& group) noexcept {
+        group.gains.fill(1.0f);
+        group.held.Reset();
+        group.reduction = 0.0f;
+        group.sum = static_cast<double>(gainWindow_);
+        group.reduced = 0;
+        group.holdRemaining = 0;
+    }
+
     void Compress(std::array<float, Channels>& frame) noexcept {
         float power = 0.0f;
         for (const float sample : frame)
-            power = std::max(power, sample * sample);
+            power = math::Max(power, sample * sample);
         averaged_ += (power - averaged_) * average_;
         envelope_ += (averaged_ - envelope_) * (averaged_ > envelope_ ? attack_ : release_);
         // After the input stops both decay toward 0 through subnormals,
@@ -194,47 +283,86 @@ private:
     }
 
     [[nodiscard]] float Gain(float power) const noexcept {
-        const double over = 10.0 * std::log10(static_cast<double>(power)) - thresholdDb_;
+        const double over = 10.0 * math::Log10(static_cast<double>(power)) - thresholdDb_;
         const double reduction = kneeDb_ > 0.0 && over < 0.5 * kneeDb_
             ? slope_ * (over + 0.5 * kneeDb_) * (over + 0.5 * kneeDb_) / (2.0 * kneeDb_)
             : slope_ * over;
-        return static_cast<float>(std::pow(10.0, -0.05 * std::max(reduction, 0.0)));
+        return static_cast<float>(math::Exp10(-0.05 * math::Max(reduction, 0.0)));
+    }
+
+    float AdvanceGroupGain(LimiterGroup& group, float need) noexcept {
+        const float hold = group.held.Push(need, frame_, static_cast<std::size_t>(window_));
+
+        // Immediate attack, optional LF hold, exponential release on reduction (1 - gain).
+        const float neededReduction = 1.0f - hold;
+        if (holdFrames_ == 0) {
+            float released = group.reduction * decay_;
+            if (released < 1.0e-6f)
+                released = 0.0f;
+            group.reduction = math::Max(neededReduction, released);
+        } else {
+            if (hold < 1.0f && neededReduction >= group.reduction) {
+                group.reduction = neededReduction;
+                group.holdRemaining = holdFrames_;
+            } else if (hold < 1.0f && hold <= (1.0f - group.reduction) * 1.001f) {
+                group.holdRemaining = holdFrames_;
+            } else if (group.holdRemaining > 0) {
+                --group.holdRemaining;
+            } else {
+                float released = group.reduction * decay_;
+                if (released < 1.0e-6f)
+                    released = 0.0f;
+                group.reduction = math::Max(neededReduction, released);
+            }
+        }
+        const float gain = 1.0f - group.reduction;
+
+        // The window's mean, exactly 1 while every gain in it is.
+        const float leaving = group.gains[static_cast<std::size_t>(windowIndex_)];
+        group.gains[static_cast<std::size_t>(windowIndex_)] = gain;
+        group.reduced += (gain < 1.0f ? 1 : 0) - (leaving < 1.0f ? 1 : 0);
+        group.sum += static_cast<double>(gain) - static_cast<double>(leaving);
+        if (group.reduced == 0)
+            group.sum = static_cast<double>(gainWindow_);
+        return group.reduced == 0
+            ? 1.0f : math::Min(1.0f, static_cast<float>(group.sum / static_cast<double>(gainWindow_)));
     }
 
     void Limit(std::array<float, Channels>& frame) noexcept {
-        float need = 1.0f;
+        std::array<double, Channels> groupPeak {};
         if (!truePeak_) {
-            float peak = 0.0f;
-            for (const float sample : frame)
-                peak = std::max(peak, sample < 0.0f ? -sample : sample);
-            need = peak > ceiling_ ? ceiling_ / peak : 1.0f;
+            for (std::size_t ch = 0; ch < Channels; ++ch) {
+                const double absSample = static_cast<double>(math::Abs(frame[ch]));
+                const std::size_t g = channelGroup_[ch];
+                groupPeak[g] = math::Max(groupPeak[g], absSample);
+            }
         } else {
-            double peak = 0.0;
             const std::size_t write = static_cast<std::size_t>(firWrite_);
             for (std::size_t ch = 0; ch < Channels; ++ch) {
                 const float sampleF = frame[ch];
                 const double c = static_cast<double>(sampleF);
-                const double absC = dsp::math::Abs(c);
+                const double absC = math::Abs(c);
                 double chPeak = absC;
                 const double a = previous2_[ch];
                 const double b = previous1_[ch];
-                const double absA = dsp::math::Abs(a);
-                const double absB = dsp::math::Abs(b);
+                const double absA = math::Abs(a);
+                const double absB = math::Abs(b);
                 if (absB > 1.0e-12 && absB >= absA && absB >= absC) {
                     const double cosw = (a + c) / (2.0 * b);
                     const double denom = 1.0 - cosw * cosw;
                     if (denom > 1.0e-12) {
                         const double diff = c - a;
                         const double ampSq = b * b + (diff * diff) / (4.0 * denom);
-                        chPeak = dsp::math::Max(chPeak, dsp::math::Sqrt(dsp::math::Min(2.0 * b * b, ampSq)));
+                        chPeak = math::Max(chPeak, math::Sqrt(math::Min(2.0 * b * b, ampSq)));
                     }
                 }
                 previous2_[ch] = b;
                 previous1_[ch] = c;
 
+                const std::size_t g = channelGroup_[ch];
                 auto& history = firHistory_[ch];
                 history[write] = history[write + detail::kTruePeakTaps] = sampleF;
-                if (dsp::math::Abs(sampleF) > firSkipThreshold_)
+                if (math::Abs(sampleF) > groups_[g].firSkipThreshold)
                     firHotFrames_[ch] = detail::kTruePeakTaps;
                 if (firHotFrames_[ch] > 0) {
                     --firHotFrames_[ch];
@@ -243,58 +371,39 @@ private:
                         float sum = 0.0f;
                         for (int tap = 0; tap < detail::kTruePeakTaps; ++tap)
                             sum += phase[tap] * samples[tap];
-                        chPeak = dsp::math::Max(chPeak, dsp::math::Abs(static_cast<double>(sum)));
+                        chPeak = math::Max(chPeak, math::Abs(static_cast<double>(sum)));
                     }
                 }
-                peak = dsp::math::Max(peak, chPeak);
+                groupPeak[g] = math::Max(groupPeak[g], chPeak);
             }
             firWrite_ = firWrite_ + 1 == detail::kTruePeakTaps ? 0 : firWrite_ + 1;
-            need = peak > static_cast<double>(ceiling_)
-                ? static_cast<float>(static_cast<double>(ceiling_) / peak)
-                : 1.0f;
         }
 
-        const float hold = held_.Push(need, frame_, static_cast<std::size_t>(window_));
-
-        // Immediate attack, optional LF hold, exponential release on reduction (1 - gain).
-        const float neededReduction = 1.0f - hold;
-        if (holdFrames_ == 0) {
-            float released = reduction_ * decay_;
-            if (released < 1.0e-6f)
-                released = 0.0f;
-            reduction_ = std::max(neededReduction, released);
-        } else {
-            if (hold < 1.0f && neededReduction >= reduction_) {
-                reduction_ = neededReduction;
-                holdRemaining_ = holdFrames_;
-            } else if (hold < 1.0f && hold <= (1.0f - reduction_) * 1.001f) {
-                holdRemaining_ = holdFrames_;
-            } else if (holdRemaining_ > 0) {
-                --holdRemaining_;
-            } else {
-                float released = reduction_ * decay_;
-                if (released < 1.0e-6f)
-                    released = 0.0f;
-                reduction_ = std::max(neededReduction, released);
+        std::array<float, Channels> groupApplied {};
+        for (std::size_t g = 0; g < groupCount_; ++g) {
+            const float groupCeiling = groups_[g].ceiling;
+            const double peak = groupPeak[g];
+            float need = 1.0f;
+            if (peak > static_cast<double>(groupCeiling)) {
+                need = static_cast<float>(static_cast<double>(groupCeiling) / peak);
+                // Round gain inward so post-limit samples never exceed groupCeiling by 1 ULP.
+                if (need > 0.0f && static_cast<double>(need) * peak > static_cast<double>(groupCeiling))
+                    need = math::NextAfter(need, 0.0f);
+                if (!truePeak_ && need > 0.0f && need * static_cast<float>(peak) > groupCeiling)
+                    need = math::NextAfter(need, 0.0f);
             }
+            groupApplied[g] = AdvanceGroupGain(groups_[g], need);
         }
-        const float gain = 1.0f - reduction_;
 
-        // The window's mean, exactly 1 while every gain in it is.
-        const float leaving = gains_[static_cast<std::size_t>(windowIndex_)];
-        gains_[static_cast<std::size_t>(windowIndex_)] = gain;
         windowIndex_ = windowIndex_ + 1 == gainWindow_ ? 0 : windowIndex_ + 1;
-        reduced_ += (gain < 1.0f ? 1 : 0) - (leaving < 1.0f ? 1 : 0);
-        sum_ += static_cast<double>(gain) - static_cast<double>(leaving);
-        if (reduced_ == 0)
-            sum_ = static_cast<double>(gainWindow_);
-        const float applied = reduced_ == 0
-            ? 1.0f : std::min(1.0f, static_cast<float>(sum_ / static_cast<double>(gainWindow_)));
 
         for (std::size_t channel = 0; channel < Channels; ++channel) {
             const float out = delayed_[channel][static_cast<std::size_t>(delayIndex_)];
             delayed_[channel][static_cast<std::size_t>(delayIndex_)] = frame[channel];
-            frame[channel] = applied == 1.0f ? out : applied * out;
+            const std::size_t g = channelGroup_[channel];
+            const float applied = groupApplied[g];
+            const float groupCeiling = groups_[g].ceiling;
+            frame[channel] = applied == 1.0f ? out : math::Clamp(applied * out, -groupCeiling, groupCeiling);
         }
         delayIndex_ = delayIndex_ + 1 == delay_ ? 0 : delayIndex_ + 1;
         ++frame_;
@@ -309,29 +418,33 @@ private:
 
     // The limiter.
     std::array<std::array<float, kMaximumDelay>, Channels> delayed_ {};
-    dsp::dynamics::SlidingMinimum<float, 2048> held_; // power of two above kMaximumDelay
-    std::array<float, kMaximumDelay + 1> gains_ {};
     std::array<double, Channels> previous1_ {}, previous2_ {};
     std::array<std::array<float, detail::kTruePeakTaps * 2>, Channels> firHistory_ {};
     std::array<int, Channels> firHotFrames_ {};
+    std::array<LimiterGroup, Channels> groups_ {};
+    std::array<std::size_t, Channels> channelGroup_ {};
+    std::size_t groupCount_ = 1;
     float ceiling_ = kCeiling;
     float firSkipThreshold_ = 0.3555145f;
-    float reduction_ = 0.0f;
-    double sum_ = 2.0;
-    int reduced_ = 0;
     std::uint64_t frame_ = 0;
     int delayIndex_ = 0, windowIndex_ = 0, firWrite_ = 0;
     int delay_ = 1, window_ = 2, gainWindow_ = 2;
-    int holdFrames_ = 0, holdRemaining_ = 0;
+    int holdFrames_ = 0;
     bool truePeak_ = false;
     float decay_ = 0.0f;
 };
-} // namespace protocodus
 
-namespace protocodus::dsp::dynamics {
-using ::protocodus::CompressorSettings;
-using ::protocodus::kTruePeakLimiter;
-using ::protocodus::kVuGuard;
-using ::protocodus::LimiterSettings;
-using ::protocodus::OutputStage;
 } // namespace protocodus::dsp::dynamics
+
+namespace protocodus {
+namespace detail {
+using dsp::dynamics::detail::kTruePeakMaximumL1;
+using dsp::dynamics::detail::kTruePeakPhases;
+using dsp::dynamics::detail::kTruePeakTaps;
+} // namespace detail
+using dsp::dynamics::CompressorSettings;
+using dsp::dynamics::kTruePeakLimiter;
+using dsp::dynamics::kVuGuard;
+using dsp::dynamics::LimiterSettings;
+using dsp::dynamics::OutputStage;
+} // namespace protocodus

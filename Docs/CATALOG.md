@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.20.0`)
+# Protocodus DSP Catalog (`v0.21.0`)
 
-Reference guide for choosing, placing, and integrating the 37 headers across 13 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 38 headers across 13 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -10,13 +10,14 @@ Reference guide for choosing, placing, and integrating the 37 headers across 13 
 
 | When to choose | Header | Key symbols |
 |---|---|---|
-| Libm-free scalar IEEE ops, bit casts (`-fno-builtin`-safe), rounding, subnormal flush, pi/ln constants | `Math/Builtins.h` | `Sqrt`, `Abs`, `Copysign`, `IsFinite`, `BitsOf`, `DoubleFromBits`, `FloorToInt`, `RoundToInt`, `Trunc`, `Floor`, `Ceil`, `Round`, `FlushDenormal`, `PowerOfTwo`, `Min`, `Max`, `Clamp`, `kPi`, `kTwoPi`, `kHalfPi`, `kLn2`, `kLog2e`, `kSqrt2` |
+| Libm-free scalar IEEE ops, bit casts (`-fno-builtin`-safe), memory ops, rounding, subnormal/sanitization, pi/ln constants | `Math/Builtins.h` | `Sqrt`, `Abs`, `Copysign`, `IsFinite`, `IsSubnormal`, `NextAfter`, `MemCopy`, `MemMove`, `MemSet`, `MemCmp`, `NarrowAbove`, `Sanitize`, `BitsOf`, `DoubleFromBits`, `FloatFromBits`, `FloorToInt`, `CeilToInt`, `RoundToInt`, `RoundToInt64`, `Lround`, `Trunc`, `Floor`, `Ceil`, `Round`, `FlushDenormal`, `PowerOfTwo`, `Min`, `Max`, `Clamp`, `kPi`, `kTwoPi`, `kHalfPi`, `kLn2`, `kLog2e`, `kSqrt2` |
 | Compile-time / `constexpr` square root, exponential, and natural log for static tables | `Math/ConstexprMath.h` | `ConstexprSqrt`, `ConstexprExp`, `ConstexprLog`, `kConstexprInfinity`, `kConstexprNaN` |
-| High-throughput transcendental math, waveshaping, dB conversion on audio thread | `Math/FastMath.h` | `Exp2`, `Exp`, `Log`, `Log2`, `Log1p`, `Pow`, `Softplus`, `Tanh`, `TanhFast`, `Atan`, `Atan2`, `Sin`, `Cos`, `SinCos`, `SinTurns`, `CosTurns`, `SinCosTurns`, `SinTurnsFast`, `CosTurnsFast`, `Tan`, `DecibelsToGain`, `GainToDecibels`, `LogParts` |
+| Setup-time freestanding x86-64 AVX2 / FMA3 runtime feature detection | `Math/CpuFeatures.h` | `HasAvx2`, `HasAvx2Fma` |
+| High-throughput transcendental math, waveshaping, dB conversion (`double` + `float` overloads) | `Math/FastMath.h` | `Exp2`, `Exp`, `Expm1`, `Log`, `Log2`, `Log1p`, `Log10`, `Exp10`, `Pow`, `Softplus`, `Tanh`, `TanhFast`, `Sinh`, `Asinh`, `Atanh`, `Asin`, `Acos`, `Atan`, `Atan2`, `Cbrt`, `Hypot`, `Erfc`, `Sin`, `Cos`, `SinCos`, `SinTurns`, `CosTurns`, `SinCosTurns`, `SinTurnsFast`, `CosTurnsFast`, `Tan`, `DecibelsToGain`, `GainToDecibels`, `LogParts` |
 | Internal `constexpr` lookup tables backing `FastMath.h` (`math::detail`) | `Math/FastMathTables.h` | `kExp2Table`, `kLogTable`, `kLog2Table`, `kTanhFastFine`, `kTanhFastTail` |
 | Smooth $C^1$ cubic Hermite lookup table evaluated for `{value, slope}` at runtime | `Math/HermiteTable.h` | `HermiteTable<Size>` |
-| Deterministic SplitMix64 uniform/bipolar PRNG + ziggurat Gaussian noise with O(1) `Skip(n)` | `Math/Random.h` | `Random`, `Ziggurat`, `ZigguratProposal` |
-| Portable SIMD lanes (`alignof <= 8`), 4x4 transpose, FDN Hadamard mixing, Catmull-Rom interpolation | `Math/Simd.h` | `Double2`, `Float2`, `Float4`, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `FlushDenormal`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom` |
+| Deterministic SplitMix64 uniform/bipolar PRNG + decoupled ziggurat Gaussian noise with O(1) `Skip(n)` | `Math/Random.h` | `Random`, `Ziggurat` (`Gaussian`, `Sample`), `ZigguratProposal` |
+| Portable SIMD lanes (`alignof <= 8`), integer masks/select, scalar-broadcast ops, 4x4 transpose, FDN Hadamard, Catmull-Rom, vectorized math | `Math/Simd.h` | `Double2`, `Float2`, `Float4`, `Int4`, `UInt4`, `Select`, `ToInt4`, `ToFloat4`, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `FlushDenormal`, `FlushTiny`, `AnyMagBitsExceed`, `Sanitize`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom`, `TanhFast`, `Tanh`, `Exp2`, `Exp`, `Log2`, `DecibelsToGain`, `GainToDecibels` |
 
 ### Filters (`namespace protocodus::dsp::filters`)
 
@@ -34,7 +35,7 @@ Reference guide for choosing, placing, and integrating the 37 headers across 13 
 
 | When to choose | Header | Key symbols |
 |---|---|---|
-| Full output protection stage: optional VU-ballistic soft compressor + 2 ms lookahead ceiling limiter (or 4x Kaiser FIR true-ISP limiter) | `Dynamics/OutputStage.h` | **Defined in `protocodus`, re-exported via `using` in `protocodus::dsp::dynamics`**: `OutputStage<Channels>`, `CompressorSettings`, `kVuGuard`, `LimiterSettings`, `kTruePeakLimiter` |
+| Full output protection stage: optional VU-ballistic soft compressor + 2 ms lookahead ceiling limiter (or 4x Kaiser FIR true-ISP limiter), exact `<= ceiling`, multi-bus link masks | `Dynamics/OutputStage.h` | **Defined in `protocodus::dsp::dynamics`, re-exported via `using` in `protocodus`**: `OutputStage<Channels>`, `CompressorSettings`, `kVuGuard`, `LimiterSettings`, `kTruePeakLimiter`, `SetLinkMasks`, `SetGroupCeiling`, `ResetGroup`, `ResetChannel` |
 | Zero-latency stereo-linked sample-peak gain reducer when the caller owns trim, bypass, and output rounding | `Dynamics/StereoPeakGuard.h` | `PeakRecovery` (`Decay`, `Increment`), `StereoPeakGuard<PeakRecovery>` |
 | Fixed-capacity O(1) sliding-window minimum tracker (e.g., lookahead limiter envelope) | `Dynamics/SlidingMinimum.h` | `SlidingMinimum<Sample, Capacity>` |
 
@@ -108,7 +109,7 @@ Reference guide for choosing, placing, and integrating the 37 headers across 13 
 
 ## 3. Placement, Latency & Real-Time Contract
 
-- **Alignment**: Every member in every header aligns to at most `8` bytes (`Double2` is `alignof == 8`; `Float2` and `Float4` are `alignof == 4`), compatible with Reason's 8-byte Rack heap allocator.
+- **Alignment**: Every member in every header aligns to at most `8` bytes (`Double2` is `alignof == 8`; `Float2`, `Float4`, `Int4`, and `UInt4` are `alignof == 4`), compatible with Reason's 8-byte Rack heap allocator.
 - **Heap vs. Stack**: Heap-allocate (`std::make_unique`) large stateful processors once in `Prepare()` / construction: `AmpRig`, `AmpStage` (~300 KB inside `AmpRig`), `BassAmplifier`, `PushPullAmp`, `HotRodPreamp`, `ConcertHall` / `ConcertHall48k`, `Church` / `Church48k`, `TapeMachine`, `HouseholderRoom`, `AcousticCaptureRoom`, `LongCaptureRoom`, and large `DelayLine` / `ComplexFft` / `RealFft` instances. Small primitives (`Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `TptSvf`, `HilbertTransformer`, `Random`, `Microphone`, `StereoPeakGuard`, `OutputStage`) may live by value inside owning structs.
 - **Latency**:
   - Zero-latency: `Math/*`, `Filters/*` (including `BiquadCascade2`, `BiquadCascade4`, `TptSvf`, `HilbertTransformer`), `StereoPeakGuard`, `LinearCircuit`, `TubeCircuit`, `Microphone`, and direct `Reverbs/*` paths (except internal pre-delay where musical).
