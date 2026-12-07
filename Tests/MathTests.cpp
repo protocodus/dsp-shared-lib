@@ -904,6 +904,158 @@ float CallNarrowAbove(double x, float threshold) noexcept
     return m::NarrowAbove(x, threshold);
 }
 
+void SimdExtensions()
+{
+    static_assert(alignof(m::Int4) == 4 && alignof(m::Int4) <= 8);
+    static_assert(alignof(m::UInt4) == 4 && alignof(m::UInt4) <= 8);
+
+    // Int4 / UInt4 load, store, arithmetic, bitwise, shifts, misaligned heap access
+    alignas(16) unsigned char rawHeap[48] {};
+    m::Int4& iRef = *new (rawHeap + 4) m::Int4(m::Int4::Of(-3, 4, -1, 7));
+    m::UInt4& uRef = *new (rawHeap + 20) m::UInt4(m::UInt4::Of(1u, 2u, 3u, 4u));
+    const m::Int4 iB = m::Int4::Of(5, -2, 6, 3);
+    const m::Int4 iSum = iRef + iB;
+    CHECK(iSum[0] == 2 && iSum[1] == 2 && iSum[2] == 5 && iSum[3] == 10);
+    const m::Int4 iDiff = iRef - iB;
+    CHECK(iDiff[0] == -8 && iDiff[1] == 6 && iDiff[2] == -7 && iDiff[3] == 4);
+    const m::Int4 iProd = iRef * iB;
+    CHECK(iProd[0] == -15 && iProd[1] == -8 && iProd[2] == -6 && iProd[3] == 21);
+    const m::Int4 iNeg = -iRef;
+    CHECK(iNeg[0] == 3 && iNeg[1] == -4 && iNeg[2] == 1 && iNeg[3] == -7);
+    std::int32_t iBuf[4] {};
+    iSum.Store(iBuf);
+    const m::Int4 iLoaded = m::Int4::Load(iBuf);
+    CHECK(iLoaded[0] == 2 && iLoaded[3] == 10);
+
+    const m::UInt4 uShifted = (uRef << 2) ^ m::UInt4::Splat(1u);
+    CHECK(uShifted[0] == 5u && uShifted[1] == 9u && uShifted[2] == 13u && uShifted[3] == 17u);
+    const m::UInt4 uMasked = (uShifted >> 1) & m::UInt4::Splat(0xfu);
+    CHECK(uMasked[0] == 2u && uMasked[1] == 4u && uMasked[2] == 6u && uMasked[3] == 8u);
+    std::uint32_t uBuf[4] {};
+    (uRef + 10u).Store(uBuf);
+    CHECK(uBuf[0] == 11u && uBuf[3] == 14u);
+
+    // Comparisons, Select, Float4 <-> Int4 truncating conversions
+    const m::Float4 fA = m::Float4::Of(-2.9f, 0.0f, 3.7f, -0.0f);
+    const m::Float4 fB = m::Float4::Of(-1.0f, 0.0f, 2.0f, 1.0f);
+    const m::Int4 ltMask = fA < fB;
+    CHECK(ltMask[0] == -1 && ltMask[1] == 0 && ltMask[2] == 0 && ltMask[3] == -1);
+    const m::Int4 eqMask = fA == fB;
+    CHECK(eqMask[0] == 0 && eqMask[1] == -1 && eqMask[2] == 0 && eqMask[3] == 0);
+    const m::Float4 selected = m::Select(fA >= fB, fA, fB);
+    CHECK(selected[0] == -1.0f && selected[1] == 0.0f && selected[2] == 3.7f && selected[3] == 1.0f);
+    const m::Int4 selInt = m::Select(iRef < iB, iRef, iB);
+    CHECK(selInt[0] == -3 && selInt[1] == -2 && selInt[2] == -1 && selInt[3] == 3);
+    const m::UInt4 selUInt = m::Select(uRef >= m::UInt4::Splat(3u), uRef, m::UInt4::Splat(99u));
+    CHECK(selUInt[0] == 99u && selUInt[1] == 99u && selUInt[2] == 3u && selUInt[3] == 4u);
+
+    const m::Int4 trunc = m::ToInt4(m::Float4::Of(-2.9f, -0.1f, 0.9f, 42.75f));
+    CHECK(trunc[0] == -2 && trunc[1] == 0 && trunc[2] == 0 && trunc[3] == 42);
+    const m::Float4 back = m::ToFloat4(trunc);
+    CHECK(back[0] == -2.0f && back[1] == 0.0f && back[2] == 0.0f && back[3] == 42.0f);
+
+    // Scalar-broadcast arithmetic (incl. integer literals to verify zero ambiguity)
+    m::Double2 dV = m::Double2::Of(2.0, -4.0);
+    const m::Double2 dMul = 3.0 * dV;
+    const m::Double2 dDiv = 12.0 / dV;
+    CHECK(dMul[0] == 6.0 && dMul[1] == -12.0 && dDiv[0] == 6.0 && dDiv[1] == -3.0);
+    dV += 2;
+    dV *= 0.5;
+    dV -= 1.0;
+    dV /= 2.0;
+    CHECK(dV[0] == 0.5 && dV[1] == -1.0);
+    m::Float4 fV = m::Float4::Of(1.0f, -2.0f, 3.0f, -4.0f);
+    const m::Float4 fRes = 2.0f * (fV + 1.0f) - 1.0f;
+    CHECK(fRes[0] == 3.0f && fRes[1] == -3.0f && fRes[2] == 7.0f && fRes[3] == -7.0f);
+    const m::Float2 f2Res = 4.0f / (m::Float2::Of(1.0f, 2.0f) * 2.0f);
+    CHECK(f2Res[0] == 2.0f && f2Res[1] == 1.0f);
+
+    // Vectorized math against scalar FastMath
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double dSamples[] = {-30.0, -5.0, -0.9, -0.25, -0.0, 0.0, 0.25, 0.9, 5.0, 30.0, inf, -inf, nan, 1.0e-310};
+    for (double a : dSamples)
+    {
+        for (double b : dSamples)
+        {
+            const m::Double2 x = m::Double2::Of(a, b);
+            const m::Double2 th = m::Tanh(x);
+            const m::Double2 thf = m::TanhFast(x);
+            const m::Double2 ex = m::Exp(x);
+            const m::Double2 ex2 = m::Exp2(x);
+            const m::Double2 lg2 = m::Log2(x);
+            const m::Double2 dbg = m::DecibelsToGain(x);
+            const m::Double2 gdb = m::GainToDecibels(x);
+            CHECK(SameBits(th[0], m::Tanh(a)) && SameBits(th[1], m::Tanh(b)));
+            CHECK(SameBits(thf[0], m::TanhFast(a)) && SameBits(thf[1], m::TanhFast(b)));
+            CHECK(SameBits(ex[0], m::Exp(a)) && SameBits(ex[1], m::Exp(b)));
+            CHECK(SameBits(ex2[0], m::Exp2(a)) && SameBits(ex2[1], m::Exp2(b)));
+            CHECK(SameBits(lg2[0], m::Log2(a)) && SameBits(lg2[1], m::Log2(b)));
+            CHECK(SameBits(dbg[0], m::DecibelsToGain(a)) && SameBits(dbg[1], m::DecibelsToGain(b)));
+            CHECK(SameBits(gdb[0], m::GainToDecibels(a)) && SameBits(gdb[1], m::GainToDecibels(b)));
+        }
+    }
+
+    const float fInf = std::numeric_limits<float>::infinity();
+    const float fNan = std::numeric_limits<float>::quiet_NaN();
+    const m::Float4 fTanhInputs[] = {
+        m::Float4::Of(-0.95f, -0.2f, 0.0f, 0.75f),
+        m::Float4::Of(-25.0f, -1.5f, 1.5f, 25.0f),
+        m::Float4::Of(-fInf, fInf, fNan, -0.0f),
+    };
+    for (const auto& x : fTanhInputs)
+    {
+        const m::Float4 got = m::TanhFast(x);
+        for (int k = 0; k < 4; ++k)
+        {
+            const float want = static_cast<float>(m::TanhFast(static_cast<double>(x[k])));
+            if (std::isnan(want))
+                CHECK(std::isnan(got[k]));
+            else
+                CHECK(std::fabs(got[k] - want) < 2.0e-7f);
+        }
+    }
+
+    // CatmullRom(Double2)
+    const m::Double2 dm1 = m::Double2::Of(0.2, -1.1), d0 = m::Double2::Of(0.7, -0.4);
+    const m::Double2 d1 = m::Double2::Of(-0.3, 0.9), d2 = m::Double2::Of(1.5, 0.2);
+    const m::Double2 dt = m::Double2::Of(0.15, 0.83);
+    const m::Double2 cmD = m::CatmullRom(dm1, d0, d1, d2, dt);
+    CHECK(m::Abs(cmD[0] - m::CatmullRom(dm1[0], d0[0], d1[0], d2[0], dt[0])) < 1.0e-14);
+    CHECK(m::Abs(cmD[1] - m::CatmullRom(dm1[1], d0[1], d1[1], d2[1], dt[1])) < 1.0e-14);
+    const m::Double2 cmDs = m::CatmullRom(dm1, d0, d1, d2, 0.5);
+    CHECK(m::Abs(cmDs[0] - m::CatmullRom(dm1[0], d0[0], d1[0], d2[0], 0.5)) < 1.0e-14);
+    CHECK(m::Abs(cmDs[1] - m::CatmullRom(dm1[1], d0[1], d1[1], d2[1], 0.5)) < 1.0e-14);
+
+    // AnyMagBitsExceed / FlushTiny / Sanitize
+    const std::uint32_t limit1f = m::BitsOf(1.0f);
+    CHECK(!m::AnyMagBitsExceed(m::Float4::Of(-1.0f, 0.5f, -0.0f, 1.0f), limit1f));
+    CHECK(m::AnyMagBitsExceed(m::Float4::Of(0.0f, 1.0001f, 0.0f, 0.0f), limit1f));
+    CHECK(m::AnyMagBitsExceed(m::Float4::Of(0.0f, 0.0f, fNan, 0.0f), limit1f));
+    CHECK(m::AnyMagBitsExceed(m::Float4::Splat(0.0f), m::Float4::Splat(0.5f),
+                              m::Float4::Of(0.0f, 0.0f, -2.0f, 0.0f), m::Float4::Splat(0.0f), limit1f));
+    CHECK(!m::AnyMagBitsExceed(m::Double2::Of(-1.0, 0.5), m::BitsOf(1.0)));
+    CHECK(m::AnyMagBitsExceed(m::Double2::Of(0.5, nan), m::BitsOf(1.0)));
+
+    const m::Double2 dTiny = m::FlushTiny(m::Double2::Of(1.0e-19, -1.0e-17), 1.0e-18);
+    CHECK(dTiny[0] == 0.0 && dTiny[1] == -1.0e-17);
+    const m::Float4 fTiny = m::FlushTiny(m::Float4::Of(1.0e-19f, -1.0e-19f, 1.0e-17f, fNan));
+    CHECK(fTiny[0] == 0.0f && fTiny[1] == 0.0f && fTiny[2] == 1.0e-17f && std::isnan(fTiny[3]));
+
+    const float fDen = std::numeric_limits<float>::denorm_min();
+    const double dDen = std::numeric_limits<double>::denorm_min();
+    const m::Float4 fSan = m::Sanitize(m::Float4::Of(fNan, fInf, fDen, -5.0f), 2.0f);
+    CHECK(fSan[0] == 0.0f && fSan[1] == 0.0f && fSan[2] == 0.0f && fSan[3] == -2.0f);
+    const m::Float4 fSan2 = m::Sanitize(m::Float4::Of(-fInf, -fDen, 1.5f, 3.0f), 2.0f);
+    CHECK(fSan2[0] == 0.0f && fSan2[1] == 0.0f && fSan2[2] == 1.5f && fSan2[3] == 2.0f);
+    const m::Double2 dSan = m::Sanitize(m::Double2::Of(nan, -5.0), 2.0);
+    CHECK(dSan[0] == 0.0 && dSan[1] == -2.0);
+    const m::Double2 dSan2 = m::Sanitize(m::Double2::Of(inf, dDen), 2.0);
+    CHECK(dSan2[0] == 0.0 && dSan2[1] == 0.0);
+    CHECK(m::Sanitize(m::Double2::Of(1.0, 2.0), -1.0)[0] == 0.0);
+    CHECK(m::Sanitize(m::Float4::Splat(1.0f), -1.0f)[0] == 0.0f);
+}
+
 void Builtins()
 {
     CHECK(m::FloorToInt(-1.5) == -2 && m::FloorToInt(-1.0) == -1 && m::FloorToInt(1.5) == 1);
@@ -1096,6 +1248,7 @@ int main()
     Float2DivisionExceptions();
     Float2DiscardedLaneExceptions();
     Hadamard8Transforms();
+    SimdExtensions();
     Builtins();
     CpuFeatures();
     FloatOverloads();

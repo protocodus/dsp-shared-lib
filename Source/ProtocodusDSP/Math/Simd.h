@@ -27,6 +27,7 @@
 // Unrest's Simd.h.
 
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
 
 #include <cstdint>
 
@@ -96,6 +97,133 @@ struct Float4
     Float4& operator*=(Float4 o) noexcept { v *= o.v; return *this; }
     Float4& operator/=(Float4 o) noexcept { v /= o.v; return *this; }
 } __attribute__((packed, aligned(4)));
+
+struct Int4
+{
+    typedef std::int32_t Lanes __attribute__((vector_size(16)));
+    Lanes v;
+
+    static Int4 Of(std::int32_t lane0, std::int32_t lane1, std::int32_t lane2, std::int32_t lane3) noexcept
+    {
+        return {Lanes{lane0, lane1, lane2, lane3}};
+    }
+    static Int4 Splat(std::int32_t x) noexcept { return Of(x, x, x, x); }
+    static Int4 Load(const std::int32_t* p) noexcept
+    {
+        Int4 out;
+        __builtin_memcpy(&out, p, sizeof out);
+        return out;
+    }
+    void Store(std::int32_t* p) const noexcept { __builtin_memcpy(p, this, sizeof *this); }
+    std::int32_t operator[](int lane) const noexcept { return v[lane]; }
+
+    Int4 operator+(Int4 o) const noexcept { return {v + o.v}; }
+    Int4 operator-(Int4 o) const noexcept { return {v - o.v}; }
+    Int4 operator*(Int4 o) const noexcept { return {v * o.v}; }
+    Int4 operator-() const noexcept { return {-v}; }
+    Int4 operator&(Int4 o) const noexcept { return {v & o.v}; }
+    Int4 operator|(Int4 o) const noexcept { return {v | o.v}; }
+    Int4 operator^(Int4 o) const noexcept { return {v ^ o.v}; }
+    Int4 operator~() const noexcept { return {~v}; }
+    Int4 operator<<(int shift) const noexcept { return {v << shift}; }
+    Int4 operator>>(int shift) const noexcept { return {v >> shift}; }
+    Int4& operator+=(Int4 o) noexcept { v += o.v; return *this; }
+    Int4& operator-=(Int4 o) noexcept { v -= o.v; return *this; }
+    Int4& operator*=(Int4 o) noexcept { v *= o.v; return *this; }
+    Int4& operator&=(Int4 o) noexcept { v &= o.v; return *this; }
+    Int4& operator|=(Int4 o) noexcept { v |= o.v; return *this; }
+    Int4& operator^=(Int4 o) noexcept { v ^= o.v; return *this; }
+} __attribute__((packed, aligned(4)));
+
+struct UInt4
+{
+    typedef std::uint32_t Lanes __attribute__((vector_size(16)));
+    Lanes v;
+
+    static UInt4 Of(std::uint32_t lane0, std::uint32_t lane1, std::uint32_t lane2, std::uint32_t lane3) noexcept
+    {
+        return {Lanes{lane0, lane1, lane2, lane3}};
+    }
+    static UInt4 Splat(std::uint32_t x) noexcept { return Of(x, x, x, x); }
+    static UInt4 Load(const std::uint32_t* p) noexcept
+    {
+        UInt4 out;
+        __builtin_memcpy(&out, p, sizeof out);
+        return out;
+    }
+    void Store(std::uint32_t* p) const noexcept { __builtin_memcpy(p, this, sizeof *this); }
+    std::uint32_t operator[](int lane) const noexcept { return v[lane]; }
+
+    UInt4 operator+(UInt4 o) const noexcept { return {v + o.v}; }
+    UInt4 operator-(UInt4 o) const noexcept { return {v - o.v}; }
+    UInt4 operator*(UInt4 o) const noexcept { return {v * o.v}; }
+    UInt4 operator&(UInt4 o) const noexcept { return {v & o.v}; }
+    UInt4 operator|(UInt4 o) const noexcept { return {v | o.v}; }
+    UInt4 operator^(UInt4 o) const noexcept { return {v ^ o.v}; }
+    UInt4 operator~() const noexcept { return {~v}; }
+    UInt4 operator<<(int shift) const noexcept { return {v << shift}; }
+    UInt4 operator>>(int shift) const noexcept { return {v >> shift}; }
+    UInt4& operator+=(UInt4 o) noexcept { v += o.v; return *this; }
+    UInt4& operator-=(UInt4 o) noexcept { v -= o.v; return *this; }
+    UInt4& operator*=(UInt4 o) noexcept { v *= o.v; return *this; }
+    UInt4& operator&=(UInt4 o) noexcept { v &= o.v; return *this; }
+    UInt4& operator|=(UInt4 o) noexcept { v |= o.v; return *this; }
+    UInt4& operator^=(UInt4 o) noexcept { v ^= o.v; return *this; }
+} __attribute__((packed, aligned(4)));
+
+inline Int4 operator==(Float4 a, Float4 b) noexcept { return {a.v == b.v}; }
+inline Int4 operator!=(Float4 a, Float4 b) noexcept { return {a.v != b.v}; }
+inline Int4 operator<(Float4 a, Float4 b) noexcept { return {a.v < b.v}; }
+inline Int4 operator<=(Float4 a, Float4 b) noexcept { return {a.v <= b.v}; }
+inline Int4 operator>(Float4 a, Float4 b) noexcept { return {a.v > b.v}; }
+inline Int4 operator>=(Float4 a, Float4 b) noexcept { return {a.v >= b.v}; }
+
+inline Int4 operator==(Int4 a, Int4 b) noexcept { return {a.v == b.v}; }
+inline Int4 operator!=(Int4 a, Int4 b) noexcept { return {a.v != b.v}; }
+inline Int4 operator<(Int4 a, Int4 b) noexcept { return {a.v < b.v}; }
+inline Int4 operator<=(Int4 a, Int4 b) noexcept { return {a.v <= b.v}; }
+inline Int4 operator>(Int4 a, Int4 b) noexcept { return {a.v > b.v}; }
+inline Int4 operator>=(Int4 a, Int4 b) noexcept { return {a.v >= b.v}; }
+
+inline Int4 operator==(UInt4 a, UInt4 b) noexcept { return {(Int4::Lanes)(a.v == b.v)}; }
+inline Int4 operator!=(UInt4 a, UInt4 b) noexcept { return {(Int4::Lanes)(a.v != b.v)}; }
+inline Int4 operator<(UInt4 a, UInt4 b) noexcept { return {(Int4::Lanes)(a.v < b.v)}; }
+inline Int4 operator<=(UInt4 a, UInt4 b) noexcept { return {(Int4::Lanes)(a.v <= b.v)}; }
+inline Int4 operator>(UInt4 a, UInt4 b) noexcept { return {(Int4::Lanes)(a.v > b.v)}; }
+inline Int4 operator>=(UInt4 a, UInt4 b) noexcept { return {(Int4::Lanes)(a.v >= b.v)}; }
+
+inline Float4 Select(Int4 mask, Float4 a, Float4 b) noexcept
+{
+    return {(Float4::Lanes)((mask.v & (Int4::Lanes)a.v) | (~mask.v & (Int4::Lanes)b.v))};
+}
+inline Int4 Select(Int4 mask, Int4 a, Int4 b) noexcept
+{
+    return {(mask.v & a.v) | (~mask.v & b.v)};
+}
+inline UInt4 Select(Int4 mask, UInt4 a, UInt4 b) noexcept
+{
+    return {(UInt4::Lanes)((mask.v & (Int4::Lanes)a.v) | (~mask.v & (Int4::Lanes)b.v))};
+}
+
+inline Int4 ToInt4(Float4 x) noexcept
+{
+#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9)
+    return {__builtin_convertvector(x.v, Int4::Lanes)};
+#else
+    return Int4::Of(static_cast<std::int32_t>(x.v[0]), static_cast<std::int32_t>(x.v[1]),
+                    static_cast<std::int32_t>(x.v[2]), static_cast<std::int32_t>(x.v[3]));
+#endif
+}
+
+inline Float4 ToFloat4(Int4 x) noexcept
+{
+#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9)
+    return {__builtin_convertvector(x.v, Float4::Lanes)};
+#else
+    return Float4::Of(static_cast<float>(x.v[0]), static_cast<float>(x.v[1]),
+                      static_cast<float>(x.v[2]), static_cast<float>(x.v[3]));
+#endif
+}
 
 inline Double2 MulAdd(Double2 addend, Double2 a, Double2 b) noexcept { return {addend.v + a.v * b.v}; }
 inline Double2 MulSub(Double2 minuend, Double2 a, Double2 b) noexcept { return {minuend.v - a.v * b.v}; }
@@ -197,6 +325,116 @@ struct Float4
     Float4& operator*=(Float4 o) noexcept { return *this = *this * o; }
     Float4& operator/=(Float4 o) noexcept { return *this = *this / o; }
 };
+
+struct Int4
+{
+    std::int32_t v[4];
+
+    static Int4 Of(std::int32_t lane0, std::int32_t lane1, std::int32_t lane2, std::int32_t lane3) noexcept
+    {
+        return {{lane0, lane1, lane2, lane3}};
+    }
+    static Int4 Splat(std::int32_t x) noexcept { return Of(x, x, x, x); }
+    static Int4 Load(const std::int32_t* p) noexcept { return {{p[0], p[1], p[2], p[3]}}; }
+    void Store(std::int32_t* p) const noexcept { p[0] = v[0]; p[1] = v[1]; p[2] = v[2]; p[3] = v[3]; }
+    std::int32_t operator[](int lane) const noexcept { return v[lane]; }
+
+    Int4 operator+(Int4 o) const noexcept { return {{v[0] + o.v[0], v[1] + o.v[1], v[2] + o.v[2], v[3] + o.v[3]}}; }
+    Int4 operator-(Int4 o) const noexcept { return {{v[0] - o.v[0], v[1] - o.v[1], v[2] - o.v[2], v[3] - o.v[3]}}; }
+    Int4 operator*(Int4 o) const noexcept { return {{v[0] * o.v[0], v[1] * o.v[1], v[2] * o.v[2], v[3] * o.v[3]}}; }
+    Int4 operator-() const noexcept { return {{-v[0], -v[1], -v[2], -v[3]}}; }
+    Int4 operator&(Int4 o) const noexcept { return {{v[0] & o.v[0], v[1] & o.v[1], v[2] & o.v[2], v[3] & o.v[3]}}; }
+    Int4 operator|(Int4 o) const noexcept { return {{v[0] | o.v[0], v[1] | o.v[1], v[2] | o.v[2], v[3] | o.v[3]}}; }
+    Int4 operator^(Int4 o) const noexcept { return {{v[0] ^ o.v[0], v[1] ^ o.v[1], v[2] ^ o.v[2], v[3] ^ o.v[3]}}; }
+    Int4 operator~() const noexcept { return {{~v[0], ~v[1], ~v[2], ~v[3]}}; }
+    Int4 operator<<(int shift) const noexcept { return {{v[0] << shift, v[1] << shift, v[2] << shift, v[3] << shift}}; }
+    Int4 operator>>(int shift) const noexcept { return {{v[0] >> shift, v[1] >> shift, v[2] >> shift, v[3] >> shift}}; }
+    Int4& operator+=(Int4 o) noexcept { return *this = *this + o; }
+    Int4& operator-=(Int4 o) noexcept { return *this = *this - o; }
+    Int4& operator*=(Int4 o) noexcept { return *this = *this * o; }
+    Int4& operator&=(Int4 o) noexcept { return *this = *this & o; }
+    Int4& operator|=(Int4 o) noexcept { return *this = *this | o; }
+    Int4& operator^=(Int4 o) noexcept { return *this = *this ^ o; }
+};
+
+struct UInt4
+{
+    std::uint32_t v[4];
+
+    static UInt4 Of(std::uint32_t lane0, std::uint32_t lane1, std::uint32_t lane2, std::uint32_t lane3) noexcept
+    {
+        return {{lane0, lane1, lane2, lane3}};
+    }
+    static UInt4 Splat(std::uint32_t x) noexcept { return Of(x, x, x, x); }
+    static UInt4 Load(const std::uint32_t* p) noexcept { return {{p[0], p[1], p[2], p[3]}}; }
+    void Store(std::uint32_t* p) const noexcept { p[0] = v[0]; p[1] = v[1]; p[2] = v[2]; p[3] = v[3]; }
+    std::uint32_t operator[](int lane) const noexcept { return v[lane]; }
+
+    UInt4 operator+(UInt4 o) const noexcept { return {{v[0] + o.v[0], v[1] + o.v[1], v[2] + o.v[2], v[3] + o.v[3]}}; }
+    UInt4 operator-(UInt4 o) const noexcept { return {{v[0] - o.v[0], v[1] - o.v[1], v[2] - o.v[2], v[3] - o.v[3]}}; }
+    UInt4 operator*(UInt4 o) const noexcept { return {{v[0] * o.v[0], v[1] * o.v[1], v[2] * o.v[2], v[3] * o.v[3]}}; }
+    UInt4 operator&(UInt4 o) const noexcept { return {{v[0] & o.v[0], v[1] & o.v[1], v[2] & o.v[2], v[3] & o.v[3]}}; }
+    UInt4 operator|(UInt4 o) const noexcept { return {{v[0] | o.v[0], v[1] | o.v[1], v[2] | o.v[2], v[3] | o.v[3]}}; }
+    UInt4 operator^(UInt4 o) const noexcept { return {{v[0] ^ o.v[0], v[1] ^ o.v[1], v[2] ^ o.v[2], v[3] ^ o.v[3]}}; }
+    UInt4 operator~() const noexcept { return {{~v[0], ~v[1], ~v[2], ~v[3]}}; }
+    UInt4 operator<<(int shift) const noexcept { return {{v[0] << shift, v[1] << shift, v[2] << shift, v[3] << shift}}; }
+    UInt4 operator>>(int shift) const noexcept { return {{v[0] >> shift, v[1] >> shift, v[2] >> shift, v[3] >> shift}}; }
+    UInt4& operator+=(UInt4 o) noexcept { return *this = *this + o; }
+    UInt4& operator-=(UInt4 o) noexcept { return *this = *this - o; }
+    UInt4& operator*=(UInt4 o) noexcept { return *this = *this * o; }
+    UInt4& operator&=(UInt4 o) noexcept { return *this = *this & o; }
+    UInt4& operator|=(UInt4 o) noexcept { return *this = *this | o; }
+    UInt4& operator^=(UInt4 o) noexcept { return *this = *this ^ o; }
+};
+
+inline Int4 operator==(Float4 a, Float4 b) noexcept { return Int4::Of(a.v[0] == b.v[0] ? -1 : 0, a.v[1] == b.v[1] ? -1 : 0, a.v[2] == b.v[2] ? -1 : 0, a.v[3] == b.v[3] ? -1 : 0); }
+inline Int4 operator!=(Float4 a, Float4 b) noexcept { return Int4::Of(a.v[0] != b.v[0] ? -1 : 0, a.v[1] != b.v[1] ? -1 : 0, a.v[2] != b.v[2] ? -1 : 0, a.v[3] != b.v[3] ? -1 : 0); }
+inline Int4 operator<(Float4 a, Float4 b) noexcept { return Int4::Of(a.v[0] < b.v[0] ? -1 : 0, a.v[1] < b.v[1] ? -1 : 0, a.v[2] < b.v[2] ? -1 : 0, a.v[3] < b.v[3] ? -1 : 0); }
+inline Int4 operator<=(Float4 a, Float4 b) noexcept { return Int4::Of(a.v[0] <= b.v[0] ? -1 : 0, a.v[1] <= b.v[1] ? -1 : 0, a.v[2] <= b.v[2] ? -1 : 0, a.v[3] <= b.v[3] ? -1 : 0); }
+inline Int4 operator>(Float4 a, Float4 b) noexcept { return Int4::Of(a.v[0] > b.v[0] ? -1 : 0, a.v[1] > b.v[1] ? -1 : 0, a.v[2] > b.v[2] ? -1 : 0, a.v[3] > b.v[3] ? -1 : 0); }
+inline Int4 operator>=(Float4 a, Float4 b) noexcept { return Int4::Of(a.v[0] >= b.v[0] ? -1 : 0, a.v[1] >= b.v[1] ? -1 : 0, a.v[2] >= b.v[2] ? -1 : 0, a.v[3] >= b.v[3] ? -1 : 0); }
+
+inline Int4 operator==(Int4 a, Int4 b) noexcept { return Int4::Of(a.v[0] == b.v[0] ? -1 : 0, a.v[1] == b.v[1] ? -1 : 0, a.v[2] == b.v[2] ? -1 : 0, a.v[3] == b.v[3] ? -1 : 0); }
+inline Int4 operator!=(Int4 a, Int4 b) noexcept { return Int4::Of(a.v[0] != b.v[0] ? -1 : 0, a.v[1] != b.v[1] ? -1 : 0, a.v[2] != b.v[2] ? -1 : 0, a.v[3] != b.v[3] ? -1 : 0); }
+inline Int4 operator<(Int4 a, Int4 b) noexcept { return Int4::Of(a.v[0] < b.v[0] ? -1 : 0, a.v[1] < b.v[1] ? -1 : 0, a.v[2] < b.v[2] ? -1 : 0, a.v[3] < b.v[3] ? -1 : 0); }
+inline Int4 operator<=(Int4 a, Int4 b) noexcept { return Int4::Of(a.v[0] <= b.v[0] ? -1 : 0, a.v[1] <= b.v[1] ? -1 : 0, a.v[2] <= b.v[2] ? -1 : 0, a.v[3] <= b.v[3] ? -1 : 0); }
+inline Int4 operator>(Int4 a, Int4 b) noexcept { return Int4::Of(a.v[0] > b.v[0] ? -1 : 0, a.v[1] > b.v[1] ? -1 : 0, a.v[2] > b.v[2] ? -1 : 0, a.v[3] > b.v[3] ? -1 : 0); }
+inline Int4 operator>=(Int4 a, Int4 b) noexcept { return Int4::Of(a.v[0] >= b.v[0] ? -1 : 0, a.v[1] >= b.v[1] ? -1 : 0, a.v[2] >= b.v[2] ? -1 : 0, a.v[3] >= b.v[3] ? -1 : 0); }
+
+inline Int4 operator==(UInt4 a, UInt4 b) noexcept { return Int4::Of(a.v[0] == b.v[0] ? -1 : 0, a.v[1] == b.v[1] ? -1 : 0, a.v[2] == b.v[2] ? -1 : 0, a.v[3] == b.v[3] ? -1 : 0); }
+inline Int4 operator!=(UInt4 a, UInt4 b) noexcept { return Int4::Of(a.v[0] != b.v[0] ? -1 : 0, a.v[1] != b.v[1] ? -1 : 0, a.v[2] != b.v[2] ? -1 : 0, a.v[3] != b.v[3] ? -1 : 0); }
+inline Int4 operator<(UInt4 a, UInt4 b) noexcept { return Int4::Of(a.v[0] < b.v[0] ? -1 : 0, a.v[1] < b.v[1] ? -1 : 0, a.v[2] < b.v[2] ? -1 : 0, a.v[3] < b.v[3] ? -1 : 0); }
+inline Int4 operator<=(UInt4 a, UInt4 b) noexcept { return Int4::Of(a.v[0] <= b.v[0] ? -1 : 0, a.v[1] <= b.v[1] ? -1 : 0, a.v[2] <= b.v[2] ? -1 : 0, a.v[3] <= b.v[3] ? -1 : 0); }
+inline Int4 operator>(UInt4 a, UInt4 b) noexcept { return Int4::Of(a.v[0] > b.v[0] ? -1 : 0, a.v[1] > b.v[1] ? -1 : 0, a.v[2] > b.v[2] ? -1 : 0, a.v[3] > b.v[3] ? -1 : 0); }
+inline Int4 operator>=(UInt4 a, UInt4 b) noexcept { return Int4::Of(a.v[0] >= b.v[0] ? -1 : 0, a.v[1] >= b.v[1] ? -1 : 0, a.v[2] >= b.v[2] ? -1 : 0, a.v[3] >= b.v[3] ? -1 : 0); }
+
+inline Float4 Select(Int4 mask, Float4 a, Float4 b) noexcept
+{
+    const auto pick = [](std::int32_t m, float x, float y) noexcept {
+        const std::uint32_t um = static_cast<std::uint32_t>(m);
+        return FloatFromBits((um & BitsOf(x)) | (~um & BitsOf(y)));
+    };
+    return Float4::Of(pick(mask.v[0], a.v[0], b.v[0]), pick(mask.v[1], a.v[1], b.v[1]),
+                      pick(mask.v[2], a.v[2], b.v[2]), pick(mask.v[3], a.v[3], b.v[3]));
+}
+inline Int4 Select(Int4 mask, Int4 a, Int4 b) noexcept { return (mask & a) | (~mask & b); }
+inline UInt4 Select(Int4 mask, UInt4 a, UInt4 b) noexcept
+{
+    const UInt4 um = UInt4::Of(static_cast<std::uint32_t>(mask.v[0]), static_cast<std::uint32_t>(mask.v[1]),
+                               static_cast<std::uint32_t>(mask.v[2]), static_cast<std::uint32_t>(mask.v[3]));
+    return (um & a) | (~um & b);
+}
+
+inline Int4 ToInt4(Float4 x) noexcept
+{
+    return Int4::Of(static_cast<std::int32_t>(x.v[0]), static_cast<std::int32_t>(x.v[1]),
+                    static_cast<std::int32_t>(x.v[2]), static_cast<std::int32_t>(x.v[3]));
+}
+inline Float4 ToFloat4(Int4 x) noexcept
+{
+    return Float4::Of(static_cast<float>(x.v[0]), static_cast<float>(x.v[1]),
+                      static_cast<float>(x.v[2]), static_cast<float>(x.v[3]));
+}
 
 inline Double2 MulAdd(Double2 addend, Double2 a, Double2 b) noexcept
 {
@@ -371,6 +609,171 @@ inline Float2 Sqrt(Float2 x) noexcept
 static_assert(sizeof(Double2) == 16 && alignof(Double2) == 8, "two doubles, aligned as one");
 static_assert(sizeof(Float2) == 8 && alignof(Float2) == 4, "two floats, aligned as one");
 static_assert(sizeof(Float4) == 16 && alignof(Float4) == 4, "four floats, aligned as one");
+static_assert(sizeof(Int4) == 16 && alignof(Int4) == 4 && alignof(Int4) <= 8, "four ints, aligned as one");
+static_assert(sizeof(UInt4) == 16 && alignof(UInt4) == 4 && alignof(UInt4) <= 8, "four uints, aligned as one");
+
+// Scalar-broadcast arithmetic operators (zero ambiguity with vector-vector ops).
+inline Double2 operator+(Double2 a, double b) noexcept { return a + Double2::Splat(b); }
+inline Double2 operator+(double a, Double2 b) noexcept { return Double2::Splat(a) + b; }
+inline Double2 operator-(Double2 a, double b) noexcept { return a - Double2::Splat(b); }
+inline Double2 operator-(double a, Double2 b) noexcept { return Double2::Splat(a) - b; }
+inline Double2 operator*(Double2 a, double b) noexcept { return a * Double2::Splat(b); }
+inline Double2 operator*(double a, Double2 b) noexcept { return Double2::Splat(a) * b; }
+inline Double2 operator/(Double2 a, double b) noexcept { return a / Double2::Splat(b); }
+inline Double2 operator/(double a, Double2 b) noexcept { return Double2::Splat(a) / b; }
+inline Double2& operator+=(Double2& a, double b) noexcept { return a += Double2::Splat(b); }
+inline Double2& operator-=(Double2& a, double b) noexcept { return a -= Double2::Splat(b); }
+inline Double2& operator*=(Double2& a, double b) noexcept { return a *= Double2::Splat(b); }
+inline Double2& operator/=(Double2& a, double b) noexcept { return a /= Double2::Splat(b); }
+
+inline Float4 operator+(Float4 a, float b) noexcept { return a + Float4::Splat(b); }
+inline Float4 operator+(float a, Float4 b) noexcept { return Float4::Splat(a) + b; }
+inline Float4 operator-(Float4 a, float b) noexcept { return a - Float4::Splat(b); }
+inline Float4 operator-(float a, Float4 b) noexcept { return Float4::Splat(a) - b; }
+inline Float4 operator*(Float4 a, float b) noexcept { return a * Float4::Splat(b); }
+inline Float4 operator*(float a, Float4 b) noexcept { return Float4::Splat(a) * b; }
+inline Float4 operator/(Float4 a, float b) noexcept { return a / Float4::Splat(b); }
+inline Float4 operator/(float a, Float4 b) noexcept { return Float4::Splat(a) / b; }
+inline Float4& operator+=(Float4& a, float b) noexcept { return a += Float4::Splat(b); }
+inline Float4& operator-=(Float4& a, float b) noexcept { return a -= Float4::Splat(b); }
+inline Float4& operator*=(Float4& a, float b) noexcept { return a *= Float4::Splat(b); }
+inline Float4& operator/=(Float4& a, float b) noexcept { return a /= Float4::Splat(b); }
+
+inline Float2 operator+(Float2 a, float b) noexcept { return a + Float2::Splat(b); }
+inline Float2 operator+(float a, Float2 b) noexcept { return Float2::Splat(a) + b; }
+inline Float2 operator-(Float2 a, float b) noexcept { return a - Float2::Splat(b); }
+inline Float2 operator-(float a, Float2 b) noexcept { return Float2::Splat(a) - b; }
+inline Float2 operator*(Float2 a, float b) noexcept { return a * Float2::Splat(b); }
+inline Float2 operator*(float a, Float2 b) noexcept { return Float2::Splat(a) * b; }
+inline Float2 operator/(Float2 a, float b) noexcept { return a / Float2::Splat(b); }
+inline Float2 operator/(float a, Float2 b) noexcept { return Float2::Splat(a) / b; }
+inline Float2& operator+=(Float2& a, float b) noexcept { return a += Float2::Splat(b); }
+inline Float2& operator-=(Float2& a, float b) noexcept { return a -= Float2::Splat(b); }
+inline Float2& operator*=(Float2& a, float b) noexcept { return a *= Float2::Splat(b); }
+inline Float2& operator/=(Float2& a, float b) noexcept { return a /= Float2::Splat(b); }
+
+inline Int4 operator+(Int4 a, std::int32_t b) noexcept { return a + Int4::Splat(b); }
+inline Int4 operator+(std::int32_t a, Int4 b) noexcept { return Int4::Splat(a) + b; }
+inline Int4 operator-(Int4 a, std::int32_t b) noexcept { return a - Int4::Splat(b); }
+inline Int4 operator-(std::int32_t a, Int4 b) noexcept { return Int4::Splat(a) - b; }
+inline Int4 operator*(Int4 a, std::int32_t b) noexcept { return a * Int4::Splat(b); }
+inline Int4 operator*(std::int32_t a, Int4 b) noexcept { return Int4::Splat(a) * b; }
+inline Int4 operator&(Int4 a, std::int32_t b) noexcept { return a & Int4::Splat(b); }
+inline Int4 operator&(std::int32_t a, Int4 b) noexcept { return Int4::Splat(a) & b; }
+inline Int4 operator|(Int4 a, std::int32_t b) noexcept { return a | Int4::Splat(b); }
+inline Int4 operator|(std::int32_t a, Int4 b) noexcept { return Int4::Splat(a) | b; }
+inline Int4 operator^(Int4 a, std::int32_t b) noexcept { return a ^ Int4::Splat(b); }
+inline Int4 operator^(std::int32_t a, Int4 b) noexcept { return Int4::Splat(a) ^ b; }
+
+inline UInt4 operator+(UInt4 a, std::uint32_t b) noexcept { return a + UInt4::Splat(b); }
+inline UInt4 operator+(std::uint32_t a, UInt4 b) noexcept { return UInt4::Splat(a) + b; }
+inline UInt4 operator-(UInt4 a, std::uint32_t b) noexcept { return a - UInt4::Splat(b); }
+inline UInt4 operator-(std::uint32_t a, UInt4 b) noexcept { return UInt4::Splat(a) - b; }
+inline UInt4 operator*(UInt4 a, std::uint32_t b) noexcept { return a * UInt4::Splat(b); }
+inline UInt4 operator*(std::uint32_t a, UInt4 b) noexcept { return UInt4::Splat(a) * b; }
+inline UInt4 operator&(UInt4 a, std::uint32_t b) noexcept { return a & UInt4::Splat(b); }
+inline UInt4 operator&(std::uint32_t a, UInt4 b) noexcept { return UInt4::Splat(a) & b; }
+inline UInt4 operator|(UInt4 a, std::uint32_t b) noexcept { return a | UInt4::Splat(b); }
+inline UInt4 operator|(std::uint32_t a, UInt4 b) noexcept { return UInt4::Splat(a) | b; }
+inline UInt4 operator^(UInt4 a, std::uint32_t b) noexcept { return a ^ UInt4::Splat(b); }
+inline UInt4 operator^(std::uint32_t a, UInt4 b) noexcept { return UInt4::Splat(a) ^ b; }
+
+// Bit-cast helpers for Float4 <-> UInt4/Int4 and magnitude bit guards.
+inline UInt4 BitsOf(Float4 x) noexcept
+{
+    UInt4 out;
+    MemCopy(&out, &x, sizeof out);
+    return out;
+}
+inline Float4 Float4FromBits(UInt4 bits) noexcept
+{
+    Float4 out;
+    MemCopy(&out, &bits, sizeof out);
+    return out;
+}
+inline Float4 Float4FromBits(Int4 bits) noexcept
+{
+    Float4 out;
+    MemCopy(&out, &bits, sizeof out);
+    return out;
+}
+
+inline UInt4 Select(UInt4 mask, UInt4 a, UInt4 b) noexcept { return (mask & a) | (~mask & b); }
+inline Float4 Select(UInt4 mask, Float4 a, Float4 b) noexcept
+{
+    return Float4FromBits((mask & BitsOf(a)) | (~mask & BitsOf(b)));
+}
+
+inline bool AnyMagBitsExceed(Float4 x, std::uint32_t limitBits) noexcept
+{
+    const Int4 exceeded = (BitsOf(x) & 0x7fffffffu) > UInt4::Splat(limitBits);
+    std::uint64_t lanes[2] {};
+    MemCopy(lanes, &exceeded, sizeof lanes);
+    return (lanes[0] | lanes[1]) != 0;
+}
+
+inline bool AnyMagBitsExceed(Float4 a, Float4 b, Float4 c, Float4 d, std::uint32_t limitBits) noexcept
+{
+    const UInt4 mask = UInt4::Splat(0x7fffffffu);
+    const UInt4 limit = UInt4::Splat(limitBits);
+    const Int4 any = ((BitsOf(a) & mask) > limit) | ((BitsOf(b) & mask) > limit)
+                   | ((BitsOf(c) & mask) > limit) | ((BitsOf(d) & mask) > limit);
+    std::uint64_t lanes[2] {};
+    MemCopy(lanes, &any, sizeof lanes);
+    return (lanes[0] | lanes[1]) != 0;
+}
+
+inline bool AnyMagBitsExceed(Double2 x, std::uint64_t limitBits) noexcept
+{
+    return ((BitsOf(x.v[0]) & 0x7fffffffffffffffull) > limitBits)
+        || ((BitsOf(x.v[1]) & 0x7fffffffffffffffull) > limitBits);
+}
+
+inline Double2 FlushTiny(Double2 x, double threshold = 1.0e-100) noexcept
+{
+#if defined(PROTOCODUSDSP_VECTOR_LANES)
+    const Double2 thr = Double2::Splat(threshold);
+    const Double2 zero = Double2::Splat(0.0);
+    return {Abs(x).v < thr.v ? zero.v : x.v};
+#else
+    return Double2::Of(Abs(x.v[0]) < threshold ? 0.0 : x.v[0], Abs(x.v[1]) < threshold ? 0.0 : x.v[1]);
+#endif
+}
+
+inline Float4 FlushTiny(Float4 x, float threshold = 1.0e-18f) noexcept
+{
+    return Select(Abs(x) < Float4::Splat(threshold), Float4::Splat(0.0f), x);
+}
+
+inline Double2 Sanitize(Double2 x, double limit) noexcept
+{
+    if (!(limit >= 0.0))
+        return Double2::Splat(0.0);
+#if defined(PROTOCODUSDSP_VECTOR_LANES)
+    typedef std::uint64_t U2 __attribute__((vector_size(16)));
+    typedef std::int64_t I2 __attribute__((vector_size(16)));
+    U2 bits;
+    MemCopy(&bits, &x, sizeof bits);
+    const U2 mag = bits & U2{0x7fffffffffffffffull, 0x7fffffffffffffffull};
+    const I2 keep = (mag >= U2{0x0010000000000000ull, 0x0010000000000000ull})
+                  & (mag < U2{0x7ff0000000000000ull, 0x7ff0000000000000ull});
+    bits &= (U2)keep;
+    Double2 clean;
+    MemCopy(&clean, &bits, sizeof clean);
+    return Clamp(clean, Double2::Splat(-limit), Double2::Splat(limit));
+#else
+    return Double2::Of(Sanitize(x.v[0], limit), Sanitize(x.v[1], limit));
+#endif
+}
+
+inline Float4 Sanitize(Float4 x, float limit) noexcept
+{
+    if (!(limit >= 0.0f))
+        return Float4::Splat(0.0f);
+    const UInt4 mag = BitsOf(x) & 0x7fffffffu;
+    const Int4 keep = (mag >= UInt4::Splat(0x00800000u)) & (mag < UInt4::Splat(0x7f800000u));
+    return Clamp(Select(keep, x, Float4::Splat(0.0f)), Float4::Splat(-limit), Float4::Splat(limit));
+}
 
 // The lanes added in a fixed order, the same in every build: v0 + v1, and
 // (v0 + v1) + (v2 + v3).
@@ -582,6 +985,162 @@ inline Float4 CatmullRom(Float4 ym1, Float4 y0, Float4 y1, Float4 y2, Float4 t) 
     const Float4 c2 = MulSub(MulAdd(MulSub(ym1, Float4::Splat(2.5f), y0), Float4::Splat(2.0f), y1), half, y2);
     const Float4 c3 = MulAdd(half * (y2 - ym1), Float4::Splat(1.5f), y0 - y1);
     return MulAdd(y0, t, MulAdd(c1, t, MulAdd(c2, t, c3)));
+}
+
+inline Float4 CatmullRom(Float4 ym1, Float4 y0, Float4 y1, Float4 y2, float t) noexcept
+{
+    return CatmullRom(ym1, y0, y1, y2, Float4::Splat(t));
+}
+
+inline Double2 CatmullRom(Double2 ym1, Double2 y0, Double2 y1, Double2 y2, Double2 t) noexcept
+{
+    const Double2 half = Double2::Splat(0.5);
+    const Double2 c1 = half * (y1 - ym1);
+    const Double2 c2 = MulSub(MulAdd(MulSub(ym1, Double2::Splat(2.5), y0), Double2::Splat(2.0), y1), half, y2);
+    const Double2 c3 = MulAdd(half * (y2 - ym1), Double2::Splat(1.5), y0 - y1);
+    return MulAdd(y0, t, MulAdd(c1, t, MulAdd(c2, t, c3)));
+}
+
+inline Double2 CatmullRom(Double2 ym1, Double2 y0, Double2 y1, Double2 y2, double t) noexcept
+{
+    return CatmullRom(ym1, y0, y1, y2, Double2::Splat(t));
+}
+
+namespace detail {
+
+inline Double2 FromExp2Table(std::int64_t k0, std::int64_t k1, Double2 p) noexcept
+{
+    const Exp2Entry& t0 = kExp2Table[k0 & 127];
+    const Exp2Entry& t1 = kExp2Table[k1 & 127];
+    const Double2 hi = Double2::Of(t0.hi, t1.hi);
+    const Double2 lo = Double2::Of(t0.lo, t1.lo);
+    const Double2 scale = Double2::Of(PowerOfTwo(static_cast<int>(k0 >> 7)), PowerOfTwo(static_cast<int>(k1 >> 7)));
+    return (hi + MulAdd(lo, hi, p)) * scale;
+}
+
+} // namespace detail
+
+// Vectorized transcendental & dynamics helpers (Double2 / Float4).
+inline Double2 Exp2(Double2 x) noexcept
+{
+    if (x.v[0] >= -1022.0 && x.v[0] < 1023.99609375 && x.v[1] >= -1022.0 && x.v[1] < 1023.99609375)
+    {
+        constexpr double kShifter = 6755399441055744.0 / 128.0;
+        const Double2 shifter = Double2::Splat(kShifter);
+        const Double2 sum = x + shifter;
+        const Double2 kf = sum - shifter;
+        std::uint64_t sumBits[2] {};
+        MemCopy(sumBits, &sum, sizeof sumBits);
+        const std::uint64_t shifterBits = BitsOf(kShifter);
+        const std::int64_t k0 = static_cast<std::int64_t>(sumBits[0] - shifterBits);
+        const std::int64_t k1 = static_cast<std::int64_t>(sumBits[1] - shifterBits);
+        const Double2 r = x - kf;
+        const Double2 r2 = r * r;
+        const Double2 p = r * (MulAdd(Double2::Splat(6.93147180559945309417e-01), r, Double2::Splat(2.40226506959100710066e-01))
+                               + r2 * (MulAdd(Double2::Splat(5.55041086648215799531e-02), r, Double2::Splat(9.61812910762847723198e-03))
+                                       + r2 * 1.33335581464284434234e-03));
+        return detail::FromExp2Table(k0, k1, p);
+    }
+    return Double2::Of(Exp2(x.v[0]), Exp2(x.v[1]));
+}
+
+inline Double2 Exp(Double2 x) noexcept
+{
+    if (x.v[0] > -708.39 && x.v[0] < 709.78 && x.v[1] > -708.39 && x.v[1] < 709.78)
+    {
+        constexpr double kShifter = 6755399441055744.0;
+        const Double2 shifter = Double2::Splat(kShifter);
+        const Double2 sum = x * (128.0 * kLog2e) + shifter;
+        const Double2 kf = sum - shifter;
+        std::uint64_t sumBits[2] {};
+        MemCopy(sumBits, &sum, sizeof sumBits);
+        const std::uint64_t shifterBits = BitsOf(kShifter);
+        const std::int64_t k0 = static_cast<std::int64_t>(sumBits[0] - shifterBits);
+        const std::int64_t k1 = static_cast<std::int64_t>(sumBits[1] - shifterBits);
+        const Double2 r = (x - kf * (detail::kLn2Hi / 128.0)) - kf * (detail::kLn2Lo / 128.0);
+        const Double2 r2 = r * r;
+        const Double2 p = r + r2 * (MulAdd(Double2::Splat(0.5), r, Double2::Splat(1.0 / 6.0))
+                                    + r2 * MulAdd(Double2::Splat(1.0 / 24.0), r, Double2::Splat(1.0 / 120.0)));
+        return detail::FromExp2Table(k0, k1, p);
+    }
+    return Double2::Of(Exp(x.v[0]), Exp(x.v[1]));
+}
+
+inline Double2 Log2(Double2 x) noexcept
+{
+    if (x.v[0] >= 2.2250738585072014e-308 && x.v[0] < detail::kInfinity
+        && x.v[1] >= 2.2250738585072014e-308 && x.v[1] < detail::kInfinity)
+    {
+        const detail::LogParts r0 = detail::ReduceLog(x.v[0], detail::kLog2Table);
+        const detail::LogParts r1 = detail::ReduceLog(x.v[1], detail::kLog2Table);
+        const Double2 hi = Double2::Of(r0.e + r0.hi, r1.e + r1.hi);
+        const Double2 u = Double2::Of(r0.u, r1.u);
+        const Double2 lo = Double2::Of(r0.lo, r1.lo);
+        const Double2 uHi = Double2::Of(DoubleFromBits(BitsOf(r0.u) & 0xffffffff00000000ull),
+                                        DoubleFromBits(BitsOf(r1.u) & 0xffffffff00000000ull));
+        const Double2 v = uHi * detail::kLog2eHi;
+        const Double2 vLo = (u - uHi) * detail::kLog2eHi + u * detail::kLog2eLo;
+        const Double2 sum = hi + v;
+        const Double2 carry = (hi - sum) + v;
+        const Double2 u2 = u * u;
+        const Double2 tail = u2 * ((-0.5 + u * (1.0 / 3.0)) + u2 * ((-0.25 + u * 0.2)
+                                   + u2 * ((-1.0 / 6.0 + u * (1.0 / 7.0)) - u2 * 0.125)));
+        return sum + (carry + (vLo + lo + tail * kLog2e));
+    }
+    return Double2::Of(Log2(x.v[0]), Log2(x.v[1]));
+}
+
+inline Double2 TanhFast(Double2 x) noexcept
+{
+    if (!AnyMagBitsExceed(x, 0x3fefffffffffffffull)) // both lanes |x| < 1.0
+    {
+        const Double2 u = x * x;
+        const Double2 u2 = u * u;
+        const Double2 top = MulAdd(Double2::Splat(0.016720855179576926), u, Double2::Splat(-0.00305822903759879));
+        const Double2 high = MulAdd(Double2::Splat(0.1328072064598552), u, Double2::Splat(-0.051585988404218436));
+        const Double2 low = MulAdd(Double2::Splat(0.9999993948006496), u, Double2::Splat(-0.3332895137021704));
+        return x * MulAdd(low, u2, MulAdd(high, u2, top));
+    }
+    return Double2::Of(TanhFast(x.v[0]), TanhFast(x.v[1]));
+}
+
+inline Float4 TanhFast(Float4 x) noexcept
+{
+    if (!AnyMagBitsExceed(x, 0x3f7fffffu)) // all lanes |x| < 1.0f
+    {
+        const Float4 u = x * x;
+        const Float4 u2 = u * u;
+        const Float4 top = MulAdd(Float4::Splat(0.016720855f), u, Float4::Splat(-0.003058229f));
+        const Float4 high = MulAdd(Float4::Splat(0.132807206f), u, Float4::Splat(-0.051585988f));
+        const Float4 low = MulAdd(Float4::Splat(0.999999395f), u, Float4::Splat(-0.333289514f));
+        return x * MulAdd(low, u2, MulAdd(high, u2, top));
+    }
+    return Float4::Of(static_cast<float>(TanhFast(static_cast<double>(x.v[0]))),
+                      static_cast<float>(TanhFast(static_cast<double>(x.v[1]))),
+                      static_cast<float>(TanhFast(static_cast<double>(x.v[2]))),
+                      static_cast<float>(TanhFast(static_cast<double>(x.v[3]))));
+}
+
+inline Double2 Tanh(Double2 x) noexcept
+{
+    if (!AnyMagBitsExceed(x, 0x3fe3ffffffffffffull)) // both lanes |x| < 0.625
+    {
+        const Double2 z = x * x;
+        const Double2 p = (-9.64399179425052238628e-1 * z - 9.92877231001918586564e1) * z - 1.61468768441708447952e3;
+        const Double2 q = ((z + 1.12811678491632931402e2) * z + 2.23548839060100448583e3) * z + 4.84406305325125486048e3;
+        return x + x * z * (p / q);
+    }
+    return Double2::Of(Tanh(x.v[0]), Tanh(x.v[1]));
+}
+
+inline Double2 DecibelsToGain(Double2 decibels) noexcept
+{
+    return Exp2(decibels * 0.16609640474436811739);
+}
+
+inline Double2 GainToDecibels(Double2 gain) noexcept
+{
+    return Log2(gain) * 6.0205999132796239042;
 }
 
 } // namespace protocodus::dsp::math
