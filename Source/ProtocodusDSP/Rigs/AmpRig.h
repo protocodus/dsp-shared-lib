@@ -270,10 +270,10 @@ public:
             return 1.0;
         switch (c)
         {
-            case Cabinet::Bass115: return 2.4;
+            case Cabinet::Bass115: return 3.15;
             case Cabinet::Bass810: return 10.8;
-            case Cabinet::Bass410: return 6.8;
-            default: return 2.4;
+            case Cabinet::Bass410: return 9.0;
+            default: return 3.15;
         }
     }
 
@@ -523,8 +523,8 @@ private:
     }
 
     // A 4x12 of 8-ohm drivers wired two in series, two such in parallel,
-    // for 8 ohms; 0.03 m^3 of closed box behind each. Bass115 (42 Hz) and
-    // Bass410 (48 Hz) use Helmholtz bass-reflex ports; Bass810 is sealed.
+    // for 8 ohms; 0.03 m^3 of closed box behind each. Bass115 (35 Hz) and
+    // Bass410 (44 Hz) use maximally flat B4 Helmholtz ports; Bass810 is sealed.
     static speakers::Cabinet Box(Cabinet c) noexcept
     {
         switch (c)
@@ -532,9 +532,9 @@ private:
             case Cabinet::OpenCombo: return {};
             case Cabinet::Classic412:
             case Cabinet::Modern412: return {2, 2, 0.03};
-            case Cabinet::Bass115: return {1, 1, 0.16, 42.0, 5.5};
+            case Cabinet::Bass115: return {1, 1, 0.16, 35.0, 3.5};
             case Cabinet::Bass810: return {2, 4, 0.028};
-            default: return {2, 2, 0.042, 48.0, 6.0};
+            default: return {2, 2, 0.042, 44.0, 3.5};
         }
     }
 

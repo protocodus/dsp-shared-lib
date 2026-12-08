@@ -460,6 +460,73 @@ void AmpStageGuitarAndBass()
         CHECK(g220 > g2200 - 2.0);
         CHECK(g5000 < g2200 - 4.0);
 
+        // All 3 bass models x 3 channels stay balanced at 55 Hz & 82 Hz without +10 dB blowup.
+        auto calStage = std::make_unique<rigs::AmpStage>();
+        const rigs::AmpStageConfig calCfg {1.134, 0.1143, true, 0.0, 0.01, 0.015};
+        calStage->Prepare(48000.0, calCfg);
+        const double bassInRms = 0.32;
+        for (double hz : {55.0, 82.0})
+        {
+            double chMin = 1e9, chMax = 0.0;
+            for (auto amp : {rigs::Amp::BassTubeStudio, rigs::Amp::BassRockStack, rigs::Amp::BassSolidPunch})
+                for (int ch : {0, 1, 2})
+                {
+                    rigs::AmpStageSettings ms;
+                    ms.on = true;
+                    ms.cabinetOn = true;
+                    ms.amp = amp;
+                    ms.cabinet = rigs::Cabinet::Bass115;
+                    ms.controls = {ch, 0.55, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+                    ms.mics = {{{true, 5, 0.0, 0.03, 0.0}, {false, 6, 0.04, 0.12, 0.0}}};
+                    ms.room = 0.0;
+                    calStage->SetSettings(ms);
+                    calStage->Reset();
+                    const int total = 9600;
+                    std::vector<float> bIn(total), bL(total), bR(total);
+                    for (int i = 0; i < total; ++i)
+                        bIn[i] = static_cast<float>(bassInRms * std::sqrt(2.0) * std::sin(2.0 * kPi * hz * i / 48000.0));
+                    calStage->Process(bIn.data(), bL.data(), bR.data(), total);
+                    double s2 = 0.0;
+                    for (int i = total / 2; i < total; ++i)
+                    {
+                        CHECK(std::isfinite(bL[i]) && std::isfinite(bR[i]));
+                        s2 += bL[i] * bL[i];
+                    }
+                    const double outRms = std::sqrt(s2 / (total / 2));
+                    chMin = std::min(chMin, outRms);
+                    chMax = std::max(chMax, outRms);
+                    const double gainDb = 20.0 * std::log10(outRms / bassInRms + 1e-12);
+                    CHECK(gainDb > -8.0 && gainDb < 8.0);
+                }
+            CHECK(20.0 * std::log10(chMax / chMin) < 7.0);
+        }
+
+        // Passive James bass & treble EQ authorities provide real > 6 dB shelving swing.
+        const auto measureBassEq = [&](double bassKnob, double trebleKnob, double hz) {
+            rigs::AmpStageSettings es;
+            es.on = true;
+            es.cabinetOn = true;
+            es.amp = rigs::Amp::BassTubeStudio;
+            es.cabinet = rigs::Cabinet::Bass115;
+            es.controls = {0, 0.5, bassKnob, 0.5, trebleKnob, 0.5, 0.5, 0.5};
+            es.mics = {{{true, 7, 0.0, 0.03, 0.0}, {false, 6, 0.04, 0.12, 0.0}}};
+            es.room = 0.0;
+            stage->SetSettings(es);
+            stage->Reset();
+            const int total = 9600;
+            std::vector<float> eIn(total), eL(total), eR(total);
+            for (int i = 0; i < total; ++i)
+                eIn[i] = static_cast<float>(0.15 * std::sqrt(2.0) * std::sin(2.0 * kPi * hz * i / 48000.0));
+            stage->Process(eIn.data(), eL.data(), eR.data(), total);
+            double s2 = 0.0;
+            for (int i = total / 2; i < total; ++i)
+                s2 += eL[i] * eL[i];
+            return 20.0 * std::log10(std::sqrt(s2 / (total / 2)) / 0.15 + 1e-12);
+        };
+        const double bassSwing = measureBassEq(1.0, 0.5, 55.0) - measureBassEq(0.0, 0.5, 55.0);
+        const double trebSwing = measureBassEq(0.5, 1.0, 3000.0) - measureBassEq(0.5, 0.0, 3000.0);
+        CHECK(bassSwing > 6.0 && trebSwing > 6.0);
+
         // Abrupt EQ & contour automation during sustained note must stay click-free.
         rigs::AmpStageSettings eqS;
         eqS.on = true;

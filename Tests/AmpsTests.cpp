@@ -599,10 +599,12 @@ void PreampCost()
 void BassAmplifierModelsAndChannels()
 {
     static_assert(alignof(amps::BassAmplifier) <= 8, "Rack heap alignment");
-    tubes::TriodeModel preampTube, inverterTube;
+    tubes::TriodeModel preampTube, inverterTube, studioPreampTube, rockDriverTube;
     tubes::PentodeModel tube6L6, tube6550;
     preampTube.Prepare(tubes::k12AX7EHX);
     inverterTube.Prepare(tubes::k12AX7);
+    studioPreampTube.Prepare(tubes::k6SL7);
+    rockDriverTube.Prepare(tubes::k12AU7);
     tube6L6.Prepare(tubes::k6L6GC);
     tube6550.Prepare(tubes::InParallel(tubes::k6550, 3));
 
@@ -610,7 +612,8 @@ void BassAmplifierModelsAndChannels()
     double studioIdleScreen = 0.0, rockIdleScreen = 0.0;
     {
         auto amp = std::make_unique<amps::BassAmplifier>();
-        amp->Build(preampTube, inverterTube, tube6L6, tube6550, speakers::kBass15Driver, {1, 1, 0.14});
+        amp->Build(preampTube, inverterTube, tube6L6, tube6550, speakers::kBass15Driver, {1, 1, 0.14},
+                   &studioPreampTube, &rockDriverTube);
         amp->Prepare(96000.0);
 
         amp->SetModel(amps::BassModel::TubeStudio);
@@ -659,7 +662,8 @@ void BassAmplifierModelsAndChannels()
     for (auto model : {amps::BassModel::TubeStudio, amps::BassModel::RockStack, amps::BassModel::SolidPunch})
     {
         auto amp = std::make_unique<amps::BassAmplifier>();
-        amp->Build(preampTube, inverterTube, tube6L6, tube6550, speakers::kBass15Driver, {1, 1, 0.14});
+        amp->Build(preampTube, inverterTube, tube6L6, tube6550, speakers::kBass15Driver, {1, 1, 0.14},
+                   &studioPreampTube, &rockDriverTube);
         amp->Prepare(96000.0);
         amp->SetModel(model);
         double cleanRms = 0.0, odRms = 0.0, distRms = 0.0;

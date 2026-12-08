@@ -96,6 +96,7 @@ public:
         rig.Reset();
         ampMix = 0.0;
         cabMix = 0.0;
+        cabScaleCurrent = TargetCabScale();
         warm = current.on ? warmSamples : 0;
         SyncControls();
     }
@@ -200,10 +201,15 @@ public:
                 }
                 double l = 0.0, r = 0.0;
                 rig.Process(velocity, l, r);
-                const double cabScale = config.useCabinetNormalization
-                                            ? AmpRig::NominalCabinetScale(rig.ActiveAmp(), rig.ActiveCabinet())
-                                            : 1.0;
-                const double scale = config.outputVoltsPerPascal * cabScale;
+                const double targetCabScale = TargetCabScale();
+                if (cabScaleCurrent != targetCabScale)
+                {
+                    const double step = 12.0 * mixStep;
+                    cabScaleCurrent = targetCabScale > cabScaleCurrent
+                                          ? math::Min(cabScaleCurrent + step, targetCabScale)
+                                          : math::Max(cabScaleCurrent - step, targetCabScale);
+                }
+                const double scale = config.outputVoltsPerPascal * cabScaleCurrent;
                 wetL = scale * l;
                 wetR = scale * r;
             }
@@ -267,6 +273,11 @@ private:
             m.pan = math::IsFinite(m.pan) ? math::Clamp(m.pan, -1.0, 1.0) : 0.0;
         }
         return out;
+    }
+
+    double TargetCabScale() const noexcept
+    {
+        return config.useCabinetNormalization ? AmpRig::NominalCabinetScale(rig.ActiveAmp(), rig.ActiveCabinet()) : 1.0;
     }
 
     static bool SameKnobs(const AmpControls& a, const AmpControls& b) noexcept
@@ -340,6 +351,7 @@ private:
             if (fresh || current.room != applied.room)
                 rig.SetRoom(current.room);
             rig.SnapMicrophones();
+            cabScaleCurrent = TargetCabScale();
             applied = current;
             fresh = false;
             return;
@@ -389,6 +401,7 @@ private:
     int controlCountdown = 0;
     double controlCoeff1 = 1.0, controlCoeff16 = 1.0;
     double ampMix = 0.0, cabMix = 0.0, mixStep = 0.0;
+    double cabScaleCurrent = 1.0;
     int warm = 0, warmSamples = 0;
 };
 

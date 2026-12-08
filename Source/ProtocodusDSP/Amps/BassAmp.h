@@ -78,21 +78,21 @@ public:
         studioPower.SetPresence(0.5);
         rockPower.SetPresence(0.5);
 
-        // Passive James/Baxandall Bass & Treble tone stack circuit.
+        // Passive James (1949) Bass & Treble tone stack circuit.
         toneStack = {};
         toneIn = toneStack.AddVoltageInput(1);
-        toneStack.AddResistor(1, 2, 100e3);
-        toneStack.AddCapacitor(2, 3, 47e-9);
-        toneStack.AddCapacitor(3, 4, 47e-9);
-        toneStack.AddResistor(4, 0, 100e3);
-        toneBassPot = toneStack.AddPot(4, 3, 2, 1.0e6, circuits::Taper::Linear, 0.5);
-        toneStack.AddResistor(3, 7, 220e3);
+        toneStack.AddResistor(1, 2, 47e3);
+        toneStack.AddCapacitor(2, 3, 10e-9);
+        toneStack.AddCapacitor(3, 4, 10e-9);
+        toneStack.AddResistor(4, 0, 47e3);
+        toneBassPot = toneStack.AddPot(4, 3, 2, 500e3, circuits::Taper::Linear, 0.5);
+        toneStack.AddResistor(3, 7, 180e3);
 
-        toneStack.AddCapacitor(1, 5, 2.2e-9);
-        toneStack.AddResistor(5, 0, 1.0e6);
-        toneTreblePot = toneStack.AddPot(0, 6, 5, 500e3, circuits::Taper::Linear, 0.5);
-        toneStack.AddResistor(6, 7, 220e3);
-        toneStack.AddResistor(7, 0, 1.0e6);
+        toneStack.AddCapacitor(1, 5, 820e-12);
+        toneStack.AddCapacitor(6, 0, 820e-12);
+        toneStack.AddResistor(6, 0, 10e6); // DC reference for MNA stability
+        toneTreblePot = toneStack.AddPot(6, 7, 5, 500e3, circuits::Taper::Linear, 0.5);
+        toneStack.AddResistor(7, 0, 2.2e6);
         toneOut = toneStack.AddVoltageOutput(7);
 
         speakerLoad = {};
@@ -219,6 +219,7 @@ public:
     {
         inputHpf.Clear();
         subSplitLp.Clear();
+        subDriveLp.Clear();
         subDriveHp.Clear();
         preEmphasis.Clear();
         bassFilter.Clear();
@@ -270,8 +271,9 @@ public:
             if (chSubShare > 0.0)
             {
                 // Linkwitz-Riley 125 Hz cross-blend: LP - HP sums flat at 125 Hz.
+                const double drivenLow = subDriveLp.Process(s2);
                 const double drivenHigh = subDriveHp.Process(s2);
-                pre = (1.0 - chSubShare) * s2 + chSubShare * (subLow * 1.45 - drivenHigh);
+                pre = ((1.0 - chSubShare) * drivenLow + chSubShare * subLow * 1.45) - drivenHigh;
             }
             pre *= chLevel;
 
@@ -302,14 +304,14 @@ public:
         {
             const double supply = studioPower.PreampSupply();
             studioStage1.SetInput(studio1Supply, supply);
-            studioStage1.SetInput(studio1In, emphasized * tubeStage1Drive);
+            studioStage1.SetInput(studio1In, emphasized * tubeStage1Drive * 1.15);
             studioStage1.Process();
             const double v1 = studioStage1.Output(studio1Out);
 
             studioStage2.SetInput(studio2Supply, supply);
             studioStage2.SetInput(studio2In, v1 * tubeStage2Drive);
             studioStage2.Process();
-            pre = studioStage2.Output(studio2Out) * tubeLevel * 1.15;
+            pre = studioStage2.Output(studio2Out) * tubeLevel * 1.25;
             preampAmps = studioStage1.Output(studio1Draw) + studioStage2.Output(studio2Draw);
         }
         else
@@ -317,22 +319,23 @@ public:
             powerPtr = &rockPower;
             const double supply = rockPower.PreampSupply();
             rockStage1.SetInput(rock1Supply, supply);
-            rockStage1.SetInput(rock1In, emphasized * tubeStage1Drive * 1.15);
+            rockStage1.SetInput(rock1In, emphasized * tubeStage1Drive * 1.30);
             rockStage1.Process();
             const double v1 = rockStage1.Output(rock1Out);
 
             rockStage2.SetInput(rock2Supply, supply);
-            rockStage2.SetInput(rock2In, v1 * tubeStage2Drive * 1.10);
+            rockStage2.SetInput(rock2In, v1 * tubeStage2Drive * 2.25);
             rockStage2.Process();
-            pre = rockStage2.Output(rock2Out) * tubeLevel * 2.4;
+            pre = rockStage2.Output(rock2Out) * tubeLevel * 1.36;
             preampAmps = rockStage1.Output(rock1Draw) + rockStage2.Output(rock2Draw);
         }
 
         if (chSubShare > 0.0)
         {
             // Linkwitz-Riley 125 Hz cross-blend: LP - HP preserves sub weight without 125 Hz comb dip.
+            const double drivenLow = subDriveLp.Process(pre);
             const double drivenHigh = subDriveHp.Process(pre);
-            pre = (1.0 - chSubShare) * pre + chSubShare * (subLow * 1.30 - drivenHigh);
+            pre = ((1.0 - chSubShare) * drivenLow + chSubShare * subLow * 1.25) - drivenHigh;
         }
 
         const double eq = ApplyToneStack(pre);
@@ -382,7 +385,7 @@ private:
     {
         // Passive James circuit (Bass & Treble) + mid/contour voicing.
         toneStack.Ready();
-        const double passiveOut = toneStack.Output(toneOut, &v) * 4.0;
+        const double passiveOut = toneStack.Output(toneOut, &v) * 2.15;
         toneStack.Advance(&v);
 
         double eq = bassFilter.Process(passiveOut);
@@ -413,12 +416,12 @@ private:
             chSubShare = 0.0;
             chAsym = 0.13;
             chS2Drive = 0.9;
-            chLevel = 1.0;
+            chLevel = 1.55;
 
             tubeDriveBase = 0.22;
             tubeDriveSpan = 0.78;
             tubeStage2Drive = 0.032;
-            tubeLevel = 0.0145;
+            tubeLevel = 0.0160;
         }
         else if (channel == BassChannel::Overdrive)
         {
@@ -427,12 +430,12 @@ private:
             chSubShare = 0.25;
             chAsym = 0.20;
             chS2Drive = 1.4;
-            chLevel = 0.42;
+            chLevel = 0.96;
 
             tubeDriveBase = 0.95;
             tubeDriveSpan = 2.8;
             tubeStage2Drive = 0.055;
-            tubeLevel = 0.0052;
+            tubeLevel = 0.0032;
         }
         else
         {
@@ -441,12 +444,12 @@ private:
             chSubShare = 0.22;
             chAsym = 0.28;
             chS2Drive = 2.1;
-            chLevel = 0.30;
+            chLevel = 0.88;
 
             tubeDriveBase = 2.4;
             tubeDriveSpan = 6.5;
             tubeStage2Drive = 0.085;
-            tubeLevel = 0.0045;
+            tubeLevel = 0.0030;
         }
         chSagCoeffScale = 0.05;
         UpdateGainAndMaster();
@@ -467,6 +470,7 @@ private:
         inputHpf.SetCoefficients(filters::Design(filters::Shape::HighPass, 18.0, 0.707, 0.0, rate));
         dcBlock.SetCoefficients(filters::Design(filters::Shape::HighPass, 10.0, 0.707, 0.0, rate));
         subSplitLp.SetCoefficients(filters::Design(filters::Shape::LowPass, 125.0, 0.5, 0.0, rate));
+        subDriveLp.SetCoefficients(filters::Design(filters::Shape::LowPass, 125.0, 0.5, 0.0, rate));
         subDriveHp.SetCoefficients(filters::Design(filters::Shape::HighPass, 125.0, 0.5, 0.0, rate));
 
         if (model == BassModel::TubeStudio)
@@ -495,9 +499,9 @@ private:
         toneStack.Update();
 
         // Trim/focus active mid and contour using SetCoefficients (never wipes z1/z2!).
-        const double bDb = (controls.bass - 0.5) * 8.0;
+        const double bDb = (controls.bass - 0.5) * 4.0;
         const double mDb = (controls.middle - 0.5) * 14.0;
-        const double tDb = (controls.treble - 0.5) * 6.0;
+        const double tDb = (controls.treble - 0.5) * 4.0;
         const double c = controls.contour - 0.5;
 
         if (model == BassModel::TubeStudio)
@@ -537,7 +541,7 @@ private:
     double sagEnv = 0.0, sagAttack = 0.0, sagRelease = 0.0;
     double compEnv = 0.0, compAttack = 0.0, compRelease = 0.0;
 
-    filters::Biquad inputHpf {}, subSplitLp {}, subDriveHp {}, preEmphasis {};
+    filters::Biquad inputHpf {}, subSplitLp {}, subDriveLp {}, subDriveHp {}, preEmphasis {};
     filters::Biquad bassFilter {}, midFilter {}, trebleFilter {}, contourMid {}, contourHigh {}, dcBlock {};
     waveshapers::Adaa1Algebraic<double> jfetShaper {}, powerShaper {};
 
@@ -552,7 +556,7 @@ private:
     int rock2In = 0, rock2Supply = 0, rock2Out = 0, rock2Draw = 0;
     PushPullAmp studioPower {}, rockPower {};
 
-    circuits::LinearCircuit<7, 3, 1, 1> toneStack {};
+    circuits::LinearCircuit<7, 4, 1, 1> toneStack {};
     int toneIn = 0, toneBassPot = 0, toneTreblePot = 0, toneOut = 0;
 
     circuits::LinearCircuit<5, 5, 1, 1> speakerLoad {};
