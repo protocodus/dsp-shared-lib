@@ -137,7 +137,12 @@ public:
     // 0 to 1; the rheostat's resistance falls as presence rises (linear).
     void SetPresence(double position) noexcept
     {
-        const double ohms = d.presenceOhms * (1.0 - math::Clamp(position, 0.0, 1.0));
+        const double clamped = math::Clamp(position, 0.0, 1.0);
+        if (hasPresence && clamped == lastPresence)
+            return;
+        lastPresence = clamped;
+        hasPresence = true;
+        const double ohms = d.presenceOhms * (1.0 - clamped);
         amp.Circuit().SetResistance(presenceResistor, math::Max(ohms, 1.0));
         amp.Update();
     }
@@ -489,7 +494,7 @@ private:
     void RunSupply() noexcept
     {
         SupplyInputs(rectifierTop + d.windingResistance * RectifierCurrent(rectifierTop));
-        double y[5] {};
+        double y[5];
         supply.Process(supplyInputs, y);
         for (int k = 0; k < 4; ++k)
             supplyVolts[k] = y[k];
@@ -517,6 +522,8 @@ private:
     std::array<double, 4> supplyVolts {};
     double bias = 0.0, rectifierVolts = 0.0, rectifierTop = 0.0, preampCurrent = 0.0;
     double invRectifierPeak = 1.0, rectifierScale = 0.0;
+    double lastPresence = 0.0;
+    bool hasPresence = false;
 
     struct IdleState
     {

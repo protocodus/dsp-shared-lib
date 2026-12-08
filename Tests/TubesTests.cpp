@@ -246,6 +246,19 @@ void AdditionalTriodesMeetDataSheets()
     CHECK(std::fabs(op12au7.plateByGrid / op12au7.plateByPlate / 17.5 - 1.0) < 0.05);
 }
 
+void TriodeGridMatchesEvaluate()
+{
+    TriodeModel model;
+    model.Prepare(k12AX7EHX);
+    for (int n = -700; n <= 150; ++n)
+    {
+        const double vgk = n * 0.1;
+        const auto gridOnly = model.EvaluateGrid(vgk);
+        const auto full = model.Evaluate(vgk, 250.0);
+        CHECK(gridOnly.grid == full.grid && gridOnly.gridByGrid == full.gridByGrid);
+    }
+}
+
 } // namespace
 
 int main()
@@ -262,5 +275,6 @@ int main()
     PentodeMeetsTheDataSheet("6550", k6550, 250.0, 250.0, -14.0, 140e-3, 12e-3, 11.0e-3);
     PlateBelowItsCathodeDrawsNothing();
     GridDiode();
+    TriodeGridMatchesEvaluate();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Tubes");
 }

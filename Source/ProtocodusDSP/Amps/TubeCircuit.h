@@ -42,6 +42,8 @@ public:
     static constexpr int kMaxCurrents = MaxCurrents;
     static constexpr int kMaxDevices = MaxCurrents;
     static constexpr int kMaxSensed = (3 * MaxCurrents + 1) / 2;
+    static constexpr int kSensedPairs = (kMaxSensed + 1) / 2;
+    static constexpr int kCurrentLanes = 2 * ((kMaxCurrents + 1) / 2);
     using Network = circuits::LinearCircuit<MaxNodes, MaxReactive, MaxInputs + kMaxCurrents, MaxOutputs + kMaxSensed>;
 
     // ---- Describing it (setup time) -------------------------------------
@@ -214,7 +216,16 @@ public:
         std::array<double, kMaxSensed> voltage {};
     };
 
-    IdleState SaveIdle() const noexcept { return {network.SaveState(), u, x, voltage}; }
+    IdleState SaveIdle() const noexcept
+    {
+        IdleState s;
+        s.networkState = network.SaveState();
+        s.u = u;
+        s.x = x;
+        for (int i = 0; i < kMaxSensed; ++i)
+            s.voltage[i] = voltage[i];
+        return s;
+    }
 
     void RestoreIdle(const IdleState& s) noexcept
     {
@@ -222,7 +233,8 @@ public:
         u = s.u;
         x = s.x;
         before = s.x;
-        voltage = s.voltage;
+        for (int i = 0; i < kMaxSensed; ++i)
+            voltage[i] = s.voltage[i];
         started = false;
     }
 
@@ -395,7 +407,7 @@ private:
             }
             case Kind::TriodeGrid:
             {
-                const auto t = device.triode->Evaluate(voltage[s] - device.cathode, 0.0);
+                const auto t = device.triode->EvaluateGrid(voltage[s] - device.cathode);
                 model[c] = t.grid;
                 slope[c][s] = t.gridByGrid;
                 break;
@@ -421,13 +433,7 @@ private:
     // The voltages at x, and the devices' currents and slopes there.
     void Linearise() noexcept
     {
-        const int pairs = (sensedCount + 1) / 2;
-        math::Double2 sums[kSensedPairs];
-        for (int p = 0; p < pairs; ++p)
-            sums[p] = math::Double2::Of(base[2 * p], base[2 * p + 1]);
-        gain.Accumulate(x.data(), currentCount, sums, pairs);
-        for (int s = 0; s < sensedCount; ++s)
-            voltage[s] = sums[s / 2][s & 1];
+        gain.MultiplyAdd(base.data(), x.data(), currentCount, voltage.data(), (sensedCount + 1) / 2);
         Evaluate();
     }
 
@@ -455,8 +461,9 @@ private:
                 passive[passiveCount++] = k;
                 continue;
             }
+            const int rowIdx = activeCount;
             active[activeCount++] = k;
-            double* row = jacobian[k].data();
+            double* row = jacobian[rowIdx].data();
             bool firstTerm = true;
             for (int s = first; s < end; ++s)
             {
@@ -482,30 +489,73 @@ private:
         }
     }
 
-    // J z = rhs is solved in two parts: Factor, at the Jacobian's rows,
-    // and Substitute, for each right-hand side. The passive currents' z is
-    // their rhs, and the active ones' comes by Gaussian elimination with
-    // partial pivoting on their block, with the passive steps moved to the
-    // right. That block is diagonally dominant in practice, as every tube
-    // current falls as its own current raises the voltage drops that feed
-    // it. Factor leaves the eliminated rows in lu, each row's multipliers
-    // below the diagonal where they were made (rows are swapped from the
-    // pivot's column on), and the pivots in order.
+    template <int FixedN>
+    void FactorBlock() noexcept
+    {
+        const int n = FixedN > 0 ? FixedN : activeCount;
+        static constexpr int kBuf = FixedN > 0 ? FixedN : kMaxCurrents;
+        static constexpr int kPad = kBuf + (kBuf & 1);
+        double m[kBuf][kPad];
+        for (int r = 0; r < n; ++r)
+        {
+            const double* row = jacobian[r].data();
+            for (int c = 0; c < n; ++c)
+                m[r][c] = row[active[c]];
+            if constexpr (FixedN == 0 || (FixedN & 1) != 0)
+                if (n & 1)
+                    m[r][n] = 0.0;
+        }
+        for (int col = 0; col < n; ++col)
+        {
+            int pivot = col;
+            double best = math::Abs(m[col][col]);
+            for (int r = col + 1; r < n; ++r)
+            {
+                const double cand = math::Abs(m[r][col]);
+                if (cand > best)
+                {
+                    best = cand;
+                    pivot = r;
+                }
+            }
+            pivots[col] = pivot;
+            if (pivot != col)
+                for (int k = col; k < n; ++k)
+                {
+                    const double t = m[col][k];
+                    m[col][k] = m[pivot][k];
+                    m[pivot][k] = t;
+                }
+            const double inverse = 1.0 / m[col][col];
+            invDiag[col] = inverse;
+            double* lrow = lu[col].data();
+            for (int k = col + 1; k < n; ++k)
+                lrow[k] = m[col][k];
+            double* lcol = lowerCols[col].data();
+            for (int r = col + 1; r < n; ++r)
+            {
+                const double factor = m[r][col] * inverse;
+                lcol[r] = factor;
+                const math::Double2 minus = math::Double2::Splat(-factor);
+                for (int k = (col + 1) & ~1; k < n; k += 2)
+                    math::MulAdd(math::Double2::Load(&m[r][k]), minus, math::Double2::Load(&m[col][k])).Store(&m[r][k]);
+            }
+        }
+    }
+
     void Factor() noexcept
     {
-        const int n = activeCount;
-        if (n == 0)
-            return;
-        if (n == 1)
+        switch (activeCount)
         {
-            invDiag[0] = 1.0 / jacobian[active[0]][active[0]];
+        case 0: return;
+        case 1:
+            invDiag[0] = 1.0 / jacobian[0][active[0]];
             return;
-        }
-        if (n == 2)
+        case 2:
         {
             const int a0 = active[0], a1 = active[1];
-            double m00 = jacobian[a0][a0], m01 = jacobian[a0][a1];
-            double m10 = jacobian[a1][a0], m11 = jacobian[a1][a1];
+            double m00 = jacobian[0][a0], m01 = jacobian[0][a1];
+            double m10 = jacobian[1][a0], m11 = jacobian[1][a1];
             const int piv = math::Abs(m10) > math::Abs(m00) ? 1 : 0;
             pivots[0] = piv;
             if (piv != 0)
@@ -519,49 +569,22 @@ private:
             const double inv0 = 1.0 / m00;
             const double factor = m10 * inv0;
             m11 -= factor * m01;
-            lu[0][0] = m00;
             lu[0][1] = m01;
-            lu[1][0] = factor;
-            lu[1][1] = m11;
+            lowerCols[0][1] = factor;
             invDiag[0] = inv0;
             invDiag[1] = 1.0 / m11;
             return;
         }
-        for (int r = 0; r < n; ++r)
-        {
-            const auto& row = jacobian[active[r]];
-            for (int c = 0; c < n; ++c)
-                lu[r][c] = row[active[c]];
-            if (n & 1)
-                lu[r][n] = 0.0; // rows padded to whole pairs, the pad a zero
+        case 3: if constexpr (kMaxCurrents >= 3) { FactorBlock<3>(); return; } break;
+        case 4: if constexpr (kMaxCurrents >= 4) { FactorBlock<4>(); return; } break;
+        case 5: if constexpr (kMaxCurrents >= 5) { FactorBlock<5>(); return; } break;
+        case 6: if constexpr (kMaxCurrents >= 6) { FactorBlock<6>(); return; } break;
+        case 7: if constexpr (kMaxCurrents >= 7) { FactorBlock<7>(); return; } break;
+        case 8: if constexpr (kMaxCurrents >= 8) { FactorBlock<8>(); return; } break;
+        default: break;
         }
-        for (int col = 0; col < n; ++col)
-        {
-            int pivot = col;
-            for (int r = col + 1; r < n; ++r)
-                if (math::Abs(lu[r][col]) > math::Abs(lu[pivot][col]))
-                    pivot = r;
-            pivots[col] = pivot;
-            if (pivot != col)
-                for (int k = col; k < n; ++k)
-                {
-                    const double t = lu[col][k];
-                    lu[col][k] = lu[pivot][k];
-                    lu[pivot][k] = t;
-                }
-            // Two columns to an instruction, from the pair holding col + 1,
-            // so that the column before col keeps its multipliers.
-            const double inverse = 1.0 / lu[col][col];
-            invDiag[col] = inverse;
-            for (int r = col + 1; r < n; ++r)
-            {
-                const double factor = lu[r][col] * inverse;
-                const math::Double2 minus = math::Double2::Splat(-factor);
-                for (int k = (col + 1) & ~1; k < n; k += 2)
-                    math::MulAdd(math::Double2::Load(&lu[r][k]), minus, math::Double2::Load(&lu[col][k])).Store(&lu[r][k]);
-                lu[r][col] = factor;
-            }
-        }
+        if constexpr (kMaxCurrents > 8)
+            FactorBlock<0>();
     }
 
     void Substitute(std::array<double, kMaxCurrents>& rhs) const noexcept
@@ -572,7 +595,7 @@ private:
         if (n == 1)
         {
             const int a0 = active[0];
-            const auto& row = jacobian[a0];
+            const auto& row = jacobian[0];
             double sum = rhs[a0];
             for (int p = 0; p < passiveCount; ++p)
                 sum -= row[passive[p]] * rhs[passive[p]];
@@ -582,8 +605,8 @@ private:
         if (n == 2)
         {
             const int a0 = active[0], a1 = active[1];
-            const auto& r0 = jacobian[a0];
-            const auto& r1 = jacobian[a1];
+            const auto& r0 = jacobian[0];
+            const auto& r1 = jacobian[1];
             double b0 = rhs[a0], b1 = rhs[a1];
             for (int p = 0; p < passiveCount; ++p)
             {
@@ -598,7 +621,7 @@ private:
                 b0 = b1;
                 b1 = t;
             }
-            b1 -= lu[1][0] * b0;
+            b1 -= lowerCols[0][1] * b0;
             b1 *= invDiag[1];
             b0 = (b0 - lu[0][1] * b1) * invDiag[0];
             rhs[a0] = b0;
@@ -608,7 +631,7 @@ private:
         double b[kMaxCurrents];
         for (int r = 0; r < n; ++r)
         {
-            const auto& row = jacobian[active[r]];
+            const auto& row = jacobian[r];
             double sum = rhs[active[r]];
             for (int p = 0; p < passiveCount; ++p)
                 sum -= row[passive[p]] * rhs[passive[p]];
@@ -623,14 +646,21 @@ private:
                 b[col] = b[pivot];
                 b[pivot] = t;
             }
-            for (int r = col + 1; r < n; ++r)
-                b[r] -= lu[r][col] * b[col];
+            const double bc = b[col];
+            const double* lcol = lowerCols[col].data();
+            const math::Double2 bcVec = math::Double2::Splat(bc);
+            int r = col + 1;
+            for (; r + 2 <= n; r += 2)
+                math::MulSub(math::Double2::Load(&b[r]), bcVec, math::Double2::Load(&lcol[r])).Store(&b[r]);
+            if (r < n)
+                b[r] -= lcol[r] * bc;
         }
         for (int r = n - 1; r >= 0; --r)
         {
             double sum = b[r];
+            const double* lrow = lu[r].data();
             for (int k = r + 1; k < n; ++k)
-                sum -= lu[r][k] * b[k];
+                sum -= lrow[k] * b[k];
             b[r] = sum * invDiag[r];
         }
         for (int r = 0; r < n; ++r)
@@ -742,7 +772,7 @@ private:
         // how far the linear part's own offset strays from its straight line,
         // through the last factors: the step Newton's method would take for
         // that change from the last solution.
-        std::array<double, kMaxSensed> change {};
+        std::array<double, 2 * kSensedPairs> change {};
         for (int s = 0; s < sensedCount; ++s)
         {
             voltage[s] = 2.0 * voltageLast[s] - voltageBefore[s];
@@ -770,9 +800,9 @@ private:
     }
 
     // r through J_v^-1 at the last factors and slopes, in place.
-    void ThroughVoltageJacobian(std::array<double, kMaxSensed>& r) noexcept
+    void ThroughVoltageJacobian(std::array<double, 2 * kSensedPairs>& r) noexcept
     {
-        std::array<double, kMaxCurrents> z {};
+        std::array<double, kMaxCurrents> z;
         for (int k = 0; k < currentCount; ++k)
         {
             const Device& device = devices[owner[k]];
@@ -782,13 +812,7 @@ private:
             z[k] = sum;
         }
         Substitute(z);
-        const int pairs = (sensedCount + 1) / 2;
-        math::Double2 sums[kSensedPairs];
-        for (int p = 0; p < pairs; ++p)
-            sums[p] = math::Double2::Of(r[2 * p], 2 * p + 1 < sensedCount ? r[2 * p + 1] : 0.0);
-        gain.Accumulate(z.data(), currentCount, sums, pairs);
-        for (int s = 0; s < sensedCount; ++s)
-            r[s] = sums[s / 2][s & 1];
+        gain.MultiplyAdd(r.data(), z.data(), currentCount, r.data(), (sensedCount + 1) / 2);
     }
 
     // The residuals R(v) at voltage, their sum of squares and the largest in
@@ -796,16 +820,13 @@ private:
     double VoltageResidual() noexcept
     {
         Evaluate();
-        const int pairs = (sensedCount + 1) / 2;
-        math::Double2 sums[kSensedPairs];
-        for (int p = 0; p < pairs; ++p)
-            sums[p] = math::Double2::Of(base[2 * p], base[2 * p + 1]);
-        gain.Accumulate(model.data(), currentCount, sums, pairs);
+        std::array<double, 2 * kSensedPairs> predicted;
+        gain.MultiplyAdd(base.data(), model.data(), currentCount, predicted.data(), (sensedCount + 1) / 2);
         double squares = 0.0;
         worstVolts = 0.0;
         for (int s = 0; s < sensedCount; ++s)
         {
-            const double r = voltage[s] - sums[s / 2][s & 1];
+            const double r = voltage[s] - predicted[s];
             residual[s] = r;
             squares += r * r;
             worstVolts = math::Max(worstVolts, math::Abs(r));
@@ -828,7 +849,7 @@ private:
             Jacobian();
             Factor();
             factored = true;
-            std::array<double, kMaxSensed> step = residual, start = voltage;
+            std::array<double, 2 * kSensedPairs> step = residual, start = voltage;
             ThroughVoltageJacobian(step);
             double size = 0.0;
             for (int s = 0; s < sensedCount; ++s)
@@ -928,22 +949,22 @@ private:
     std::array<double, kMaxCurrents> x {}, before {}, model {};
     std::array<int, MaxInputs> external {};
     int externalCount = 0, version = -1;
-    static constexpr int kSensedPairs = (kMaxSensed + 1) / 2;
-    static constexpr int kCurrentLanes = 2 * ((kMaxCurrents + 1) / 2);
 
-    // base is padded to whole pairs for Linearise.
+    // base and voltage are padded to whole pairs for Linearise.
     std::array<double, 2 * kSensedPairs> base {};
-    std::array<double, kMaxSensed> voltage {}, reach {};
+    std::array<double, 2 * kSensedPairs> voltage {};
+    std::array<double, kMaxSensed> reach {};
 
     // The voltage solve's (SolveForVoltages).
     bool forVoltages = false, started = false, factored = false;
     double worstVolts = 0.0;
-    std::array<double, kMaxSensed> voltageLast {}, voltageBefore {}, residual {};
+    std::array<double, 2 * kSensedPairs> voltageLast {}, voltageBefore {}, residual {};
     std::array<double, 2 * kSensedPairs> baseLast {}, baseBefore {};
     circuits::PairedRows<kMaxSensed, kMaxCurrents> gain;
     std::array<std::array<double, kCurrentLanes>, kMaxSensed> gainRows {};
     std::array<std::array<double, kMaxSensed>, kMaxCurrents> slope {};
     std::array<std::array<double, kCurrentLanes>, kMaxCurrents> jacobian {}, lu {};
+    std::array<std::array<double, kCurrentLanes>, kMaxCurrents> lowerCols {};
     std::array<double, kMaxCurrents> invDiag {};
     std::array<int, kMaxCurrents> pivots {};
     std::array<std::array<double, MaxInputs + kMaxCurrents>, MaxOutputs + kMaxSensed> steady {};

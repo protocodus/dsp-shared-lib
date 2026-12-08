@@ -763,20 +763,41 @@ private:
 
     // The room's share multiplies its terms' weights, so at a share of one
     // every sum is what it was without it, bit for bit.
-    double Hear(int side, double diffuse) noexcept
+    template <int RoomMode>
+    double HearMode(int side, double diffuse) noexcept
     {
-        double around = (roomGain * diffuseShare[side]) * diffuse, aroundNear = 0.0;
-        for (int n = 0; n < count[side]; ++n)
+        const double rg = roomGain;
+        double around = (rg * diffuseShare[side]) * diffuse, aroundNear = 0.0;
+        const int nCount = count[side];
+        for (int n = 0; n < nCount; ++n)
         {
             Arrival& a = arrivals[side][n];
-            if (a.reflection && roomGain == 0.0)
-                continue;
+            if constexpr (RoomMode == 0)
+                if (a.reflection)
+                    continue;
             const double p = a.path.Process(cone);
-            const double share = a.reflection ? roomGain : 1.0;
-            around += (share * a.pattern) * p;
-            aroundNear += (share * a.near) * p;
+            if constexpr (RoomMode == 1)
+            {
+                around += a.pattern * p;
+                aroundNear += a.near * p;
+            }
+            else
+            {
+                const double share = (RoomMode == 0 || !a.reflection) ? 1.0 : rg;
+                around += (share * a.pattern) * p;
+                aroundNear += (share * a.near) * p;
+            }
         }
         return makeup[side] * microphones[side].Process(direct[side].Process(cone), around, aroundNear);
+    }
+
+    double Hear(int side, double diffuse) noexcept
+    {
+        if (roomGain == 0.0)
+            return HearMode<0>(side, diffuse);
+        if (roomGain == 1.0)
+            return HearMode<1>(side, diffuse);
+        return HearMode<2>(side, diffuse);
     }
 
     // The amp: shared tube curve tables deduplicated across heads.

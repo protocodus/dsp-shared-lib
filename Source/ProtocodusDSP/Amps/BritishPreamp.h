@@ -84,6 +84,8 @@ public:
 
     void SetControls(const Controls& c) noexcept
     {
+        if (controlsApplied && appliedChannel == channel && c == controls)
+            return;
         controls = c;
         ApplyControls();
         first.Update();
@@ -248,6 +250,8 @@ private:
 
     void ApplyControls() noexcept
     {
+        controlsApplied = true;
+        appliedChannel = channel;
         const double gainPos = channel == Channel::Normal ? controls.volume : controls.drive;
         first.Circuit().SetPot(volumePot, AudioTaper(gainPos, 0.15));
         auto& b = second.Circuit();
@@ -260,7 +264,9 @@ private:
     const tubes::TriodeModel* triode = nullptr;
     double rate = 48000.0;
     Channel channel = Channel::Normal;
+    Channel appliedChannel = Channel::Normal;
     Controls controls {};
+    bool controlsApplied = false;
     double v1bMiller[2] {};
 
     TubeCircuit<13, 13, 2, 2, 5> first;

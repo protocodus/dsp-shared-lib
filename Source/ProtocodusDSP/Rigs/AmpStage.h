@@ -174,7 +174,15 @@ public:
                     const double v0 = rig.ProcessAmp(first, &d0);
                     const double v1 = rig.ProcessAmp(second, &d1);
                     ampVelocity = down.Decimate(v0, v1);
-                    ampDirect = downDirect.Decimate(d0, d1);
+                    if (cabMix >= 1.0 && ampMix >= 1.0)
+                    {
+                        downDirect.Push(d0);
+                        downDirect.Push(d1);
+                    }
+                    else
+                    {
+                        ampDirect = downDirect.Decimate(d0, d1);
+                    }
                 }
                 else
                 {

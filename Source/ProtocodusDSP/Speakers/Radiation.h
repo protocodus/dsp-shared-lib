@@ -221,25 +221,16 @@ public:
     math::Double2 ReadPair(const DelayTap& tap) const noexcept
     {
         const int base = head - tap.whole;
+        if (samplesWritten >= kHistory || tap.whole + 2 < samplesWritten)
+        {
+            return InterpolateTap(buffer[(base + 1) & (kHistory - 1)], buffer[base & (kHistory - 1)],
+                                  buffer[(base - 1) & (kHistory - 1)], buffer[(base - 2) & (kHistory - 1)], tap);
+        }
         const math::Double2 zero = math::Double2::Splat(0.0);
-        const bool allValid = tap.whole + 2 < samplesWritten;
-        const math::Double2 s0 = (allValid || tap.whole - 1 < samplesWritten)
-            ? buffer[(base + 1) & (kHistory - 1)]
-            : zero;
-        const math::Double2 s1 = (allValid || tap.whole < samplesWritten)
-            ? buffer[base & (kHistory - 1)]
-            : zero;
-        const math::Double2 s2 = (allValid || tap.whole + 1 < samplesWritten)
-            ? buffer[(base - 1) & (kHistory - 1)]
-            : zero;
-        const math::Double2 s3 = allValid
-            ? buffer[(base - 2) & (kHistory - 1)]
-            : zero;
-        math::Double2 sum = s0 * math::Double2::Splat(tap.w0);
-        sum = math::MulAdd(sum, s1, math::Double2::Splat(tap.w1));
-        sum = math::MulAdd(sum, s2, math::Double2::Splat(tap.w2));
-        sum = math::MulAdd(sum, s3, math::Double2::Splat(tap.w3));
-        return sum;
+        const math::Double2 s0 = (tap.whole - 1 < samplesWritten) ? buffer[(base + 1) & (kHistory - 1)] : zero;
+        const math::Double2 s1 = (tap.whole < samplesWritten) ? buffer[base & (kHistory - 1)] : zero;
+        const math::Double2 s2 = (tap.whole + 1 < samplesWritten) ? buffer[(base - 1) & (kHistory - 1)] : zero;
+        return InterpolateTap(s0, s1, s2, zero, tap);
     }
 
     // The two parts `delay` samples ago, by four-point Lagrange; the delay
@@ -252,6 +243,16 @@ public:
     double Rate() const noexcept { return rate; }
 
 private:
+    static math::Double2 InterpolateTap(math::Double2 s0, math::Double2 s1, math::Double2 s2, math::Double2 s3,
+                                        const DelayTap& tap) noexcept
+    {
+        math::Double2 sum = s0 * math::Double2::Splat(tap.w0);
+        sum = math::MulAdd(sum, s1, math::Double2::Splat(tap.w1));
+        sum = math::MulAdd(sum, s2, math::Double2::Splat(tap.w2));
+        sum = math::MulAdd(sum, s3, math::Double2::Splat(tap.w3));
+        return sum;
+    }
+
     ConeParameters parameters {};
     double rate = 48000.0, radius = 0.13, accelScale = 0.0, lastVelocity = 0.0;
     filters::Biquad breakup[7];

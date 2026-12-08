@@ -81,6 +81,12 @@ public:
     struct Controls
     {
         double volume = 0.5, drive = 0.5, treble = 0.5, bass = 0.5, middle = 0.5, master = 0.5;
+
+        bool operator==(const Controls& o) const noexcept
+        {
+            return volume == o.volume && drive == o.drive && treble == o.treble && bass == o.bass
+                && middle == o.middle && master == o.master;
+        }
     };
 
     // Builds the circuits, once for each preamp object. The tube model
@@ -154,6 +160,8 @@ public:
 
     void SetControls(const Controls& c) noexcept
     {
+        if (controlsApplied && c == controls)
+            return;
         controls = c;
         ApplyControls();
         first.Update();
@@ -391,6 +399,7 @@ private:
 
     void ApplyControls() noexcept
     {
+        controlsApplied = true;
         first.Circuit().SetPot(volumePot, AudioTaper(controls.volume, 0.15));
         first.Circuit().SetPot(drivePot, AudioTaper(controls.drive, 0.15));
         auto& b = second.Circuit();
@@ -405,6 +414,7 @@ private:
     double rate = 48000.0;
     Channel channel = Channel::Normal;
     Controls controls {};
+    bool controlsApplied = false;
     double secondMiller[2] {};
 
     // V1A: 13 nodes, 7 reactive parts, the input and X in, V1B's grid,

@@ -86,7 +86,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 - **`Semiconductors/`** (`protocodus::dsp::semiconductors`)
   - `Semiconductors/Diode.h`: `DiodeParameters`, `DiodeCurrent`, `DiodeModel`, `kR3000`, `k1N4148`.
 - **`Tubes/`** (`protocodus::dsp::tubes`)
-  - `Tubes/Triode.h`: `TriodeParameters`, `TriodeCurrents`, `TriodeModel`, `k12AX7`, `k12AX7EHX`, `k6SL7`, `k12AU7`.
+  - `Tubes/Triode.h`: `TriodeParameters`, `TriodeGridCurrent`, `TriodeCurrents`, `TriodeModel`, `k12AX7`, `k12AX7EHX`, `k6SL7`, `k12AU7`.
   - `Tubes/Pentode.h`: `PentodeParameters`, `PentodeCurrents`, `PentodeModel`, `k6L6GC`, `kEL34`, `k6550`, `InParallel`.
 - **`Amps/`** (`protocodus::dsp::amps`)
   - `Amps/TubeCircuit.h`: `TubeCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs, MaxCurrents=2>`.

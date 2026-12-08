@@ -96,31 +96,30 @@ public:
     {
         const PentodeParameters& p = parameters;
         const double screenVolts = math::Max(vg2k, 1.0);
-        const double invScreen = 1.0 / screenVolts;
-        const double t = vg1k * invScreen;
-        const auto h = drive.Evaluate(t);
-        const double screenPower = math::Exp(p.ex * math::Log(screenVolts)); // Vg2k^Ex
-        const double e1Power = math::Max(h.value, 0.0) * screenPower;         // E1^Ex
         // A plate below its cathode collects no electrons. Koren fitted the
         // arctangent to plates above it; below, it would run the current
         // backwards and make the tube a source of power.
-        double angle = 0.0, angleSlope = 0.0;
+        PentodeCurrents out;
         if (vpk > 0.0)
         {
+            const double invScreen = 1.0 / screenVolts;
+            const double t = vg1k * invScreen;
+            const auto h = drive.Evaluate(t);
+            const double screenPower = math::Exp(p.ex * math::Log(screenVolts)); // Vg2k^Ex
+            const double e1Power = math::Max(h.value, 0.0) * screenPower;         // E1^Ex
             const double u = vpk * invKvb;
-            angle = math::Atan(u);
-            angleSlope = invKvb / (1.0 + u * u);
+            const double angle = math::Atan(u);
+            const double angleSlope = invKvb / (1.0 + u * u);
+            const double scale = twoOverKg1 * e1Power;
+            out.plate = scale * angle;
+            out.plateByPlate = scale * angleSlope;
+            // dE1^Ex/dVg1k = Vg2k^Ex h'(t) / Vg2k; dE1^Ex/dVg2k = Ex E1^Ex / Vg2k - Vg2k^Ex h'(t) t / Vg2k
+            const double byGrid = screenPower * h.slope * invScreen;
+            const double byScreen = p.ex * e1Power * invScreen - byGrid * t;
+            const double twoOverKg1Angle = twoOverKg1 * angle;
+            out.plateByGrid = twoOverKg1Angle * byGrid;
+            out.plateByScreen = twoOverKg1Angle * byScreen;
         }
-
-        PentodeCurrents out;
-        const double scale = twoOverKg1 * e1Power;
-        out.plate = scale * angle;
-        out.plateByPlate = scale * angleSlope;
-        // dE1^Ex/dVg1k = Vg2k^Ex h'(t) / Vg2k; dE1^Ex/dVg2k = Ex E1^Ex / Vg2k - Vg2k^Ex h'(t) t / Vg2k
-        const double byGrid = screenPower * h.slope * invScreen;
-        const double byScreen = p.ex * e1Power * invScreen - byGrid * t;
-        out.plateByGrid = twoOverKg1 * angle * byGrid;
-        out.plateByScreen = twoOverKg1 * angle * byScreen;
 
         const double z = screenVolts * invMu + vg1k;
         if (z > 0.0)

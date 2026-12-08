@@ -71,9 +71,9 @@ private:
         double c0 = 0.0, c1 = 0.0, c2 = 0.0, c3 = 0.0;
     };
 
-    std::array<Piece, Intervals> pieces {};
-    Sample first {}, last {};
     double from = 0.0, to = 1.0, step = 1.0, scale = 1.0;
+    Sample first {}, last {};
+    std::array<Piece, Intervals> pieces {};
 };
 
 } // namespace protocodus::dsp::math

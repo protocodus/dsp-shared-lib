@@ -560,6 +560,25 @@ void GatedPiezoPreampQuietGateAndParity()
     CHECK(gated.Process(0.0, 1.0e-10) == 0.0);
 }
 
+void DirtyGuardSkipsRedundantDiscretise()
+{
+    LinearCircuit<2, 1, 1, 1> circuit;
+    circuit.AddVoltageInput(1);
+    const int r = circuit.AddResistor(1, 2, 4700.0);
+    const int pot = circuit.AddPot(0, 2, 1, 100e3, Taper::Audio, 0.5);
+    circuit.AddCapacitor(2, 0, 22e-9);
+    circuit.AddVoltageOutput(2);
+    circuit.Prepare(kRate);
+    const int v0 = circuit.Version();
+    circuit.SetResistance(r, 4700.0);
+    circuit.SetPot(pot, 0.5);
+    circuit.Update();
+    CHECK(circuit.Version() == v0);
+    circuit.SetPot(pot, 0.75);
+    circuit.Update();
+    CHECK(circuit.Version() == v0 + 1);
+}
+
 } // namespace
 
 int main()
@@ -579,5 +598,6 @@ int main()
     StateSpaceRlcDampedOscillation();
     StateSpaceStiffSwitchPoleAndSubspace();
     GatedPiezoPreampQuietGateAndParity();
+    DirtyGuardSkipsRedundantDiscretise();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Circuits");
 }

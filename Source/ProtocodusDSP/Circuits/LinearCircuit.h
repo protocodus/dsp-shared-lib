@@ -82,13 +82,47 @@ public:
     // columns, for the first `pairCount` pairs.
     void Accumulate(const double* x, int columns, math::Double2* sums, int pairCount) const noexcept
     {
+        AccumulateCore<2>(nullptr, x, columns, sums, nullptr, pairCount);
+    }
+
+    // dst[2p .. 2p+1] = rows 2p and 2p+1 times x (dst has >= 2*pairCount doubles).
+    void Multiply(const double* x, int columns, double* dst, int pairCount) const noexcept
+    {
+        AccumulateCore<0>(nullptr, x, columns, nullptr, dst, pairCount);
+    }
+
+    // dst[2p .. 2p+1] = src[2p .. 2p+1] + rows 2p and 2p+1 times x (src may alias dst).
+    void MultiplyAdd(const double* src, const double* x, int columns, double* dst, int pairCount) const noexcept
+    {
+        AccumulateCore<1>(src, x, columns, nullptr, dst, pairCount);
+    }
+
+private:
+    template <int Mode>
+    void AccumulateCore(const double* src, const double* x, int columns, math::Double2* sums, double* dst,
+                        int pairCount) const noexcept
+    {
+        const auto loadInit = [&](int p) noexcept {
+            if constexpr (Mode == 0)
+                return math::Double2::Splat(0.0);
+            else if constexpr (Mode == 1)
+                return math::Double2::Load(&src[2 * p]);
+            else
+                return sums[p];
+        };
+        const auto storeOut = [&](int p, math::Double2 v) noexcept {
+            if constexpr (Mode == 2)
+                sums[p] = v;
+            else
+                v.Store(&dst[2 * p]);
+        };
         int p = 0;
         // Under four pairs there is nothing to unroll, and GCC would warn
         // of the fourth pair's index past the array.
         if constexpr (kPairs >= 4)
             for (; p + 4 <= pairCount; p += 4)
             {
-                math::Double2 s0 = sums[p], s1 = sums[p + 1], s2 = sums[p + 2], s3 = sums[p + 3];
+                math::Double2 s0 = loadInit(p), s1 = loadInit(p + 1), s2 = loadInit(p + 2), s3 = loadInit(p + 3);
                 for (int k = 0; k < columns; ++k)
                 {
                     const math::Double2 xk = math::Double2::Splat(x[k]);
@@ -97,35 +131,34 @@ public:
                     s2 = math::MulAdd(s2, Pair(p + 2, k), xk);
                     s3 = math::MulAdd(s3, Pair(p + 3, k), xk);
                 }
-                sums[p] = s0;
-                sums[p + 1] = s1;
-                sums[p + 2] = s2;
-                sums[p + 3] = s3;
+                storeOut(p, s0);
+                storeOut(p + 1, s1);
+                storeOut(p + 2, s2);
+                storeOut(p + 3, s3);
             }
         if constexpr (kPairs >= 2)
             if (p + 2 <= pairCount)
             {
-                math::Double2 s0 = sums[p], s1 = sums[p + 1];
+                math::Double2 s0 = loadInit(p), s1 = loadInit(p + 1);
                 for (int k = 0; k < columns; ++k)
                 {
                     const math::Double2 xk = math::Double2::Splat(x[k]);
                     s0 = math::MulAdd(s0, Pair(p, k), xk);
                     s1 = math::MulAdd(s1, Pair(p + 1, k), xk);
                 }
-                sums[p] = s0;
-                sums[p + 1] = s1;
+                storeOut(p, s0);
+                storeOut(p + 1, s1);
                 p += 2;
             }
         for (; p < pairCount; ++p)
         {
-            math::Double2 s = sums[p];
+            math::Double2 s = loadInit(p);
             for (int k = 0; k < columns; ++k)
                 s = math::MulAdd(s, Pair(p, k), math::Double2::Splat(x[k]));
-            sums[p] = s;
+            storeOut(p, s);
         }
     }
 
-private:
     math::Double2 Pair(int p, int column) const noexcept { return math::Double2::Load(&pairs[p][2 * column]); }
 
     std::array<std::array<double, 2 * Columns>, kPairs> pairs {};
@@ -222,12 +255,14 @@ public:
 
     void SetPot(int index, double position) noexcept
     {
-        SetPotResistances(pots[index], position);
-        dirty = true;
+        if (SetPotResistances(pots[index], position))
+            dirty = true;
     }
 
     void SetResistance(int index, double ohms) noexcept
     {
+        if (resistors[index].ohms == ohms)
+            return;
         resistors[index].ohms = ohms;
         dirty = true;
     }
@@ -236,6 +271,8 @@ public:
     // is meaningless afterwards until Settle or Reset.
     void SetReactance(int index, double value) noexcept
     {
+        if (reactive[index].value == value)
+            return;
         reactive[index].value = value;
         dirty = true;
     }
@@ -257,11 +294,18 @@ public:
 
     using State = std::array<double, MaxReactive>;
 
-    State SaveState() const noexcept { return history; }
+    State SaveState() const noexcept
+    {
+        State s;
+        for (int r = 0; r < MaxReactive; ++r)
+            s[r] = history[r];
+        return s;
+    }
 
     void RestoreState(const State& s) noexcept
     {
-        history = s;
+        for (int r = 0; r < MaxReactive; ++r)
+            history[r] = s[r];
         Ready();
     }
 
@@ -321,13 +365,7 @@ public:
     // Computes this sample's offsets C J; call once before reading outputs.
     void Ready() noexcept
     {
-        const int pairs = (outputCount + 1) / 2;
-        math::Double2 sums[kOutputPairs];
-        for (int p = 0; p < pairs; ++p)
-            sums[p] = math::Double2::Splat(0.0);
-        c.Accumulate(history.data(), reactiveCount, sums, pairs);
-        for (int o = 0; o < outputCount; ++o)
-            offset[o] = sums[o / 2][o & 1];
+        c.Multiply(history.data(), reactiveCount, offset.data(), (outputCount + 1) / 2);
     }
 
     // Output o = Offset(o) + sum over i of D(o, i) u_i.
@@ -346,13 +384,9 @@ public:
     void Advance(const double* u) noexcept
     {
         const int pairs = (reactiveCount + 1) / 2;
-        math::Double2 sums[kReactivePairs];
-        for (int p = 0; p < pairs; ++p)
-            sums[p] = math::Double2::Splat(0.0);
-        a.Accumulate(history.data(), reactiveCount, sums, pairs);
-        b.Accumulate(u, inputCount, sums, pairs);
-        for (int r = 0; r < reactiveCount; ++r)
-            history[r] = sums[r / 2][r & 1];
+        std::array<double, 2 * kReactivePairs> next;
+        a.Multiply(history.data(), reactiveCount, next.data(), pairs);
+        b.MultiplyAdd(next.data(), u, inputCount, history.data(), pairs);
     }
 
     // One whole sample: outputs into y, then the history moves on.
@@ -421,11 +455,16 @@ private:
         nodeCount = math::Max(nodeCount, math::Max(x, y));
     }
 
-    void SetPotResistances(const Pot& pot, double position) noexcept
+    bool SetPotResistances(const Pot& pot, double position) noexcept
     {
         const double fraction = TaperFraction(pot.taper, position);
-        resistors[pot.ccwSide].ohms = math::Max(pot.ohms * fraction, 1.0);
-        resistors[pot.cwSide].ohms = math::Max(pot.ohms * (1.0 - fraction), 1.0);
+        const double ccwOhms = math::Max(pot.ohms * fraction, 1.0);
+        const double cwOhms = math::Max(pot.ohms * (1.0 - fraction), 1.0);
+        if (resistors[pot.ccwSide].ohms == ccwOhms && resistors[pot.cwSide].ohms == cwOhms)
+            return false;
+        resistors[pot.ccwSide].ohms = ccwOhms;
+        resistors[pot.cwSide].ohms = cwOhms;
+        return true;
     }
 
     // Gauss-Jordan elimination with partial pivoting on the first n columns
@@ -437,28 +476,44 @@ private:
         for (int col = 0; col < n; ++col)
         {
             int pivot = col;
+            double best = math::Abs(m[col][col]);
             for (int r = col + 1; r < n; ++r)
-                if (math::Abs(m[r][col]) > math::Abs(m[pivot][col]))
+            {
+                const double mag = math::Abs(m[r][col]);
+                if (mag > best)
+                {
+                    best = mag;
                     pivot = r;
-            if (math::Abs(m[pivot][col]) < 1.0e-300)
+                }
+            }
+            if (best < 1.0e-300)
                 return false;
             if (pivot != col)
-                for (int k = 0; k < width; ++k)
+                for (int k = col; k < width; ++k)
                 {
                     const double t = m[col][k];
                     m[col][k] = m[pivot][k];
                     m[pivot][k] = t;
                 }
             const double inverse = 1.0 / m[col][col];
-            for (int k = col; k < width; ++k)
+            const math::Double2 invVec = math::Double2::Splat(inverse);
+            int k = col + 1;
+            for (; k + 2 <= width; k += 2)
+                (math::Double2::Load(&m[col][k]) * invVec).Store(&m[col][k]);
+            for (; k < width; ++k)
                 m[col][k] *= inverse;
             for (int r = 0; r < n; ++r)
             {
                 if (r == col || m[r][col] == 0.0)
                     continue;
                 const double factor = m[r][col];
-                for (int k = col; k < width; ++k)
-                    m[r][k] -= factor * m[col][k];
+                const math::Double2 factorVec = math::Double2::Splat(factor);
+                int c = col + 1;
+                for (; c + 2 <= width; c += 2)
+                    math::MulSub(math::Double2::Load(&m[r][c]), factorVec, math::Double2::Load(&m[col][c]))
+                        .Store(&m[r][c]);
+                for (; c < width; ++c)
+                    m[r][c] -= factor * m[col][c];
             }
         }
         return true;
@@ -470,7 +525,10 @@ private:
         ++version;
         const int n = nodeCount + voltageInputCount + transformerCount;
         const int width = n + reactiveCount + inputCount;
-        Matrix m {};
+        Matrix m;
+        for (int r = 0; r < n; ++r)
+            for (int k = 0; k < width; ++k)
+                m[r][k] = 0.0;
 
         const auto stamp = [&](int x, int y, double g) {
             if (x > 0)
@@ -597,8 +655,8 @@ private:
     PairedRows<MaxReactive, MaxInputs> b;
     PairedRows<MaxOutputs, MaxReactive> c;
     std::array<std::array<double, MaxInputs>, MaxOutputs> d {};
-    std::array<double, MaxReactive> history {};
-    std::array<double, MaxOutputs> offset {};
+    std::array<double, 2 * kReactivePairs> history {};
+    std::array<double, 2 * kOutputPairs> offset {};
 };
 
 } // namespace protocodus::dsp::circuits

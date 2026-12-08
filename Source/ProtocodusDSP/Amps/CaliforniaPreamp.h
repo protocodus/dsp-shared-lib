@@ -82,6 +82,8 @@ public:
 
     void SetControls(const Controls& c) noexcept
     {
+        if (controlsApplied && appliedChannel == channel && c == controls)
+            return;
         controls = c;
         ApplyControls();
         first.Update();
@@ -252,6 +254,8 @@ private:
 
     void ApplyControls() noexcept
     {
+        controlsApplied = true;
+        appliedChannel = channel;
         const double gainPos = channel == Channel::Normal
             ? math::Clamp(0.24 + 0.76 * controls.volume, 0.0, 1.0)
             : math::Clamp(0.20 + 0.80 * controls.drive, 0.0, 1.0);
@@ -266,7 +270,9 @@ private:
     const tubes::TriodeModel* triode = nullptr;
     double rate = 48000.0;
     Channel channel = Channel::Normal;
+    Channel appliedChannel = Channel::Normal;
     Controls controls {};
+    bool controlsApplied = false;
     double v1bMiller[3] {};
 
     TubeCircuit<13, 13, 2, 2, 5> first;

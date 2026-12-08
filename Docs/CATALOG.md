@@ -71,7 +71,7 @@ Reference guide for choosing, placing, and integrating the 59 headers across 18 
 | When to choose | Header | Key symbols |
 |---|---|---|
 | Tabulated Shockley diode + series resistance with exact C1 slope and linear continuation for Newton solvers | `Semiconductors/Diode.h` | `DiodeParameters`, `DiodeCurrent`, `DiodeModel` (`HermiteTable<4096>`), `kR3000`, `k1N4148` |
-| Dempwolf & Zölzer triode plate/grid currents and derivatives for circuit solvers | `Tubes/Triode.h` | `TriodeParameters`, `TriodeCurrents`, `TriodeModel`, `k12AX7`, `k12AX7EHX`, `k6SL7`, `k12AU7` |
+| Dempwolf & Zölzer triode plate/grid currents and derivatives for circuit solvers | `Tubes/Triode.h` | `TriodeParameters`, `TriodeGridCurrent`, `TriodeCurrents`, `TriodeModel`, `k12AX7`, `k12AX7EHX`, `k6SL7`, `k12AU7` |
 | Koren pentode / beam-tetrode plate/screen/grid currents (`InParallel` scaling for matched tubes) | `Tubes/Pentode.h` | `PentodeParameters`, `PentodeCurrents`, `PentodeModel`, `k6L6GC`, `kEL34`, `k6550`, `InParallel` |
 
 ### Amps (`namespace protocodus::dsp::amps`)

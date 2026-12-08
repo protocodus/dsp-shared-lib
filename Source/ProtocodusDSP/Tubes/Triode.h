@@ -57,6 +57,12 @@ constexpr TriodeParameters k6SL7 {1.25e-3, 70.0, 1.38, 3.20, 3.5e-4, 1.30, 9.0, 
 constexpr TriodeParameters k12AU7 {0.98e-3, 17.5, 1.35, 2.80, 6.0e-4, 1.35, 9.0, 8.0e-8,
                                    2.1e-12, 2.0e-12, 0.8e-12};
 
+struct TriodeGridCurrent
+{
+    double grid = 0.0;
+    double gridByGrid = 0.0;
+};
+
 struct TriodeCurrents
 {
     double plate = 0.0, grid = 0.0;
@@ -81,21 +87,28 @@ public:
         grid.Build([&](double v) { return PowerOfSoftplus(v, p.cg, p.xi); }, -20.0 / p.cg, kGridTop);
     }
 
+    TriodeGridCurrent EvaluateGrid(double vgk) const noexcept
+    {
+        const TriodeParameters& p = parameters;
+        const auto g = vgk < kGridTop ? grid.Evaluate(vgk) : Direct(vgk, p.cg, p.xi);
+        const double ig = math::Max(p.gg * g.value, 0.0) + p.ig0;
+        const double dig = g.value > 0.0 ? p.gg * g.slope : 0.0;
+        return {ig, dig};
+    }
+
     TriodeCurrents Evaluate(double vgk, double vpk) const noexcept
     {
         const TriodeParameters& p = parameters;
         const double x = vpk * invMu + vgk;
         const auto k = x < kCathodeTop ? cathode.Evaluate(x) : Direct(x, p.c, p.gamma);
-        const auto g = vgk < kGridTop ? grid.Evaluate(vgk) : Direct(vgk, p.cg, p.xi);
+        const auto g = EvaluateGrid(vgk);
         const double ik = math::Max(p.g * k.value, 0.0);
         const double dik = ik > 0.0 ? p.g * k.slope : 0.0;
-        const double ig = math::Max(p.gg * g.value, 0.0) + p.ig0;
-        const double dig = g.value > 0.0 ? p.gg * g.slope : 0.0;
         TriodeCurrents out;
-        out.grid = ig;
-        out.gridByGrid = dig;
-        out.plate = ik - ig;
-        out.plateByGrid = dik - dig;
+        out.grid = g.grid;
+        out.gridByGrid = g.gridByGrid;
+        out.plate = ik - g.grid;
+        out.plateByGrid = dik - g.gridByGrid;
         out.plateByPlate = dik * invMu;
         return out;
     }
