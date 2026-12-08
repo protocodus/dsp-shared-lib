@@ -458,6 +458,107 @@ inline void MatchedPoleZero(double tz, double tp, double f1, double f2, double r
     b1 = b0 * zRatio;
 }
 
+// Ramp-invariant first-order hold lowpass: H_dc = 1, y[n] = pole*y[n-1] + b1*x[n-1] + b0*x[n].
+// Uses -Expm1(-step)/step for accuracy at low normalized corners and parameterizes FTZ threshold.
+struct OnePoleFoh
+{
+    double pole = 0.0;
+    double b0 = 1.0;
+    double b1 = 0.0;
+    double x1 = 0.0;
+    double y1 = 0.0;
+
+    void ConfigureStep(double step) noexcept
+    {
+        if (!math::IsFinite(step) || !(step > 0.0))
+        {
+            pole = 1.0;
+            b0 = 0.0;
+            b1 = 0.0;
+            return;
+        }
+        pole = math::Exp(-step);
+        const double a = step > 1.0e-8
+            ? -math::Expm1(-step) / step
+            : 1.0 - 0.5 * step * (1.0 - step / 3.0);
+        b0 = 1.0 - a;
+        b1 = a - pole;
+    }
+
+    void SetCutoff(double hertz, double sampleRate) noexcept
+    {
+        if (!(sampleRate > 0.0) || !(hertz > 0.0) || !math::IsFinite(hertz) || !math::IsFinite(sampleRate))
+        {
+            ConfigureStep(0.0);
+            return;
+        }
+        ConfigureStep(math::kTwoPi * hertz / sampleRate);
+    }
+
+    void Reset() noexcept
+    {
+        x1 = 0.0;
+        y1 = 0.0;
+    }
+
+    void Flush(double threshold = 1.0e-30) noexcept
+    {
+        x1 = math::FlushTiny(x1, threshold);
+        y1 = math::FlushTiny(y1, threshold);
+    }
+
+    double Process(double x, double flushThreshold = 1.0e-30) noexcept
+    {
+        if (!math::IsFinite(x))
+        {
+            const double y = pole * y1 + b1 * x1;
+            x1 = 0.0;
+            y1 = math::FlushTiny(y, flushThreshold);
+            return y1;
+        }
+        const double y = pole * y1 + b0 * x + b1 * x1;
+        x1 = x;
+        y1 = math::FlushTiny(y, flushThreshold);
+        return y1;
+    }
+};
+
+// Mobius bilinear pole remap preserving the analog bilinear-warped corner frequency across rates.
+inline double BilinearPoleRemap(double poleAtRef, double sampleRate, double refRate = 48000.0) noexcept
+{
+    if (!math::IsFinite(poleAtRef) || !(sampleRate > 0.0) || !(refRate > 0.0)
+        || !math::IsFinite(sampleRate) || !math::IsFinite(refRate) || sampleRate == refRate)
+    {
+        return poleAtRef;
+    }
+    const double denom = 1.0 + poleAtRef;
+    if (!(denom > 1.0e-15))
+        return -1.0;
+    const double sigma = ((1.0 - poleAtRef) / denom) * (refRate / sampleRate);
+    return (1.0 - sigma) / (1.0 + sigma);
+}
+
+// Restores TPT/ZDF one-pole integrator state after a cutoff step: s = y + g * (x - y).
+inline double RestoreOnePoleState(double lowOutput, double lastInput, double g) noexcept
+{
+    return lowOutput + g * (lastInput - lowOutput);
+}
+
+// Closed-form zero-free single-pole damping coefficient matching a target
+// per-sample attenuation `ratio` at normalized radian frequency `omega`.
+inline double DesignZeroFreeMatchedPole(double ratio, double omega) noexcept
+{
+    if (!(ratio < 1.0) || !math::IsFinite(omega))
+        return 0.0;
+    const double r = math::Max(ratio, 1.0e-12);
+    const double rSq = r * r;
+    const double a = math::Max(1.0 - rSq, 1.0e-12);
+    const double b = 1.0 - rSq * math::Cos(omega);
+    const double disc = math::Sqrt(math::Max(0.0, b * b - a * a));
+    return math::Clamp((b - disc) / a, 0.0, 1.0 - 1.0e-12);
+}
+
+
 // Vicanek (2019) magnitude-matched one-pole low-pass in difference form:
 // y = x + d, d = (b0 - 1)*(x - x_prev) - a1*d_prev.
 // Exact unity DC, exact low-frequency curvature, matched at min(maxMatchHz, 0.9*Nyquist).
@@ -608,5 +709,47 @@ inline double CascadeVariance(double c) noexcept
         return 0.0;
     return (c * c * c * c) * (1.0 + r * r) / (d * d * d);
 }
+
+// Two VicanekOnePole filters stepped side by side in Double2 (alignof <= 8), using MulSub
+// for arm64 FMA contraction parity with separate scalar streams on finite non-denormals.
+struct VicanekOnePolePair
+{
+    math::Double2 a1 = math::Double2::Splat(0.0);
+    math::Double2 correction = math::Double2::Splat(0.0);
+    math::Double2 previousInput = math::Double2::Splat(0.0);
+    math::Double2 difference = math::Double2::Splat(0.0);
+
+    void Set(const VicanekOnePole::Coefficients& shared) noexcept
+    {
+        a1 = math::Double2::Splat(shared.a1);
+        correction = math::Double2::Splat(shared.correction);
+    }
+
+    void Set(const VicanekOnePole::Coefficients& left,
+             const VicanekOnePole::Coefficients& right) noexcept
+    {
+        a1 = math::Double2::Of(left.a1, right.a1);
+        correction = math::Double2::Of(left.correction, right.correction);
+    }
+
+    void Reset() noexcept
+    {
+        previousInput = math::Double2::Splat(0.0);
+        difference = math::Double2::Splat(0.0);
+    }
+
+    void Flush(double threshold = 1.0e-100) noexcept
+    {
+        previousInput = math::FlushTiny(previousInput, threshold);
+        difference = math::FlushTiny(difference, threshold);
+    }
+
+    math::Double2 Process(math::Double2 x) noexcept
+    {
+        difference = math::FlushDenormal(math::MulAdd(-(a1 * difference), correction, x - previousInput));
+        previousInput = x;
+        return x + difference;
+    }
+};
 
 } // namespace protocodus::dsp::filters

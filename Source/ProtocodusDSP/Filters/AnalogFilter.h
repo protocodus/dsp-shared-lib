@@ -5,8 +5,8 @@
 // Coefficients are passed in ascending powers of s:
 //   b(s) = b[0] + b[1]*s + ... + b[order]*s^order
 //   a(s) = a[0] + a[1]*s + ... + a[order]*s^order
-// The transform is prewarped at matchHz (clamped to <= 0.45 * sampleRate),
-// matching the analog prototype at DC and at matchHz.
+// The transform is prewarped at matchHz (clamped to <= maxNormalizedHz * sampleRate,
+// default 0.45), matching the analog prototype at DC and at matchHz.
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
@@ -27,17 +27,17 @@ public:
 
     void Design(const Coefficients& b, const Coefficients& a,
                 double sampleRate, double matchHz,
-                bool resetState = true) noexcept
+                bool resetState = true, double maxNormalizedHz = 0.45) noexcept
     {
-        Design(MaxOrder, b, a, sampleRate, matchHz, resetState);
+        Design(MaxOrder, b, a, sampleRate, matchHz, resetState, maxNormalizedHz);
     }
 
     void Design(std::size_t order, const Coefficients& b, const Coefficients& a,
                 double sampleRate, double matchHz,
-                bool resetState = true) noexcept
+                bool resetState = true, double maxNormalizedHz = 0.45) noexcept
     {
         order_ = math::Clamp<std::size_t>(order, 1, MaxOrder);
-        if (!(sampleRate > 0.0))
+        if (!(sampleRate > 0.0) || !math::IsFinite(sampleRate) || (matchHz != matchHz))
         {
             SetUnity();
             if (resetState)
@@ -45,7 +45,8 @@ public:
             return;
         }
 
-        const double f = math::Clamp(matchHz, 0.0, 0.45 * sampleRate);
+        const double maxRatio = math::IsFinite(maxNormalizedHz) ? math::Clamp(maxNormalizedHz, 0.01, 0.495) : 0.45;
+        const double f = math::Clamp(matchHz, 0.0, maxRatio * sampleRate);
         const double k = (f > 1.0e-9 * sampleRate)
             ? (math::kTwoPi * f / math::Tan(math::kPi * f / sampleRate))
             : (2.0 * sampleRate);
@@ -116,6 +117,22 @@ public:
     void CopyStateFrom(const AnalogFilter& other) noexcept
     {
         state_ = other.state_;
+    }
+
+    // Advances TDF-II filter state as a unity wire (y == x) so switching back
+    // to filtering starts continuously from the bypass trajectory.
+    void Follow(double x) noexcept
+    {
+        if (!math::IsFinite(x))
+        {
+            Reset();
+            return;
+        }
+        if (order_ == 0)
+            return;
+        for (std::size_t m = 1; m < order_; ++m)
+            state_[m - 1] = math::FlushDenormal((b_[m] - a_[m - 1]) * x + state_[m]);
+        state_[order_ - 1] = math::FlushDenormal((b_[order_] - a_[order_ - 1]) * x);
     }
 
     double Process(double x) noexcept

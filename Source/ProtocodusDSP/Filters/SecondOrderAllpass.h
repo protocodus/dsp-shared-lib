@@ -107,4 +107,26 @@ struct SecondOrderAllpass
     }
 };
 
+// Steps two scalar SecondOrderAllpass<double> filters side by side in Double2 via MulAdd
+// (preserving exact arm64 FMA contraction parity with explicit MulAdd loops).
+inline math::Double2 ProcessPair(SecondOrderAllpass<double>& a, SecondOrderAllpass<double>& b,
+                                 math::Double2 input, math::Double2 a1, math::Double2 a2) noexcept
+{
+    const math::Double2 x1 = math::Double2::Of(a.x1, b.x1);
+    const math::Double2 x2 = math::Double2::Of(a.x2, b.x2);
+    const math::Double2 y1 = math::Double2::Of(a.y1, b.y1);
+    const math::Double2 y2 = math::Double2::Of(a.y2, b.y2);
+    const math::Double2 out = math::MulAdd(math::MulAdd(x2, a1, x1 - y1), a2, input - y2);
+    const math::Double2 cleanOut = math::FlushDenormal(out);
+    a.x2 = a.x1;
+    a.x1 = input[0];
+    a.y2 = a.y1;
+    a.y1 = cleanOut[0];
+    b.x2 = b.x1;
+    b.x1 = input[1];
+    b.y2 = b.y1;
+    b.y1 = cleanOut[1];
+    return out;
+}
+
 } // namespace protocodus::dsp::filters

@@ -173,6 +173,51 @@ void AdaaSuppressesAliasingAndMatchesPair()
     }
 }
 
+void Adaa1AlgebraicCancellationFreeAndPairParity()
+{
+    using protocodus::dsp::waveshapers::Adaa1Algebraic;
+
+    static_assert(alignof(Adaa1Algebraic<double>) <= 8, "Adaa1Algebraic<double> alignment > 8");
+    static_assert(alignof(Adaa1Algebraic<math::Double2>) <= 8, "Adaa1Algebraic<Double2> alignment > 8");
+
+    Adaa1Algebraic<double> scalar;
+    scalar.Reset(0.5);
+    // Tiny step around u = 0.5 has zero divide-by-zero cancellation glitch.
+    const double tinyStep = scalar.Process(0.5 + 1.0e-12, 0.0);
+    const double expected = (0.5 + 0.5e-12) / std::sqrt(1.0 + (0.5 + 0.5e-12) * (0.5 + 0.5e-12));
+    CHECK(std::fabs(tinyStep - expected) < 1.0e-12);
+
+    // gain <= 0, Inf/NaN recovery, and huge-magnitude overflow safety (u = 1e200).
+    CHECK(scalar.ProcessGain(2.0, 0.0) == 0.0);
+    CHECK(scalar.ProcessGain(2.0, -1.0) == 0.0);
+    CHECK(scalar.Process(std::numeric_limits<double>::infinity()) == 0.0);
+    CHECK(scalar.Process(0.5) > 0.0); // recovers cleanly after Inf without Reset()
+    scalar.Reset();
+    CHECK(std::fabs(scalar.Process(1.0e200, 0.0) - 1.0) < 1.0e-12);
+
+    // Zero droop -> non-zero droop handoff tracks y1_ without stale jump.
+    scalar.Reset(0.5);
+    const double d0 = scalar.Process(0.5, 0.0);
+    const double d1 = scalar.Process(0.5, DroopCompensator<double>::kPole);
+    CHECK(std::fabs(d0 - d1) < 1.0e-14);
+
+    // Bit-exact scalar vs Double2 parity, including mixed active/inactive lanes.
+    Adaa1Algebraic<double> sL, sR;
+    Adaa1Algebraic<math::Double2> pair;
+    sL.Reset();
+    sR.Reset();
+    pair.Reset();
+    for (int n = 0; n < 128; ++n)
+    {
+        const double xl = (n >= 40 && n < 50) ? 0.8 : 3.2 * std::sin(0.29 * n);
+        const double xr = (n >= 45 && n < 55) ? -0.4 : 4.1 * std::cos(0.41 * n);
+        const double gR = (n >= 80 && n < 96) ? 0.0 : 1.75;
+        const math::Double2 yp = pair.ProcessGain(math::Double2::Of(xl, xr), math::Double2::Of(2.5, gR));
+        CHECK(math::BitsOf(yp[0]) == math::BitsOf(sL.ProcessGain(xl, 2.5)));
+        CHECK(math::BitsOf(yp[1]) == math::BitsOf(sR.ProcessGain(xr, gR)));
+    }
+}
+
 } // namespace
 
 int main()
@@ -180,5 +225,6 @@ int main()
     TableIntegralsMatchClosedFormTanh();
     Adaa2LinearAllpassCompensatorIsFlatToNyquist();
     AdaaSuppressesAliasingAndMatchesPair();
+    Adaa1AlgebraicCancellationFreeAndPairParity();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Waveshapers");
 }

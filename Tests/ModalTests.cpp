@@ -338,6 +338,125 @@ void QuadratureAndAvx2DispatchParity()
     CHECK(std::fabs(pALQ - pBLQ) < 1.0e-13 && std::fabs(pARQ - pBRQ) < 1.0e-13);
 }
 
+void StrikeDriveExcitationAndAvx2Parity()
+{
+    using Bank = ModalBank<32, 8, 2, 4>;
+    auto bankP = std::make_unique<Bank>();
+    auto bankA = std::make_unique<Bank>();
+    auto refP = std::make_unique<Bank>();
+    bankP->Reset();
+    bankA->Reset();
+    refP->Reset();
+
+    std::array<float, 32> strikeShape {};
+    for (std::size_t m = 0; m < 12; ++m)
+    {
+        const double hz = 180.0 + 75.0 * static_cast<double>(m);
+        const double t60 = 0.8 + 0.05 * static_cast<double>(m);
+        const double strike = 0.25 / static_cast<double>(m + 1);
+        const double partA[2] { strike, 0.1 / static_cast<double>(m + 1) };
+        const double partB[2] { 0.0, 0.1 / static_cast<double>(m + 1) };
+        const double radL = 0.6 + 0.02 * static_cast<double>(m);
+        const double radR = 0.4 + 0.03 * static_cast<double>(m);
+        const double b0 = 1.0;
+
+        bankP->ConfigureMode(m, hz, t60, 48000.0, b0, partB, 2, radL, radR, true);
+        bankP->SetModeQuadrature(m, 0.2 * radL, -0.2 * radR, true);
+        bankA->ConfigureMode(m, hz, t60, 48000.0, b0, partB, 2, radL, radR, true);
+        bankA->SetModeQuadrature(m, 0.2 * radL, -0.2 * radR, true);
+        refP->ConfigureMode(m, hz, t60, 48000.0, b0, partA, 2, radL, radR, true);
+        refP->SetModeQuadrature(m, 0.2 * radL, -0.2 * radR, true);
+        strikeShape[m] = static_cast<float>(strike);
+    }
+    bankP->FinalizeGroups();
+    bankA->FinalizeGroups();
+    refP->FinalizeGroups();
+    bankP->SetUseAvx2Fma(false);
+    bankA->SetUseAvx2Fma(true);
+    refP->SetUseAvx2Fma(false);
+
+    // Pure strike drive wakes bank cleanly even with force == nullptr, then rings out with strikeForce == 0.
+    CHECK(bankP->IsSilent());
+    double wL = 0.0, wR = 0.0;
+    bankP->Process(nullptr, wL, wR, nullptr, strikeShape.data(), 1.0);
+    CHECK(!bankP->IsSilent() && (wL != 0.0 || wR != 0.0));
+    double ringL = 0.0, ringR = 0.0;
+    bankP->Process(nullptr, ringL, ringR, nullptr, strikeShape.data(), 0.0);
+    CHECK(!bankP->IsSilent() && (ringL != 0.0 || ringR != 0.0));
+    bankP->Reset();
+    bankA->Reset();
+
+    for (int n = 0; n < 64; ++n)
+    {
+        const double strikeForce = (n == 0) ? 1.0 : 0.05 * std::sin(0.3 * n);
+        const double fB[2] { 0.0, 0.2 * std::cos(0.17 * n) };
+        const double fRef[2] { strikeForce, fB[1] };
+
+        double gPL = 0.0, gPR = 0.0, gPLQ = 0.0, gPRQ = 0.0;
+        double gAL = 0.0, gAR = 0.0, gALQ = 0.0, gARQ = 0.0;
+        double rL = 0.0, rR = 0.0, rLQ = 0.0, rRQ = 0.0;
+        bankP->RunModesPrecise4(fB, gPL, gPR, gPLQ, gPRQ, nullptr, strikeShape.data(), strikeForce);
+        bankA->RunModesPrecise4(fB, gAL, gAR, gALQ, gARQ, nullptr, strikeShape.data(), strikeForce);
+        refP->RunModesPrecise4(fRef, rL, rR, rLQ, rRQ);
+        CHECK(std::fabs(gPL - rL) < 1.0e-13 && std::fabs(gPR - rR) < 1.0e-13);
+        CHECK(std::fabs(gPLQ - rLQ) < 1.0e-13 && std::fabs(gPRQ - rRQ) < 1.0e-13);
+        CHECK(std::fabs(gAL - gPL) < 1.0e-13 && std::fabs(gAR - gPR) < 1.0e-13);
+        CHECK(std::fabs(gALQ - gPLQ) < 1.0e-13 && std::fabs(gARQ - gPRQ) < 1.0e-13);
+    }
+
+    // Fast SIMD Process / Process4 paths match when strike is added in the same final position,
+    // and agree across portable and AVX2 dispatch.
+    bankP->Reset();
+    bankA->Reset();
+    auto refLast = std::make_unique<Bank>();
+    refLast->Reset();
+    for (std::size_t m = 0; m < 12; ++m)
+    {
+        const double hz = 180.0 + 75.0 * static_cast<double>(m);
+        const double t60 = 0.8 + 0.05 * static_cast<double>(m);
+        const double radL = 0.6 + 0.02 * static_cast<double>(m);
+        const double radR = 0.4 + 0.03 * static_cast<double>(m);
+        const double partLast[2] { 0.1 / static_cast<double>(m + 1), static_cast<double>(strikeShape[m]) };
+        refLast->ConfigureMode(m, hz, t60, 48000.0, 1.0, partLast, 2, radL, radR, true);
+        refLast->SetModeQuadrature(m, 0.2 * radL, -0.2 * radR, true);
+    }
+    refLast->FinalizeGroups();
+    refLast->SetUseAvx2Fma(false);
+    for (int n = 0; n < 32; ++n)
+    {
+        const double strikeForce = (n == 0) ? 1.0 : 0.04 * std::sin(0.25 * n);
+        const double fB[2] { 0.15 * std::cos(0.2 * n), 0.0 };
+
+        double gPL = 0.0, gPR = 0.0, gPLQ = 0.0, gPRQ = 0.0;
+        double gAL = 0.0, gAR = 0.0, gALQ = 0.0, gARQ = 0.0;
+        bankP->Process4(fB, gPL, gPR, gPLQ, gPRQ, nullptr, strikeShape.data(), strikeForce);
+        bankA->Process4(fB, gAL, gAR, gALQ, gARQ, nullptr, strikeShape.data(), strikeForce);
+        CHECK(std::fabs(gAL - gPL) < 1.0e-13 && std::fabs(gAR - gPR) < 1.0e-13);
+        CHECK(std::fabs(gALQ - gPLQ) < 1.0e-13 && std::fabs(gARQ - gPRQ) < 1.0e-13);
+    }
+
+    // Pure strike wake on fast Process / Process4 against single-coordinate reference.
+    bankP->Reset();
+    bankA->Reset();
+    refLast->Reset();
+    for (int n = 0; n < 32; ++n)
+    {
+        const double strikeForce = (n == 0) ? 1.0 : 0.04 * std::sin(0.25 * n);
+        const double fZero[2] { 0.0, 0.0 };
+        const double fStrike[2] { 0.0, strikeForce };
+        double gPL = 0.0, gPR = 0.0, gPLQ = 0.0, gPRQ = 0.0;
+        double gAL = 0.0, gAR = 0.0, gALQ = 0.0, gARQ = 0.0;
+        double rL = 0.0, rR = 0.0, rLQ = 0.0, rRQ = 0.0;
+        bankP->Process4(fZero, gPL, gPR, gPLQ, gPRQ, nullptr, strikeShape.data(), strikeForce);
+        bankA->Process4(fZero, gAL, gAR, gALQ, gARQ, nullptr, strikeShape.data(), strikeForce);
+        refLast->Process4(fStrike, rL, rR, rLQ, rRQ);
+        CHECK(std::fabs(gPL - rL) < 1.0e-13 && std::fabs(gPR - rR) < 1.0e-13);
+        CHECK(std::fabs(gPLQ - rLQ) < 1.0e-13 && std::fabs(gPRQ - rRQ) < 1.0e-13);
+        CHECK(std::fabs(gAL - gPL) < 1.0e-13 && std::fabs(gAR - gPR) < 1.0e-13);
+        CHECK(std::fabs(gALQ - gPLQ) < 1.0e-13 && std::fabs(gARQ - gPRQ) < 1.0e-13);
+    }
+}
+
 } // namespace
 
 int main()
@@ -348,5 +467,6 @@ int main()
     RestingGroupKeepsStateWhileUnheardGroupSkips();
     PhasePreservingRetuneAndRateInvariance();
     QuadratureAndAvx2DispatchParity();
+    StrikeDriveExcitationAndAvx2Parity();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Modal");
 }

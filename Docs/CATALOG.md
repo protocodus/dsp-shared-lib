@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.25.0`)
+# Protocodus DSP Catalog (`v0.26.0`)
 
-Reference guide for choosing, placing, and integrating the 56 headers across 18 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 57 headers across 18 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -17,23 +17,24 @@ Reference guide for choosing, placing, and integrating the 56 headers across 18 
 | High-throughput transcendental math, waveshaping, dB conversion (`double` + `float` overloads) | `Math/FastMath.h` | `Exp2`, `Exp`, `Expm1`, `Log`, `Log2`, `Log2Fast`, `Log1p`, `Log10`, `Exp10`, `Pow`, `Softplus`, `Tanh`, `TanhFast`, `TanhEstrin`, `Sinh`, `Asinh`, `Atanh`, `Asin`, `Acos`, `Atan`, `Atan2`, `Cbrt`, `Hypot`, `Erfc`, `BesselI0`, `Sin`, `Cos`, `SinCos`, `SinTurns`, `CosTurns`, `SinCosTurns`, `SinTurnsFast`, `CosTurnsFast`, `Tan`, `DecibelsToGain`, `GainToDecibels`, `LogParts` |
 | Internal `constexpr` lookup tables backing `FastMath.h` (`math::detail`) | `Math/FastMathTables.h` | `kExp2Table`, `kLogTable`, `kLog2Table`, `kTanhFastFine`, `kTanhFastTail` |
 | Smooth $C^1$ cubic Hermite lookup table evaluated for `{value, slope}` at runtime | `Math/HermiteTable.h` | `HermiteTable<Size>` |
-| Deterministic SplitMix64 uniform/bipolar PRNG + decoupled ziggurat Gaussian noise with O(1) `Skip(n)` | `Math/Random.h` | `Random`, `Ziggurat` (`Gaussian`, `Sample`), `ZigguratProposal` |
-| Portable SIMD lanes (`alignof <= 8`), integer masks/select, scalar-broadcast ops, 4x4 transpose, FDN Hadamard, Catmull-Rom, vectorized math | `Math/Simd.h` | `Double2`, `Float2`, `Float2Fast` (no width barrier), `Float4`, `Int4`, `UInt4`, `Select`, `ToInt4`/`ToFloat4`, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `FlushDenormal`, `FlushTiny`, `AnyMagBitsExceed`, `Sanitize`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom`, `TanhFast`, `Tanh`, `TanhEstrin`, `Exp2`, `Exp`, `Log2`, `Log2Fast`, `DecibelsToGain`, `GainToDecibels` |
+| Deterministic SplitMix64 uniform/bipolar PRNG + decoupled ziggurat Gaussian noise with O(1) `Skip(n)` | `Math/Random.h` | `Random`, `BoundedGaussianOf`, `Ziggurat` (`Gaussian`, `Sample`), `ZigguratProposal` |
+| Stack-allocated streaming Givens-QR least-squares solver (`alignof <= 8`) with weights and `AddRidge` | `Math/LinearAlgebra.h` | `GivensQrSolver<MaxCols>` (`Reset`, `AddRow`, `AddRidge`, `Solve`, `ResidualRms`) |
+| Portable SIMD lanes (`alignof <= 8`), integer masks/select, scalar-broadcast ops, 4x4 transpose, FDN Hadamard, Catmull-Rom, vectorized math | `Math/Simd.h` | `Double2`, `Float2`, `Float2Fast` (no width barrier), `Float4`, `Int4`, `UInt4`, `Select`, `ToInt4`/`ToFloat4`, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `FlushDenormal`, `FlushTiny`, `AnyMagBitsExceed`, `Sanitize`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `SwapPairs`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom`, `TanhFast`, `Tanh`, `TanhEstrin`, `Exp2`, `Exp`, `Log2`, `Log2Fast`, `DecibelsToGain`, `GainToDecibels` |
 
 ### Filters (`namespace protocodus::dsp::filters`)
 
 | When to choose | Header | Key symbols |
 |---|---|---|
-| Arbitrary-order continuous `b(s)/a(s)` bilinear discretizer with prewarp and `< 1e-60` tail settling | `Filters/AnalogFilter.h` | `AnalogFilter<MaxOrder>` (`Design`, `Reset`, `Settled`, `CopyStateFrom`, `Process`) |
+| Arbitrary-order continuous `b(s)/a(s)` bilinear discretizer with prewarp and `< 1e-60` tail settling | `Filters/AnalogFilter.h` | `AnalogFilter<MaxOrder>` (`Design`, `Reset`, `Settled`, `CopyStateFrom`, `Follow`, `Process`) |
 | Static or live-modulated RBJ EQ / filter stages (`Biquad`, stereo `BiquadPair` on `Double2`, or staggered-wavefront serial cascades `BiquadCascade2` / `BiquadCascade4`) | `Filters/Biquad.h` | `Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `Shape` (`HighPass`, `LowPass`, `BandPass`, `BandPassConstSkirt`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `DesignResonator`, `SetCoefficients`, `SetBoth`, `Retune`, `RetuneBoth`, `Clear`, `FlushDenormals` |
 | Fixed-storage fractional delay line (`float`, `double`, `Double2`) with polynomial & Kaiser-sinc interpolation + smoothstep tap crossfader | `Filters/DelayLine.h` | `DelayLine<T, Capacity>`, `DelayInterpolation`, `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `KaiserSincTable<Taps, Phases>`, `CrossfadeTap` |
 | Wideband 90-degree quadrature analytic signal `(inPhase, quadrature)` and ripple-free instantaneous envelope (`Double2` polyphase allpass) | `Filters/Hilbert.h` | `AnalyticSample`, `HilbertTransformer` (`Process`, `Envelope`, `Clear`) |
-| FP64 TPT one-pole, DF-II shelves/emphasis/reciprocal, Nyquist-matched poles, Vicanek difference-form LP, DC blocker, and rate scaling | `Filters/OnePole.h` | `OnePole`, `OnePolePair`, `OnePoleSection`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `DcBlocker`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance` |
+| FP64 TPT one-pole, FOH ramp-invariant low-pass, DF-II shelves/emphasis/reciprocal, Nyquist-matched poles, Vicanek difference-form LP, DC blocker, and rate scaling | `Filters/OnePole.h` | `OnePole`, `OnePolePair`, `OnePoleFoh`, `OnePoleSection`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `VicanekOnePolePair`, `DcBlocker`, `BilinearPoleRemap`, `RestoreOnePoleState`, `DesignZeroFreeMatchedPole`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance` |
 | Nonlinear trapezoidal 2-integrator OTA SVF (`tanh` Newton + bracketed fallback, prewarp decramping, `Double2` `ProcessPair` & `TanhEstrin` `ProcessQuad`) | `Filters/OtaSvf.h` | `OtaSvfNetwork`, `OtaSvfOutputs`, `OtaSvf` (`Process`, `ProcessPair`, `ProcessQuad`) |
-| Difference-form 2nd-order dispersion allpass with exact `H(1) = 1` across retuning | `Filters/SecondOrderAllpass.h` | `SecondOrderAllpass<T>`, `SecondOrderAllpassCoefficients`, `SecondOrderAllpassPhase` |
-| Waveguide string HF bending & constant-angle/viscous loss sections with exact `H(1) = 1` | `Filters/StringLoss.h` | `LossSectionDesign`, `DesignBendingLoss`, `DesignConstantLoss` (optional `viscous`), `UnitDcSection<T>` |
+| Difference-form 2nd-order dispersion allpass with exact `H(1) = 1` across retuning | `Filters/SecondOrderAllpass.h` | `SecondOrderAllpass<T>`, `ProcessPair`, `SecondOrderAllpassCoefficients`, `SecondOrderAllpassPhase` |
+| Waveguide string HF bending & constant-angle/viscous loss sections with exact `H(1) = 1` | `Filters/StringLoss.h` | `LossSectionDesign`, `DesignBendingLoss`, `DesignConstantLoss` (optional `viscous`), `UnitDcSection<T>`, `ProcessPair` |
 | Difference-form 1st/2nd-order Thiran maximally-flat fractional-delay allpass (`H(1) = 1`) | `Filters/Thiran.h` | `Thiran1<T>`, `Thiran2<T>`, `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, `Thiran2PhaseLag` |
-| Zero-delay topology-preserving SVF with core bands and multi-mode trapezoidal EQ sections (`float`, `double`, `Double2`) safe for audio-rate sweeps | `Filters/TptStateVariable.h` | `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>`, `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>` |
+| Zero-delay topology-preserving SVF with core bands and multi-mode trapezoidal EQ sections (`float`, `double`, `Double2`, folded `TptSvfFoldedQuad`) safe for audio-rate sweeps | `Filters/TptStateVariable.h` | `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>`, `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>`, `TptSvfFoldedSection<T>`, `TptSvfFoldedQuad` |
 
 ### Control & Oversampling (`protocodus::dsp::control`, `protocodus::dsp::oversampling`)
 
@@ -62,7 +63,7 @@ Reference guide for choosing, placing, and integrating the 56 headers across 18 
 |---|---|---|
 | Exact bilinear (trapezoidal) state-space solver for any RLC + transformer + pot network with charge preservation and O(1) DC steady state | `Circuits/LinearCircuit.h` | `Taper` (`Linear`, `Audio`, `ReverseAudio`), `TaperFraction`, `PairedRows<Rows, Columns>`, `LinearCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs>` |
 | Ramp-invariant continuous-to-discrete solver (`expm` Padé-13) for stiff pickup/switch/cable networks with zero Nyquist ringing | `Circuits/StateSpaceCircuit.h` | `MatrixExpPade13<MaxN>`, `StateSpaceCircuit<MaxStates, MaxInputs, MaxOutputs>` |
-| Open-circuit piezo transducer + cable + bootstrapped OPA2134 DI preamp with 7-sample BLAMP rail clipping | `Circuits/PiezoPreamp.h` | `PiezoPreamp` (`latencySamples = 7`) |
+| Open-circuit piezo transducer + cable + bootstrapped OPA2134 DI preamp with 7-sample BLAMP rail clipping (`GatedPiezoPreamp` quiet gate) | `Circuits/PiezoPreamp.h` | `PiezoPreamp`, `GatedPiezoPreamp` (`latencySamples = 7`) |
 | Internal 129-position 12-sample integrated-sinc BLAMP correction table (`circuits::detail`) | `Circuits/PiezoBlampTable.h` | Internal table consumed by `PiezoPreamp` |
 
 ### Semiconductors & Tubes (`protocodus::dsp::semiconductors`, `protocodus::dsp::tubes`)
@@ -111,7 +112,7 @@ Reference guide for choosing, placing, and integrating the 56 headers across 18 
 |---|---|---|
 | Fixed-size/runtime zero-alloc complex & real FFTs, `Double2` `RealPairFft`, WOLA windows, and DIF/DIT unordered convolution | `Spectral/Fft.h` | `ComplexFft<T, Size>`, `RealFft<T, Size>`, `RealPairFft<MaxSize>`, `BuildHannWindow`, `BuildSqrtHannWindow`, `BuildSkewedHannWindow` |
 | Fixed-capacity uniform partitioned overlap-save convolver | `Spectral/PartitionedConvolver.h` | `PartitionedConvolver<T, MaxBlockSize, MaxPartitions>` |
-| Tabulated ADAA1/ADAA2 waveshaping with `r = 2 - sqrt(3)` allpass droop compensator (`double` + `Double2`) | `Waveshapers/AdaaShaper.h` | `AdaaTable<MaxSize>`, `DroopCompensator<T>`, `Adaa1`, `Adaa1Pair`, `Adaa2`, `Adaa2Pair` |
+| Tabulated ADAA1/ADAA2 + cancellation-free `Adaa1Algebraic<T>` waveshaping with `r = 2 - sqrt(3)` allpass droop compensator (`double` + `Double2`) | `Waveshapers/AdaaShaper.h` | `AdaaTable<MaxSize>`, `DroopCompensator<T>`, `Adaa1`, `Adaa1Pair`, `Adaa2`, `Adaa2Pair`, `Adaa1Algebraic<T>` |
 | Analytic PolyBLEP/PolyBLAMP, 3-tap `EdgeLevel`, 4-point Lagrange `PolyBlep4`, fixed-ring `SincStepBuffer`, and 64-bit `FixedPointSincStepBuffer` | `Oscillators/Blep.h` | `PolyBlep`, `PolyBlamp`, `EdgeLevel`, `PolyBlep4`, `SincStepBuffer<HalfWidth, Phases>`, `FixedPointSincStepBuffer` |
 | SoA `lanes=4/8` SIMD modal resonator bank with AVX2/FMA3 dispatch, 4-ch quadrature, `RunModesPrecise`, `GroupKind` run-skipping, phase-preserving retune, and rate-invariant gain | `Modal/ModalBank.h` | `ModalBank<MaxModes, Lanes, MaxCoordinates, Outputs>`, `GroupKind`, `ResonatorDenominatorAt`, `RateInvariantResonatorGain`, `ModalResonatorPoles` |
 

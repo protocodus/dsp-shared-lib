@@ -7,6 +7,7 @@
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Waveshapers/AdaaShaper.h"
 
 #include <chrono>
 #include <cmath>
@@ -342,6 +343,28 @@ int main()
             return s[0] + s[1] + s[2] + s[3];
         });
         std::printf("%-13s %7.2f ns   oldCmp  %7.2f ns   %5.2fx\n", "FlushTinyF4", ftF4New, ftF4Old, ftF4Old / ftF4New);
+
+        using namespace protocodus::dsp::waveshapers;
+        static AdaaTable<1025> adaaTable;
+        adaaTable.Build([](double u) { return u / std::sqrt(1.0 + u * u); }, -12.0, 12.0);
+        Adaa1Algebraic<double> adaaAlg;
+        adaaAlg.Reset();
+        Adaa1 adaaTab;
+        adaaTab.Reset(adaaTable);
+
+        const double algNs = benchRecurrence([&] {
+            double s = 0.0;
+            for (const auto& v : dVec)
+                s += adaaAlg.Process(v[0]);
+            return static_cast<float>(s);
+        });
+        const double tabNs = benchRecurrence([&] {
+            double s = 0.0;
+            for (const auto& v : dVec)
+                s += adaaTab.Process(adaaTable, v[0]);
+            return static_cast<float>(s);
+        });
+        std::printf("%-13s %7.2f ns   Adaa1Tbl %6.2f ns   %5.2fx\n", "Adaa1Alg", algNs, tabNs, tabNs / algNs);
     }
 
     return 0;

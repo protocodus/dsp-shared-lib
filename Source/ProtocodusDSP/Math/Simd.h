@@ -1046,6 +1046,16 @@ inline Float4 Hadamard4(Float4 x) noexcept
     return Float4::Splat(0.5f) * detail::Hadamard4Unscaled(x);
 }
 
+// Swaps adjacent lane pairs: [x0, x1, x2, x3] -> [x1, x0, x3, x2].
+inline Float4 SwapPairs(Float4 x) noexcept
+{
+#if defined(PROTOCODUSDSP_VECTOR_LANES) && defined(__clang__)
+    return {__builtin_shufflevector(x.v, x.v, 1, 0, 3, 2)};
+#else
+    return Float4::Of(x.v[1], x.v[0], x.v[3], x.v[2]);
+#endif
+}
+
 // H2 (across lanes) times H4 (across pairs). Pair i holds x[i] and x[i+4]
 // on both input and output, as in StudioRoom's eight delay lines.
 inline void Hadamard8Unscaled(Double2& p0, Double2& p1, Double2& p2, Double2& p3) noexcept

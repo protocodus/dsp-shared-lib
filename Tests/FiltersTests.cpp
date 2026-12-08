@@ -2199,6 +2199,246 @@ void Lagrange3AndLagrange7Interpolation()
     CHECK(std::fabs(lineD2.ReadLagrange7(math::Double2::Of(6.0, 7.0))[0] - lineD.ReadTap(6)) < 1.0e-13);
 }
 
+void Wave1FilterExtensions()
+{
+    // 1. OnePoleFoh: DC unity, tiny normalized step accuracy, FTZ, NaN/zero safety.
+    static_assert(alignof(filters::OnePoleFoh) <= 8, "OnePoleFoh alignment > 8");
+    {
+        filters::OnePoleFoh foh;
+        foh.SetCutoff(2000.0, kRate);
+        double dc = 0.0;
+        for (int n = 0; n < 2048; ++n)
+            dc = foh.Process(1.0);
+        CHECK(std::fabs(dc - 1.0) < 1.0e-12);
+
+        // Ramp-invariant exactness: driving y'(t) + w*y(t) = w*x(t) with linear ramp x(t) = m*t
+        // yields steady-state y(t) = m*(t - 1/w). At f=5 Hz, fs=96 kHz (step ~ 3.27e-4),
+        // Expm1 avoids 1 - pole cancellation.
+        foh.Reset();
+        const double fLow = 5.0;
+        const double fs = 96000.0;
+        const double w = 2.0 * kPi * fLow;
+        foh.SetCutoff(fLow, fs);
+        double yRamp = 0.0;
+        constexpr int kRampSamples = 100000;
+        for (int n = 1; n <= kRampSamples; ++n)
+            yRamp = foh.Process(static_cast<double>(n) / fs);
+        const double expected = (static_cast<double>(kRampSamples) / fs) - 1.0 / w;
+        CHECK(std::fabs(yRamp - expected) < 1.0e-10);
+
+        // NaN recovery preserves previous sample's b1*x1 term and exact zero flush threshold.
+        foh.SetCutoff(2000.0, kRate);
+        foh.Reset();
+        (void)foh.Process(1.0);
+        const double expectedOnNan = foh.pole * foh.y1 + foh.b1 * 1.0;
+        const double afterNan = foh.Process(std::numeric_limits<double>::quiet_NaN());
+        CHECK(math::BitsOf(afterNan) == math::BitsOf(expectedOnNan));
+        for (int n = 0; n < 4096; ++n)
+            (void)foh.Process(0.0, 1.0e-30);
+        CHECK(foh.Process(0.0, 1.0e-30) == 0.0);
+    }
+
+    // 2. BilinearPoleRemap, RestoreOnePoleState, DesignZeroFreeMatchedPole, VicanekOnePolePair.
+    {
+        const double pRef = 0.72;
+        CHECK(math::BitsOf(filters::BilinearPoleRemap(pRef, 48000.0, 48000.0)) == math::BitsOf(pRef));
+        const double p96 = filters::BilinearPoleRemap(pRef, 96000.0, 48000.0);
+        const double sigma48 = (1.0 - pRef) / (1.0 + pRef);
+        const double sigma96 = (1.0 - p96) / (1.0 + p96);
+        CHECK(std::fabs(sigma96 * 2.0 - sigma48) < 1.0e-14);
+
+        // Non-trivial RestoreOnePoleState check with g = 0.5 on non-steady TPT one-pole step.
+        double tptState = 0.0;
+        const double g0 = 0.5;
+        const double bigG0 = g0 / (1.0 + g0);
+        const double xPrev = 0.8;
+        const double yPrev = filters::OnePole::StepLow(xPrev, bigG0, tptState);
+        CHECK(std::fabs(filters::RestoreOnePoleState(yPrev, xPrev, g0) - tptState) < 1.0e-15);
+        CHECK(std::fabs(filters::RestoreOnePoleState(0.25, 0.75, 0.5) - 0.5) < 1.0e-15);
+
+        CHECK(filters::DesignZeroFreeMatchedPole(1.05, 0.5) == 0.0);
+        CHECK(filters::DesignZeroFreeMatchedPole(std::numeric_limits<double>::quiet_NaN(), 0.5) == 0.0);
+        const double omegaMp = 0.7;
+        const double ratioMp = 0.85;
+        const double mp = filters::DesignZeroFreeMatchedPole(ratioMp, omegaMp);
+        CHECK(mp > 0.0 && mp < 1.0);
+        const std::complex<double> hMp = (1.0 - mp) / (1.0 - mp * std::polar(1.0, -omegaMp));
+        CHECK(std::fabs(std::abs(hMp) - ratioMp) < 1.0e-13);
+
+        filters::VicanekOnePole vL, vR;
+        filters::VicanekOnePolePair vPair;
+        const auto cL = filters::VicanekOnePole::DesignLowPass(1500.0, kRate);
+        const auto cR = filters::VicanekOnePole::DesignLowPass(6200.0, kRate);
+        vL.coeffs = cL;
+        vR.coeffs = cR;
+        vPair.Set(cL, cR);
+        for (int n = 0; n < 128; ++n)
+        {
+            const double xl = std::sin(0.19 * n);
+            const double xr = std::cos(0.43 * n);
+            const math::Double2 yp = vPair.Process(math::Double2::Of(xl, xr));
+            CHECK(math::BitsOf(yp[0]) == math::BitsOf(vL.Process(xl)));
+            CHECK(math::BitsOf(yp[1]) == math::BitsOf(vR.Process(xr)));
+        }
+    }
+
+    // 3. Bit-exact ProcessPair for SecondOrderAllpass<double> / UnitDcSection<double> and Thiran1/2<Double2>.
+    {
+        double a1 = 0.0, a2 = 0.0, b1 = 0.0, b2 = 0.0;
+        filters::SecondOrderAllpassCoefficients(0.08, 0.4, 1.05, a1, a2);
+        filters::SecondOrderAllpassCoefficients(0.14, 0.25, 1.03, b1, b2);
+        filters::SecondOrderAllpass<double> sA, sB, rA, rB;
+        for (int n = 0; n < 64; ++n)
+        {
+            const double xl = std::sin(0.21 * n);
+            const double xr = std::cos(0.37 * n);
+            const math::Double2 yp = filters::ProcessPair(sA, sB, math::Double2::Of(xl, xr),
+                                                          math::Double2::Of(a1, b1), math::Double2::Of(a2, b2));
+            CHECK(math::BitsOf(yp[0]) == math::BitsOf(rA.Process(xl, a1, a2)));
+            CHECK(math::BitsOf(yp[1]) == math::BitsOf(rB.Process(xr, b1, b2)));
+        }
+
+        const auto cl0 = filters::DesignConstantLoss(2.5e-4, 0.012, 3.0e-4, 220.0, kRate);
+        const auto cl1 = filters::DesignConstantLoss(1.2e-4, 0.005, 1.5e-4, 330.0, kRate);
+        filters::UnitDcSection<double> uA, uB, refA, refB;
+        uA.Design(cl0);
+        uB.Design(cl1);
+        refA.Design(cl0);
+        refB.Design(cl1);
+        for (int n = 0; n < 64; ++n)
+        {
+            const double xl = std::sin(0.13 * n);
+            const double xr = std::cos(0.29 * n);
+            const math::Double2 yp = filters::ProcessPair(uA, uB, math::Double2::Of(xl, xr));
+            CHECK(math::BitsOf(yp[0]) == math::BitsOf(refA.Process(xl)));
+            CHECK(math::BitsOf(yp[1]) == math::BitsOf(refB.Process(xr)));
+        }
+        // Mixed active/inactive UnitDcSection leaves inactive lane untouched.
+        uB.Reset();
+        uB.active = false;
+        refB.Reset();
+        refB.active = false;
+        const math::Double2 mixed = filters::ProcessPair(uA, uB, math::Double2::Of(0.4, -0.75));
+        CHECK(math::BitsOf(mixed[0]) == math::BitsOf(refA.Process(0.4)));
+        CHECK(mixed[1] == -0.75);
+
+        const double etaL = filters::Thiran1Coefficient(0.72);
+        const double etaR = filters::Thiran1Coefficient(1.18);
+        filters::Thiran1<double> t1L, t1R;
+        filters::Thiran1<math::Double2> t1P;
+        filters::Thiran2<double> thL, thR;
+        filters::Thiran2<math::Double2> thP;
+        double ta1 = 0.0, ta2 = 0.0, tb1 = 0.0, tb2 = 0.0;
+        filters::Thiran2Coefficients(1.3, ta1, ta2);
+        filters::Thiran2Coefficients(1.8, tb1, tb2);
+        for (int n = 0; n < 64; ++n)
+        {
+            const double xl = std::sin(0.27 * n);
+            const double xr = std::cos(0.19 * n);
+            const math::Double2 t1p = t1P.Process(math::Double2::Of(xl, xr), math::Double2::Of(etaL, etaR));
+            CHECK(math::BitsOf(t1p[0]) == math::BitsOf(t1L.Process(xl, etaL)));
+            CHECK(math::BitsOf(t1p[1]) == math::BitsOf(t1R.Process(xr, etaR)));
+            const math::Double2 tp = thP.Process(math::Double2::Of(xl, xr),
+                                                 math::Double2::Of(ta1, tb1), math::Double2::Of(ta2, tb2));
+            CHECK(math::BitsOf(tp[0]) == math::BitsOf(thL.Process(xl, ta1, ta2)));
+            CHECK(math::BitsOf(tp[1]) == math::BitsOf(thR.Process(xr, tb1, tb2)));
+        }
+    }
+
+    // 4. AnalogFilter configurable maxNormalizedHz and TptSvfFoldedSection / TptSvfFoldedQuad parity.
+    {
+        const double fs = 22050.0;
+        const double matchHz = 0.48 * fs;
+        const double wc = 2.0 * kPi * matchHz;
+        filters::AnalogFilter<2> fCustom;
+        fCustom.Design({ 1.0, 0.0, 0.0 }, { 1.0, std::sqrt(2.0) / wc, 1.0 / (wc * wc) },
+                       fs, matchHz, true, 0.49);
+        const std::complex<double> s(0.0, wc);
+        const double analogMag = std::abs(1.0 / (1.0 + std::sqrt(2.0) * (s / wc) + (s * s) / (wc * wc)));
+        const double measCustom = SteadyStateSineMagnitude(fs, matchHz, 4096, 2048,
+                                                           [&](double x) { return fCustom.Process(x); });
+        CHECK(std::fabs(measCustom - analogMag) < 1.0e-6);
+
+        // AnalogFilter::Follow wire-tracking matches DF-I follow + process to 1e-13.
+        fCustom.Reset();
+        double x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0;
+        const auto& nb = fCustom.Numerator();
+        const auto& na = fCustom.Denominator();
+        for (int n = 0; n < 24; ++n)
+        {
+            const double x = std::sin(0.31 * n);
+            fCustom.Follow(x);
+            x2 = x1;
+            x1 = x;
+            y2 = y1;
+            y1 = x;
+        }
+        for (int n = 24; n < 48; ++n)
+        {
+            const double x = 0.6 * std::cos(0.41 * n);
+            const double got = fCustom.Process(x);
+            const double want = nb[0] * x + nb[1] * x1 + nb[2] * x2 - na[0] * y1 - na[1] * y2;
+            x2 = x1;
+            x1 = x;
+            y2 = y1;
+            y1 = want;
+            CHECK(std::fabs(got - want) < 1.0e-13);
+        }
+
+        // +inf clamps to maxNormalizedHz*fs; NaN resets to unity.
+        filters::AnalogFilter<2> fInf, fCap, fNan;
+        fInf.Design({ 1.0, 0.0, 0.0 }, { 1.0, 1.0e-5, 1.0e-10 }, fs, std::numeric_limits<double>::infinity());
+        fCap.Design({ 1.0, 0.0, 0.0 }, { 1.0, 1.0e-5, 1.0e-10 }, fs, 0.45 * fs);
+        CHECK(math::BitsOf(fInf.Numerator()[0]) == math::BitsOf(fCap.Numerator()[0]));
+        fNan.Design({ 1.0, 0.0, 0.0 }, { 1.0, 1.0e-5, 1.0e-10 }, fs, std::numeric_limits<double>::quiet_NaN());
+        CHECK(fNan.Numerator()[0] == 1.0 && fNan.Denominator()[0] == 0.0);
+
+        static_assert(alignof(filters::TptSvfFoldedQuad) <= 8, "TptSvfFoldedQuad alignment > 8");
+        static_assert(alignof(filters::TptSvfFoldedSection<double>) <= 8, "TptSvfFoldedSection<double> alignment > 8");
+        static_assert(alignof(filters::TptSvfFoldedSection<math::Double2>) <= 8, "TptSvfFoldedSection<Double2> alignment > 8");
+        const auto s0 = filters::TptSvfSection<double>::Design(filters::TptSvfMode::Peak, 1200.0, 1.5, 6.0, kRate);
+        const auto s1 = filters::TptSvfSection<double>::Design(filters::TptSvfMode::LowPass, 3400.0, 0.707, 0.0, kRate);
+        const auto s2 = filters::TptSvfSection<double>::Design(filters::TptSvfMode::Notch, 900.0, 2.0, 0.0, kRate);
+        const auto s3 = filters::TptSvfSection<double>::Design(filters::TptSvfMode::HighShelf, 6000.0, 0.8, -4.5, kRate);
+        const auto qSection = filters::TptSvfFoldedQuad::FromQuad(s0, s1, s2, s3);
+        const auto dSection0 = filters::TptSvfFoldedSection<double>::FromScalarSection(s0);
+        const auto dSection1 = filters::TptSvfFoldedSection<double>::FromScalarSection(s1);
+        const auto pairSection = filters::TptSvfFoldedSection<math::Double2>::FromPair(s0, s1);
+
+        double ic1[4] {}, ic2[4] {};
+        double dic1[2] {}, dic2[2] {};
+        math::Double2 pic1 = math::Double2::Splat(0.0);
+        math::Double2 pic2 = math::Double2::Splat(0.0);
+        math::Float4 qic1 = math::Float4::Splat(0.0f);
+        math::Float4 qic2 = math::Float4::Splat(0.0f);
+        for (int n = 0; n < 256; ++n)
+        {
+            const float x0 = static_cast<float>(std::sin(0.11 * n));
+            const float x1 = static_cast<float>(std::cos(0.19 * n));
+            const float x2 = static_cast<float>(std::sin(0.31 * n));
+            const float x3 = static_cast<float>(std::cos(0.43 * n));
+            const math::Float4 yq = qSection.Process(math::Float4::Of(x0, x1, x2, x3), qic1, qic2);
+            const double y0 = s0.Process(x0, ic1[0], ic2[0]);
+            const double y1 = s1.Process(x1, ic1[1], ic2[1]);
+            const double y2 = s2.Process(x2, ic1[2], ic2[2]);
+            const double y3 = s3.Process(x3, ic1[3], ic2[3]);
+            CHECK(std::fabs(yq[0] - y0) < 2.0e-5);
+            CHECK(std::fabs(yq[1] - y1) < 2.0e-5);
+            CHECK(std::fabs(yq[2] - y2) < 2.0e-5);
+            CHECK(std::fabs(yq[3] - y3) < 2.0e-5);
+
+            // Bit-exact double scalar vs Double2 pair parity for TptSvfFoldedSection.
+            const double fd0 = dSection0.Process(x0, dic1[0], dic2[0]);
+            const double fd1 = dSection1.Process(x1, dic1[1], dic2[1]);
+            const math::Double2 fp = pairSection.Process(math::Double2::Of(x0, x1), pic1, pic2);
+            CHECK(math::BitsOf(fp[0]) == math::BitsOf(fd0));
+            CHECK(math::BitsOf(fp[1]) == math::BitsOf(fd1));
+            CHECK(std::fabs(fd0 - y0) < 1.0e-13);
+            CHECK(std::fabs(fd1 - y1) < 1.0e-13);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -2232,5 +2472,6 @@ int main()
     RetuneBoundsLargeCutoffJumps();
     ZeroAndTinyGainsStayFiniteAndStable();
     BiquadPairMatchesScalarAndFlushesDenormals();
+    Wave1FilterExtensions();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");
 }

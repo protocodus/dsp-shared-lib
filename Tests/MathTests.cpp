@@ -8,6 +8,7 @@
 #include "ProtocodusDSP/Math/ConstexprMath.h"
 #include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/LinearAlgebra.h"
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/Simd.h"
 
@@ -1384,6 +1385,84 @@ void BesselI0AndComplex()
     }
 }
 
+void Wave1MathExtensions()
+{
+    CHECK(m::Abs(0) == 0 && m::Abs(42) == 42 && m::Abs(-42) == 42);
+
+    const m::Float4 v = m::Float4::Of(1.5f, -2.25f, 3.75f, 4.0f);
+    const m::Float4 sw = m::SwapPairs(v);
+    CHECK(sw[0] == -2.25f && sw[1] == 1.5f && sw[2] == 4.0f && sw[3] == 3.75f);
+
+    m::Random rng(20260101ULL);
+    for (int i = 0; i < 10000; ++i)
+    {
+        const double g = rng.BoundedGaussian(2.5);
+        CHECK(g >= -2.5 && g <= 2.5);
+    }
+    CHECK(m::BoundedGaussianOf(12345ULL, 0.0) == 0.0);
+    CHECK(m::BoundedGaussianOf(12345ULL, -1.0) == 0.0);
+    CHECK(m::BoundedGaussianOf(12345ULL, std::numeric_limits<double>::quiet_NaN()) == 0.0);
+
+    static_assert(alignof(m::GivensQrSolver<6>) <= 8, "GivensQrSolver alignment > 8");
+    m::GivensQrSolver<6> qr;
+    CHECK(qr.Reset(3));
+    const double rows[5][3] {
+        { 1.0,  2.0, -1.0 },
+        { 3.0, -1.0,  2.0 },
+        { 2.0,  1.0,  1.0 },
+        { 1.0,  1.0,  1.0 },
+        { 0.5, -2.0,  3.0 }
+    };
+    const double truth[3] { 1.25, -0.5, 2.0 };
+    for (int r = 0; r < 5; ++r)
+    {
+        const double rhs = rows[r][0] * truth[0] + rows[r][1] * truth[1] + rows[r][2] * truth[2];
+        CHECK(qr.AddRow(rows[r], rhs, (r == 2) ? 4.0 : 1.0));
+    }
+    double solved[3] {};
+    CHECK(qr.Solve(solved));
+    for (int c = 0; c < 3; ++c)
+        CHECK(std::fabs(solved[c] - truth[c]) < 1.0e-12);
+    CHECK(qr.ResidualRms() < 1.0e-12);
+
+    // Rank-deficient matrix fails gracefully with zeroed output.
+    CHECK(qr.Reset(2));
+    const double depA[2] { 1.0, 2.0 };
+    const double depB[2] { 2.0, 4.0 };
+    CHECK(qr.AddRow(depA, 3.0));
+    CHECK(qr.AddRow(depB, 6.0));
+    CHECK(!qr.Solve(solved));
+    CHECK(solved[0] == 0.0 && solved[1] == 0.0);
+
+    // Ridge regularizes rank-deficient system cleanly against closed-form (A^T A + lam^2 I) x = A^T b.
+    CHECK(qr.AddRidge(0.5));
+    CHECK(qr.Solve(solved));
+    // A = [[1,2],[2,4]], b = [3,6] => A^T A = [[5,10],[10,20]], A^T b = [15,30].
+    // (A^T A + 0.25 I) x = [15, 30] => x = [300/505, 600/505] = [60/101, 120/101].
+    CHECK(std::fabs(solved[0] - (60.0 / 101.0)) < 1.0e-13);
+    CHECK(std::fabs(solved[1] - (120.0 / 101.0)) < 1.0e-13);
+
+    // Scale-relative pivot threshold succeeds on small SI-unit columns (~1e-15).
+    CHECK(qr.Reset(2));
+    const double siR0[2] { 1.0e-15, 2.0e-15 };
+    const double siR1[2] { 2.0e-15, -1.0e-15 };
+    CHECK(qr.AddRow(siR0, 5.0e-15));
+    CHECK(qr.AddRow(siR1, 0.0));
+    CHECK(qr.Solve(solved));
+    CHECK(std::fabs(solved[0] - 1.0) < 1.0e-12 && std::fabs(solved[1] - 2.0) < 1.0e-12);
+
+    // Input validation: Reset bounds, NaN rows/targets, underdetermined Solve.
+    CHECK(!qr.Reset(0));
+    CHECK(!qr.Reset(7));
+    CHECK(qr.Reset(2));
+    const double nanRow[2] { std::numeric_limits<double>::quiet_NaN(), 1.0 };
+    const double okRow[2] { 1.0, 1.0 };
+    CHECK(!qr.AddRow(nanRow, 1.0));
+    CHECK(!qr.AddRow(okRow, std::numeric_limits<double>::quiet_NaN()));
+    CHECK(qr.AddRow(okRow, 2.0));
+    CHECK(!qr.Solve(solved)); // fewer rows (1) than columns (2)
+}
+
 } // namespace
 
 int main()
@@ -1403,5 +1482,6 @@ int main()
     CpuFeatures();
     FloatOverloads();
     BesselI0AndComplex();
+    Wave1MathExtensions();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }

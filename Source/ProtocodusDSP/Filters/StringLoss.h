@@ -527,4 +527,38 @@ struct UnitDcSection
     }
 };
 
+// Steps two scalar UnitDcSection<double> filters side by side in Double2 via MulAdd/MulSub
+// (keeping exact arm64 FMA contraction parity with scalar-pair vector loops).
+inline math::Double2 ProcessPair(UnitDcSection<double>& a, UnitDcSection<double>& b, math::Double2 x) noexcept
+{
+    if (!a.active && !b.active)
+        return x;
+    if (!a.active || !b.active)
+        return math::Double2::Of(a.Process(x[0]), b.Process(x[1]));
+
+    const math::Double2 c0v = math::Double2::Of(a.c0, b.c0);
+    const math::Double2 c1v = math::Double2::Of(a.c1, b.c1);
+    const math::Double2 a1v = math::Double2::Of(a.a1, b.a1);
+    const math::Double2 a2v = math::Double2::Of(a.a2, b.a2);
+    const math::Double2 prevIn = math::Double2::Of(a.previousInput, b.previousInput);
+    const math::Double2 prevDiff = math::Double2::Of(a.previousDifference, b.previousDifference);
+    const math::Double2 u1v = math::Double2::Of(a.u1, b.u1);
+    const math::Double2 u2v = math::Double2::Of(a.u2, b.u2);
+
+    const math::Double2 diff = x - prevIn;
+    const math::Double2 w = math::MulAdd(c1v * prevDiff, c0v, diff);
+    const math::Double2 u = math::MulSub(math::MulSub(w, a1v, u1v), a2v, u2v);
+    const math::Double2 cleanU = math::FlushDenormal(u);
+
+    a.previousInput = x[0];
+    b.previousInput = x[1];
+    a.previousDifference = diff[0];
+    b.previousDifference = diff[1];
+    a.u2 = a.u1;
+    b.u2 = b.u1;
+    a.u1 = cleanU[0];
+    b.u1 = cleanU[1];
+    return x - u;
+}
+
 } // namespace protocodus::dsp::filters

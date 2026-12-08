@@ -409,6 +409,182 @@ private:
     double tolerance_ = 1.0e-7;
 };
 
+// Exact cancellation-free first-order ADAA waveshaper for f(u) = u / sqrt(1 + u^2).
+// Antiderivative difference (sqrt(1 + u^2) - sqrt(1 + u1^2)) / (u - u1) algebraicizes
+// identically to (u + u1) / (sqrt(1 + u^2) + sqrt(1 + u1^2)), eliminating divide-by-zero
+// and small-difference switching artifacts for scalar double and Double2 pairs.
+template <typename T = double>
+class Adaa1Algebraic
+{
+public:
+    static T Zero() noexcept
+    {
+        if constexpr (std::is_same<T, math::Double2>::value)
+            return math::Double2::Splat(0.0);
+        else
+            return 0.0;
+    }
+
+    static T One() noexcept
+    {
+        if constexpr (std::is_same<T, math::Double2>::value)
+            return math::Double2::Splat(1.0);
+        else
+            return 1.0;
+    }
+
+    static T Splat(double v) noexcept
+    {
+        if constexpr (std::is_same<T, math::Double2>::value)
+            return math::Double2::Splat(v);
+        else
+            return static_cast<T>(v);
+    }
+
+    void Reset(T rest = Zero()) noexcept
+    {
+        u1_ = rest;
+        s1_ = math::Sqrt(One() + rest * rest);
+        y1_ = rest / s1_;
+    }
+
+    // Evaluates mean f across [u1, u] where u is already pre-gained.
+    T Process(T u, double droopCompensation = DroopCompensator<double>::kPole) noexcept
+    {
+        T sN {};
+        T averaged {};
+        if constexpr (std::is_same<T, math::Double2>::value)
+        {
+            const bool fin0 = math::IsFinite(u[0]);
+            const bool fin1 = math::IsFinite(u[1]);
+            if (!fin0 || !fin1)
+            {
+                if (!fin0 && !fin1)
+                {
+                    Reset();
+                    return Zero();
+                }
+                const double u0 = fin0 ? u[0] : 0.0;
+                const double u1 = fin1 ? u[1] : 0.0;
+                if (!fin0)
+                {
+                    u1_ = math::Double2::Of(0.0, u1_[1]);
+                    s1_ = math::Double2::Of(1.0, s1_[1]);
+                    y1_ = math::Double2::Of(0.0, y1_[1]);
+                }
+                else
+                {
+                    u1_ = math::Double2::Of(u1_[0], 0.0);
+                    s1_ = math::Double2::Of(s1_[0], 1.0);
+                    y1_ = math::Double2::Of(y1_[0], 0.0);
+                }
+                const math::Double2 out = Process(math::Double2::Of(u0, u1), droopCompensation);
+                return math::Double2::Of(fin0 ? out[0] : 0.0, fin1 ? out[1] : 0.0);
+            }
+            const math::Double2 absU = math::Abs(u);
+            if (!(absU[0] > 1.0e10) && !(absU[1] > 1.0e10))
+            {
+                sN = math::Sqrt(math::MulAdd(One(), u, u));
+            }
+            else
+            {
+                sN = math::Double2::Of(
+                    absU[0] > 1.0e10 ? absU[0] : math::Sqrt(1.0 + u[0] * u[0]),
+                    absU[1] > 1.0e10 ? absU[1] : math::Sqrt(1.0 + u[1] * u[1]));
+            }
+            averaged = (u + u1_) / (sN + s1_);
+            u1_ = u;
+            s1_ = sN;
+            if (droopCompensation == 0.0)
+            {
+                y1_ = averaged;
+                return averaged;
+            }
+            const T comp = Splat(droopCompensation);
+            y1_ = math::MulAdd(-(comp * y1_), One() + comp, averaged);
+            return y1_;
+        }
+        else
+        {
+            if (!math::IsFinite(u))
+            {
+                Reset();
+                return 0.0;
+            }
+            const double absU = math::Abs(u);
+            sN = absU > 1.0e10 ? absU : math::Sqrt(1.0 + u * u);
+            averaged = (u + u1_) / (sN + s1_);
+            u1_ = u;
+            s1_ = sN;
+            if (droopCompensation == 0.0)
+            {
+                y1_ = averaged;
+                return averaged;
+            }
+            const T comp = Splat(droopCompensation);
+            y1_ = (One() + comp) * averaged - comp * y1_;
+            return y1_;
+        }
+    }
+
+    // Scaled helper guarding gain <= 0 or non-finite inputs (returns 0 and clears state cleanly).
+    template <typename Gain = T>
+    T ProcessGain(T x, Gain gain, double droopCompensation = DroopCompensator<double>::kPole) noexcept
+    {
+        if constexpr (std::is_same<T, math::Double2>::value)
+        {
+            math::Double2 gv {};
+            if constexpr (std::is_same<Gain, math::Double2>::value)
+                gv = gain;
+            else
+                gv = math::Double2::Splat(static_cast<double>(gain));
+            const bool active0 = gv[0] > 0.0 && math::IsFinite(x[0]) && math::IsFinite(gv[0]);
+            const bool active1 = gv[1] > 0.0 && math::IsFinite(x[1]) && math::IsFinite(gv[1]);
+            if (!active0 && !active1)
+            {
+                Reset();
+                return Zero();
+            }
+            if (!active0)
+            {
+                u1_ = math::Double2::Of(0.0, u1_[1]);
+                s1_ = math::Double2::Of(1.0, s1_[1]);
+                y1_ = math::Double2::Of(0.0, y1_[1]);
+            }
+            else if (!active1)
+            {
+                u1_ = math::Double2::Of(u1_[0], 0.0);
+                s1_ = math::Double2::Of(s1_[0], 1.0);
+                y1_ = math::Double2::Of(y1_[0], 0.0);
+            }
+            const math::Double2 u = math::Double2::Of(active0 ? x[0] * gv[0] : 0.0,
+                                                      active1 ? x[1] * gv[1] : 0.0);
+            const math::Double2 out = Process(u, droopCompensation);
+            return math::Double2::Of(active0 ? out[0] : 0.0, active1 ? out[1] : 0.0);
+        }
+        else
+        {
+            if (!(gain > 0.0) || !math::IsFinite(x) || !math::IsFinite(static_cast<double>(gain)))
+            {
+                Reset();
+                return 0.0;
+            }
+            return Process(x * static_cast<T>(gain), droopCompensation);
+        }
+    }
+
+    void Flush() noexcept
+    {
+        u1_ = math::FlushTiny(u1_);
+        y1_ = math::FlushTiny(y1_);
+    }
+
+private:
+    T u1_ = Zero();
+    T s1_ = One();
+    T y1_ = Zero();
+};
+
 // Second-order ADAA processor with r = 2 - sqrt(3) allpass droop compensation.
 class Adaa2
 {

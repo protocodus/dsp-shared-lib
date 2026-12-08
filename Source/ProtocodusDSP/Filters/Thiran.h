@@ -81,6 +81,15 @@ inline double Thiran2PhaseLag(double a1, double a2, double omega) noexcept
     return lag;
 }
 
+template <typename Coeff>
+inline math::Double2 ThiranCoeffDouble2(const Coeff& c) noexcept
+{
+    if constexpr (std::is_same<Coeff, math::Double2>::value)
+        return c;
+    else
+        return math::Double2::Splat(static_cast<double>(c));
+}
+
 // First-order Thiran allpass in difference form:
 //   y = x_{n-1} + eta * (x_n - y_{n-1})
 // Exact H(1) = 1 in float, double, Float2, and Double2.
@@ -106,7 +115,16 @@ struct Thiran1
     template <typename Coeff = T>
     T ProcessTap(T x0, T x1Tap, Coeff eta) noexcept
     {
-        const T y = x1Tap + eta * (x0 - y1);
+        T y {};
+        if constexpr (std::is_same<T, math::Double2>::value)
+        {
+            const math::Double2 k = ThiranCoeffDouble2(eta);
+            y = math::MulAdd(x1Tap, k, x0 - y1);
+        }
+        else
+        {
+            y = x1Tap + eta * (x0 - y1);
+        }
         x1 = x0;
         y1 = math::FlushDenormal(y);
         return y;
@@ -116,7 +134,16 @@ struct Thiran1
     template <typename Coeff = T>
     T Process(T x, Coeff eta) noexcept
     {
-        const T y = x1 + eta * (x - y1);
+        T y {};
+        if constexpr (std::is_same<T, math::Double2>::value)
+        {
+            const math::Double2 k = ThiranCoeffDouble2(eta);
+            y = math::MulAdd(x1, k, x - y1);
+        }
+        else
+        {
+            y = x1 + eta * (x - y1);
+        }
         x1 = x;
         y1 = math::FlushDenormal(y);
         return y;
@@ -155,7 +182,17 @@ struct Thiran2
     template <typename Coeff = T>
     T ProcessTap(T s0, T s1, T s2, Coeff a1, Coeff a2) noexcept
     {
-        const T y = s2 + a1 * (s1 - y1) + a2 * (s0 - y2);
+        T y {};
+        if constexpr (std::is_same<T, math::Double2>::value)
+        {
+            const math::Double2 k1 = ThiranCoeffDouble2(a1);
+            const math::Double2 k2 = ThiranCoeffDouble2(a2);
+            y = math::MulAdd(math::MulAdd(s2, k1, s1 - y1), k2, s0 - y2);
+        }
+        else
+        {
+            y = s2 + a1 * (s1 - y1) + a2 * (s0 - y2);
+        }
         y2 = y1;
         y1 = math::FlushDenormal(y);
         return y;
@@ -165,7 +202,17 @@ struct Thiran2
     template <typename Coeff = T>
     T Process(T x, Coeff a1, Coeff a2) noexcept
     {
-        const T y = x2 + a1 * (x1 - y1) + a2 * (x - y2);
+        T y {};
+        if constexpr (std::is_same<T, math::Double2>::value)
+        {
+            const math::Double2 k1 = ThiranCoeffDouble2(a1);
+            const math::Double2 k2 = ThiranCoeffDouble2(a2);
+            y = math::MulAdd(math::MulAdd(x2, k1, x1 - y1), k2, x - y2);
+        }
+        else
+        {
+            y = x2 + a1 * (x1 - y1) + a2 * (x - y2);
+        }
         x2 = x1;
         x1 = x;
         y2 = y1;

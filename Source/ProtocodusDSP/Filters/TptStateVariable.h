@@ -395,4 +395,106 @@ struct TptSvf
     T Process(T input) noexcept { return coeffs.Process(input, ic1, ic2); }
 };
 
+// Dependency-breaking folded form of TptSvfSection: y = g*x + p*ic1 + r*ic2
+// where g = m0 + m1*a2 + m2*a3, p = m1*a1 + m2*a2, r = m0 + m2 - g.
+// Note: float reassociation differs slightly at deep notch cancellations and when
+// modulating (g, p, r) independently of (a1, a2, a3).
+template <typename T>
+struct TptSvfFoldedSection
+{
+    static T Splat(double v) noexcept
+    {
+        if constexpr (std::is_same<T, math::Double2>::value)
+            return math::Double2::Splat(v);
+        else if constexpr (std::is_same<T, math::Float4>::value)
+            return math::Float4::Splat(static_cast<float>(v));
+        else
+            return static_cast<T>(v);
+    }
+
+    T a1 = Splat(0.0);
+    T a2 = Splat(0.0);
+    T a3 = Splat(0.0);
+    T g = Splat(1.0);
+    T p = Splat(0.0);
+    T r = Splat(0.0);
+
+    static TptSvfFoldedSection FromScalarSection(const TptSvfSection<double>& s) noexcept
+    {
+        const double fg = s.m0 + s.m1 * s.a2 + s.m2 * s.a3;
+        const double fp = s.m1 * s.a1 + s.m2 * s.a2;
+        const double fr = s.m0 + s.m2 - fg;
+        return { Splat(s.a1), Splat(s.a2), Splat(s.a3), Splat(fg), Splat(fp), Splat(fr) };
+    }
+
+    static TptSvfFoldedSection Design(TptSvfMode mode, double hertz, double q, double decibels,
+                                       double sampleRate) noexcept
+    {
+        return FromScalarSection(TptSvfSection<double>::Design(mode, hertz, q, decibels, sampleRate));
+    }
+
+    template <typename U = T, typename std::enable_if<std::is_same<U, math::Double2>::value, int>::type = 0>
+    static TptSvfFoldedSection FromPair(const TptSvfSection<double>& s0,
+                                         const TptSvfSection<double>& s1) noexcept
+    {
+        const auto f0 = TptSvfFoldedSection<double>::FromScalarSection(s0);
+        const auto f1 = TptSvfFoldedSection<double>::FromScalarSection(s1);
+        return {
+            math::Double2::Of(f0.a1, f1.a1), math::Double2::Of(f0.a2, f1.a2), math::Double2::Of(f0.a3, f1.a3),
+            math::Double2::Of(f0.g, f1.g), math::Double2::Of(f0.p, f1.p), math::Double2::Of(f0.r, f1.r)
+        };
+    }
+
+    template <typename U = T, typename std::enable_if<std::is_same<U, math::Float4>::value, int>::type = 0>
+    static TptSvfFoldedSection FromQuad(const TptSvfSection<double>& s0, const TptSvfSection<double>& s1,
+                                         const TptSvfSection<double>& s2, const TptSvfSection<double>& s3) noexcept
+    {
+        const auto f0 = TptSvfFoldedSection<float>::FromScalarSection(s0);
+        const auto f1 = TptSvfFoldedSection<float>::FromScalarSection(s1);
+        const auto f2 = TptSvfFoldedSection<float>::FromScalarSection(s2);
+        const auto f3 = TptSvfFoldedSection<float>::FromScalarSection(s3);
+        return {
+            math::Float4::Of(f0.a1, f1.a1, f2.a1, f3.a1),
+            math::Float4::Of(f0.a2, f1.a2, f2.a2, f3.a2),
+            math::Float4::Of(f0.a3, f1.a3, f2.a3, f3.a3),
+            math::Float4::Of(f0.g, f1.g, f2.g, f3.g),
+            math::Float4::Of(f0.p, f1.p, f2.p, f3.p),
+            math::Float4::Of(f0.r, f1.r, f2.r, f3.r)
+        };
+    }
+
+    template <typename Flush>
+    T Process(T input, T& ic1, T& ic2, Flush flush) const noexcept
+    {
+        if constexpr (std::is_same<T, math::Double2>::value || std::is_same<T, math::Float4>::value)
+        {
+            const T y = math::MulAdd(math::MulAdd(p * ic1, g, input), r, ic2);
+            const T v3 = input - ic2;
+            const T band = math::MulAdd(a2 * v3, a1, ic1);
+            const T increment = math::MulAdd(a3 * v3, a2, ic1);
+            const T two = Splat(2.0);
+            ic1 = flush(two * band - ic1);
+            ic2 = flush(math::MulAdd(ic2, two, increment));
+            return y;
+        }
+        else
+        {
+            const T y = g * input + p * ic1 + r * ic2;
+            const T v3 = input - ic2;
+            const T band = a1 * ic1 + a2 * v3;
+            const T increment = a2 * ic1 + a3 * v3;
+            ic1 = flush(static_cast<T>(2) * band - ic1);
+            ic2 = flush(ic2 + static_cast<T>(2) * increment);
+            return y;
+        }
+    }
+
+    T Process(T input, T& ic1, T& ic2) const noexcept
+    {
+        return Process(input, ic1, ic2, [](T s) noexcept { return math::FlushDenormal(s); });
+    }
+};
+
+using TptSvfFoldedQuad = TptSvfFoldedSection<math::Float4>;
+
 } // namespace protocodus::dsp::filters

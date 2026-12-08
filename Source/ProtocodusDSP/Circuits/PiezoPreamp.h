@@ -389,4 +389,69 @@ private:
     double lastPiezoOpen_ {}, lastPiezoVoltage_ {}, lastPiezoInput_ {}, lastPiezoDrive_ {};
 };
 
+// Quiet-gated wrapper around PiezoPreamp for instruments that zero negligible element drives
+// and reset electrical histories cleanly once the preamp tail settles below thermal noise.
+class GatedPiezoPreamp
+{
+public:
+    static constexpr int latencySamples = PiezoPreamp::latencySamples;
+    using Design = PiezoPreamp::Design;
+    using Probe = PiezoPreamp::Probe;
+
+    void Prepare(double sampleRate) noexcept
+    {
+        preamp_.Prepare(sampleRate);
+        quiet_ = true;
+    }
+
+    void Reset() noexcept
+    {
+        preamp_.Reset();
+        quiet_ = true;
+    }
+
+    void AddRestingVoltage(double openCircuitVolts) noexcept
+    {
+        if (math::IsFinite(openCircuitVolts) && preamp_.MidbandGain() > 0.0)
+        {
+            preamp_.AddRestingVoltage(openCircuitVolts);
+            quiet_ = false;
+        }
+    }
+
+    double Process(double openCircuitVolts, double gateThresholdVolts = 0.0) noexcept
+    {
+        if (!math::IsFinite(openCircuitVolts) || !(preamp_.MidbandGain() > 0.0))
+        {
+            Reset();
+            return 0.0;
+        }
+        const double input = (gateThresholdVolts > 0.0 && math::Abs(openCircuitVolts) < gateThresholdVolts)
+            ? 0.0
+            : openCircuitVolts;
+        if (input == 0.0 && quiet_)
+            return 0.0;
+        quiet_ = false;
+        preamp_.Process(input);
+        if (input == 0.0 && preamp_.IsQuiet())
+            Reset();
+        const double out = preamp_.OutputVolts();
+        if (!math::IsFinite(out))
+        {
+            Reset();
+            return 0.0;
+        }
+        return out;
+    }
+
+    Probe GetProbe() const noexcept { return preamp_.GetProbe(); }
+    double OutputVolts() const noexcept { return preamp_.OutputVolts(); }
+    double MidbandGain() const noexcept { return preamp_.MidbandGain(); }
+    bool IsQuiet() const noexcept { return quiet_ || preamp_.IsQuiet(); }
+
+private:
+    PiezoPreamp preamp_ {};
+    bool quiet_ { true };
+};
+
 } // namespace protocodus::dsp::circuits

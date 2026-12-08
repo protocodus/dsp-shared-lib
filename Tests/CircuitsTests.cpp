@@ -529,6 +529,37 @@ void StateSpaceStiffSwitchPoleAndSubspace()
     CHECK(out[1] > 0.75 && std::fabs(out[1] - exactLoad) < 1.0e-11);
 }
 
+void GatedPiezoPreampQuietGateAndParity()
+{
+    using protocodus::dsp::circuits::GatedPiezoPreamp;
+    using protocodus::dsp::circuits::PiezoPreamp;
+
+    static_assert(alignof(GatedPiezoPreamp) <= 8, "GatedPiezoPreamp alignment > 8");
+
+    GatedPiezoPreamp gated;
+    PiezoPreamp ref;
+    gated.Prepare(48000.0);
+    ref.Prepare(48000.0);
+
+    CHECK(gated.IsQuiet());
+    CHECK(gated.Process(1.0e-13, 1.0e-10) == 0.0);
+    CHECK(gated.IsQuiet());
+
+    for (int n = 0; n < 64; ++n)
+    {
+        const double v = (n < 16) ? 0.05 * std::sin(0.4 * n) : 0.0;
+        const double got = gated.Process(v, 1.0e-10);
+        ref.Process(v);
+        CHECK(std::fabs(got - ref.OutputVolts()) < 1.0e-14);
+    }
+    CHECK(!gated.IsQuiet());
+
+    for (int n = 0; n < 48000 * 3; ++n)
+        (void)gated.Process(0.0, 1.0e-10);
+    CHECK(gated.IsQuiet());
+    CHECK(gated.Process(0.0, 1.0e-10) == 0.0);
+}
+
 } // namespace
 
 int main()
@@ -547,5 +578,6 @@ int main()
     StateSpaceRcStepAndRampExact();
     StateSpaceRlcDampedOscillation();
     StateSpaceStiffSwitchPoleAndSubspace();
+    GatedPiezoPreampQuietGateAndParity();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Circuits");
 }

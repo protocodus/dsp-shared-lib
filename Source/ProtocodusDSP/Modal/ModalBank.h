@@ -348,39 +348,45 @@ public:
     }
 
     // Fast SIMD step: Float4 shape excitation/pull + Double2 (or AVX2/FMA3) DF-II state update.
+    // Optional per-mode strikeShape (at least ActiveGroups() * Lanes floats, zero-padded
+    // beyond ModeCount()) adds strikeForce * strikeShape[mode] before precision truncation.
     void Process(const double* force, double& outLeft, double& outRight,
-                 double* outPull = nullptr) noexcept
+                 double* outPull = nullptr,
+                 const float* strikeShape = nullptr, double strikeForce = 0.0) noexcept
     {
         double unusedLQ = 0.0;
         double unusedRQ = 0.0;
-        StepDispatch<false, false>(force, outLeft, outRight, unusedLQ, unusedRQ, outPull);
+        StepDispatch<false, false>(force, outLeft, outRight, unusedLQ, unusedRQ, outPull, strikeShape, strikeForce);
     }
 
     // 4-channel fast SIMD step (in-phase + quadrature radiation) for Outputs == 4.
     template <std::size_t O = Outputs, typename std::enable_if<O == 4, int>::type = 0>
     void Process4(const double* force, double& outLeft, double& outRight,
-                  double& outLeftQuad, double& outRightQuad, double* outPull = nullptr) noexcept
+                  double& outLeftQuad, double& outRightQuad, double* outPull = nullptr,
+                  const float* strikeShape = nullptr, double strikeForce = 0.0) noexcept
     {
-        StepDispatch<false, true>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull);
+        StepDispatch<false, true>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull, strikeShape, strikeForce);
     }
 
     // Full double-precision step (RunModesPrecise): widens single-precision
     // shapes to Double2/Double4 before summing excitation and pull. Eliminates the ~1e-7
     // float preload rounding floor so quiet Nyquist tails decay cleanly to sleep.
     void RunModesPrecise(const double* force, double& outLeft, double& outRight,
-                         double* outPull = nullptr) noexcept
+                         double* outPull = nullptr,
+                         const float* strikeShape = nullptr, double strikeForce = 0.0) noexcept
     {
         double unusedLQ = 0.0;
         double unusedRQ = 0.0;
-        StepDispatch<true, false>(force, outLeft, outRight, unusedLQ, unusedRQ, outPull);
+        StepDispatch<true, false>(force, outLeft, outRight, unusedLQ, unusedRQ, outPull, strikeShape, strikeForce);
     }
 
     // 4-channel full double-precision step for Outputs == 4.
     template <std::size_t O = Outputs, typename std::enable_if<O == 4, int>::type = 0>
     void RunModesPrecise4(const double* force, double& outLeft, double& outRight,
-                          double& outLeftQuad, double& outRightQuad, double* outPull = nullptr) noexcept
+                          double& outLeftQuad, double& outRightQuad, double* outPull = nullptr,
+                          const float* strikeShape = nullptr, double strikeForce = 0.0) noexcept
     {
-        StepDispatch<true, true>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull);
+        StepDispatch<true, true>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull, strikeShape, strikeForce);
     }
 
     // Flushes sub-threshold states and sets silent_ if all active groups reach zero.
@@ -420,7 +426,8 @@ public:
 private:
     template <bool Precise, bool QuadOutputs>
     void StepDispatch(const double* force, double& outLeft, double& outRight,
-                      double& outLeftQuad, double& outRightQuad, double* outPull) noexcept
+                      double& outLeftQuad, double& outRightQuad, double* outPull,
+                      const float* strikeShape, double strikeForce) noexcept
     {
         outLeft = 0.0;
         outRight = 0.0;
@@ -434,18 +441,22 @@ private:
             for (std::size_t c = 0; c < activeCoordinates_; ++c)
                 outPull[c] = 0.0;
         }
-        if (activeGroups_ == 0 || force == nullptr)
+        const bool hasStrike = (strikeShape != nullptr && strikeForce != 0.0);
+        if (activeGroups_ == 0)
             return;
 
         if (silent_)
         {
-            bool anyForce = false;
-            for (std::size_t c = 0; c < activeCoordinates_; ++c)
+            bool anyForce = hasStrike;
+            if (!anyForce && force != nullptr)
             {
-                if (force[c] != 0.0)
+                for (std::size_t c = 0; c < activeCoordinates_; ++c)
                 {
-                    anyForce = true;
-                    break;
+                    if (force[c] != 0.0)
+                    {
+                        anyForce = true;
+                        break;
+                    }
                 }
             }
             if (!anyForce)
@@ -458,17 +469,18 @@ private:
         {
             if (useAvx2Fma_)
             {
-                StepAvx2<Precise, QuadOutputs>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull);
+                StepAvx2<Precise, QuadOutputs>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull, strikeShape, strikeForce);
                 return;
             }
         }
 #endif
-        StepPortable<Precise, QuadOutputs>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull);
+        StepPortable<Precise, QuadOutputs>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull, strikeShape, strikeForce);
     }
 
     template <bool Precise, bool QuadOutputs>
     void StepPortable(const double* force, double& outLeft, double& outRight,
-                      double& outLeftQuad, double& outRightQuad, double* outPull) noexcept
+                      double& outLeftQuad, double& outRightQuad, double* outPull,
+                      const float* strikeShape, double strikeForce) noexcept
     {
         constexpr std::size_t kDoubleVecs = Lanes / 2;
         constexpr std::size_t kFloatVecs = Lanes / 4;
@@ -504,13 +516,19 @@ private:
 
         std::array<math::Float4, MaxCoordinates> forceF4 {};
         std::array<math::Double2, MaxCoordinates> forceD2 {};
-        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+        if (force != nullptr)
         {
-            if constexpr (Precise)
-                forceD2[c] = math::Double2::Splat(force[c]);
-            else
-                forceF4[c] = math::Float4::Splat(static_cast<float>(force[c]));
+            for (std::size_t c = 0; c < activeCoordinates_; ++c)
+            {
+                if constexpr (Precise)
+                    forceD2[c] = math::Double2::Splat(force[c]);
+                else
+                    forceF4[c] = math::Float4::Splat(static_cast<float>(force[c]));
+            }
         }
+        const bool hasStrike = (strikeShape != nullptr && strikeForce != 0.0);
+        const math::Double2 strikeD2 = math::Double2::Splat(strikeForce);
+        const math::Float4 strikeF4 = math::Float4::Splat(static_cast<float>(strikeForce));
 
         std::size_t g = 0;
         while (g < activeGroups_)
@@ -534,16 +552,30 @@ private:
                     std::array<math::Double2, kDoubleVecs> sumD {};
                     for (std::size_t v = 0; v < kDoubleVecs; ++v)
                         sumD[v] = math::Double2::Splat(0.0);
-                    for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                    if (force != nullptr)
                     {
-                        const float* row = shape_[c].data() + base;
-                        const math::Double2 fc = forceD2[c];
+                        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                        {
+                            const float* row = shape_[c].data() + base;
+                            const math::Double2 fc = forceD2[c];
+                            for (std::size_t v = 0; v < kDoubleVecs; ++v)
+                            {
+                                const math::Double2 sh = math::Double2::Of(
+                                    static_cast<double>(row[2 * v]),
+                                    static_cast<double>(row[2 * v + 1]));
+                                sumD[v] = math::MulAdd(sumD[v], sh, fc);
+                            }
+                        }
+                    }
+                    if (hasStrike)
+                    {
+                        const float* row = strikeShape + base;
                         for (std::size_t v = 0; v < kDoubleVecs; ++v)
                         {
                             const math::Double2 sh = math::Double2::Of(
                                 static_cast<double>(row[2 * v]),
                                 static_cast<double>(row[2 * v + 1]));
-                            sumD[v] = math::MulAdd(sumD[v], sh, fc);
+                            sumD[v] = math::MulAdd(sumD[v], sh, strikeD2);
                         }
                     }
 
@@ -594,12 +626,21 @@ private:
                     std::array<math::Float4, kFloatVecs> sumF {};
                     for (std::size_t v = 0; v < kFloatVecs; ++v)
                         sumF[v] = math::Float4::Splat(0.0f);
-                    for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                    if (force != nullptr)
                     {
-                        const float* row = shape_[c].data() + base;
-                        const math::Float4 fc = forceF4[c];
+                        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                        {
+                            const float* row = shape_[c].data() + base;
+                            const math::Float4 fc = forceF4[c];
+                            for (std::size_t v = 0; v < kFloatVecs; ++v)
+                                sumF[v] = math::MulAdd(sumF[v], math::Float4::Load(row + 4 * v), fc);
+                        }
+                    }
+                    if (hasStrike)
+                    {
+                        const float* row = strikeShape + base;
                         for (std::size_t v = 0; v < kFloatVecs; ++v)
-                            sumF[v] = math::MulAdd(sumF[v], math::Float4::Load(row + 4 * v), fc);
+                            sumF[v] = math::MulAdd(sumF[v], math::Float4::Load(row + 4 * v), strikeF4);
                     }
 
                     for (std::size_t fv = 0; fv < kFloatVecs; ++fv)
@@ -715,7 +756,8 @@ private:
     template <bool Precise, bool QuadOutputs>
     __attribute__((target("avx2,fma"))) void StepAvx2(const double* force, double& outLeft, double& outRight,
                                                       double& outLeftQuad, double& outRightQuad,
-                                                      double* outPull) noexcept
+                                                      double* outPull,
+                                                      const float* strikeShape, double strikeForce) noexcept
     {
         using Double4 = double __attribute__((vector_size(32), aligned(8), may_alias));
         using Float4Vec = float __attribute__((vector_size(16), aligned(4), may_alias));
@@ -731,19 +773,26 @@ private:
 
         Float4Vec forceF[MaxCoordinates] {};
         Double4 forceD[MaxCoordinates] {};
-        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+        if (force != nullptr)
         {
-            if constexpr (Precise)
+            for (std::size_t c = 0; c < activeCoordinates_; ++c)
             {
-                const double fc = force[c];
-                forceD[c] = Double4 { fc, fc, fc, fc };
-            }
-            else
-            {
-                const float fc = static_cast<float>(force[c]);
-                forceF[c] = Float4Vec { fc, fc, fc, fc };
+                if constexpr (Precise)
+                {
+                    const double fc = force[c];
+                    forceD[c] = Double4 { fc, fc, fc, fc };
+                }
+                else
+                {
+                    const float fc = static_cast<float>(force[c]);
+                    forceF[c] = Float4Vec { fc, fc, fc, fc };
+                }
             }
         }
+        const bool hasStrike = (strikeShape != nullptr && strikeForce != 0.0);
+        const Double4 strikeD { strikeForce, strikeForce, strikeForce, strikeForce };
+        const float strikeFf = static_cast<float>(strikeForce);
+        const Float4Vec strikeF { strikeFf, strikeFf, strikeFf, strikeFf };
 
         std::size_t g = 0;
         while (g < activeGroups_)
@@ -772,12 +821,21 @@ private:
                 if constexpr (Precise)
                 {
                     Double4 sumD[kD4] {};
-                    for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                    if (force != nullptr)
                     {
-                        const Float4Vec* const row = reinterpret_cast<const Float4Vec*>(shape_[c].data() + base);
-                        const Double4 fc = forceD[c];
+                        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                        {
+                            const Float4Vec* const row = reinterpret_cast<const Float4Vec*>(shape_[c].data() + base);
+                            const Double4 fc = forceD[c];
+                            for (std::size_t v = 0; v < kD4; ++v)
+                                sumD[v] += __builtin_convertvector(row[v], Double4) * fc;
+                        }
+                    }
+                    if (hasStrike)
+                    {
+                        const Float4Vec* const row = reinterpret_cast<const Float4Vec*>(strikeShape + base);
                         for (std::size_t v = 0; v < kD4; ++v)
-                            sumD[v] += __builtin_convertvector(row[v], Double4) * fc;
+                            sumD[v] += __builtin_convertvector(row[v], Double4) * strikeD;
                     }
                     for (std::size_t v = 0; v < kD4; ++v)
                     {
@@ -812,12 +870,21 @@ private:
                 else
                 {
                     Float4Vec sumF[kF4] {};
-                    for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                    if (force != nullptr)
                     {
-                        const Float4Vec* const row = reinterpret_cast<const Float4Vec*>(shape_[c].data() + base);
-                        const Float4Vec fc = forceF[c];
+                        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                        {
+                            const Float4Vec* const row = reinterpret_cast<const Float4Vec*>(shape_[c].data() + base);
+                            const Float4Vec fc = forceF[c];
+                            for (std::size_t v = 0; v < kF4; ++v)
+                                sumF[v] += row[v] * fc;
+                        }
+                    }
+                    if (hasStrike)
+                    {
+                        const Float4Vec* const row = reinterpret_cast<const Float4Vec*>(strikeShape + base);
                         for (std::size_t v = 0; v < kF4; ++v)
-                            sumF[v] += row[v] * fc;
+                            sumF[v] += row[v] * strikeF;
                     }
                     for (std::size_t v = 0; v < kD4; ++v)
                     {

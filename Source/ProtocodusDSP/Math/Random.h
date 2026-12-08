@@ -221,8 +221,25 @@ public:
     // Standard normal (mean 0, variance 1), from one draw.
     double Gaussian() noexcept { return GaussianOf(Next()); }
 
+    // Clamped normal sample in [-limitSigma, +limitSigma], from one draw.
+    inline double BoundedGaussian(double limitSigma) noexcept;
+
 private:
     std::uint64_t state;
 };
+
+// Standard normal clamped to [-limitSigma, +limitSigma] (returns 0 if limitSigma <= 0 or NaN).
+inline double BoundedGaussianOf(std::uint64_t word, double limitSigma) noexcept
+{
+    if (!(limitSigma > 0.0))
+        return 0.0;
+    const double g = GaussianOf(word);
+    return g < -limitSigma ? -limitSigma : (g > limitSigma ? limitSigma : g);
+}
+
+inline double Random::BoundedGaussian(double limitSigma) noexcept
+{
+    return BoundedGaussianOf(Next(), limitSigma);
+}
 
 } // namespace protocodus::dsp::math

@@ -1478,7 +1478,7 @@ public:
         return true;
     }
 
-private:
+public:
     static constexpr double kS1Taps[kS1Pairs] = {
         2.0 * -4.150066084228472e-05, 2.0 * 1.264983081300436e-04,
         2.0 * -3.065639553514469e-04, 2.0 * 6.383055532923791e-04,
@@ -1518,6 +1518,7 @@ private:
         0.5 * -0.12564503142277744, 0.5 * 0.6014035946229238,
     };
 
+private:
     static void Upsample1(math::Double2* ring, int& idx, math::Double2 x,
                           math::Double2& outEven, math::Double2& outOdd) noexcept
     {

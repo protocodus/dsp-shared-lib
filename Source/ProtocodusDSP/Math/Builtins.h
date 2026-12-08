@@ -45,6 +45,10 @@ inline double Sqrt(double x) noexcept { return __builtin_sqrt(x); }
 #endif
 inline float Abs(float x) noexcept { return __builtin_fabsf(x); }
 inline double Abs(double x) noexcept { return __builtin_fabs(x); }
+inline constexpr int Abs(int x) noexcept
+{
+    return x < 0 ? static_cast<int>(0u - static_cast<unsigned>(x)) : x;
+}
 inline float Copysign(float magnitude, float sign) noexcept { return __builtin_copysignf(magnitude, sign); }
 inline double Copysign(double magnitude, double sign) noexcept { return __builtin_copysign(magnitude, sign); }
 inline bool IsFinite(float x) noexcept { return __builtin_isfinite(x); }
@@ -74,6 +78,10 @@ inline float Sqrt(float x) noexcept { return ::sqrtf(x); }
 inline double Sqrt(double x) noexcept { return ::sqrt(x); }
 inline float Abs(float x) noexcept { return ::fabsf(x); }
 inline double Abs(double x) noexcept { return ::fabs(x); }
+inline constexpr int Abs(int x) noexcept
+{
+    return x < 0 ? static_cast<int>(0u - static_cast<unsigned>(x)) : x;
+}
 inline float Copysign(float magnitude, float sign) noexcept { return ::copysignf(magnitude, sign); }
 inline double Copysign(double magnitude, double sign) noexcept { return ::copysign(magnitude, sign); }
 inline bool IsFinite(float x) noexcept { return isfinite(x) != 0; }

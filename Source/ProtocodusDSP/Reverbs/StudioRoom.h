@@ -42,6 +42,7 @@
 // coherence falls to a half, kd = 1.8955, and its own above, through a
 // complementary one-pole pair, which keeps the power.
 
+#include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Simd.h"
@@ -127,7 +128,6 @@ public:
         // never hit cos(2*pi) == 1 with negative discriminant in Sqrt.
         const double freqRef = math::Min(8000.0, 0.45 * sampleRate);
         const double w = math::kTwoPi * freqRef / sampleRate;
-        const double cosW = math::Cos(w);
         double lowArr[kLines], poleArr[kLines], gainArr[kLines];
         for (int i = 0; i < kLines; ++i)
         {
@@ -135,8 +135,7 @@ public:
             const double low = math::Exp2((-3.0 * length[i] / (room.reverberation * sampleRate)) * kLog2_10);
             const double r = math::Exp2((-3.0 * length[i] / (treble * sampleRate)) * kLog2_10) / low;
             // |k (1 - p) / (1 - p e^-jw)| = r k at freqRef.
-            const double a = math::Max(1.0 - r * r, 1.0e-12), b = 1.0 - r * r * cosW;
-            poleArr[i] = (b - math::Sqrt(math::Max(0.0, b * b - a * a))) / a;
+            poleArr[i] = filters::DesignZeroFreeMatchedPole(r, w);
             gainArr[i] = low * (1.0 - poleArr[i]);
             lowArr[i] = low;
         }
