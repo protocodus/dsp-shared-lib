@@ -19,6 +19,7 @@
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/HermiteTable.h"
+#include "ProtocodusDSP/Math/Simd.h"
 
 namespace protocodus::dsp::tubes {
 
@@ -63,12 +64,26 @@ struct TriodeGridCurrent
     double gridByGrid = 0.0;
 };
 
+struct TriodeGridCurrentPair
+{
+    math::Double2 grid {};
+    math::Double2 gridByGrid {};
+};
+
 struct TriodeCurrents
 {
     double plate = 0.0, grid = 0.0;
     double plateByGrid = 0.0;  // dIp/dVgk
     double plateByPlate = 0.0; // dIp/dVpk
     double gridByGrid = 0.0;   // dIg/dVgk
+};
+
+struct TriodeCurrentsPair
+{
+    math::Double2 plate {}, grid {};
+    math::Double2 plateByGrid {};
+    math::Double2 plateByPlate {};
+    math::Double2 gridByGrid {};
 };
 
 class TriodeModel
@@ -96,6 +111,24 @@ public:
         return {ig, dig};
     }
 
+    TriodeGridCurrentPair EvaluateGridPair(math::Double2 vgk) const noexcept
+    {
+        const TriodeParameters& p = parameters;
+        Table::PairSample g;
+        if (vgk[0] < kGridTop && vgk[1] < kGridTop)
+            g = grid.EvaluatePair(vgk);
+        else
+        {
+            const auto g0 = vgk[0] < kGridTop ? grid.Evaluate(vgk[0]) : Direct(vgk[0], p.cg, p.xi);
+            const auto g1 = vgk[1] < kGridTop ? grid.Evaluate(vgk[1]) : Direct(vgk[1], p.cg, p.xi);
+            g = {math::Double2::Of(g0.value, g1.value), math::Double2::Of(g0.slope, g1.slope)};
+        }
+        const math::Double2 ig = math::Max(p.gg * g.value, math::Double2::Splat(0.0)) + p.ig0;
+        const math::Double2 dig = math::Double2::Of(g.value[0] > 0.0 ? p.gg * g.slope[0] : 0.0,
+                                                    g.value[1] > 0.0 ? p.gg * g.slope[1] : 0.0);
+        return {ig, dig};
+    }
+
     TriodeCurrents Evaluate(double vgk, double vpk) const noexcept
     {
         const TriodeParameters& p = parameters;
@@ -105,6 +138,32 @@ public:
         const double ik = math::Max(p.g * k.value, 0.0);
         const double dik = ik > 0.0 ? p.g * k.slope : 0.0;
         TriodeCurrents out;
+        out.grid = g.grid;
+        out.gridByGrid = g.gridByGrid;
+        out.plate = ik - g.grid;
+        out.plateByGrid = dik - g.gridByGrid;
+        out.plateByPlate = dik * invMu;
+        return out;
+    }
+
+    TriodeCurrentsPair EvaluatePair(math::Double2 vgk, math::Double2 vpk) const noexcept
+    {
+        const TriodeParameters& p = parameters;
+        const math::Double2 x = math::MulAdd(vgk, vpk, math::Double2::Splat(invMu));
+        Table::PairSample k;
+        if (x[0] < kCathodeTop && x[1] < kCathodeTop)
+            k = cathode.EvaluatePair(x);
+        else
+        {
+            const auto k0 = x[0] < kCathodeTop ? cathode.Evaluate(x[0]) : Direct(x[0], p.c, p.gamma);
+            const auto k1 = x[1] < kCathodeTop ? cathode.Evaluate(x[1]) : Direct(x[1], p.c, p.gamma);
+            k = {math::Double2::Of(k0.value, k1.value), math::Double2::Of(k0.slope, k1.slope)};
+        }
+        const auto g = EvaluateGridPair(vgk);
+        const math::Double2 ik = math::Max(p.g * k.value, math::Double2::Splat(0.0));
+        const math::Double2 dik = math::Double2::Of(ik[0] > 0.0 ? p.g * k.slope[0] : 0.0,
+                                                    ik[1] > 0.0 ? p.g * k.slope[1] : 0.0);
+        TriodeCurrentsPair out;
         out.grid = g.grid;
         out.gridByGrid = g.gridByGrid;
         out.plate = ik - g.grid;

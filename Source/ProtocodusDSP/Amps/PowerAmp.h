@@ -110,6 +110,8 @@ public:
         amp.SolveForVoltages();
         BuildInverter(inverterTube);
         BuildOutput(powerTubes, driver, cabinet);
+        amp.MarkRuntimeOutputs();
+        RegisterDiagnostics();
         BuildSupply();
     }
 
@@ -313,9 +315,6 @@ private:
         c.AddResistor(nCoupledB, nBias, d.biasFeed);
         c.AddResistor(nCoupledA, nPowerGridA, d.gridStopper);
         c.AddResistor(nCoupledB, nPowerGridB, d.gridStopper);
-        tailOutput = c.AddVoltageOutput(nTail);
-        plateOutputA = c.AddVoltageOutput(nPlateA);
-        plateOutputB = c.AddVoltageOutput(nPlateB);
         triodeA = amp.AddTriode(tube, nGridA, nPlateA, nCathodes);
         triodeB = amp.AddTriode(tube, nGridB, nPlateB, nCathodes);
     }
@@ -364,8 +363,6 @@ private:
             motionalOutput = c.AddVoltageOutput(0);
         }
         speakerOutput = c.AddVoltageOutput(nSpeaker);
-        powerPlateA = c.AddVoltageOutput(nPowerPlateA);
-        powerPlateB = c.AddVoltageOutput(nPowerPlateB);
         // The power tubes' capacitances, on the stoppers' far side: across
         // a stopper they and its few kilohms make a pole in the megahertz,
         // which the trapezoidal rule folds back to ring just under Nyquist.
@@ -389,6 +386,16 @@ private:
             amp.AddDiode(flyback, 0, nPowerPlateA);
             amp.AddDiode(flyback, 0, nPowerPlateB);
         }
+    }
+
+    void RegisterDiagnostics() noexcept
+    {
+        auto& c = amp.Circuit();
+        tailOutput = c.AddVoltageOutput(nTail);
+        plateOutputA = c.AddVoltageOutput(nPlateA);
+        plateOutputB = c.AddVoltageOutput(nPlateB);
+        powerPlateA = c.AddVoltageOutput(nPowerPlateA);
+        powerPlateB = c.AddVoltageOutput(nPowerPlateB);
     }
 
     void BuildSupply() noexcept

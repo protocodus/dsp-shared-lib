@@ -259,6 +259,44 @@ void TriodeGridMatchesEvaluate()
     }
 }
 
+void EvaluatePairMatchesScalar()
+{
+    namespace m = protocodus::dsp::math;
+    TriodeModel triode;
+    triode.Prepare(k12AX7);
+    PentodeModel pentode;
+    pentode.Prepare(kEL34);
+    for (int i = -30; i <= 30; ++i)
+    {
+        const double g0 = i * 0.5, g1 = -i * 0.45;
+        const double p0 = -20.0 + (i + 30) * 10.0, p1 = 400.0 - (i + 30) * 7.5;
+        const auto tg0 = triode.EvaluateGrid(g0), tg1 = triode.EvaluateGrid(g1);
+        const auto tgp = triode.EvaluateGridPair(m::Double2::Of(g0, g1));
+        CHECK(m::BitsOf(tgp.grid[0]) == m::BitsOf(tg0.grid) && m::BitsOf(tgp.grid[1]) == m::BitsOf(tg1.grid));
+        CHECK(m::BitsOf(tgp.gridByGrid[0]) == m::BitsOf(tg0.gridByGrid)
+              && m::BitsOf(tgp.gridByGrid[1]) == m::BitsOf(tg1.gridByGrid));
+
+        const auto t0 = triode.Evaluate(g0, p0), t1 = triode.Evaluate(g1, p1);
+        const auto tp = triode.EvaluatePair(m::Double2::Of(g0, g1), m::Double2::Of(p0, p1));
+        CHECK(m::BitsOf(tp.plate[0]) == m::BitsOf(t0.plate) && m::BitsOf(tp.plate[1]) == m::BitsOf(t1.plate));
+        CHECK(m::BitsOf(tp.plateByGrid[0]) == m::BitsOf(t0.plateByGrid)
+              && m::BitsOf(tp.plateByGrid[1]) == m::BitsOf(t1.plateByGrid));
+        CHECK(m::BitsOf(tp.plateByPlate[0]) == m::BitsOf(t0.plateByPlate)
+              && m::BitsOf(tp.plateByPlate[1]) == m::BitsOf(t1.plateByPlate));
+
+        const auto pe0 = pentode.Evaluate(g0, p0, 260.0), pe1 = pentode.Evaluate(g1, p1, 240.0);
+        const auto pep = pentode.EvaluatePair(m::Double2::Of(g0, g1), m::Double2::Of(p0, p1), m::Double2::Of(260.0, 240.0));
+        CHECK(m::BitsOf(pep.plate[0]) == m::BitsOf(pe0.plate)
+              && m::BitsOf(pep.plate[1]) == m::BitsOf(pe1.plate));
+        CHECK(m::BitsOf(pep.screen[0]) == m::BitsOf(pe0.screen)
+              && m::BitsOf(pep.screen[1]) == m::BitsOf(pe1.screen));
+        CHECK(m::BitsOf(pep.plateByScreen[0]) == m::BitsOf(pe0.plateByScreen)
+              && m::BitsOf(pep.plateByScreen[1]) == m::BitsOf(pe1.plateByScreen));
+        CHECK(m::BitsOf(pep.grid[0]) == m::BitsOf(pe0.grid)
+              && m::BitsOf(pep.grid[1]) == m::BitsOf(pe1.grid));
+    }
+}
+
 } // namespace
 
 int main()
@@ -276,5 +314,6 @@ int main()
     PlateBelowItsCathodeDrawsNothing();
     GridDiode();
     TriodeGridMatchesEvaluate();
+    EvaluatePairMatchesScalar();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Tubes");
 }

@@ -70,15 +70,15 @@ Reference guide for choosing, placing, and integrating the 59 headers across 18 
 
 | When to choose | Header | Key symbols |
 |---|---|---|
-| Tabulated Shockley diode + series resistance with exact C1 slope and linear continuation for Newton solvers | `Semiconductors/Diode.h` | `DiodeParameters`, `DiodeCurrent`, `DiodeModel` (`HermiteTable<4096>`), `kR3000`, `k1N4148` |
-| Dempwolf & Zölzer triode plate/grid currents and derivatives for circuit solvers | `Tubes/Triode.h` | `TriodeParameters`, `TriodeGridCurrent`, `TriodeCurrents`, `TriodeModel`, `k12AX7`, `k12AX7EHX`, `k6SL7`, `k12AU7` |
-| Koren pentode / beam-tetrode plate/screen/grid currents (`InParallel` scaling for matched tubes) | `Tubes/Pentode.h` | `PentodeParameters`, `PentodeCurrents`, `PentodeModel`, `k6L6GC`, `kEL34`, `k6550`, `InParallel` |
+| Tabulated Shockley diode + series resistance with exact C1 slope and linear continuation for Newton solvers (`Double2` `EvaluatePair`) | `Semiconductors/Diode.h` | `DiodeParameters`, `DiodeCurrent`, `DiodeCurrentPair`, `DiodeModel` (`HermiteTable<4096>`, `EvaluatePair`), `kR3000`, `k1N4148` |
+| Dempwolf & Zölzer triode plate/grid currents and derivatives for circuit solvers (`Double2` `EvaluatePair`/`EvaluateGridPair`) | `Tubes/Triode.h` | `TriodeParameters`, `TriodeGridCurrent`, `TriodeGridCurrentPair`, `TriodeCurrents`, `TriodeCurrentsPair`, `TriodeModel`, `k12AX7`, `k12AX7EHX`, `k6SL7`, `k12AU7` |
+| Koren pentode / beam-tetrode plate/screen/grid currents (`InParallel` scaling, `Double2` `EvaluatePair`) | `Tubes/Pentode.h` | `PentodeParameters`, `PentodeCurrents`, `PentodeCurrentsPair`, `PentodeModel`, `k6L6GC`, `kEL34`, `k6550`, `InParallel` |
 
 ### Amps (`namespace protocodus::dsp::amps`)
 
 | When to choose | Header | Key symbols |
 |---|---|---|
-| Generalized Armijo-damped Newton solver embedding triodes, pentodes, and diodes inside `LinearCircuit` | `Amps/TubeCircuit.h` | `TubeCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs, MaxCurrents=2>` (`AddTriode`, `AddPentode`, `AddDiode`, `Settle`, `SaveIdle`, `RestoreIdle`) |
+| Generalized Armijo-damped Newton solver embedding triodes, pentodes, and diodes inside `LinearCircuit` | `Amps/TubeCircuit.h` | `TubeCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs, MaxCurrents=2>` (`AddTriode`, `AddPentode`, `AddDiode`, `Settle`, `SaveIdle`, `RestoreIdle`, `MarkRuntimeOutputs`) |
 | Complete Fender Hot Rod Deluxe preamp (4x 12AX7, Normal/Drive/MoreDrive, tone stack, zeners) | `Amps/HotRodPreamp.h` | `AudioTaper`, `HotRodPreamp` (`Channel::{Normal, Drive, MoreDrive}`) |
 | British 50 W master-volume tube guitar preamp (2x `TubeCircuit`, cathode follower, FMV TMB) | `Amps/BritishPreamp.h` | `BritishPreamp` (`Channel::{Normal, Drive, MoreDrive}`) |
 | California 100 W high-gain tube guitar preamp (2x `TubeCircuit`, 39k cold clipper, CF, FMV TMB) | `Amps/CaliforniaPreamp.h` | `CaliforniaPreamp` (`Channel::{Normal, Drive, MoreDrive}`) |

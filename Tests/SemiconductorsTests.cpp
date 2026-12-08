@@ -81,11 +81,28 @@ void R3000MeetsItsCurve()
     CHECK(worst < 0.05);
 }
 
+void EvaluatePairMatchesScalar()
+{
+    DiodeModel model;
+    model.Prepare(semiconductors::k1N4148, -1.0, 10.0);
+    for (int i = -20; i <= 110; ++i)
+    {
+        const double v0 = i * 0.11, v1 = (110 - i) * 0.11;
+        const auto s0 = model.Evaluate(v0), s1 = model.Evaluate(v1);
+        const auto pair = model.EvaluatePair(math::Double2::Of(v0, v1));
+        CHECK(math::BitsOf(pair.current[0]) == math::BitsOf(s0.current));
+        CHECK(math::BitsOf(pair.current[1]) == math::BitsOf(s1.current));
+        CHECK(math::BitsOf(pair.slope[0]) == math::BitsOf(s0.slope));
+        CHECK(math::BitsOf(pair.slope[1]) == math::BitsOf(s1.slope));
+    }
+}
+
 } // namespace
 
 int main()
 {
     TableFollowsTheLaw();
     R3000MeetsItsCurve();
+    EvaluatePairMatchesScalar();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Semiconductors");
 }

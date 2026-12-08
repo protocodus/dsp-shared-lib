@@ -579,6 +579,37 @@ void DirtyGuardSkipsRedundantDiscretise()
     CHECK(circuit.Version() == v0 + 1);
 }
 
+void PartialReadyKeepsLazyDiagnosticOutputExact()
+{
+    LinearCircuit<4, 2, 1, 3> ref, partial;
+    for (auto* c : {&ref, &partial})
+    {
+        c->AddVoltageInput(1);
+        c->AddResistor(1, 2, 10e3);
+        c->AddCapacitor(2, 0, 22e-9);
+        c->AddResistor(2, 3, 22e3);
+        c->AddCapacitor(3, 0, 10e-9);
+        c->AddVoltageOutput(2);
+        c->AddVoltageOutput(3);
+        c->AddVoltageOutput(1, 3);
+        c->Prepare(kRate);
+    }
+    for (int n = 0; n < 32; ++n)
+    {
+        const double u = std::sin(0.27 * n);
+        ref.Ready();
+        partial.ReadyFirst(1);
+        const auto saved = partial.SaveState();
+        ref.Advance(&u);
+        partial.Advance(&u);
+        CHECK(protocodus::dsp::math::BitsOf(partial.Output(0, &u))
+              == protocodus::dsp::math::BitsOf(ref.Output(0, &u)));
+        for (int o = 1; o < 3; ++o)
+            CHECK(protocodus::dsp::math::BitsOf(partial.OutputFrom(o, &u, saved))
+                  == protocodus::dsp::math::BitsOf(ref.Output(o, &u)));
+    }
+}
+
 } // namespace
 
 int main()
@@ -599,5 +630,6 @@ int main()
     StateSpaceStiffSwitchPoleAndSubspace();
     GatedPiezoPreampQuietGateAndParity();
     DirtyGuardSkipsRedundantDiscretise();
+    PartialReadyKeepsLazyDiagnosticOutputExact();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Circuits");
 }

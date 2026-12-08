@@ -42,6 +42,11 @@ struct DiodeCurrent
     double current = 0.0, slope = 0.0;
 };
 
+struct DiodeCurrentPair
+{
+    math::Double2 current {}, slope {};
+};
+
 class DiodeModel
 {
 public:
@@ -64,6 +69,12 @@ public:
     DiodeCurrent Evaluate(double v) const noexcept
     {
         const auto s = table.Evaluate(v);
+        return {s.value, s.slope};
+    }
+
+    DiodeCurrentPair EvaluatePair(math::Double2 v) const noexcept
+    {
+        const auto s = table.EvaluatePair(v);
         return {s.value, s.slope};
     }
 

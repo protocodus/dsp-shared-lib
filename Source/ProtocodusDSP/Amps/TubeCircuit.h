@@ -144,9 +144,15 @@ public:
     // After a pot or resistor change on Circuit(); cheap when nothing changed.
     void Update() noexcept { network.Update(); }
 
+    // Marks the end of per-sample runtime outputs; outputs added later are evaluated lazily on Output().
+    void MarkRuntimeOutputs() noexcept { readyOutputs = network.Outputs(); }
+
     void Process() noexcept
     {
-        network.Ready();
+        if (readyOutputs >= 0)
+            network.ReadyFirst(readyOutputs);
+        else
+            network.Ready();
         if (network.Version() != version)
             Refresh();
         // v = base + D x, where base holds everything but the tube currents.
@@ -172,11 +178,18 @@ public:
         }
         for (int k = 0; k < currentCount; ++k)
             u[currentInput[k]] = x[k];
+        if (readyOutputs >= 0)
+            prevState = network.SaveState();
         network.Advance(u.data());
     }
 
     // An output added on Circuit(), for this sample (after Process).
-    double Output(int output) const noexcept { return network.Output(output, u.data()); }
+    double Output(int output) const noexcept
+    {
+        if (readyOutputs >= 0 && output >= readyOutputs)
+            return network.OutputFrom(output, u.data(), prevState);
+        return network.Output(output, u.data());
+    }
 
     // A device's k-th current (Ip, Ig or Ip, Ig2, Ig1, or a grid load's Ig).
     double Current(int device, int k) const noexcept { return x[devices[device].firstCurrent + k]; }
@@ -230,6 +243,8 @@ public:
     void RestoreIdle(const IdleState& s) noexcept
     {
         network.RestoreState(s.networkState);
+        if (readyOutputs >= 0)
+            prevState = s.networkState;
         u = s.u;
         x = s.x;
         before = s.x;
@@ -261,6 +276,8 @@ public:
         for (int k = 0; k < currentCount; ++k)
             u[currentInput[k]] = x[k];
         network.Settle(u.data());
+        if (readyOutputs >= 0)
+            prevState = network.SaveState();
         version = -1;
         started = false;
     }
@@ -375,6 +392,39 @@ private:
         {
             const Device& device = devices[n];
             const int c = device.firstCurrent, s = device.firstSensed;
+            if ((device.kind == Kind::Pentode || device.kind == Kind::PentodeNoGrid)
+                && n + 1 < deviceCount && devices[n + 1].kind == device.kind
+                && device.pentode == devices[n + 1].pentode)
+            {
+                const Device& next = devices[n + 1];
+                const int cn = next.firstCurrent, sn = next.firstSensed;
+                const auto t = device.pentode->EvaluatePair(math::Double2::Of(voltage[s], voltage[sn]),
+                                                            math::Double2::Of(voltage[s + 1], voltage[sn + 1]),
+                                                            math::Double2::Of(voltage[s + 2], voltage[sn + 2]));
+                model[c] = t.plate[0];
+                model[cn] = t.plate[1];
+                model[c + 1] = t.screen[0];
+                model[cn + 1] = t.screen[1];
+                slope[c][s] = t.plateByGrid[0];
+                slope[cn][sn] = t.plateByGrid[1];
+                slope[c][s + 1] = t.plateByPlate[0];
+                slope[cn][sn + 1] = t.plateByPlate[1];
+                slope[c][s + 2] = t.plateByScreen[0];
+                slope[cn][sn + 2] = t.plateByScreen[1];
+                slope[c + 1][s] = t.screenByGrid[0];
+                slope[cn + 1][sn] = t.screenByGrid[1];
+                slope[c + 1][s + 2] = t.screenByScreen[0];
+                slope[cn + 1][sn + 2] = t.screenByScreen[1];
+                if (device.kind == Kind::Pentode)
+                {
+                    model[c + 2] = t.grid[0];
+                    model[cn + 2] = t.grid[1];
+                    slope[c + 2][s] = t.gridByGrid[0];
+                    slope[cn + 2][sn] = t.gridByGrid[1];
+                }
+                ++n;
+                continue;
+            }
             switch (device.kind)
             {
             case Kind::Triode:
@@ -520,12 +570,21 @@ private:
             }
             pivots[col] = pivot;
             if (pivot != col)
-                for (int k = col; k < n; ++k)
+            {
+                int k = col;
+                for (; k + 2 <= n; k += 2)
+                {
+                    const auto a = math::Double2::Load(&m[col][k]);
+                    math::Double2::Load(&m[pivot][k]).Store(&m[col][k]);
+                    a.Store(&m[pivot][k]);
+                }
+                if (k < n)
                 {
                     const double t = m[col][k];
                     m[col][k] = m[pivot][k];
                     m[pivot][k] = t;
                 }
+            }
             const double inverse = 1.0 / m[col][col];
             invDiag[col] = inverse;
             double* lrow = lu[col].data();
@@ -587,6 +646,44 @@ private:
             FactorBlock<0>();
     }
 
+    template <int FixedN>
+    void SubstituteLU(double* bInit, std::array<double, kMaxCurrents>& rhs) const noexcept
+    {
+        const int n = FixedN > 0 ? FixedN : activeCount;
+        static constexpr int kBuf = FixedN > 0 ? FixedN : kMaxCurrents;
+        double b[kBuf];
+        for (int r = 0; r < n; ++r)
+            b[r] = bInit[r];
+        for (int col = 0; col < n; ++col)
+        {
+            const int pivot = pivots[col];
+            if (pivot != col)
+            {
+                const double t = b[col];
+                b[col] = b[pivot];
+                b[pivot] = t;
+            }
+            const double bc = b[col];
+            const double* lcol = lowerCols[col].data();
+            const math::Double2 bcVec = math::Double2::Splat(bc);
+            int r = col + 1;
+            for (; r + 2 <= n; r += 2)
+                math::MulSub(math::Double2::Load(&b[r]), bcVec, math::Double2::Load(&lcol[r])).Store(&b[r]);
+            if (r < n)
+                b[r] -= lcol[r] * bc;
+        }
+        for (int r = n - 1; r >= 0; --r)
+        {
+            double sum = b[r];
+            const double* lrow = lu[r].data();
+            for (int k = r + 1; k < n; ++k)
+                sum -= lrow[k] * b[k];
+            b[r] = sum * invDiag[r];
+        }
+        for (int r = 0; r < n; ++r)
+            rhs[active[r]] = b[r];
+    }
+
     void Substitute(std::array<double, kMaxCurrents>& rhs) const noexcept
     {
         const int n = activeCount;
@@ -629,13 +726,27 @@ private:
             return;
         }
         double b[kMaxCurrents];
+        std::array<double, kMaxCurrents> rp;
+        for (int p = 0; p < passiveCount; ++p)
+            rp[p] = rhs[passive[p]];
         for (int r = 0; r < n; ++r)
         {
             const auto& row = jacobian[r];
             double sum = rhs[active[r]];
             for (int p = 0; p < passiveCount; ++p)
-                sum -= row[passive[p]] * rhs[passive[p]];
+                sum -= row[passive[p]] * rp[p];
             b[r] = sum;
+        }
+        if (n >= 5 && n <= 8)
+        {
+            switch (n)
+            {
+            case 5: if constexpr (kMaxCurrents >= 5) { SubstituteLU<5>(b, rhs); return; } break;
+            case 6: if constexpr (kMaxCurrents >= 6) { SubstituteLU<6>(b, rhs); return; } break;
+            case 7: if constexpr (kMaxCurrents >= 7) { SubstituteLU<7>(b, rhs); return; } break;
+            case 8: if constexpr (kMaxCurrents >= 8) { SubstituteLU<8>(b, rhs); return; } break;
+            default: break;
+            }
         }
         for (int col = 0; col < n; ++col)
         {
@@ -799,18 +910,65 @@ private:
         voltageLast = voltage;
     }
 
+    template <bool AddToOut>
+    static double Accum1(double init, double s0, double i0) noexcept
+    {
+        double sum = AddToOut ? init : 0.0;
+        sum += s0 * i0;
+        return sum;
+    }
+    template <bool AddToOut>
+    static double Accum2(double init, double s0, double i0, double s1, double i1) noexcept
+    {
+        double sum = AddToOut ? init : 0.0;
+        sum += s0 * i0;
+        sum += s1 * i1;
+        return sum;
+    }
+    template <bool AddToOut>
+    static double Accum3(double init, double s0, double i0, double s1, double i1, double s2, double i2) noexcept
+    {
+        double sum = AddToOut ? init : 0.0;
+        sum += s0 * i0;
+        sum += s1 * i1;
+        sum += s2 * i2;
+        return sum;
+    }
+
+    template <bool AddToOut>
+    void ApplySlopes(const double* in, double* out) const noexcept
+    {
+        for (int n = 0; n < deviceCount; ++n)
+        {
+            const Device& device = devices[n];
+            const int c = device.firstCurrent, s = device.firstSensed;
+            switch (device.kind)
+            {
+            case Kind::Triode:
+                out[c] = Accum2<AddToOut>(out[c], slope[c][s], in[s], slope[c][s + 1], in[s + 1]);
+                out[c + 1] = Accum1<AddToOut>(out[c + 1], slope[c + 1][s], in[s]);
+                break;
+            case Kind::Pentode:
+            case Kind::PentodeNoGrid:
+                out[c] = Accum3<AddToOut>(out[c], slope[c][s], in[s], slope[c][s + 1], in[s + 1], slope[c][s + 2], in[s + 2]);
+                out[c + 1] = Accum3<AddToOut>(out[c + 1], slope[c + 1][s], in[s], slope[c + 1][s + 1], in[s + 1], slope[c + 1][s + 2], in[s + 2]);
+                if (device.kind == Kind::Pentode)
+                    out[c + 2] = Accum1<AddToOut>(out[c + 2], slope[c + 2][s], in[s]);
+                break;
+            case Kind::TriodeGrid:
+            case Kind::PentodeGrid:
+            case Kind::Diode:
+                out[c] = Accum1<AddToOut>(out[c], slope[c][s], in[s]);
+                break;
+            }
+        }
+    }
+
     // r through J_v^-1 at the last factors and slopes, in place.
     void ThroughVoltageJacobian(std::array<double, 2 * kSensedPairs>& r) noexcept
     {
         std::array<double, kMaxCurrents> z;
-        for (int k = 0; k < currentCount; ++k)
-        {
-            const Device& device = devices[owner[k]];
-            double sum = 0.0;
-            for (int q = device.firstSensed; q < device.firstSensed + device.sensedPairs; ++q)
-                sum += slope[k][q] * r[q];
-            z[k] = sum;
-        }
+        ApplySlopes<false>(r.data(), z.data());
         Substitute(z);
         gain.MultiplyAdd(r.data(), z.data(), currentCount, r.data(), (sensedCount + 1) / 2);
     }
@@ -862,14 +1020,7 @@ private:
                 // Newton's next step would be of the order of this one's
                 // square times the curvature: the currents follow their
                 // slopes, unchecked.
-                for (int k = 0; k < currentCount; ++k)
-                {
-                    const Device& device = devices[owner[k]];
-                    double sum = model[k];
-                    for (int q = device.firstSensed; q < device.firstSensed + device.sensedPairs; ++q)
-                        sum += slope[k][q] * step[q];
-                    model[k] = sum;
-                }
+                ApplySlopes<true>(step.data(), model.data());
                 for (int s = 0; s < sensedCount; ++s)
                     voltage[s] = start[s] + step[s];
                 settled = true;
@@ -948,7 +1099,8 @@ private:
     std::array<double, MaxInputs + kMaxCurrents> u {};
     std::array<double, kMaxCurrents> x {}, before {}, model {};
     std::array<int, MaxInputs> external {};
-    int externalCount = 0, version = -1;
+    int externalCount = 0, version = -1, readyOutputs = -1;
+    typename Network::State prevState {};
 
     // base and voltage are padded to whole pairs for Linearise.
     std::array<double, 2 * kSensedPairs> base {};

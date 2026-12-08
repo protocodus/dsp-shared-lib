@@ -21,6 +21,7 @@
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/HermiteTable.h"
+#include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Semiconductors/Diode.h"
 
 namespace protocodus::dsp::tubes {
@@ -65,6 +66,14 @@ struct PentodeCurrents
     double gridByGrid = 0.0;
 };
 
+struct PentodeCurrentsPair
+{
+    math::Double2 plate {}, screen {}, grid {};
+    math::Double2 plateByGrid {}, plateByPlate {}, plateByScreen {};
+    math::Double2 screenByGrid {}, screenByScreen {};
+    math::Double2 gridByGrid {};
+};
+
 class PentodeModel
 {
 public:
@@ -96,41 +105,96 @@ public:
     {
         const PentodeParameters& p = parameters;
         const double screenVolts = math::Max(vg2k, 1.0);
+        const double z = screenVolts * invMu + vg1k;
+        double screenPower = 0.0, zPower = 0.0;
+        if (vpk > 0.0 && z > 0.0)
+        {
+            const math::Double2 powers = math::Exp(p.ex * math::Log(math::Double2::Of(screenVolts, z)));
+            screenPower = powers[0];
+            zPower = powers[1];
+        }
+        else
+        {
+            if (vpk > 0.0)
+                screenPower = math::Exp(p.ex * math::Log(screenVolts)); // Vg2k^Ex
+            if (z > 0.0)
+                zPower = math::Exp(p.ex * math::Log(z));
+        }
         // A plate below its cathode collects no electrons. Koren fitted the
         // arctangent to plates above it; below, it would run the current
         // backwards and make the tube a source of power.
         PentodeCurrents out;
         if (vpk > 0.0)
+            EvaluatePlate(vg1k, vpk, screenVolts, screenPower, out);
+        if (z > 0.0)
+            EvaluateScreen(z, zPower, out);
+        const auto g = grid.Evaluate(vg1k);
+        out.grid = g.current;
+        out.gridByGrid = g.slope;
+        return out;
+    }
+
+    PentodeCurrentsPair EvaluatePair(math::Double2 vg1k, math::Double2 vpk, math::Double2 vg2k) const noexcept
+    {
+        const PentodeParameters& p = parameters;
+        const math::Double2 screenVolts = math::Max(vg2k, math::Double2::Splat(1.0));
+        PentodeCurrentsPair out;
+        if (vpk[0] > 0.0 && vpk[1] > 0.0)
         {
-            const double invScreen = 1.0 / screenVolts;
-            const double t = vg1k * invScreen;
-            const auto h = drive.Evaluate(t);
-            const double screenPower = math::Exp(p.ex * math::Log(screenVolts)); // Vg2k^Ex
-            const double e1Power = math::Max(h.value, 0.0) * screenPower;         // E1^Ex
-            const double u = vpk * invKvb;
-            const double angle = math::Atan(u);
-            const double angleSlope = invKvb / (1.0 + u * u);
-            const double scale = twoOverKg1 * e1Power;
+            const math::Double2 invScreen = 1.0 / screenVolts;
+            const math::Double2 t = vg1k * invScreen;
+            const auto h = drive.EvaluatePair(t);
+            const math::Double2 screenPower = math::Exp(p.ex * math::Log(screenVolts));
+            const math::Double2 e1Power = math::Max(h.value, math::Double2::Splat(0.0)) * screenPower;
+            const math::Double2 u = vpk * invKvb;
+            const math::Double2 angle = math::Atan(u);
+            const math::Double2 angleSlope = invKvb / math::MulAdd(math::Double2::Splat(1.0), u, u);
+            const math::Double2 scale = twoOverKg1 * e1Power;
             out.plate = scale * angle;
             out.plateByPlate = scale * angleSlope;
-            // dE1^Ex/dVg1k = Vg2k^Ex h'(t) / Vg2k; dE1^Ex/dVg2k = Ex E1^Ex / Vg2k - Vg2k^Ex h'(t) t / Vg2k
-            const double byGrid = screenPower * h.slope * invScreen;
-            const double byScreen = p.ex * e1Power * invScreen - byGrid * t;
-            const double twoOverKg1Angle = twoOverKg1 * angle;
+            const math::Double2 byGrid = screenPower * h.slope * invScreen;
+            const math::Double2 byScreen = math::MulAdd(-(byGrid * t), p.ex * e1Power, invScreen);
+            const math::Double2 twoOverKg1Angle = twoOverKg1 * angle;
             out.plateByGrid = twoOverKg1Angle * byGrid;
             out.plateByScreen = twoOverKg1Angle * byScreen;
         }
-
-        const double z = screenVolts * invMu + vg1k;
-        if (z > 0.0)
+        else
         {
-            const double zPower = math::Exp(p.ex * math::Log(z));
+            for (int lane = 0; lane < 2; ++lane)
+                if (vpk[lane] > 0.0)
+                {
+                    PentodeCurrents s;
+                    EvaluatePlate(vg1k[lane], vpk[lane], screenVolts[lane],
+                                  math::Exp(p.ex * math::Log(screenVolts[lane])), s);
+                    out.plate.v[lane] = s.plate;
+                    out.plateByGrid.v[lane] = s.plateByGrid;
+                    out.plateByPlate.v[lane] = s.plateByPlate;
+                    out.plateByScreen.v[lane] = s.plateByScreen;
+                }
+        }
+
+        const math::Double2 z = math::MulAdd(vg1k, screenVolts, math::Double2::Splat(invMu));
+        if (z[0] > 0.0 && z[1] > 0.0)
+        {
+            const math::Double2 zPower = math::Exp(p.ex * math::Log(z));
             out.screen = zPower * invKg2;
             out.screenByGrid = p.ex * out.screen / z;
             out.screenByScreen = out.screenByGrid * invMu;
         }
+        else
+        {
+            for (int lane = 0; lane < 2; ++lane)
+                if (z[lane] > 0.0)
+                {
+                    PentodeCurrents s;
+                    EvaluateScreen(z[lane], math::Exp(p.ex * math::Log(z[lane])), s);
+                    out.screen.v[lane] = s.screen;
+                    out.screenByGrid.v[lane] = s.screenByGrid;
+                    out.screenByScreen.v[lane] = s.screenByScreen;
+                }
+        }
 
-        const auto g = grid.Evaluate(vg1k);
+        const auto g = grid.EvaluatePair(vg1k);
         out.grid = g.current;
         out.gridByGrid = g.slope;
         return out;
@@ -139,6 +203,34 @@ public:
     const PentodeParameters& Parameters() const noexcept { return parameters; }
 
 private:
+    void EvaluatePlate(double vg1k, double vpk, double screenVolts, double screenPower,
+                       PentodeCurrents& out) const noexcept
+    {
+        const PentodeParameters& p = parameters;
+        const double invScreen = 1.0 / screenVolts;
+        const double t = vg1k * invScreen;
+        const auto h = drive.Evaluate(t);
+        const double e1Power = math::Max(h.value, 0.0) * screenPower; // E1^Ex
+        const double u = vpk * invKvb;
+        const double angle = math::Atan(u);
+        const double angleSlope = invKvb / (1.0 + u * u);
+        const double scale = twoOverKg1 * e1Power;
+        out.plate = scale * angle;
+        out.plateByPlate = scale * angleSlope;
+        // dE1^Ex/dVg1k = Vg2k^Ex h'(t) / Vg2k; dE1^Ex/dVg2k = Ex E1^Ex / Vg2k - Vg2k^Ex h'(t) t / Vg2k
+        const double byGrid = screenPower * h.slope * invScreen;
+        const double byScreen = p.ex * e1Power * invScreen - byGrid * t;
+        const double twoOverKg1Angle = twoOverKg1 * angle;
+        out.plateByGrid = twoOverKg1Angle * byGrid;
+        out.plateByScreen = twoOverKg1Angle * byScreen;
+    }
+
+    void EvaluateScreen(double z, double zPower, PentodeCurrents& out) const noexcept
+    {
+        out.screen = zPower * invKg2;
+        out.screenByGrid = parameters.ex * out.screen / z;
+        out.screenByScreen = out.screenByGrid * invMu;
+    }
     using Table = math::HermiteTable<1024>;
     // Koren's grid diode: Is 1 nA (reported, his DX model), at room
     // temperature (kT/q at 300 K).

@@ -1045,7 +1045,7 @@ void SimdExtensions()
     // Vectorized math against scalar FastMath
     const double inf = std::numeric_limits<double>::infinity();
     const double nan = std::numeric_limits<double>::quiet_NaN();
-    const double dSamples[] = {-30.0, -5.0, -0.9, -0.25, -0.0, 0.0, 0.25, 0.9, 5.0, 30.0, inf, -inf, nan, 1.0e-310};
+    const double dSamples[] = {-30.0, -5.0, -2.5, -0.9, -0.67, -0.25, -0.0, 0.0, 0.25, 0.66, 0.67, 0.9, 2.4142, 2.5, 5.0, 30.0, 120.0, inf, -inf, nan, 1.0e-310};
     for (double a : dSamples)
     {
         for (double b : dSamples)
@@ -1056,8 +1056,10 @@ void SimdExtensions()
             const m::Double2 thf = m::TanhFast(x);
             const m::Double2 ex = m::Exp(x);
             const m::Double2 ex2 = m::Exp2(x);
+            const m::Double2 lg = m::Log(x);
             const m::Double2 lg2 = m::Log2(x);
             const m::Double2 lg2f = m::Log2Fast(x);
+            const m::Double2 at = m::Atan(x);
             const m::Double2 dbg = m::DecibelsToGain(x);
             const m::Double2 gdb = m::GainToDecibels(x);
             CHECK(SameBits(th[0], m::Tanh(a)) && SameBits(th[1], m::Tanh(b)));
@@ -1065,8 +1067,10 @@ void SimdExtensions()
             CHECK(SameBits(thf[0], m::TanhFast(a)) && SameBits(thf[1], m::TanhFast(b)));
             CHECK(SameBits(ex[0], m::Exp(a)) && SameBits(ex[1], m::Exp(b)));
             CHECK(SameBits(ex2[0], m::Exp2(a)) && SameBits(ex2[1], m::Exp2(b)));
+            CHECK(SameBits(lg[0], m::Log(a)) && SameBits(lg[1], m::Log(b)));
             CHECK(SameBits(lg2[0], m::Log2(a)) && SameBits(lg2[1], m::Log2(b)));
             CHECK(SameBits(lg2f[0], m::Log2Fast(a)) && SameBits(lg2f[1], m::Log2Fast(b)));
+            CHECK(SameBits(at[0], m::Atan(a)) && SameBits(at[1], m::Atan(b)));
             CHECK(SameBits(dbg[0], m::DecibelsToGain(a)) && SameBits(dbg[1], m::DecibelsToGain(b)));
             CHECK(SameBits(gdb[0], m::GainToDecibels(a)) && SameBits(gdb[1], m::GainToDecibels(b)));
         }

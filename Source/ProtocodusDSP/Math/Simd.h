@@ -290,6 +290,13 @@ inline Double2 Abs(Double2 x) noexcept
     return {(Double2::Lanes)((Bits)x.v & Bits{0x7fffffffffffffffu, 0x7fffffffffffffffu})};
 }
 
+inline Double2 Copysign(Double2 mag, Double2 sgn) noexcept
+{
+    typedef std::uint64_t Bits __attribute__((vector_size(16)));
+    return {(Double2::Lanes)(((Bits)mag.v & Bits{0x7fffffffffffffffull, 0x7fffffffffffffffull})
+                             | ((Bits)sgn.v & Bits{0x8000000000000000ull, 0x8000000000000000ull}))};
+}
+
 inline Double2 FlushDenormal(Double2 x) noexcept
 {
     const Double2 threshold = Double2::Splat(1.0e-100);
@@ -575,6 +582,10 @@ inline Float4 Clamp(Float4 x, Float4 low, Float4 high) noexcept
              Clamp(x.v[2], low.v[2], high.v[2]), Clamp(x.v[3], low.v[3], high.v[3])}};
 }
 inline Double2 Abs(Double2 x) noexcept { return {{Abs(x.v[0]), Abs(x.v[1])}}; }
+inline Double2 Copysign(Double2 mag, Double2 sgn) noexcept
+{
+    return {{Copysign(mag.v[0], sgn.v[0]), Copysign(mag.v[1], sgn.v[1])}};
+}
 inline Double2 FlushDenormal(Double2 x) noexcept
 {
     return {{FlushDenormal(x.v[0]), FlushDenormal(x.v[1])}};
@@ -1232,17 +1243,18 @@ inline Double2 Exp(Double2 x) noexcept
     {
         constexpr double kShifter = 6755399441055744.0;
         const Double2 shifter = Double2::Splat(kShifter);
-        const Double2 sum = x * (128.0 * kLog2e) + shifter;
+        const Double2 sum = MulAdd(shifter, x, Double2::Splat(128.0 * kLog2e));
         const Double2 kf = sum - shifter;
         std::uint64_t sumBits[2] {};
         MemCopy(sumBits, &sum, sizeof sumBits);
         const std::uint64_t shifterBits = BitsOf(kShifter);
         const std::int64_t k0 = static_cast<std::int64_t>(sumBits[0] - shifterBits);
         const std::int64_t k1 = static_cast<std::int64_t>(sumBits[1] - shifterBits);
-        const Double2 r = (x - kf * (detail::kLn2Hi / 128.0)) - kf * (detail::kLn2Lo / 128.0);
+        const Double2 r = MulSub(MulSub(x, kf, Double2::Splat(detail::kLn2Hi / 128.0)),
+                                 kf, Double2::Splat(detail::kLn2Lo / 128.0));
         const Double2 r2 = r * r;
-        const Double2 p = r + r2 * (MulAdd(Double2::Splat(0.5), r, Double2::Splat(1.0 / 6.0))
-                                    + r2 * MulAdd(Double2::Splat(1.0 / 24.0), r, Double2::Splat(1.0 / 120.0)));
+        const Double2 p = MulAdd(r, r2, MulAdd(Double2::Splat(0.5), r, Double2::Splat(1.0 / 6.0))
+                                        + r2 * MulAdd(Double2::Splat(1.0 / 24.0), r, Double2::Splat(1.0 / 120.0)));
         return detail::FromExp2Table(k0, k1, p);
     }
     return Double2::Of(Exp(x.v[0]), Exp(x.v[1]));
@@ -1270,6 +1282,72 @@ inline Double2 Log2(Double2 x) noexcept
         return sum + (carry + (vLo + lo + tail * kLog2e));
     }
     return Double2::Of(Log2(x.v[0]), Log2(x.v[1]));
+}
+
+inline Double2 Log(Double2 x) noexcept
+{
+    if (x.v[0] > 0.0 && x.v[0] < detail::kInfinity && x.v[1] > 0.0 && x.v[1] < detail::kInfinity)
+    {
+        const detail::LogParts r0 = detail::ReduceLog(x.v[0], detail::kLogTable);
+        const detail::LogParts r1 = detail::ReduceLog(x.v[1], detail::kLogTable);
+        const Double2 e = Double2::Of(r0.e, r1.e);
+        const Double2 hi = MulAdd(Double2::Of(r0.hi, r1.hi), e, Double2::Splat(detail::kLn2Hi));
+        const Double2 u = Double2::Of(r0.u, r1.u);
+        const Double2 lo = Double2::Of(r0.lo, r1.lo);
+        const Double2 sum = hi + u;
+        const Double2 carry = (hi - sum) + u;
+        const Double2 u2 = u * u;
+        const Double2 t0 = MulAdd(Double2::Splat(-0.5), u, Double2::Splat(1.0 / 3.0));
+        const Double2 t1 = MulAdd(Double2::Splat(-0.25), u, Double2::Splat(0.2));
+        const Double2 t2 = MulSub(MulAdd(Double2::Splat(-1.0 / 6.0), u, Double2::Splat(1.0 / 7.0)),
+                                  u2, Double2::Splat(0.125));
+        const Double2 tail = u2 * MulAdd(t0, u2, MulAdd(t1, u2, t2));
+        return sum + (carry + (MulAdd(lo, e, Double2::Splat(detail::kLn2Lo)) + tail));
+    }
+    return Double2::Of(Log(x.v[0]), Log(x.v[1]));
+}
+
+inline Double2 Atan(Double2 x) noexcept
+{
+    const auto prep = [](double a, double& base, double& t, double& extra) noexcept {
+        if (a > 2.41421356237309504880)
+        {
+            base = kHalfPi;
+            t = -1.0 / a;
+            extra = 6.123233995736765886130e-17;
+        }
+        else if (a > 0.66)
+        {
+            base = 0.25 * kPi;
+            t = (a - 1.0) / (a + 1.0);
+            extra = 0.5 * 6.123233995736765886130e-17;
+        }
+        else
+        {
+            base = 0.0;
+            t = a;
+            extra = 0.0;
+        }
+    };
+    const Double2 ax = Abs(x);
+    double b0 = 0.0, b1 = 0.0, t0 = 0.0, t1 = 0.0, e0 = 0.0, e1 = 0.0;
+    prep(ax.v[0], b0, t0, e0);
+    prep(ax.v[1], b1, t1, e1);
+    const Double2 base = Double2::Of(b0, b1);
+    const Double2 t = Double2::Of(t0, t1);
+    const Double2 extra = Double2::Of(e0, e1);
+    const Double2 z = t * t;
+    Double2 p = MulAdd(Double2::Splat(-1.615753718733365076637e1), z, Double2::Splat(-8.750608600031904122785e-1));
+    p = MulAdd(Double2::Splat(-7.500855792314704667340e1), p, z);
+    p = MulAdd(Double2::Splat(-1.228866684490136173410e2), p, z);
+    p = MulAdd(Double2::Splat(-6.485021904942025371773e1), p, z);
+    Double2 q = z + 2.485846490142306297962e1;
+    q = MulAdd(Double2::Splat(1.650270098316988542046e2), q, z);
+    q = MulAdd(Double2::Splat(4.328810604912902668951e2), q, z);
+    q = MulAdd(Double2::Splat(4.853903996359136964868e2), q, z);
+    q = MulAdd(Double2::Splat(1.945506571482613964425e2), q, z);
+    const Double2 result = base + (MulAdd(t, t * z, p / q) + extra);
+    return Copysign(result, x);
 }
 
 inline Double2 TanhFast(Double2 x) noexcept

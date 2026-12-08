@@ -97,6 +97,8 @@ public:
         AccumulateCore<1>(src, x, columns, nullptr, dst, pairCount);
     }
 
+    math::Double2 Pair(int p, int column) const noexcept { return math::Double2::Load(&pairs[p][2 * column]); }
+
 private:
     template <int Mode>
     void AccumulateCore(const double* src, const double* x, int columns, math::Double2* sums, double* dst,
@@ -158,8 +160,6 @@ private:
             storeOut(p, s);
         }
     }
-
-    math::Double2 Pair(int p, int column) const noexcept { return math::Double2::Load(&pairs[p][2 * column]); }
 
     std::array<std::array<double, 2 * Columns>, kPairs> pairs {};
 };
@@ -362,7 +362,13 @@ public:
 
     // ---- Running it (per sample) ----------------------------------------
 
-    // Computes this sample's offsets C J; call once before reading outputs.
+    // Computes the first `count` sample offsets C J; call once before reading outputs.
+    void ReadyFirst(int count) noexcept
+    {
+        c.Multiply(history.data(), reactiveCount, offset.data(), (count + 1) / 2);
+    }
+
+    // Computes all sample offsets C J; call once before reading outputs.
     void Ready() noexcept
     {
         c.Multiply(history.data(), reactiveCount, offset.data(), (outputCount + 1) / 2);
@@ -375,6 +381,17 @@ public:
     double Output(int o, const double* u) const noexcept
     {
         double y = offset[o];
+        for (int i = 0; i < inputCount; ++i)
+            y += d[o][i] * u[i];
+        return y;
+    }
+
+    // Output o evaluated directly from an explicitly saved pre-Advance state.
+    double OutputFrom(int o, const double* u, const State& state) const noexcept
+    {
+        double y = 0.0;
+        for (int k = 0; k < reactiveCount; ++k)
+            y += c(o, k) * state[k];
         for (int i = 0; i < inputCount; ++i)
             y += d[o][i] * u[i];
         return y;
