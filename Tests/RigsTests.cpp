@@ -830,6 +830,57 @@ void IndependentAmpAndCabinetModes()
     double d0 = 0.0, d1 = 0.0;
     field->Process(0.0, d0, d1);
     CHECK(d0 == 0.0 && d1 == 0.0);
+
+    // Regression: switching AmpStage OFF -> ON -> OFF on a live tone has no bypass-boundary click
+    // and cab-only mode reports zero oversampler latency.
+    {
+        auto swStage = std::make_unique<rigs::AmpStage>();
+        swStage->Prepare(48000.0, gtrCfg);
+        rigs::AmpStageSettings cabOnly;
+        cabOnly.on = false;
+        cabOnly.cabinetOn = true;
+        swStage->SetSettings(cabOnly);
+        CHECK(swStage->DelaySamples() == 0);
+        rigs::AmpStageSettings off;
+        swStage->SetSettings(off);
+        swStage->Reset();
+        CHECK(swStage->DelaySamples() == 0);
+
+        constexpr int nSeg = 4800;
+        std::vector<float> sig(nSeg), l(nSeg), r(nSeg);
+        for (int i = 0; i < nSeg; ++i)
+            sig[static_cast<std::size_t>(i)] = static_cast<float>(0.5 * std::sin(2.0 * kPi * 220.0 * i / 48000.0));
+        swStage->Process(sig.data(), l.data(), r.data(), nSeg);
+        float maxSigStep = 0.0f;
+        for (int i = 1; i < nSeg; ++i)
+            maxSigStep = std::max(maxSigStep, std::fabs(l[static_cast<std::size_t>(i)] - l[static_cast<std::size_t>(i - 1)]));
+
+        rigs::AmpStageSettings on;
+        on.on = true;
+        on.cabinetOn = true;
+        swStage->SetSettings(on);
+        CHECK(swStage->DelaySamples() == 11);
+        float prevLast = l.back();
+        swStage->Process(sig.data(), l.data(), r.data(), nSeg);
+        float switchOnStep = std::fabs(l.front() - prevLast);
+        for (int i = 1; i < 1024; ++i)
+            switchOnStep = std::max(switchOnStep, std::fabs(l[static_cast<std::size_t>(i)] - l[static_cast<std::size_t>(i - 1)]));
+        // Measure steady-state wet playing step on the second half (after warmup + fade).
+        swStage->Process(sig.data(), l.data(), r.data(), nSeg);
+        float wetSigStep = 0.0f;
+        for (int i = 1; i < nSeg; ++i)
+            wetSigStep = std::max(wetSigStep, std::fabs(l[static_cast<std::size_t>(i)] - l[static_cast<std::size_t>(i - 1)]));
+
+        swStage->SetSettings(off);
+        prevLast = l.back();
+        swStage->Process(sig.data(), l.data(), r.data(), nSeg);
+        float switchOffStep = std::fabs(l.front() - prevLast);
+        for (int i = 1; i < 1024; ++i)
+            switchOffStep = std::max(switchOffStep, std::fabs(l[static_cast<std::size_t>(i)] - l[static_cast<std::size_t>(i - 1)]));
+        const float maxPlayingStep = std::max(maxSigStep, wetSigStep);
+        CHECK(switchOnStep <= 1.5f * maxPlayingStep + 1.0e-3f);
+        CHECK(switchOffStep <= 1.5f * maxPlayingStep + 1.0e-3f);
+    }
 }
 
 } // namespace
