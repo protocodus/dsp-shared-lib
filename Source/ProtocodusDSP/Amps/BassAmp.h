@@ -88,8 +88,8 @@ public:
         toneBassPot = toneStack.AddPot(4, 3, 2, 500e3, circuits::Taper::Linear, 0.5);
         toneStack.AddResistor(3, 7, 180e3);
 
-        toneStack.AddCapacitor(1, 5, 820e-12);
-        toneStack.AddCapacitor(6, 0, 820e-12);
+        toneStack.AddCapacitor(1, 5, 1.5e-9);
+        toneStack.AddCapacitor(6, 0, 1.5e-9);
         toneStack.AddResistor(6, 0, 10e6); // DC reference for MNA stability
         toneTreblePot = toneStack.AddPot(6, 7, 5, 500e3, circuits::Taper::Linear, 0.5);
         toneStack.AddResistor(7, 0, 2.2e6);
@@ -501,26 +501,26 @@ private:
         // Trim/focus active mid and contour using SetCoefficients (never wipes z1/z2!).
         const double bDb = (controls.bass - 0.5) * 4.0;
         const double mDb = (controls.middle - 0.5) * 14.0;
-        const double tDb = (controls.treble - 0.5) * 4.0;
+        const double tDb = (controls.treble - 0.5) * 5.0;
         const double c = controls.contour - 0.5;
 
         if (model == BassModel::TubeStudio)
         {
             bassFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 65.0, 0.55, bDb, rate));
             midFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 340.0, 0.75, mDb, rate));
-            trebleFilter.SetCoefficients(filters::Design(filters::Shape::HighShelf, 1500.0, 0.65, tDb, rate));
+            trebleFilter.SetCoefficients(filters::Design(filters::Shape::HighShelf, 1200.0, 0.65, tDb, rate));
         }
         else if (model == BassModel::RockStack)
         {
             bassFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 75.0, 0.60, bDb, rate));
             midFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 420.0, 0.85, mDb + 0.8, rate));
-            trebleFilter.SetCoefficients(filters::Design(filters::Shape::HighShelf, 1800.0, 0.70, tDb, rate));
+            trebleFilter.SetCoefficients(filters::Design(filters::Shape::HighShelf, 1600.0, 0.70, tDb, rate));
         }
         else
         {
             bassFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 75.0, 0.65, bDb, rate));
             midFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 400.0, 0.85, mDb, rate));
-            trebleFilter.SetCoefficients(filters::Design(filters::Shape::HighShelf, 2000.0, 0.70, tDb, rate));
+            trebleFilter.SetCoefficients(filters::Design(filters::Shape::HighShelf, 1800.0, 0.70, tDb, rate));
         }
         contourMid.SetCoefficients(filters::Design(filters::Shape::Peak, 420.0, 0.70, -7.5 * c, rate));
         contourHigh.SetCoefficients(filters::Design(filters::Shape::HighShelf, 2400.0, 0.70, 4.0 * c, rate));
