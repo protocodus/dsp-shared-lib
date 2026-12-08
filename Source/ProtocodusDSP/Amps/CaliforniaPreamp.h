@@ -47,18 +47,18 @@ public:
         ApplyControls();
 
         const Channel chosen = channel;
-        for (Channel c : {Channel::Normal, Channel::MoreDrive})
+        for (Channel c : {Channel::Normal, Channel::Drive, Channel::MoreDrive})
         {
             channel = c;
             ApplyChannel();
             second.Prepare(rate);
             second.Process();
-            v1bMiller[c == Channel::MoreDrive] = Miller(second.IncrementalGain(secondIn, v2aPlate));
+            v1bMiller[static_cast<int>(c)] = Miller(second.IncrementalGain(secondIn, v2aPlate));
         }
         channel = chosen;
         ApplyChannel();
         second.Prepare(rate);
-        first.Circuit().SetReactance(v1bMillerCap, v1bMiller[channel == Channel::MoreDrive]);
+        first.Circuit().SetReactance(v1bMillerCap, v1bMiller[static_cast<int>(channel)]);
         first.Prepare(rate);
         Settle();
     }
@@ -75,7 +75,7 @@ public:
             return;
         channel = c;
         ApplyChannel();
-        first.Circuit().SetReactance(v1bMillerCap, v1bMiller[channel == Channel::MoreDrive]);
+        first.Circuit().SetReactance(v1bMillerCap, v1bMiller[static_cast<int>(channel)]);
         first.Update();
         second.Update();
     }
@@ -126,7 +126,7 @@ public:
         second.RestoreIdle(idleSecond);
         first.SetCathode(v2aLoad, second.Output(v2aCathode));
         ApplyChannel();
-        first.Circuit().SetReactance(v1bMillerCap, v1bMiller[channel == Channel::MoreDrive]);
+        first.Circuit().SetReactance(v1bMillerCap, v1bMiller[static_cast<int>(channel)]);
         ApplyControls();
         first.Update();
         second.Update();
@@ -267,7 +267,7 @@ private:
     double rate = 48000.0;
     Channel channel = Channel::Normal;
     Controls controls {};
-    double v1bMiller[2] {};
+    double v1bMiller[3] {};
 
     TubeCircuit<13, 13, 2, 2, 5> first;
     TubeCircuit<13, 10, 2, 4, 4> second;

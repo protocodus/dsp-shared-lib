@@ -195,7 +195,7 @@ public:
             SupplyInputs(rectifierVolts);
             // Settled, a sample reads the steady voltages; settle again so
             // that sample leaves no trace.
-            double y[5];
+            double y[5] {};
             supply.Settle(supplyInputs);
             supply.Process(supplyInputs, y);
             supply.Settle(supplyInputs);
@@ -489,7 +489,7 @@ private:
     void RunSupply() noexcept
     {
         SupplyInputs(rectifierTop + d.windingResistance * RectifierCurrent(rectifierTop));
-        double y[5];
+        double y[5] {};
         supply.Process(supplyInputs, y);
         for (int k = 0; k < 4; ++k)
             supplyVolts[k] = y[k];
@@ -498,7 +498,7 @@ private:
 
     PushPullDesign d {};
     // 4 tubes and 2 diodes, 12 currents: the triodes' plates and grids, the
-    // pentodes' plates, screens and grids, the diodes. 21 reactive parts
+    // pentodes' plates, screens and grids, the diodes. Up to 23 reactive parts
     // with a speaker: 9 in the inverter (plateCap the tenth), 6 in the power
     // tubes, 2 in the transformer, 3 in the speaker.
     TubeCircuit<kNodes, 23, 5, 7, 12> amp;
