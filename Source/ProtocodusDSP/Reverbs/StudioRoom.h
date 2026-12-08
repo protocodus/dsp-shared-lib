@@ -165,15 +165,14 @@ public:
         sharePole = (1.0 - k) / (1.0 + k);
     }
 
+    // Strictly O(1) reset using valid-horizon tracking.
     void Clear() noexcept
     {
         const math::Double2 zero = math::Double2::Splat(0.0);
-        for (int n = 0; n < kLength; ++n)
-            for (int m = 0; m < 4; ++m)
-                lines[n][m] = zero;
         for (int m = 0; m < 4; ++m)
             state[m] = zero;
         head = 0;
+        samplesWritten = 0;
         shareIn = shareOut = 0.0;
     }
 
@@ -184,11 +183,17 @@ public:
         head = (head + 1) & (kLength - 1);
         for (int m = 0; m < 4; ++m)
         {
-            const double x0 = lines[(head - length[m]) & (kLength - 1)][m][0];
-            const double x1 = lines[(head - length[m + 4]) & (kLength - 1)][m][1];
+            const double x0 = (length[m] <= samplesWritten)
+                ? lines[(head - length[m]) & (kLength - 1)][m][0]
+                : 0.0;
+            const double x1 = (length[m + 4] <= samplesWritten)
+                ? lines[(head - length[m + 4]) & (kLength - 1)][m][1]
+                : 0.0;
             state[m] = math::FlushDenormal(math::MulAdd(gain[m] * math::Double2::Of(x0, x1), pole[m], state[m]));
         }
         Mix(state, input * inputGain, first, second);
+        if (samplesWritten < kLength)
+            ++samplesWritten;
         if (shared)
         {
             second = first;
@@ -249,12 +254,18 @@ private:
             math::Double2 v[4];
             for (int m = 0; m < 4; ++m)
             {
-                const double x0 = lines[(head - length[m]) & (kLength - 1)][m][0];
-                const double x1 = lines[(head - length[m + 4]) & (kLength - 1)][m][1];
+                const double x0 = (length[m] <= samplesWritten)
+                    ? lines[(head - length[m]) & (kLength - 1)][m][0]
+                    : 0.0;
+                const double x1 = (length[m + 4] <= samplesWritten)
+                    ? lines[(head - length[m + 4]) & (kLength - 1)][m][1]
+                    : 0.0;
                 v[m] = bass[m] * math::Double2::Of(x0, x1);
             }
             double first = 0.0, second = 0.0;
             Mix(v, n == 0 ? 1.0 : 0.0, first, second);
+            if (samplesWritten < kLength)
+                ++samplesWritten;
             energy += 0.5 * (first * first + second * second);
         }
         return energy;
@@ -265,6 +276,7 @@ private:
     math::Double2 gain[4] {}, pole[4] {}, bass[4] {}, state[4] {};
     math::Double2 lines[kLength][4] {};
     int head = 0;
+    int samplesWritten = 0;
     double inputGain = 1.0;
     bool shared = true;
     double shareGain = 0.0, sharePole = 0.0, shareIn = 0.0, shareOut = 0.0;

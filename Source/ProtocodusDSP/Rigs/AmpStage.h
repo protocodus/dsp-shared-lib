@@ -93,6 +93,8 @@ public:
         up.Clear();
         down.Clear();
         downDirect.Clear();
+        dryDelay.fill(0.0);
+        dryWrite = 0;
         rig.Reset();
         ampMix = 0.0;
         cabMix = 0.0;
@@ -122,6 +124,7 @@ public:
 
     const AmpStageSettings& Settings() const noexcept { return current; }
     bool Engaged() const noexcept { return current.on || current.cabinetOn || ampMix > 0.0 || cabMix > 0.0; }
+    int DelaySamples() const noexcept { return (Engaged() && factor == 2) ? KaiserHalfband2x::kSpan : 0; }
 
     AmpRig& Rig() noexcept { return rig; }
     const AmpRig& Rig() const noexcept { return rig; }
@@ -138,6 +141,8 @@ public:
             for (int i = 0; i < samples; ++i)
             {
                 const float v = math::IsFinite(input[i]) ? input[i] : 0.0f;
+                dryDelay[static_cast<std::size_t>(dryWrite)] = static_cast<double>(v);
+                dryWrite = (dryWrite + 1) & (kDryDelaySize - 1);
                 left[i] = v;
                 right[i] = v;
             }
@@ -149,22 +154,21 @@ public:
             const bool runCab = current.cabinetOn || cabMix > 0.0;
             if (runAmp && controlsMoving)
             {
-                if (current.amp == Amp::HotRod)
+                if (controlCountdown <= 0)
                 {
-                    if (controlCountdown <= 0)
-                    {
-                        StepControls(controlCoeff16);
-                        controlCountdown = kControlStepSamples;
-                    }
-                    --controlCountdown;
+                    StepControls(controlCoeff16);
+                    controlCountdown = kControlStepSamples;
                 }
-                else
-                {
-                    StepControls(controlCoeff1);
-                }
+                --controlCountdown;
             }
             const float dryF = math::IsFinite(input[i]) ? input[i] : 0.0f;
             const double dry = static_cast<double>(dryF);
+            dryDelay[static_cast<std::size_t>(dryWrite)] = dry;
+            const double alignedDry = factor == 2
+                ? dryDelay[static_cast<std::size_t>((dryWrite - KaiserHalfband2x::kSpan) & (kDryDelaySize - 1))]
+                : dry;
+            dryWrite = (dryWrite + 1) & (kDryDelaySize - 1);
+
             double ampVelocity = 0.0;
             double ampDirect = 0.0;
             if (runAmp)
@@ -200,7 +204,7 @@ public:
                 if (ampMix < 1.0)
                 {
                     const double directVel =
-                        rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * dry, !runAmp);
+                        rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * alignedDry, !runAmp);
                     velocity = directVel + ampMix * (ampVelocity - directVel);
                 }
                 double l = 0.0, r = 0.0;
@@ -220,7 +224,7 @@ public:
             }
             else
             {
-                const double directSig = dry + ampMix * (config.directOutPerSpeakerVolt * ampDirect - dry);
+                const double directSig = alignedDry + ampMix * (config.directOutPerSpeakerVolt * ampDirect - alignedDry);
                 if (!runCab)
                 {
                     left[i] = static_cast<float>(directSig);
@@ -249,7 +253,7 @@ private:
     {
         AmpStageSettings out = s;
         const int ampIdx = static_cast<int>(s.amp);
-        out.amp = (ampIdx >= 0 && ampIdx <= static_cast<int>(Amp::BassSolidPunch)) ? s.amp : Amp::HotRod;
+        out.amp = (ampIdx >= 0 && ampIdx <= static_cast<int>(Amp::CaliforniaLead)) ? s.amp : Amp::HotRod;
         const int cabIdx = static_cast<int>(s.cabinet);
         out.cabinet = (cabIdx >= 0 && cabIdx <= static_cast<int>(Cabinet::Bass410)) ? s.cabinet : Cabinet::OpenCombo;
         out.controls.channel = math::Clamp(s.controls.channel, 0, 2);
@@ -390,6 +394,9 @@ private:
     bool fresh = true;
     bool controlsMoving = false;
     KaiserHalfband2x up, down, downDirect;
+    static constexpr int kDryDelaySize = 16;
+    std::array<double, kDryDelaySize> dryDelay {};
+    int dryWrite = 0;
     int factor = 2;
     int controlCountdown = 0;
     double controlCoeff1 = 1.0, controlCoeff16 = 1.0;

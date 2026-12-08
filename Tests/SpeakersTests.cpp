@@ -411,6 +411,51 @@ void CloseMicrophoneLosesTheInnerConeFirst()
     CHECK(std::fabs(far - 0.05) < 0.005);
 }
 
+void VentedBoxModelsSmallImpedanceAndHorizonClear()
+{
+    const DriverParameters& driver = speakers::kBass15Driver;
+    const Cabinet ported {1, 1, 0.16, 42.0, 5.5};
+    auto measureZ = [&](double f) {
+        circuits::LinearCircuit<4, 5, 1, 2> circuit;
+        const int source = circuit.AddVoltageInput(1);
+        const auto load = speakers::Load(driver, ported);
+        CHECK(load.ported);
+        speakers::AddLoudspeaker(circuit, 1, 0, 2, 3, load, 4);
+        const int current = circuit.AddSourceCurrentOutput(source);
+        circuit.Prepare(kRate);
+        Complex volts = 0.0, amps = 0.0;
+        double u[1], y[2];
+        const int start = static_cast<int>(kRate), length = static_cast<int>(kRate);
+        for (int n = 0; n < start + length; ++n)
+        {
+            const double phase = 2.0 * kPi * f * n / kRate;
+            u[0] = std::sin(phase);
+            circuit.Process(u, y);
+            if (n >= start)
+            {
+                const double w = 0.5 - 0.5 * std::cos(2.0 * kPi * (n - start) / length);
+                volts += w * u[0] * std::polar(1.0, -phase);
+                amps += w * y[current] * std::polar(1.0, -phase);
+            }
+        }
+        return std::abs(volts / amps);
+    };
+    const double zLowPeak = measureZ(24.0);
+    const double zDip = measureZ(42.0);
+    const double zHighPeak = measureZ(72.0);
+    std::printf("Vented Bass115 impedance: 24Hz=%.1f, 42Hz(fb)=%.1f, 72Hz=%.1f ohms\n", zLowPeak, zDip, zHighPeak);
+    CHECK(zDip < zLowPeak && zDip < zHighPeak && zDip < 12.0);
+
+    // O(1) Cone::Clear() horizon check: impulse followed by Clear() must yield exact 0.
+    auto cone = std::make_unique<speakers::Cone>();
+    cone->Prepare(speakers::kBass115Cone, driver, kRate);
+    for (int i = 0; i < 64; ++i)
+        cone->Process(i == 0 ? 1.0 : 0.25);
+    cone->Clear();
+    cone->Process(0.0);
+    CHECK(cone->Low(8.0) == 0.0 && cone->High(8.0) == 0.0);
+}
+
 } // namespace
 
 int main()
@@ -425,5 +470,6 @@ int main()
     PistonAngleFollowsTheEnvelope();
     CloseMicrophoneLosesTheInnerConeFirst();
     PowerFollowsThePiston();
+    VentedBoxModelsSmallImpedanceAndHorizonClear();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Speakers");
 }

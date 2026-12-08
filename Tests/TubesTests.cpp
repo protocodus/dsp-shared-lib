@@ -215,12 +215,44 @@ void GridDiode()
     CHECK(std::fabs(model.Evaluate(-20.0, 300.0, 300.0).grid + 1.0e-9) < 1.0e-12);
 }
 
+void AdditionalTriodesMeetDataSheets()
+{
+    for (auto [name, params] : {std::pair {"6SL7", k6SL7}, std::pair {"12AU7", k12AU7}})
+    {
+        TriodeModel model;
+        model.Prepare(params);
+        std::mt19937 rng(7);
+        std::uniform_real_distribution<double> grid(-6.0, 3.0), plate(0.0, 400.0);
+        double worst = 0.0;
+        for (int n = 0; n < 20000; ++n)
+        {
+            const double vgk = grid(rng), vpk = plate(rng);
+            const double exact = DirectTriodePlate(params, vgk, vpk);
+            const auto got = model.Evaluate(vgk, vpk);
+            worst = std::fmax(worst, std::fabs(got.plate - exact) / std::fmax(std::fabs(exact), 1.0e-6));
+            CHECK(std::isfinite(got.plateByGrid) && std::isfinite(got.plateByPlate));
+            CHECK(got.plateByGrid >= 0.0 && got.plateByPlate >= 0.0);
+        }
+        std::printf("%s table: worst plate error %.3g\n", name, worst);
+        CHECK(worst < 1.0e-5);
+    }
+    TriodeModel m6sl7, m12au7;
+    m6sl7.Prepare(k6SL7);
+    m12au7.Prepare(k12AU7);
+    const auto op6sl7 = m6sl7.Evaluate(-2.0, 250.0);
+    const auto op12au7 = m12au7.Evaluate(-8.5, 250.0);
+    CHECK(std::fabs(op6sl7.plateByGrid / op6sl7.plateByPlate / 70.0 - 1.0) < 0.05);
+    CHECK(op12au7.plate > 5.0e-3 && op12au7.plate < 18.0e-3);
+    CHECK(std::fabs(op12au7.plateByGrid / op12au7.plateByPlate / 17.5 - 1.0) < 0.05);
+}
+
 } // namespace
 
 int main()
 {
     TriodeMatchesItsEquations();
     TriodeMeetsTheDataSheet();
+    AdditionalTriodesMeetDataSheets();
     PentodeMatchesItsEquations("6L6GC", k6L6GC);
     PentodeMatchesItsEquations("EL34", kEL34);
     PentodeMatchesItsEquations("6550", k6550);

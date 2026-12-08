@@ -8,6 +8,8 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Amps/BassAmp.h"
+#include "ProtocodusDSP/Amps/BritishPreamp.h"
+#include "ProtocodusDSP/Amps/CaliforniaPreamp.h"
 #include "ProtocodusDSP/Amps/HotRodPreamp.h"
 #include "ProtocodusDSP/Amps/PowerAmp.h"
 #include "ProtocodusDSP/Amps/TubeCircuit.h"
@@ -773,6 +775,146 @@ void HotRodPreampResetRestoresSettledIdle()
     CHECK(std::fabs(preamp->V2BPlate() - fresh->V2BPlate()) < 1.0e-5);
 }
 
+template <typename PreampType, typename ChannelType>
+void VerifyAmpDesign(const char* label, const tubes::TriodeModel& preampTube, const tubes::TriodeModel& invTube,
+                     const tubes::PentodeModel& pwrTubes, const amps::PushPullDesign& design, double minBPlus,
+                     double maxBPlus)
+{
+    auto preamp = std::make_unique<PreampType>();
+    auto power = std::make_unique<amps::PushPullAmp>();
+    preamp->Build(preampTube);
+    power->Build(invTube, pwrTubes, design, &speakers::kCelestionG12T75, {2, 2, 0.03});
+    power->Prepare(96000.0, 3.0e-3);
+    preamp->Prepare(96000.0, power->PreampSupply());
+    power->SetPresence(0.5);
+    CHECK(power->BPlus() > minBPlus && power->BPlus() < maxBPlus);
+
+    double thd[3] {};
+    int chIdx = 0;
+    for (ChannelType ch : {ChannelType::Normal, ChannelType::Drive, ChannelType::MoreDrive})
+    {
+        preamp->Reset();
+        power->Reset();
+        preamp->SetChannel(ch);
+        preamp->SetControls({0.7, 0.7, 0.5, 0.5, 0.5, 0.5});
+        const int period = 960;
+        const int settle = 8 * period, measure = 6 * period;
+        std::complex<double> fund = 0.0;
+        double sum = 0.0, sq = 0.0;
+        for (int n = 0; n < settle + measure; ++n)
+        {
+            const double ph = 2.0 * kPi * n / period;
+            preamp->SetSupply(power->PreampSupply());
+            const double drv = preamp->Process(0.28 * std::sin(ph));
+            const double v = power->Process(drv, preamp->SupplyCurrent());
+            CHECK(std::isfinite(v));
+            if (n < settle)
+                continue;
+            fund += v * std::polar(1.0, -ph);
+            sum += v;
+            sq += v * v;
+        }
+        const double mean = sum / measure;
+        const double totalRms = std::sqrt(std::fmax(sq / measure - mean * mean, 0.0));
+        const double fundRms = std::abs(fund) * 2.0 / measure / std::sqrt(2.0);
+        thd[chIdx++] = std::sqrt(std::fmax(totalRms * totalRms - fundRms * fundRms, 0.0)) / std::fmax(fundRms, 1.0e-12);
+    }
+    std::printf("%s THD: Normal %.2f%%, Drive %.2f%%, MoreDrive %.2f%%\n",
+                label, 100.0 * thd[0], 100.0 * thd[1], 100.0 * thd[2]);
+    CHECK(thd[0] < thd[1] && thd[1] < thd[2]);
+
+    // Tone stack response: boosting treble lifts 2.5 kHz relative to 0 treble.
+    auto runTone = [&](double f, double bass, double treble) {
+        preamp->Reset();
+        power->Reset();
+        preamp->SetChannel(ChannelType::Normal);
+        preamp->SetControls({0.35, 0.35, treble, bass, 0.5, 0.5});
+        double rms = 0.0;
+        for (int n = 0; n < 9600; ++n)
+        {
+            preamp->SetSupply(power->PreampSupply());
+            const double drv = preamp->Process(0.08 * std::sin(2.0 * kPi * f * n / 96000.0));
+            const double v = power->Process(drv, preamp->SupplyCurrent());
+            if (n >= 4800)
+                rms += v * v;
+        }
+        return std::sqrt(rms / 4800);
+    };
+    CHECK(runTone(2500.0, 0.5, 1.0) > runTone(2500.0, 0.5, 0.0));
+    CHECK(runTone(80.0, 1.0, 0.5) > runTone(80.0, 0.0, 0.5));
+
+    // O(1) Reset determinism.
+    preamp->Reset();
+    power->Reset();
+    const double a = preamp->Process(0.0);
+    preamp->Reset();
+    power->Reset();
+    const double b = preamp->Process(0.0);
+    CHECK(std::fabs(a - b) < 1.0e-12);
+}
+
+void BritishAndCaliforniaAmpsWork()
+{
+    tubes::TriodeModel preampTube, invTube;
+    preampTube.Prepare(tubes::k12AX7EHX);
+    invTube.Prepare(tubes::k12AX7);
+    tubes::PentodeModel el34, l6x2;
+    el34.Prepare(tubes::kEL34);
+    l6x2.Prepare(tubes::InParallel(tubes::k6L6GC, 2));
+
+    VerifyAmpDesign<amps::BritishPreamp, amps::BritishPreamp::Channel>(
+        "British50", preampTube, invTube, el34, amps::British50(), 400.0, 470.0);
+    VerifyAmpDesign<amps::CaliforniaPreamp, amps::CaliforniaPreamp::Channel>(
+        "California100", preampTube, invTube, l6x2, amps::California100(), 450.0, 520.0);
+}
+
+void BassAmpEqSlewIsClickFree()
+{
+    tubes::TriodeModel preampTube, invTube, t6sl7, t12au7;
+    preampTube.Prepare(tubes::k12AX7EHX);
+    invTube.Prepare(tubes::k12AX7);
+    t6sl7.Prepare(tubes::k6SL7);
+    t12au7.Prepare(tubes::k12AU7);
+    tubes::PentodeModel p6l6, p6550;
+    p6l6.Prepare(tubes::k6L6GC);
+    p6550.Prepare(tubes::InParallel(tubes::k6550, 3));
+
+    auto amp = std::make_unique<amps::BassAmplifier>();
+    amp->Build(preampTube, invTube, p6l6, p6550, speakers::kBass15Driver, {1, 1, 0.16, 42.0, 5.5}, &t6sl7, &t12au7);
+    amp->Prepare(96000.0);
+
+    for (auto model : {amps::BassModel::TubeStudio, amps::BassModel::RockStack, amps::BassModel::SolidPunch})
+    {
+        amp->SetModel(model);
+        amp->Reset();
+        double prev = 0.0, maxDiff = 0.0;
+        for (int n = 0; n < 4800; ++n)
+        {
+            const double t = static_cast<double>(n) / 4800.0;
+            if ((n % 16) == 0)
+                amp->SetControls({0.5, t, 1.0 - t, t, 0.5, 0.5});
+            const double y = amp->Process(0.2 * std::sin(2.0 * kPi * 110.0 * n / 96000.0));
+            CHECK(std::isfinite(y));
+            if (n > 200)
+                maxDiff = std::fmax(maxDiff, std::fabs(y - prev));
+            prev = y;
+        }
+        CHECK(maxDiff < 0.08);
+    }
+
+    // Switching TubeStudio -> RockStack -> TubeStudio preserves exact TubeStudio idle point.
+    amp->SetModel(amps::BassModel::TubeStudio);
+    amp->Reset();
+    const double s0 = amp->Process(0.0);
+    amp->SetModel(amps::BassModel::RockStack);
+    for (int i = 0; i < 64; ++i)
+        (void)amp->Process(0.3 * std::sin(2.0 * kPi * 100.0 * i / 96000.0));
+    amp->SetModel(amps::BassModel::TubeStudio);
+    amp->Reset();
+    const double s1 = amp->Process(0.0);
+    CHECK(std::fabs(s0 - s1) < 1.0e-12);
+}
+
 } // namespace
 
 int main()
@@ -792,5 +934,7 @@ int main()
     PreampCost();
     BassAmplifierModelsAndChannels();
     HotRodPreampResetRestoresSettledIdle();
+    BritishAndCaliforniaAmpsWork();
+    BassAmpEqSlewIsClickFree();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Amps");
 }

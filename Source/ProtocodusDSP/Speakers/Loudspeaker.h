@@ -47,19 +47,27 @@ struct DriverParameters
     constexpr double Qts() const noexcept { return Qes() * qms / (Qes() + qms); }
 };
 
-// A cabinet's drivers and the air behind each one: zero for an open back.
+// A cabinet's drivers and the air behind each one: zero volume for an
+// open back, zero portHz for a closed box, non-zero portHz for a vented
+// (Helmholtz bass-reflex) enclosure (Small, JAES 21, 1973).
 struct Cabinet
 {
     int series = 1, parallel = 1;
     double volumePerDriver = 0.0; // m^3
+    double portHz = 0.0;          // box tuning, Hz (0 = unported)
+    double portQ = 0.0;           // port loss Q (defaults to 6.0 when > 0 Hz)
 };
 
 // The speaker as circuit elements, ready to stamp.
 struct LoadElements
 {
-    double re, le;             // ohms, henries
-    double cmes, lces, res;    // the resonator: farads, henries, ohms
-    double velocityPerVolt;    // each cone's m/s per volt across the resonator
+    double re, le;                // ohms, henries
+    double cmes, lces, res;       // the resonator: farads, henries, ohms
+    double velocityPerVolt;       // each cone's m/s per volt across the resonator
+    double lceb = 1.0e6;          // box compliance inductance (only used when ported)
+    double cPort = 1.0e-12;       // port acoustic mass capacitance (0-disabled)
+    double rPort = 0.1;           // port damping resistor
+    bool ported = false;
 };
 
 constexpr LoadElements Load(const DriverParameters& p, const Cabinet& cabinet) noexcept
@@ -67,29 +75,58 @@ constexpr LoadElements Load(const DriverParameters& p, const Cabinet& cabinet) n
     const double scale = static_cast<double>(cabinet.series) / cabinet.parallel;
     const double bl2 = p.bl * p.bl;
     double lces = bl2 * p.Cms();
+    double lceb = 1.0e6;
+    double cPort = 1.0e-12;
+    double rPort = 0.1;
+    bool ported = false;
     if (cabinet.volumePerDriver > 0.0)
     {
         const double cmb = cabinet.volumePerDriver / (kAirDensity * kSoundSpeed * kSoundSpeed * p.sd * p.sd);
-        const double lceb = bl2 * cmb;
-        lces = lces * lceb / (lces + lceb);
+        const double boxL = bl2 * cmb;
+        if (cabinet.portHz > 0.0)
+        {
+            const double omegaB = math::kTwoPi * cabinet.portHz;
+            const double qPort = cabinet.portQ > 0.0 ? cabinet.portQ : 6.0;
+            const double rawCPort = 1.0 / (omegaB * omegaB * boxL);
+            const double rawRPort = qPort * omegaB * boxL;
+            lceb = boxL * scale;
+            cPort = rawCPort / scale;
+            rPort = rawRPort * scale;
+            ported = true;
+        }
+        else
+        {
+            lces = lces * boxL / (lces + boxL);
+        }
     }
-    return {p.re * scale,       p.le * scale, p.mms / bl2 / scale, lces * scale, bl2 / p.Rms() * scale,
-            1.0 / (cabinet.series * p.bl)};
+    return {p.re * scale,
+            p.le * scale,
+            p.mms / bl2 / scale,
+            lces * scale,
+            bl2 / p.Rms() * scale,
+            1.0 / (cabinet.series * p.bl),
+            lceb,
+            cPort,
+            rPort,
+            ported};
 }
 
 // The stamped cabinet's parts, to change them later, and the output index
-// of the voltage across the resonator.
+// of the net radiating velocity (cone minus port back-wave).
 struct LoudspeakerParts
 {
     int re, le, cmes, lces, res;
+    int lceb = -1, cPort = -1, rPort = -1;
     int motional;
 };
 
 // Stamps the cabinet between `plus` and `minus`, through the two nodes the
-// caller gives it (after the coil's resistance, after its inductance).
+// caller gives it (after the coil's resistance, after its inductance). When
+// `portNode >= 0`, stamps the Small (1973) vented-box mobility branch so the
+// same circuit topology can switch live between open, closed, and ported.
 template <class Circuit>
 LoudspeakerParts AddLoudspeaker(Circuit& circuit, int plus, int minus, int coilNode, int motionalNode,
-                                const LoadElements& load) noexcept
+                                const LoadElements& load, int portNode = -1) noexcept
 {
     LoudspeakerParts parts {};
     parts.re = circuit.AddResistor(plus, coilNode, load.re);
@@ -97,7 +134,17 @@ LoudspeakerParts AddLoudspeaker(Circuit& circuit, int plus, int minus, int coilN
     parts.cmes = circuit.AddCapacitor(motionalNode, minus, load.cmes);
     parts.lces = circuit.AddInductor(motionalNode, minus, load.lces);
     parts.res = circuit.AddResistor(motionalNode, minus, load.res);
-    parts.motional = circuit.AddVoltageOutput(motionalNode, minus);
+    if (portNode >= 0)
+    {
+        parts.lceb = circuit.AddInductor(motionalNode, portNode, load.lceb);
+        parts.cPort = circuit.AddCapacitor(portNode, minus, load.cPort);
+        parts.rPort = circuit.AddResistor(portNode, minus, load.rPort);
+        parts.motional = circuit.AddVoltageOutput(motionalNode, portNode);
+    }
+    else
+    {
+        parts.motional = circuit.AddVoltageOutput(motionalNode, minus);
+    }
     return parts;
 }
 
@@ -111,6 +158,12 @@ void SetLoudspeaker(Circuit& circuit, const LoudspeakerParts& parts, const LoadE
     circuit.SetReactance(parts.cmes, load.cmes);
     circuit.SetReactance(parts.lces, load.lces);
     circuit.SetResistance(parts.res, load.res);
+    if (parts.lceb >= 0)
+    {
+        circuit.SetReactance(parts.lceb, load.lceb);
+        circuit.SetReactance(parts.cPort, load.cPort);
+        circuit.SetResistance(parts.rPort, load.rPort);
+    }
 }
 
 // ---- Drivers -----------------------------------------------------------

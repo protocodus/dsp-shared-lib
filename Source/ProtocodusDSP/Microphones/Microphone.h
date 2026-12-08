@@ -50,8 +50,11 @@ struct MicrophoneParameters
     filters::Section curve[7]; // the on-axis curve, as fitted
     int sections;
     filters::Section offAxis;  // at 90 degrees, beyond the pattern
-    double distortion;         // the second harmonic's share of a sine
-    double atDecibels;         // at this SPL, RMS
+    double distortion;           // the second harmonic's share of a sine
+    double atDecibels;           // at this SPL, RMS
+    double proximityScale = 1.0; // capsule leak-corner scale (1.0 = 20 Hz standard)
+    double overloadSpl = 0.0;    // 0 = none; RMS SPL for transformer/core soft compression (inactive <= 10 Pa)
+    double lfWarp = 0.0;         // low-frequency transformer core saturation weight at high SPL
 };
 
 // DPA 4006A, a pressure omni, with its free-field grid: flat to 10 kHz and
@@ -155,7 +158,10 @@ constexpr MicrophoneParameters kShureSm57 {0.40,
                                            7,
                                            {filters::Shape::HighShelf, 4306.0, 0.57, -3.24},
                                            0.0,
-                                           0.0};
+                                           0.0,
+                                           1.0,
+                                           150.0,
+                                           0.05};
 
 // Royer R-121, a passive ribbon, a figure of eight. Its chart, relative to
 // 1 kHz: -1.8 dB at 25 Hz, +2.2 at 40, -0.5 at 100, -1.6 at 600, +2.2 at
@@ -176,7 +182,10 @@ constexpr MicrophoneParameters kRoyerR121 {1.0,
                                            6,
                                            {},
                                            0.0,
-                                           0.0};
+                                           0.0,
+                                           1.0,
+                                           135.0,
+                                           0.08};
 
 // Neumann U 87 Ai, cardioid. Its frequency diagram (free field, within
 // 2 dB): -7.9 dB at 20 Hz, -3.0 at 40, flat from 80 Hz to 5 kHz, +2.4 at
@@ -196,6 +205,41 @@ constexpr MicrophoneParameters kNeumannU87Ai {0.5,
                                               {filters::Shape::HighShelf, 14229.0, 3.78, -13.13},
                                               0.005,
                                               117.0};
+
+// Large-diaphragm dynamic bass/instrument microphone (estimate: AKG D112 / EV
+// RE20 heritage): controlled cardioid proximity, 65 Hz weight lift, clean
+// 380 Hz low-mid scoop for mix separation, 3.2 kHz attack definition, smooth
+// 11.5 kHz dynamic rolloff, and high-SPL transformer headroom (148 dB SPL).
+constexpr MicrophoneParameters kLargeBassDynamic {0.5,
+                                                  {{filters::Shape::HighPass, 24.0, 0.58, 0.0},
+                                                   {filters::Shape::Peak, 65.0, 0.85, 2.8},
+                                                   {filters::Shape::Peak, 380.0, 0.80, -2.2},
+                                                   {filters::Shape::Peak, 3200.0, 1.05, 2.5},
+                                                   {filters::Shape::LowPass, 11500.0, 0.72, 0.0}},
+                                                  5,
+                                                  {filters::Shape::HighShelf, 5000.0, 0.70, -6.5},
+                                                  0.0,
+                                                  0.0,
+                                                  0.85,
+                                                  148.0,
+                                                  0.12};
+
+// High-SPL FET large-diaphragm condenser (estimate: Neumann FET 47 heritage):
+// authoritative 30-100 Hz bottom end, neutral muscular low-mids, gentle
+// 5.5 kHz presence lift, and padded FET + transformer saturation handling up to
+// 136 dB SPL at 0.5% THD.
+constexpr MicrophoneParameters kHighSplFetCondenser {0.5,
+                                                     {{filters::Shape::HighPass, 18.0, 0.50, 0.0},
+                                                      {filters::Shape::Peak, 85.0, 0.75, 1.6},
+                                                      {filters::Shape::Peak, 5500.0, 0.90, 1.5},
+                                                      {filters::Shape::LowPass, 18000.0, 0.65, 0.0}},
+                                                     4,
+                                                     {filters::Shape::HighShelf, 8000.0, 0.80, -9.0},
+                                                     0.005,
+                                                     136.0,
+                                                     1.0,
+                                                     148.0,
+                                                     0.08};
 
 class Microphone
 {
@@ -228,12 +272,18 @@ public:
         // A sine of amplitude A gives curvature * A / 2 of the second
         // harmonic: `distortion` of it at `atDecibels`.
         curvature = 2.0 * p.distortion / (20e-6 * math::DecibelsToGain(p.atDecibels) * math::kSqrt2);
-        bend = curvature;
+        overloadRefPa = p.overloadSpl > 0.0 ? (20e-6 * math::DecibelsToGain(p.overloadSpl) * math::kSqrt2) : 0.0;
+        inputScale = 1.0;
+        UpdateScale();
+        leakRad = kLeak * (p.proximityScale > 0.0 ? p.proximityScale : 1.0);
         const double twice = 2.0 * sampleRate;
-        leakPole = (twice - kLeak) / (twice + kLeak);
-        leakGain = kLeak / (twice + kLeak);
+        leakPole = (twice - leakRad) / (twice + leakRad);
+        leakGain = leakRad / (twice + leakRad);
         nearLift = 0.0;
-        aroundLift = p.gradient / kLeak;
+        aroundLift = p.gradient / leakRad;
+        // Sub-bass transformer low-frequency state (~160 Hz).
+        const double lfRad = math::kTwoPi * 160.0;
+        lfPole = math::Exp(-lfRad / sampleRate);
         // Nothing under 10 Hz is sound, and the curvature leaves a little DC.
         lowCut = math::Exp(-2.0 * math::kPi * 10.0 / sampleRate);
         Clear();
@@ -244,7 +294,7 @@ public:
     // `soundSpeed`: the gradient's near-field lift.
     void SetNearField(double distance, double soundSpeed) noexcept
     {
-        nearLift = parameters.gradient * soundSpeed / distance / kLeak;
+        nearLift = parameters.gradient * soundSpeed / distance / leakRad;
         lift = nearLift * cosine;
     }
 
@@ -267,14 +317,18 @@ public:
 
     // The input's units per pascal, so the curvature bends at the pressure
     // the capsule stands in.
-    void SetInputScale(double unitsPerPascal) noexcept { bend = curvature / unitsPerPascal; }
+    void SetInputScale(double unitsPerPascal) noexcept
+    {
+        inputScale = unitsPerPascal > 0.0 ? unitsPerPascal : 1.0;
+        UpdateScale();
+    }
 
     void Clear() noexcept
     {
         for (auto& s : curve)
             s.Clear();
         tilt.Clear();
-        leaked = lastIn = leakedAround = lastAround = lowCutIn = lowCutOut = 0.0;
+        leaked = lastIn = leakedAround = lastAround = lfState = lowCutIn = lowCutOut = 0.0;
     }
 
     void FlushTiny(double threshold) noexcept
@@ -294,6 +348,7 @@ public:
         zeroIfTiny(lastIn);
         zeroIfTiny(leakedAround);
         zeroIfTiny(lastAround);
+        zeroIfTiny(lfState);
         zeroIfTiny(lowCutIn);
         zeroIfTiny(lowCutOut);
     }
@@ -317,7 +372,31 @@ public:
         for (int n = 0; n < sections; ++n)
             x = curve[n].Process(x);
         if (bend != 0.0)
-            x += bend * x * x;
+        {
+            // Monotonic bounded 2nd-harmonic curvature (df/dx >= 0.54 for all x).
+            const double u = bend * x;
+            x += (u * x) / (1.0 + 2.0 * u * u);
+        }
+        if (overloadKnee > 0.0)
+        {
+            lfState = math::FlushDenormal(lfPole * lfState + (1.0 - lfPole) * x);
+            const double lfWarpAmt = parameters.lfWarp;
+            const double ax = math::Abs(x);
+            if (ax > overloadKnee)
+            {
+                // C^2 smooth odd-symmetric soft saturation above 10 Pa (~114 dB SPL),
+                // strictly linear (error == 0.0) for ordinary pressures <= 10 Pa.
+                const double d = ax - overloadKnee;
+                const double sat = d / math::Sqrt(1.0 + overloadInvSq * d * d);
+                x = (x >= 0.0) ? (overloadKnee + sat) : -(overloadKnee + sat);
+            }
+            if (lfWarpAmt > 0.0 && math::Abs(lfState) > overloadKnee)
+            {
+                const double dl = lfState - (lfState >= 0.0 ? overloadKnee : -overloadKnee);
+                const double ul = dl * overloadInv;
+                x -= lfWarpAmt * (dl * ul * ul) / (1.0 + ul * ul);
+            }
+        }
         const double y = math::FlushDenormal(lowCut * (lowCutOut + x - lowCutIn));
         lowCutIn = x;
         lowCutOut = y;
@@ -329,14 +408,34 @@ public:
 private:
     static constexpr double kLeak = 2.0 * math::kPi * 20.0;
 
+    void UpdateScale() noexcept
+    {
+        bend = curvature / inputScale;
+        if (overloadRefPa > 0.0)
+        {
+            // Keep <= 10 Pa (~114 dB SPL) strictly linear so low-level superposition holds.
+            overloadKnee = math::Max(10.0, 0.25 * overloadRefPa) * inputScale;
+            overloadInv = 1.0 / (overloadRefPa * inputScale);
+            overloadInvSq = overloadInv * overloadInv;
+        }
+        else
+        {
+            overloadKnee = 0.0;
+            overloadInv = 0.0;
+            overloadInvSq = 0.0;
+        }
+    }
+
     MicrophoneParameters parameters {};
     double rate = 48000.0;
     filters::Biquad curve[7], tilt;
     int sections = 0;
     bool tilted = false;
-    double curvature = 0.0, bend = 0.0;
-    double cosine = 1.0, axis = 1.0, nearLift = 0.0, lift = 0.0, aroundLift = 0.0;
+    double curvature = 0.0, bend = 0.0, inputScale = 1.0;
+    double overloadRefPa = 0.0, overloadKnee = 0.0, overloadInv = 0.0, overloadInvSq = 0.0;
+    double leakRad = kLeak, cosine = 1.0, axis = 1.0, nearLift = 0.0, lift = 0.0, aroundLift = 0.0;
     double leakPole = 0.0, leakGain = 0.0, leaked = 0.0, lastIn = 0.0, leakedAround = 0.0, lastAround = 0.0;
+    double lfPole = 0.0, lfState = 0.0;
     double lowCut = 0.0, lowCutIn = 0.0, lowCutOut = 0.0;
 };
 

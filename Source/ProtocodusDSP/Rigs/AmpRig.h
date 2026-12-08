@@ -45,6 +45,8 @@
 // its other cones and an open back's rear wave, stay as they are.
 
 #include "ProtocodusDSP/Amps/BassAmp.h"
+#include "ProtocodusDSP/Amps/BritishPreamp.h"
+#include "ProtocodusDSP/Amps/CaliforniaPreamp.h"
 #include "ProtocodusDSP/Amps/HotRodPreamp.h"
 #include "ProtocodusDSP/Amps/PowerAmp.h"
 #include "ProtocodusDSP/Math/Builtins.h"
@@ -64,6 +66,8 @@ enum class Amp
     BassTubeStudio,
     BassRockStack,
     BassSolidPunch,
+    BritishCrunch,
+    CaliforniaLead,
 };
 
 enum class Cabinet
@@ -84,10 +88,18 @@ struct AmpControls
 };
 
 // The microphones in the order their selector lists them.
-constexpr int kMicrophoneTypes = 8;
+constexpr int kMicrophoneTypes = 10;
 constexpr const microphones::MicrophoneParameters* kMicrophoneList[kMicrophoneTypes] = {
-    &microphones::kDpa4006A,    &microphones::kSchoepsMk4, &microphones::kSchoepsMk2S, &microphones::kNeumannM150,
-    &microphones::kTelefunkenElaM251E, &microphones::kShureSm57, &microphones::kRoyerR121, &microphones::kNeumannU87Ai,
+    &microphones::kDpa4006A,
+    &microphones::kSchoepsMk4,
+    &microphones::kSchoepsMk2S,
+    &microphones::kNeumannM150,
+    &microphones::kTelefunkenElaM251E,
+    &microphones::kShureSm57,
+    &microphones::kRoyerR121,
+    &microphones::kNeumannU87Ai,
+    &microphones::kLargeBassDynamic,
+    &microphones::kHighSplFetCondenser,
 };
 
 struct MicPlacement
@@ -114,23 +126,38 @@ public:
         {
             inverterTube.Prepare(tubes::k12AX7);
             preampTube.Prepare(tubes::k12AX7EHX);
+            studioPreampTube.Prepare(tubes::k6SL7);
+            rockDriverTube.Prepare(tubes::k12AU7);
             powerTubes.Prepare(tubes::k6L6GC);
+            powerTubesQuad.Prepare(tubes::InParallel(tubes::k6L6GC, 2));
+            powerTubesEL34.Prepare(tubes::kEL34);
             powerTubes6550.Prepare(tubes::InParallel(tubes::k6550, 3));
+
             hotRodPreamp.Build(preampTube);
             hotRodPower.Build(inverterTube, powerTubes, amps::HotRodDeluxe(), &Driver(ampCabinet), Box(ampCabinet));
-            bassAmp.Build(preampTube, inverterTube, powerTubes, powerTubes6550, Driver(ampCabinet), Box(ampCabinet));
+            britishPreamp.Build(preampTube);
+            britishPower.Build(inverterTube, powerTubesEL34, amps::British50(), &Driver(ampCabinet), Box(ampCabinet));
+            californiaPreamp.Build(preampTube);
+            californiaPower.Build(inverterTube, powerTubesQuad, amps::California100(), &Driver(ampCabinet), Box(ampCabinet));
+
+            bassAmp.Build(preampTube, inverterTube, powerTubes, powerTubes6550, Driver(ampCabinet), Box(ampCabinet),
+                          &studioPreampTube, &rockDriverTube);
             directLoad = {};
             directLoad.AddVoltageInput(1, 0);
             directLoad.AddResistor(1, 2, 0.25);
             const auto directSpec = speakers::Load(Driver(ampCabinet), Box(ampCabinet));
             directVelocityPerVolt = directSpec.velocityPerVolt;
-            directParts = speakers::AddLoudspeaker(directLoad, 2, 0, 3, 4, directSpec);
+            directParts = speakers::AddLoudspeaker(directLoad, 2, 0, 3, 4, directSpec, 5);
             built = true;
         }
         // The preamp's draw at idle, as the drawing gives it (47 V across
         // R75's 10 k): close enough to start from, the supply finds the rest.
         hotRodPower.Prepare(ampRate, (392.0 - 345.0) / 10e3);
         hotRodPreamp.Prepare(ampRate, hotRodPower.PreampSupply());
+        britishPower.Prepare(ampRate, 3.0e-3);
+        britishPreamp.Prepare(ampRate, britishPower.PreampSupply());
+        californiaPower.Prepare(ampRate, 3.5e-3);
+        californiaPreamp.Prepare(ampRate, californiaPower.PreampSupply());
         bassAmp.Prepare(ampRate);
         directLoad.Prepare(roomRate);
         directLoad.Update();
@@ -166,6 +193,10 @@ public:
     {
         hotRodPreamp.Reset();
         hotRodPower.Reset();
+        britishPreamp.Reset();
+        britishPower.Reset();
+        californiaPreamp.Reset();
+        californiaPower.Reset();
         bassAmp.Reset();
     }
 
@@ -214,11 +245,13 @@ public:
         {
             roomCabinet = cab;
             hotRodPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
+            britishPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
+            californiaPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
             bassAmp.SetLoad(Driver(ampCabinet), Box(ampCabinet));
             SetDirectLoad(ampCabinet);
             PrepareRoom();
         }
-        if (ampChanged && amp != Amp::HotRod)
+        if (ampChanged && amp != Amp::HotRod && amp != Amp::BritishCrunch && amp != Amp::CaliforniaLead)
             bassAmp.Reset();
         ApplyControls();
         switching = false;
@@ -230,17 +263,17 @@ public:
     Cabinet ActiveCabinet() const noexcept { return ampCabinet; }
 
     // Per-cabinet calibration multiplier to align bass cabinet output levels
-    // to nominal DI (-11 VU); 1.0 for HotRod guitar rigs.
+    // to nominal DI (-11 VU); 1.0 for guitar rigs.
     static constexpr double NominalCabinetScale(Amp a, Cabinet c) noexcept
     {
-        if (a == Amp::HotRod)
+        if (a == Amp::HotRod || a == Amp::BritishCrunch || a == Amp::CaliforniaLead)
             return 1.0;
         switch (c)
         {
-            case Cabinet::Bass115: return 4.2;
-            case Cabinet::Bass810: return 10.2;
-            case Cabinet::Bass410: return 9.2;
-            default: return 4.2;
+            case Cabinet::Bass115: return 2.4;
+            case Cabinet::Bass810: return 10.8;
+            case Cabinet::Bass410: return 6.8;
+            default: return 2.4;
         }
     }
 
@@ -297,6 +330,20 @@ public:
             const double drive = hotRodPreamp.Process(input);
             vSpk = hotRodPower.Process(drive, hotRodPreamp.SupplyCurrent());
             velocity = hotRodPower.ConeVelocity();
+        }
+        else if (amp == Amp::BritishCrunch)
+        {
+            britishPreamp.SetSupply(britishPower.PreampSupply());
+            const double drive = britishPreamp.Process(input);
+            vSpk = britishPower.Process(drive, britishPreamp.SupplyCurrent());
+            velocity = britishPower.ConeVelocity();
+        }
+        else if (amp == Amp::CaliforniaLead)
+        {
+            californiaPreamp.SetSupply(californiaPower.PreampSupply());
+            const double drive = californiaPreamp.Process(input);
+            vSpk = californiaPower.Process(drive, californiaPreamp.SupplyCurrent());
+            velocity = californiaPower.ConeVelocity();
         }
         else
         {
@@ -476,8 +523,8 @@ private:
     }
 
     // A 4x12 of 8-ohm drivers wired two in series, two such in parallel,
-    // for 8 ohms; 0.03 m^3 of closed box behind each (estimate: about 0.13
-    // m^3 inside a 4x12). The combo's open back holds no air.
+    // for 8 ohms; 0.03 m^3 of closed box behind each. Bass115 (42 Hz) and
+    // Bass410 (48 Hz) use Helmholtz bass-reflex ports; Bass810 is sealed.
     static speakers::Cabinet Box(Cabinet c) noexcept
     {
         switch (c)
@@ -485,9 +532,9 @@ private:
             case Cabinet::OpenCombo: return {};
             case Cabinet::Classic412:
             case Cabinet::Modern412: return {2, 2, 0.03};
-            case Cabinet::Bass115: return {1, 1, 0.16};
+            case Cabinet::Bass115: return {1, 1, 0.16, 42.0, 5.5};
             case Cabinet::Bass810: return {2, 4, 0.028};
-            default: return {2, 2, 0.042};
+            default: return {2, 2, 0.042, 48.0, 6.0};
         }
     }
 
@@ -526,10 +573,13 @@ private:
             {
                 ampCabinet = nextCabinet;
                 hotRodPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
+                britishPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
+                californiaPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
                 bassAmp.SetLoad(Driver(ampCabinet), Box(ampCabinet));
                 SetDirectLoad(ampCabinet);
             }
-            if (nextAmp != amp && nextAmp != Amp::HotRod)
+            if (nextAmp != amp && nextAmp != Amp::HotRod && nextAmp != Amp::BritishCrunch
+                && nextAmp != Amp::CaliforniaLead)
                 bassAmp.Reset();
             amp = nextAmp;
             ApplyControls();
@@ -548,21 +598,33 @@ private:
     void ApplyControls() noexcept
     {
         const int channel = math::Clamp(controls.channel, 0, 2);
-        if (amp == Amp::HotRod)
+        if (amp == Amp::HotRod || amp == Amp::BritishCrunch || amp == Amp::CaliforniaLead)
         {
             amps::HotRodPreamp::Controls h;
-            // Gain is the Volume on Normal and the Drive on the two drive
-            // channels, whose Volume the relay leaves out; Master acts on the
-            // drive channels only, as on the amp.
             h.volume = channel == 0 ? controls.gain : 0.5;
             h.drive = controls.gain;
             h.bass = controls.bass;
             h.middle = controls.middle;
             h.treble = controls.treble;
             h.master = controls.master;
-            hotRodPreamp.SetChannel(static_cast<amps::HotRodPreamp::Channel>(channel));
-            hotRodPreamp.SetControls(h);
-            hotRodPower.SetPresence(controls.presence);
+            if (amp == Amp::HotRod)
+            {
+                hotRodPreamp.SetChannel(static_cast<amps::HotRodPreamp::Channel>(channel));
+                hotRodPreamp.SetControls(h);
+                hotRodPower.SetPresence(controls.presence);
+            }
+            else if (amp == Amp::BritishCrunch)
+            {
+                britishPreamp.SetChannel(static_cast<amps::BritishPreamp::Channel>(channel));
+                britishPreamp.SetControls(h);
+                britishPower.SetPresence(controls.presence);
+            }
+            else
+            {
+                californiaPreamp.SetChannel(static_cast<amps::CaliforniaPreamp::Channel>(channel));
+                californiaPreamp.SetControls(h);
+                californiaPower.SetPresence(controls.presence);
+            }
             return;
         }
         amps::BassModel m = amps::BassModel::TubeStudio;
@@ -717,11 +779,15 @@ private:
         return makeup[side] * microphones[side].Process(direct[side].Process(cone), around, aroundNear);
     }
 
-    // The amp.
-    tubes::TriodeModel inverterTube, preampTube;
-    tubes::PentodeModel powerTubes, powerTubes6550;
+    // The amp: shared tube curve tables deduplicated across heads.
+    tubes::TriodeModel inverterTube, preampTube, studioPreampTube, rockDriverTube;
+    tubes::PentodeModel powerTubes, powerTubesQuad, powerTubesEL34, powerTubes6550;
     amps::HotRodPreamp hotRodPreamp;
     amps::PushPullAmp hotRodPower;
+    amps::BritishPreamp britishPreamp;
+    amps::PushPullAmp britishPower;
+    amps::CaliforniaPreamp californiaPreamp;
+    amps::PushPullAmp californiaPower;
     amps::BassAmplifier bassAmp;
     Amp amp = Amp::HotRod, nextAmp = Amp::HotRod;
     AmpControls controls {};
@@ -756,7 +822,7 @@ private:
     // The room.
     Cabinet roomCabinet = Cabinet::OpenCombo;
     double ampRateHz = 96000.0, roomRateHz = 48000.0;
-    circuits::LinearCircuit<4, 3, 1, 1> directLoad {};
+    circuits::LinearCircuit<5, 5, 1, 1> directLoad {};
     speakers::LoudspeakerParts directParts {};
     double directVelocityPerVolt = 0.0;
     speakers::Cone cone;

@@ -778,6 +778,58 @@ void IndependentAmpAndCabinetModes()
     hotStage->Process(zeroIn.data(), zL.data(), zR.data(), 512);
     for (int i = 0; i < 512; ++i)
         CHECK(std::fabs(zL[static_cast<std::size_t>(i)]) < 1.0e-5f && std::fabs(zR[static_cast<std::size_t>(i)]) < 1.0e-5f);
+
+    // BritishCrunch & CaliforniaLead amps + new bass mics + DelaySamples + DiffuseField::Clear().
+    for (auto amp : {rigs::Amp::BritishCrunch, rigs::Amp::CaliforniaLead})
+    {
+        auto gtrStage = std::make_unique<rigs::AmpStage>();
+        gtrStage->Prepare(48000.0, gtrCfg);
+        CHECK(gtrStage->DelaySamples() == 0);
+        for (int ch : {0, 1, 2})
+        {
+            rigs::AmpStageSettings s;
+            s.on = true;
+            s.cabinetOn = true;
+            s.amp = amp;
+            s.cabinet = rigs::Cabinet::Classic412;
+            s.controls = {ch, 0.55, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+            s.mics = {{{true, 8, 0.02, 0.05, 0.0, 1.0, -0.5, false},
+                       {true, 9, 0.0, 0.15, 0.0, 1.0, 0.5, false}}};
+            gtrStage->SetSettings(s);
+            CHECK(gtrStage->DelaySamples() == 11);
+            gtrStage->Reset();
+            double rms = 0.0;
+            for (int n = 0; n < 4800; ++n)
+            {
+                const float x = static_cast<float>(0.2 * std::sin(2.0 * kPi * 196.0 * n / 48000.0));
+                float l = 0.0f, r = 0.0f;
+                gtrStage->Process(&x, &l, &r, 1);
+                CHECK(std::isfinite(l) && std::isfinite(r));
+                if (n >= 2400)
+                    rms += l * l;
+            }
+            CHECK(std::sqrt(rms / 2400) > 0.05);
+        }
+        auto hiStage = std::make_unique<rigs::AmpStage>();
+        hiStage->Prepare(96000.0, gtrCfg);
+        rigs::AmpStageSettings hs;
+        hs.on = true;
+        hs.cabinetOn = true;
+        hs.amp = amp;
+        hiStage->SetSettings(hs);
+        CHECK(hiStage->DelaySamples() == 0);
+    }
+    auto field = std::make_unique<reverbs::DiffuseField>();
+    field->Prepare(reverbs::kLivingRoom, 48000.0);
+    for (int i = 0; i < 64; ++i)
+    {
+        double a = 0.0, b = 0.0;
+        field->Process(i == 0 ? 1.0 : 0.1, a, b);
+    }
+    field->Clear();
+    double d0 = 0.0, d1 = 0.0;
+    field->Process(0.0, d0, d1);
+    CHECK(d0 == 0.0 && d1 == 0.0);
 }
 
 } // namespace

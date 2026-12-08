@@ -357,5 +357,36 @@ int main()
     DiffuseIsThePatternsMeanSquare();
     ArrivalsAddAsTheirOwnMicrophones();
     FlushTinyClearsSubThresholdTail();
+
+    // New wave 1 mic presets & monotonic high-SPL protection.
+    MeetsItsDistortion("High-SPL FET Condenser", microphones::kHighSplFetCondenser);
+    {
+        Microphone bassDyn;
+        bassDyn.Prepare(microphones::kLargeBassDynamic, kRate);
+        const double g65 = Hear(bassDyn, 65.0, 1.0).fundamental;
+        const double g380 = Hear(bassDyn, 380.0, 1.0).fundamental;
+        const double g14k = Hear(bassDyn, 14000.0, 1.0).fundamental;
+        CHECK(g65 > g380 && g14k < g65);
+    }
+    for (const MicrophoneParameters* mp : {&microphones::kNeumannU87Ai, &microphones::kRoyerR121,
+                                            &microphones::kLargeBassDynamic, &microphones::kHighSplFetCondenser})
+    {
+        Microphone mic;
+        mic.Prepare(*mp, kRate);
+        double prevPeak = 0.0;
+        for (double pa : {1.0, 20.0, 120.0, 450.0})
+        {
+            mic.Clear();
+            double peak = 0.0;
+            for (int n = 0; n < 4096; ++n)
+            {
+                const double y = mic.Process(pa * std::sin(2.0 * kPi * 120.0 * n / kRate));
+                CHECK(std::isfinite(y));
+                peak = std::fmax(peak, std::fabs(y));
+            }
+            CHECK(peak > prevPeak);
+            prevPeak = peak;
+        }
+    }
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Microphones");
 }

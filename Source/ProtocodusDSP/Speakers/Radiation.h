@@ -191,15 +191,16 @@ public:
         Clear();
     }
 
+    // Strictly O(1) reset using valid-horizon tracking.
     void Clear() noexcept
     {
         for (auto& b : breakup)
             b.Clear();
         split.Clear();
         lastVelocity = 0.0;
-        for (int n = 0; n < kHistory; ++n)
-            buffer[n] = math::Double2::Splat(0.0);
+        buffer[0] = math::Double2::Splat(0.0);
         head = 0;
+        samplesWritten = 0;
     }
 
     // One sample of the cone's velocity, m/s.
@@ -212,16 +213,28 @@ public:
         const double whole = split.Process(p);
         head = (head + 1) & (kHistory - 1);
         buffer[head] = math::Double2::Of(whole, p - whole);
+        if (samplesWritten < kHistory)
+            ++samplesWritten;
     }
 
     // Both parts at a precomputed tap, {low, high}.
     math::Double2 ReadPair(const DelayTap& tap) const noexcept
     {
         const int base = head - tap.whole;
-        const math::Double2 s0 = buffer[(base + 1) & (kHistory - 1)];
-        const math::Double2 s1 = buffer[base & (kHistory - 1)];
-        const math::Double2 s2 = buffer[(base - 1) & (kHistory - 1)];
-        const math::Double2 s3 = buffer[(base - 2) & (kHistory - 1)];
+        const math::Double2 zero = math::Double2::Splat(0.0);
+        const bool allValid = tap.whole + 2 < samplesWritten;
+        const math::Double2 s0 = (allValid || tap.whole - 1 < samplesWritten)
+            ? buffer[(base + 1) & (kHistory - 1)]
+            : zero;
+        const math::Double2 s1 = (allValid || tap.whole < samplesWritten)
+            ? buffer[base & (kHistory - 1)]
+            : zero;
+        const math::Double2 s2 = (allValid || tap.whole + 1 < samplesWritten)
+            ? buffer[(base - 1) & (kHistory - 1)]
+            : zero;
+        const math::Double2 s3 = allValid
+            ? buffer[(base - 2) & (kHistory - 1)]
+            : zero;
         math::Double2 sum = s0 * math::Double2::Splat(tap.w0);
         sum = math::MulAdd(sum, s1, math::Double2::Splat(tap.w1));
         sum = math::MulAdd(sum, s2, math::Double2::Splat(tap.w2));
@@ -245,6 +258,7 @@ private:
     filters::Biquad split;
     math::Double2 buffer[kHistory] {};
     int head = 0;
+    int samplesWritten = 0;
 };
 
 // One way from a cone to a point: its delay, and each part's level and

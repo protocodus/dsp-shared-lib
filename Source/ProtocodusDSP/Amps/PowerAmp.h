@@ -271,7 +271,8 @@ private:
         nSpeaker,
         nCoil,
         nMotional,
-        kNodes = nMotional,
+        nPort,
+        kNodes = nPort,
     };
 
     void BuildInverter(const tubes::TriodeModel& tube) noexcept
@@ -349,7 +350,7 @@ private:
         {
             const auto load = speakers::Load(*driver, cabinet);
             velocityPerVolt = load.velocityPerVolt;
-            speakerParts = speakers::AddLoudspeaker(c, nSpeaker, 0, nCoil, nMotional, load);
+            speakerParts = speakers::AddLoudspeaker(c, nSpeaker, 0, nCoil, nMotional, load, nPort);
             motionalOutput = speakerParts.motional;
         }
         else
@@ -500,7 +501,7 @@ private:
     // pentodes' plates, screens and grids, the diodes. 21 reactive parts
     // with a speaker: 9 in the inverter (plateCap the tenth), 6 in the power
     // tubes, 2 in the transformer, 3 in the speaker.
-    TubeCircuit<kNodes, 21, 5, 7, 12> amp;
+    TubeCircuit<kNodes, 23, 5, 7, 12> amp;
     circuits::LinearCircuit<7, 5, 5, 5> supply;
     semiconductors::DiodeModel flyback;
 
@@ -519,7 +520,7 @@ private:
 
     struct IdleState
     {
-        TubeCircuit<kNodes, 21, 5, 7, 12>::IdleState amp {};
+        TubeCircuit<kNodes, 23, 5, 7, 12>::IdleState amp {};
         circuits::LinearCircuit<7, 5, 5, 5>::State supply {};
         std::array<double, 4> supplyVolts {};
         double rectifierTop = 0.0, preampCurrent = 0.0;
@@ -684,6 +685,99 @@ constexpr PushPullDesign BassRockStackDesign() noexcept
     d.inverterCap = 47e-6;       // estimate
     d.preampDrop = 22e3;         // estimate: drops to ~345 V for 12AX7 preamp
     d.preampCap = 47e-6;         // estimate
+    return d;
+}
+
+// 50 W British EL34 Plexi / 1987 power section (~50 W into 8 ohms):
+// dual EL34 pentodes with moderate NFB from the 8-ohm tap (47k into 4.7k
+// shunt) for classic British upper-mid growl, open presence, and smooth
+// tube-supply sag.
+constexpr PushPullDesign British50() noexcept
+{
+    PushPullDesign d {};
+    d.inputCap = 22e-9;
+    d.plateFirst = 82e3;
+    d.plateSecond = 100e3;
+    d.cathodeResistor = 470.0;
+    d.tailResistor = 10e3;
+    d.feedbackShunt = 4.7e3;
+    d.gridLeak = 1e6;
+    d.secondGridCap = 100e-9;
+    d.plateCap = 47e-12;
+    d.feedbackResistor = 47e3;   // 47k on 8-ohm tap -> lighter damping, classic punch
+    d.presenceCap = 100e-9;
+    d.presenceOhms = 25e3;
+    d.couplingCap = 22e-9;       // 22nF tighter coupling caps prevent blocking distortion
+    d.biasFeed = 220e3;
+    d.gridStopper = 5.6e3;
+    d.biasVolts = -38.0;
+    d.idleCurrent = 0.042;
+    d.tubesPerSide = 1;          // two EL34
+    d.screenResistor = 1000.0;
+    d.flyback = semiconductors::kR3000;
+    d.plateToPlate = 3400.0;
+    d.ratedLoad = 8.0;
+    d.primaryResistance = 78.0;
+    d.secondaryResistance = 0.38;
+    d.leakage = 22.0e-3;
+    d.magnetising = 12.0;
+    d.rectifierPeak = 455.0;     // ~435 V B+ at idle
+    d.windingResistance = 60.0;
+    d.mainsHz = 60.0;
+    d.reservoir = 50e-6;
+    d.chokeHenries = 3.0;
+    d.chokeOhms = 120.0;
+    d.screenCap = 50e-6;
+    d.inverterDrop = 10e3;
+    d.inverterCap = 32e-6;
+    d.preampDrop = 10e3;
+    d.preampCap = 32e-6;
+    return d;
+}
+
+// 100 W California 4x6L6GC modern high-gain power amp (~100 W into 8 ohms):
+// quartet of 6L6GCs (2 per side via tubes::InParallel), heavy-iron 100 W OT,
+// tight silicon supply, and deep negative feedback with Presence control.
+constexpr PushPullDesign California100() noexcept
+{
+    PushPullDesign d {};
+    d.inputCap = 22e-9;
+    d.plateFirst = 82e3;
+    d.plateSecond = 100e3;
+    d.cathodeResistor = 470.0;
+    d.tailResistor = 6.8e3;
+    d.feedbackShunt = 4.7e3;
+    d.gridLeak = 1e6;
+    d.secondGridCap = 100e-9;
+    d.plateCap = 47e-12;
+    d.feedbackResistor = 33e3;
+    d.presenceCap = 100e-9;
+    d.presenceOhms = 25e3;
+    d.couplingCap = 47e-9;
+    d.biasFeed = 220e3;
+    d.gridStopper = 750.0;       // 2 parallel 1.5k grid stoppers
+    d.biasVolts = -50.0;
+    d.idleCurrent = 0.032;
+    d.tubesPerSide = 2;          // four 6L6GC (2 per side)
+    d.screenResistor = 235.0;    // 2 parallel 470 ohm screen resistors
+    d.flyback = semiconductors::kR3000;
+    d.plateToPlate = 2100.0;
+    d.ratedLoad = 8.0;
+    d.primaryResistance = 42.0;
+    d.secondaryResistance = 0.28;
+    d.leakage = 16.0e-3;
+    d.magnetising = 15.0;
+    d.rectifierPeak = 510.0;     // ~485 V bold headroom B+
+    d.windingResistance = 32.0;  // tight silicon rectifier supply
+    d.mainsHz = 60.0;
+    d.reservoir = 110e-6;
+    d.chokeHenries = 3.0;
+    d.chokeOhms = 65.0;
+    d.screenCap = 110e-6;
+    d.inverterDrop = 12e3;
+    d.inverterCap = 47e-6;
+    d.preampDrop = 10e3;
+    d.preampCap = 47e-6;
     return d;
 }
 

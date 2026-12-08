@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.26.0`)
+# Protocodus DSP Catalog (`v0.27.0`)
 
-Reference guide for choosing, placing, and integrating the 57 headers across 18 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 59 headers across 18 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -71,7 +71,7 @@ Reference guide for choosing, placing, and integrating the 57 headers across 18 
 | When to choose | Header | Key symbols |
 |---|---|---|
 | Tabulated Shockley diode + series resistance with exact C1 slope and linear continuation for Newton solvers | `Semiconductors/Diode.h` | `DiodeParameters`, `DiodeCurrent`, `DiodeModel` (`HermiteTable<4096>`), `kR3000`, `k1N4148` |
-| Dempwolf & Zölzer triode plate/grid currents and derivatives for circuit solvers | `Tubes/Triode.h` | `TriodeParameters`, `TriodeCurrents`, `TriodeModel`, `k12AX7`, `k12AX7EHX` |
+| Dempwolf & Zölzer triode plate/grid currents and derivatives for circuit solvers | `Tubes/Triode.h` | `TriodeParameters`, `TriodeCurrents`, `TriodeModel`, `k12AX7`, `k12AX7EHX`, `k6SL7`, `k12AU7` |
 | Koren pentode / beam-tetrode plate/screen/grid currents (`InParallel` scaling for matched tubes) | `Tubes/Pentode.h` | `PentodeParameters`, `PentodeCurrents`, `PentodeModel`, `k6L6GC`, `kEL34`, `k6550`, `InParallel` |
 
 ### Amps (`namespace protocodus::dsp::amps`)
@@ -80,18 +80,20 @@ Reference guide for choosing, placing, and integrating the 57 headers across 18 
 |---|---|---|
 | Generalized Armijo-damped Newton solver embedding triodes, pentodes, and diodes inside `LinearCircuit` | `Amps/TubeCircuit.h` | `TubeCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs, MaxCurrents=2>` (`AddTriode`, `AddPentode`, `AddDiode`, `Settle`, `SaveIdle`, `RestoreIdle`) |
 | Complete Fender Hot Rod Deluxe preamp (4x 12AX7, Normal/Drive/MoreDrive, tone stack, zeners) | `Amps/HotRodPreamp.h` | `AudioTaper`, `HotRodPreamp` (`Channel::{Normal, Drive, MoreDrive}`) |
-| Class-AB push-pull power stage with sagging rectifier supply, phase inverter, OT, and loudspeaker coupling | `Amps/PowerAmp.h` | `PushPullDesign`, `PushPullAmp`, `HotRodDeluxe()`, `BassTubeStudioDesign()`, `BassRockStackDesign()` |
-| Complete electric bass amplifier heads with Clean/Overdrive/Distortion channels and EQ/Contour | `Amps/BassAmp.h` | `BassModel` (`TubeStudio` 2x 6L6GC, `RockStack` 6x 6550, `SolidPunch`), `BassChannel`, `BassAmplifier` |
+| British 50 W master-volume tube guitar preamp (2x `TubeCircuit`, cathode follower, FMV TMB) | `Amps/BritishPreamp.h` | `BritishPreamp` (`Channel::{Normal, Drive, MoreDrive}`) |
+| California 100 W high-gain tube guitar preamp (2x `TubeCircuit`, 39k cold clipper, CF, FMV TMB) | `Amps/CaliforniaPreamp.h` | `CaliforniaPreamp` (`Channel::{Normal, Drive, MoreDrive}`) |
+| Class-AB push-pull power stage with sagging rectifier supply, phase inverter, OT, and loudspeaker coupling | `Amps/PowerAmp.h` | `PushPullDesign`, `PushPullAmp`, `HotRodDeluxe()`, `British50()`, `California100()`, `BassTubeStudioDesign()`, `BassRockStackDesign()` |
+| Complete electric bass amplifier heads with Clean/Overdrive/Distortion, passive James EQ, Contour, and ADAA1 SolidPunch | `Amps/BassAmp.h` | `BassModel` (`TubeStudio` 6SL7 + 2x 6L6GC, `RockStack` 12AX7/12AU7 + 6x 6550, `SolidPunch`), `BassChannel`, `BassAmplifier` |
 
 ### Speakers, Microphones & Rigs (`speakers`, `microphones`, `rigs`)
 
 | When to choose | Header | Key symbols |
 |---|---|---|
-| Loudspeaker electromechanical voice-coil + enclosure impedance load for `PushPullAmp` / `LinearCircuit` | `Speakers/Loudspeaker.h` | `DriverParameters`, `Cabinet`, `LoadElements`, `LoudspeakerParts`, `Load`, `AddLoudspeaker`, `SetLoudspeaker`, `kCelestionAType`, `kCelestionG12T75`, `kCelestionVintage30`, `kCelestionF12X200`, `kBass15Driver`, `kBass10SealedDriver`, `kBass10StudioDriver` |
-| Off-axis cone diffraction, breakup radiation, and distance/air attenuation (`ConePath`) | `Speakers/Radiation.h` | `ConeParameters`, `Cone`, `ConePath`, `ConePower`, `PistonLevel`, `kATypeCone`, `kG12T75Cone`, `kVintage30Cone`, `kBass115Cone`, `kBass810Cone`, `kBass410Cone` |
-| Measured studio microphone capsule (first-order polar pattern, near-field proximity lift, off-axis tilt, on-axis EQ, 2nd harmonic) | `Microphones/Microphone.h` | `MicrophoneParameters`, `Microphone`, `kDpa4006A`, `kSchoepsMk4`, `kSchoepsMk2S`, `kNeumannM150`, `kTelefunkenElaM251E`, `kShureSm57`, `kRoyerR121`, `kNeumannU87Ai` |
-| Integrated amp + cabinet + dual-mic + living-room processor | `Rigs/AmpRig.h` | `Amp`, `Cabinet`, `AmpControls`, `kMicrophoneTypes`, `kMicrophoneList`, `MicPlacement`, `AmpRig` |
-| Turnkey stereo host-rate amp/cab stage with auto 2x Kaiser oversampling (`< 88.2 kHz`), 10 ms slew, warmup, bypass crossfade | `Rigs/AmpStage.h` | `AmpStageConfig`, `AmpStageSettings`, `AmpStage` |
+| Loudspeaker electromechanical voice-coil + open/closed/vented enclosure impedance load | `Speakers/Loudspeaker.h` | `DriverParameters`, `Cabinet`, `LoadElements`, `LoudspeakerParts`, `Load`, `AddLoudspeaker`, `SetLoudspeaker`, `kCelestionAType`, `kCelestionG12T75`, `kCelestionVintage30`, `kCelestionF12X200`, `kBass15Driver`, `kBass10SealedDriver`, `kBass10StudioDriver` |
+| Off-axis cone diffraction, breakup radiation, O(1) `Clear()`, and distance attenuation (`ConePath`) | `Speakers/Radiation.h` | `ConeParameters`, `Cone`, `ConePath`, `ConePower`, `PistonLevel`, `kATypeCone`, `kG12T75Cone`, `kVintage30Cone`, `kBass115Cone`, `kBass810Cone`, `kBass410Cone` |
+| Measured studio microphone capsule (polar pattern, proximity lift, off-axis tilt, bounded 2nd harmonic, >10 Pa high-SPL transformer saturation) | `Microphones/Microphone.h` | `MicrophoneParameters`, `Microphone`, `kDpa4006A`, `kSchoepsMk4`, `kSchoepsMk2S`, `kNeumannM150`, `kTelefunkenElaM251E`, `kShureSm57`, `kRoyerR121`, `kNeumannU87Ai`, `kLargeBassDynamic`, `kHighSplFetCondenser` |
+| Integrated amp + cabinet (open/closed/ported) + dual-mic + living-room processor | `Rigs/AmpRig.h` | `Amp` (`HotRod`, `BritishCrunch`, `CaliforniaLead`, `Bass*`), `Cabinet`, `AmpControls`, `kMicrophoneTypes` (`10`), `kMicrophoneList`, `MicPlacement`, `AmpRig` |
+| Turnkey stereo host-rate amp/cab stage with auto 2x Kaiser oversampling (`DelaySamples()`), 16-sample circuit slew, delay-aligned bypass | `Rigs/AmpStage.h` | `AmpStageConfig`, `AmpStageSettings`, `AmpStage` (`DelaySamples`) |
 
 ### Reverbs & Tape (`protocodus::dsp::reverbs`, `protocodus::dsp::tape`)
 

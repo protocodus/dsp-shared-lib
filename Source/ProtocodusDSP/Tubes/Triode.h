@@ -45,6 +45,18 @@ constexpr TriodeParameters k12AX7 {2.242e-3, 103.2, 1.26, 3.40, 6.177e-4, 1.314,
 constexpr TriodeParameters k12AX7EHX {1.371e-3, 86.9, 1.349, 4.56, 3.263e-4, 1.156, 11.99, 3.917e-8,
                                       2.3e-12, 2.4e-12, 0.9e-12};
 
+// 6SL7GT octal high-mu dual triode: RCA 6SL7GT data sheet (mu = 70, gm =
+// 1.6 mA/V, rp = 44 kohm at 250 V / -2 V, 2.3 mA), fitted with octal
+// interelectrode capacitances (estimate from datasheet Cgp 2.8 pF, Cin 3.2 pF).
+constexpr TriodeParameters k6SL7 {1.25e-3, 70.0, 1.38, 3.20, 3.5e-4, 1.30, 9.0, 5.0e-8,
+                                  3.2e-12, 2.8e-12, 3.8e-12};
+
+// 12AU7A (ECC82) medium-mu dual triode for cathode followers and drivers:
+// RCA 12AU7A data sheet (mu = 17, gm = 2.2 mA/V, rp = 7.7 kohm at 250 V /
+// -8.5 V, 10.5 mA), fitted with Noval socket capacitances (sibling).
+constexpr TriodeParameters k12AU7 {0.98e-3, 17.5, 1.35, 2.80, 6.0e-4, 1.35, 9.0, 8.0e-8,
+                                   2.1e-12, 2.0e-12, 0.8e-12};
+
 struct TriodeCurrents
 {
     double plate = 0.0, grid = 0.0;

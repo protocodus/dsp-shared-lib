@@ -1,6 +1,6 @@
-# Protocodus DSP (`v0.26.0`)
+# Protocodus DSP (`v0.27.0`)
 
-> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 57 headers across 18 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
+> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 59 headers across 18 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
 Before writing custom math, filters, limiters, circuit solvers, tubes, amps, speakers, mics, rooms, or tape models, check this index and `Docs/CATALOG.md`.
 
@@ -37,9 +37,9 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 - **Tabulated ADAA1/ADAA2 waveshaping & BLEP/BLAMP antialiasing**: `Waveshapers/AdaaShaper.h`, `Oscillators/Blep.h`
 - **SoA SIMD modal resonator bank & rate-invariant retuning**: `Modal/ModalBank.h`
 - **Tube / diode waveshaping or full circuit solver**: `Semiconductors/Diode.h`, `Tubes/Triode.h`, `Tubes/Pentode.h`, `Amps/TubeCircuit.h`
-- **Guitar/bass amplifiers (preamp, push-pull power amp, complete rig)**: `Amps/HotRodPreamp.h`, `Amps/PowerAmp.h`, `Amps/BassAmp.h`, `Rigs/AmpRig.h`, `Rigs/AmpStage.h`
+- **Guitar/bass amplifiers (preamp, push-pull power amp, complete rig)**: `Amps/HotRodPreamp.h`, `Amps/BritishPreamp.h`, `Amps/CaliforniaPreamp.h`, `Amps/PowerAmp.h`, `Amps/BassAmp.h`, `Rigs/AmpRig.h`, `Rigs/AmpStage.h`
 - **Loudspeaker electrical load & off-axis piston radiation**: `Speakers/Loudspeaker.h`, `Speakers/Radiation.h`
-- **Measured studio microphone models (8 capsules/mics + pattern/proximity)**: `Microphones/Microphone.h`
+- **Measured studio microphone models (10 capsules/mics + pattern/proximity + high-SPL saturation)**: `Microphones/Microphone.h`
 - **Room / hall reverberation (7 acoustic topologies)**: `Reverbs/Room.h` (`DiffuseRoom`), `Reverbs/StudioRoom.h`, `Reverbs/HouseholderRoom.h`, `Reverbs/AcousticCaptureRoom.h`, `Reverbs/LongCaptureRoom.h`, `Reverbs/Church.h`, `Reverbs/ConcertHall.h`
 - **Analog magnetic tape machine**: `Tape/TapeMachine.h`
 
@@ -86,18 +86,20 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 - **`Semiconductors/`** (`protocodus::dsp::semiconductors`)
   - `Semiconductors/Diode.h`: `DiodeParameters`, `DiodeCurrent`, `DiodeModel`, `kR3000`, `k1N4148`.
 - **`Tubes/`** (`protocodus::dsp::tubes`)
-  - `Tubes/Triode.h`: `TriodeParameters`, `TriodeCurrents`, `TriodeModel`, `k12AX7`, `k12AX7EHX`.
+  - `Tubes/Triode.h`: `TriodeParameters`, `TriodeCurrents`, `TriodeModel`, `k12AX7`, `k12AX7EHX`, `k6SL7`, `k12AU7`.
   - `Tubes/Pentode.h`: `PentodeParameters`, `PentodeCurrents`, `PentodeModel`, `k6L6GC`, `kEL34`, `k6550`, `InParallel`.
 - **`Amps/`** (`protocodus::dsp::amps`)
   - `Amps/TubeCircuit.h`: `TubeCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs, MaxCurrents=2>`.
   - `Amps/HotRodPreamp.h`: `AudioTaper`, `HotRodPreamp`.
-  - `Amps/PowerAmp.h`: `PushPullDesign`, `PushPullAmp`, `HotRodDeluxe()`, `BassTubeStudioDesign()`, `BassRockStackDesign()`.
-  - `Amps/BassAmp.h`: `BassModel` (`TubeStudio`, `RockStack`, `SolidPunch`), `BassChannel`, `BassAmplifier`.
+  - `Amps/BritishPreamp.h`: `BritishPreamp`.
+  - `Amps/CaliforniaPreamp.h`: `CaliforniaPreamp`.
+  - `Amps/PowerAmp.h`: `PushPullDesign`, `PushPullAmp`, `HotRodDeluxe()`, `British50()`, `California100()`, `BassTubeStudioDesign()`, `BassRockStackDesign()`.
+  - `Amps/BassAmp.h`: `BassModel` (`TubeStudio`, `RockStack`, `SolidPunch`), `BassChannel`, `BassAmplifier` (6SL7/12AU7 preamps, passive James tone circuit, ADAA1 SolidPunch, ported speaker load).
 - **`Speakers/`** (`protocodus::dsp::speakers`)
-  - `Speakers/Loudspeaker.h`: `DriverParameters`, `Cabinet`, `LoadElements`, `LoudspeakerParts`, `Load`, `AddLoudspeaker`, `SetLoudspeaker`, `kCelestionAType`, `kCelestionG12T75`, `kCelestionVintage30`, `kCelestionF12X200`, `kBass15Driver`, `kBass10SealedDriver`, `kBass10StudioDriver`, `kAirDensity`, `kSoundSpeed`.
-  - `Speakers/Radiation.h`: `ConeParameters`, `Cone`, `ConePath`, `ConePower`, `PistonLevel`, `kATypeCone`, `kG12T75Cone`, `kVintage30Cone`, `kBass115Cone`, `kBass810Cone`, `kBass410Cone`, `kBreakupHz`, `kInnerRadius`.
+  - `Speakers/Loudspeaker.h`: `DriverParameters`, `Cabinet` (with `portHz`/`portQ` Helmholtz tuning), `LoadElements`, `LoudspeakerParts`, `Load`, `AddLoudspeaker` (`portNode`), `SetLoudspeaker`, `kCelestionAType`, `kCelestionG12T75`, `kCelestionVintage30`, `kCelestionF12X200`, `kBass15Driver`, `kBass10SealedDriver`, `kBass10StudioDriver`, `kAirDensity`, `kSoundSpeed`.
+  - `Speakers/Radiation.h`: `ConeParameters`, `Cone` (O(1) `Clear()`), `ConePath`, `ConePower`, `PistonLevel`, `kATypeCone`, `kG12T75Cone`, `kVintage30Cone`, `kBass115Cone`, `kBass810Cone`, `kBass410Cone`, `kBreakupHz`, `kInnerRadius`.
 - **`Microphones/`** (`protocodus::dsp::microphones`)
-  - `Microphones/Microphone.h`: `MicrophoneParameters`, `Microphone`, `kDpa4006A`, `kSchoepsMk4`, `kSchoepsMk2S`, `kNeumannM150`, `kTelefunkenElaM251E`, `kShureSm57`, `kRoyerR121`, `kNeumannU87Ai`.
+  - `Microphones/Microphone.h`: `MicrophoneParameters`, `Microphone`, `kDpa4006A`, `kSchoepsMk4`, `kSchoepsMk2S`, `kNeumannM150`, `kTelefunkenElaM251E`, `kShureSm57`, `kRoyerR121`, `kNeumannU87Ai`, `kLargeBassDynamic`, `kHighSplFetCondenser`.
 - **`Reverbs/`** (`protocodus::dsp::reverbs`)
   - `Reverbs/StudioRoom.h`: `Point`, `Room`, `DiffuseField`, `kLivingRoom`, `kAirLossAt8k`, `Image`, `Turn`, `Reflection`.
   - `Reverbs/HouseholderRoom.h`: `HouseholderRoom`.
@@ -107,8 +109,8 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Reverbs/Church.h`: `ChurchNetwork<MaxStages>`, `Church = ChurchNetwork<4>`, `Church48k = ChurchNetwork<1>`.
   - `Reverbs/ConcertHall.h`: `ConcertHallSizing`, `ConcertHallConstants`, `ConcertHallGeometry`, `ConcertHallDesign`, `ConcertHallTankState`, `ConcertHallNetwork<...>`, `ConcertHall`, `ConcertHall48k`.
 - **`Rigs/`** (`protocodus::dsp::rigs`)
-  - `Rigs/AmpRig.h`: `Amp`, `Cabinet`, `AmpControls`, `kMicrophoneTypes`, `kMicrophoneList`, `MicPlacement`, `AmpRig`.
-  - `Rigs/AmpStage.h`: `AmpStageConfig`, `AmpStageSettings`, `AmpStage` (stereo host-rate wrapper with 2x Kaiser oversampling < 88.2 kHz via `Oversampling/LinearPhaseHalfband.h`, control smoothing, warmup, bypass crossfade).
+  - `Rigs/AmpRig.h`: `Amp` (`HotRod`, `BassTubeStudio`, `BassRockStack`, `BassSolidPunch`, `BritishCrunch`, `CaliforniaLead`), `Cabinet`, `AmpControls`, `kMicrophoneTypes` (`10`), `kMicrophoneList`, `MicPlacement`, `AmpRig`.
+  - `Rigs/AmpStage.h`: `AmpStageConfig`, `AmpStageSettings`, `AmpStage` (stereo host-rate wrapper with 2x Kaiser oversampling < 88.2 kHz via `Oversampling/LinearPhaseHalfband.h`, `DelaySamples()`, 16-sample control stepping, warmup, delay-aligned bypass crossfade).
 - **`Tape/`** (`protocodus::dsp::tape`)
   - `Tape/TapeMachine.h`: `SignalPath`, `EngineMode`, `TapeSpeed`, `TapeFormulation`, `EmphasisStandard`, `Parameters`, `FormulationSpec`, `Biquad`, `Allpass1`, `Allpass2`, `kDenormalFloor`, `TapeMachine` (uses `Filters/OnePole.h`, `Control/Smoother.h`, and `Oversampling/PolyphaseHalfband.h`).
 - **`Spectral/`** (`protocodus::dsp::spectral`)
