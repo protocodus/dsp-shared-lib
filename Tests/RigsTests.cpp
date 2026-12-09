@@ -1209,7 +1209,7 @@ void CleanHeadroomAndDriveDistinction()
     auto stage = std::make_unique<rigs::AmpStage>();
     stage->Prepare(48000.0, cfg);
 
-    auto measureThdAndRms = [&](rigs::Amp amp, int ch, double gain, double& outRms) {
+    auto measureThdAndRms = [&](rigs::Amp amp, int ch, double gain, double master, double inputAmp, double& outRms) {
         rigs::AmpStageSettings s;
         s.on = true;
         s.cabinetOn = true;
@@ -1218,7 +1218,7 @@ void CleanHeadroomAndDriveDistinction()
         s.amp = amp;
         s.cabinet = (amp == rigs::Amp::HotRod) ? rigs::Cabinet::OpenCombo
                   : (amp == rigs::Amp::BritishCrunch ? rigs::Cabinet::Classic412 : rigs::Cabinet::Modern412);
-        s.controls = {ch, gain, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+        s.controls = {ch, gain, 0.5, 0.5, 0.5, 0.5, master, 0.5};
         stage->SetSettings(s);
         stage->Reset();
         const int period = 240; // 200 Hz at 48 kHz
@@ -1229,7 +1229,7 @@ void CleanHeadroomAndDriveDistinction()
         for (int n = 0; n < settle + measure; ++n)
         {
             const double ph = 2.0 * kPi * n / period;
-            const float x = static_cast<float>(0.85 * std::sin(ph)); // ~0.20 V at amp input (0.85 * 0.234)
+            const float x = static_cast<float>(inputAmp * std::sin(ph));
             float l = 0.0f, r = 0.0f;
             stage->Process(&x, &l, &r, 1);
             CHECK(std::isfinite(l) && std::isfinite(r));
@@ -1250,18 +1250,38 @@ void CleanHeadroomAndDriveDistinction()
 
     for (auto amp : {rigs::Amp::HotRod, rigs::Amp::BritishCrunch, rigs::Amp::CaliforniaLead})
     {
-        double r20 = 0.0, r50 = 0.0, r95 = 0.0, rOd = 0.0, rDist = 0.0;
-        const double thd20 = measureThdAndRms(amp, 0, 0.20, r20);
-        const double thd50 = measureThdAndRms(amp, 0, 0.50, r50);
-        const double thd95 = measureThdAndRms(amp, 0, 0.95, r95);
-        const double thdOd = measureThdAndRms(amp, 1, 0.50, rOd);
-        const double thdDist = measureThdAndRms(amp, 2, 0.50, rDist);
-        std::printf("Amp %d Clean THD(20/50/95%%)=%.2f/%.2f/%.2f%% | Ch 0/1/2 @50%%=%.2f/%.2f/%.2f%% (rms=%.3g/%.3g/%.3g)\n",
-                    static_cast<int>(amp), 100.0 * thd20, 100.0 * thd50, 100.0 * thd95,
-                    100.0 * thd50, 100.0 * thdOd, 100.0 * thdDist, r50, rOd, rDist);
-        CHECK(thd20 < 0.025);
-        CHECK(thd50 < 0.055);
-        CHECK(thd95 > 0.05 && thd95 > 2.5 * thd20);
+        // Gain == 0 is identically silent across Clean, Overdrive, and Distortion;
+        // gain == 0.03 ramps smoothly into audible signal on all 3 channels.
+        for (int ch : {0, 1, 2})
+        {
+            double r0 = 0.0, rSmall = 0.0;
+            (void)measureThdAndRms(amp, ch, 0.0, 0.60, 0.85, r0);
+            (void)measureThdAndRms(amp, ch, 0.03, 0.60, 0.85, rSmall);
+            CHECK(r0 < 1.0e-6);
+            CHECK(rSmall > 1.0e-4);
+        }
+
+        // Strict clean headroom on strong chord peaks (~0.35 V into amp -> inputAmp = 1.5)
+        // at both 0.50 and 0.85 master, with organic tube breakup >= 0.90.
+        for (double master : {0.50, 0.85})
+        {
+            double r20 = 0.0, r50 = 0.0, r70 = 0.0, r95 = 0.0;
+            const double thd20 = measureThdAndRms(amp, 0, 0.20, master, 1.50, r20);
+            const double thd50 = measureThdAndRms(amp, 0, 0.50, master, 1.50, r50);
+            const double thd70 = measureThdAndRms(amp, 0, 0.70, master, 1.50, r70);
+            const double thd95 = measureThdAndRms(amp, 0, 0.95, master, 1.50, r95);
+            std::printf("Amp %d mstr=%.2f Clean THD(20/50/70/95%%)=%.2f/%.2f/%.2f/%.2f%%\n",
+                        static_cast<int>(amp), master, 100.0 * thd20, 100.0 * thd50, 100.0 * thd70, 100.0 * thd95);
+            CHECK(thd20 < 0.005);
+            CHECK(thd50 < 0.025);
+            CHECK(thd70 < 0.045);
+            CHECK(thd95 > 0.05 && thd95 > 2.5 * thd50);
+        }
+
+        double r50 = 0.0, rOd = 0.0, rDist = 0.0;
+        const double thd50 = measureThdAndRms(amp, 0, 0.50, 0.50, 0.85, r50);
+        const double thdOd = measureThdAndRms(amp, 1, 0.50, 0.50, 0.85, rOd);
+        const double thdDist = measureThdAndRms(amp, 2, 0.50, 0.50, 0.85, rDist);
         CHECK(thd50 < thdOd && thdDist > 1.25 * thdOd);
     }
 }
@@ -1269,11 +1289,12 @@ void CleanHeadroomAndDriveDistinction()
 void AmpStageCaptureRoomMode()
 {
     static_assert(alignof(rigs::AmpStage) <= 8, "AmpStage alignof must stay <= 8 for Rack heap");
-    const rigs::AmpStageConfig cfg {0.234, 0.0216, false, 0.0, 0.002, 0.010, 0.04, 40.0, true, true, true, true};
+    const rigs::AmpStageConfig cfg {0.234, 0.0216, false, 0.0, 0.002, 0.010, 0.04, 40.0,
+                                    true, true, true, true, true, true, true};
     auto stage = std::make_unique<rigs::AmpStage>();
     stage->Prepare(48000.0, cfg);
 
-    auto measureTail = [&](double room) {
+    auto measureTail = [&](double room, double spring) {
         rigs::AmpStageSettings s;
         s.on = true;
         s.cabinetOn = true;
@@ -1281,6 +1302,7 @@ void AmpStageCaptureRoomMode()
         s.amp = rigs::Amp::HotRod;
         s.cabinet = rigs::Cabinet::OpenCombo;
         s.room = room;
+        s.spring = spring;
         stage->SetSettings(s);
         stage->Reset();
         double tailSq = 0.0;
@@ -1298,11 +1320,13 @@ void AmpStageCaptureRoomMode()
         return std::sqrt(tailSq / (tailN - 12000));
     };
 
-    const double wetTail = measureTail(1.0);
-    const double dryTail = measureTail(0.0);
-    std::printf("CaptureRoom tail: room=1.0 %.3e vs room=0.0 %.3e\n", wetTail, dryTail);
+    const double wetTail = measureTail(1.0, 0.0);
+    const double dryTail = measureTail(0.0, 0.0);
+    const double springTail = measureTail(0.0, 0.8);
+    std::printf("CaptureRoom tail: room=1.0 %.3e vs room=0.0 %.3e; spring=0.8 %.3e\n", wetTail, dryTail, springTail);
     CHECK(wetTail > 1.0e-4);
     CHECK(dryTail < 0.05 * wetTail);
+    CHECK(springTail > 1.0e-4);
 
     // Matched phase-inverted center mics cancel even with captureRoom enabled.
     rigs::AmpStageSettings inv;
@@ -1325,38 +1349,46 @@ void AmpStageCaptureRoomMode()
     }
     CHECK(maxAbs < 1.0e-5f);
 
-    // CaptureRoom obeys hard panning, single-mic centering, and double-mic muting.
-    rigs::AmpStageSettings route = inv;
-    route.mics[0] = {true, 5, 0.0, 0.05, 0.0, 1.0, -1.0, false};
-    route.mics[1] = {false, 5, 0.0, 0.05, 0.0, 1.0, 1.0, false};
-    stage->SetSettings(route);
+    // monoSingleMic = true: when only one mic is enabled, even with pan = -1.0 or +1.0,
+    // it automatically centers to bit-identical mono (L == R) on both sockets; when both are on,
+    // both stereo channels stay independent, and both off yields complete silence.
+    rigs::AmpStageSettings monoCheck = inv;
+    monoCheck.mics[0] = {true, 5, 0.0, 0.05, 0.0, 1.0, -1.0, false};
+    monoCheck.mics[1] = {false, 5, 0.0, 0.05, 0.0, 1.0, 1.0, false};
+    stage->SetSettings(monoCheck);
     stage->Reset();
-    double hardLSum = 0.0;
-    float hardRMax = 0.0f;
-    for (int n = 0; n < 2400; ++n)
-    {
-        const float x = static_cast<float>(0.5 * std::sin(2.0 * kPi * 196.0 * n / 48000.0));
-        float l = 0.0f, r = 0.0f;
-        stage->Process(&x, &l, &r, 1);
-        hardLSum += std::fabs(l);
-        if (n >= 1200)
-            hardRMax = std::max(hardRMax, std::fabs(r));
-    }
-    CHECK(hardLSum > 1.0 && hardRMax == 0.0f);
-
-    route.mics[0].pan = 0.0;
-    stage->SetSettings(route);
+    double monoSum = 0.0;
     for (int n = 0; n < 2400; ++n)
     {
         const float x = static_cast<float>(0.5 * std::sin(2.0 * kPi * 196.0 * n / 48000.0));
         float l = 0.0f, r = 0.0f;
         stage->Process(&x, &l, &r, 1);
         if (n >= 1200)
+        {
             CHECK(l == r);
+            monoSum += std::fabs(l);
+        }
     }
+    CHECK(monoSum > 1.0);
 
-    route.mics[0].on = false;
-    stage->SetSettings(route);
+    // Both mics enabled at opposite hard pans give stereo difference.
+    monoCheck.mics[1].on = true;
+    monoCheck.mics[1].type = 6;
+    stage->SetSettings(monoCheck);
+    double stereoDiff = 0.0;
+    for (int n = 0; n < 4800; ++n)
+    {
+        const float x = static_cast<float>(0.5 * std::sin(2.0 * kPi * 196.0 * n / 48000.0));
+        float l = 0.0f, r = 0.0f;
+        stage->Process(&x, &l, &r, 1);
+        if (n >= 2400)
+            stereoDiff += std::fabs(l - r);
+    }
+    CHECK(stereoDiff > 1.0);
+
+    monoCheck.mics[0].on = false;
+    monoCheck.mics[1].on = false;
+    stage->SetSettings(monoCheck);
     for (int n = 0; n < 2400; ++n)
     {
         const float x = static_cast<float>(0.5 * std::sin(2.0 * kPi * 196.0 * n / 48000.0));
@@ -1365,6 +1397,71 @@ void AmpStageCaptureRoomMode()
         if (n >= 1200)
             CHECK(l == 0.0f && r == 0.0f);
     }
+
+    // Without monoSingleMic (default false), legacy hard-pan isolation still holds.
+    auto legacyStage = std::make_unique<rigs::AmpStage>();
+    rigs::AmpStageConfig legacyCfg = cfg;
+    legacyCfg.monoSingleMic = false;
+    legacyStage->Prepare(48000.0, legacyCfg);
+    rigs::AmpStageSettings hardPan = inv;
+    hardPan.mics[0] = {true, 5, 0.0, 0.05, 0.0, 1.0, -1.0, false};
+    hardPan.mics[1] = {false, 5, 0.0, 0.05, 0.0, 1.0, 1.0, false};
+    legacyStage->SetSettings(hardPan);
+    legacyStage->Reset();
+    float hardRMax = 0.0f;
+    for (int n = 0; n < 2400; ++n)
+    {
+        const float x = static_cast<float>(0.5 * std::sin(2.0 * kPi * 196.0 * n / 48000.0));
+        float l = 0.0f, r = 0.0f;
+        legacyStage->Process(&x, &l, &r, 1);
+        if (n >= 1200)
+            hardRMax = std::max(hardRMax, std::fabs(r));
+    }
+    CHECK(hardRMax == 0.0f);
+
+    // Double Mode (ProcessDual): left & right mics isolate opposite cabs when dry room == 0,
+    // room > 0 introduces gentle cross-bleed & shared DiffuseRoom, and 8..192 kHz stays finite.
+    rigs::AmpStageSettings dbl;
+    dbl.on = true;
+    dbl.cabinetOn = true;
+    dbl.oversampling = 1;
+    dbl.amp = rigs::Amp::BritishCrunch;
+    dbl.controls = {1, 0.5, 0.5, 0.5, 0.5, 0.5, 0.6, 0.5};
+    dbl.doubleMode = true;
+    dbl.room = 0.0;
+    dbl.spring = 0.35;
+    dbl.mics[0] = {true, 5, 0.02, 0.04, 0.0, 1.0, -1.0, false};
+    dbl.mics[1] = {true, 6, 0.04, 0.08, 0.2, 1.0, 1.0, false};
+    stage->SetSettings(dbl);
+    stage->Reset();
+    double rightFromLeftOnly = 0.0;
+    for (int n = 0; n < 9600; ++n)
+    {
+        const float xL = static_cast<float>(0.5 * std::sin(2.0 * kPi * 220.0 * n / 48000.0));
+        const float xR = 0.0f;
+        float outL = 0.0f, outR = 0.0f;
+        stage->ProcessDual(&xL, &xR, &outL, &outR, 1);
+        CHECK(std::isfinite(outL) && std::isfinite(outR));
+        if (n >= 7200)
+            rightFromLeftOnly = std::max(rightFromLeftOnly, static_cast<double>(std::fabs(outR)));
+    }
+    std::printf("DoubleMode isolation @room=0.0: rightFromLeftOnly=%.3e\n", rightFromLeftOnly);
+    CHECK(rightFromLeftOnly < 1.0e-3);
+
+    dbl.room = 0.7;
+    stage->SetSettings(dbl);
+    double rightBleedWithRoom = 0.0;
+    for (int n = 0; n < 9600; ++n)
+    {
+        const float xL = static_cast<float>(0.5 * std::sin(2.0 * kPi * 220.0 * n / 48000.0));
+        const float xR = 0.0f;
+        float outL = 0.0f, outR = 0.0f;
+        stage->ProcessDual(&xL, &xR, &outL, &outR, 1);
+        if (n >= 4800)
+            rightBleedWithRoom = std::max(rightBleedWithRoom, static_cast<double>(std::fabs(outR)));
+    }
+    std::printf("DoubleMode room bleed @room=0.7: rightBleedWithRoom=%.3e\n", rightBleedWithRoom);
+    CHECK(rightBleedWithRoom > 1.0e-3 && rightBleedWithRoom > 10.0 * rightFromLeftOnly);
 }
 
 } // namespace

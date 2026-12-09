@@ -257,7 +257,7 @@ private:
         const double gainTaper = (channel == Channel::Normal)
             ? AudioTaper(controls.volume, 0.10)
             : (channel == Channel::MoreDrive
-                   ? AudioTaper(math::Clamp(0.18 + 0.82 * controls.drive, 0.0, 1.0), 0.22)
+                   ? AudioTaper(controls.drive, 0.28)
                    : AudioTaper(controls.drive, 0.14));
         first.Circuit().SetPot(volumePot, gainTaper);
         auto& b = second.Circuit();

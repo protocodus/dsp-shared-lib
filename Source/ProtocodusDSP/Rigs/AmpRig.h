@@ -301,6 +301,20 @@ public:
         outR = panR[side] * g;
     }
 
+    double OutputScale() const noexcept
+    {
+        if (activeChannel != 0
+            || (amp != Amp::HotRod && amp != Amp::BritishCrunch && amp != Amp::CaliforniaLead))
+            return 1.0;
+        const double masterGate = controls.master < 0.02 ? math::Max(0.0, controls.master * 50.0) : 1.0;
+        const double cleanMaster = masterGate * (0.45 + 1.15 * amps::AudioTaper(controls.master, 0.25));
+        if (amp == Amp::HotRod)
+            return 5.6 * cleanMaster;
+        if (amp == Amp::BritishCrunch)
+            return 10.0 * cleanMaster;
+        return 9.0 * cleanMaster;
+    }
+
     // Per-cabinet calibration multiplier to align bass cabinet output levels
     // to nominal DI (-11 VU); 1.0 for guitar rigs.
     static constexpr double NominalCabinetScale(Amp a, Cabinet c) noexcept
@@ -365,37 +379,41 @@ public:
         double drive = input;
         double current = 0.0;
         const int ch = activeChannel;
+        const double gainGate = controls.gain < 0.02 ? math::Max(0.0, controls.gain * 50.0) : 1.0;
+        const double gatedInput = gainGate * input;
+        const double cleanBreakupU = math::Max(0.0, (controls.gain - 0.72) / 0.28);
+        const double cleanBreakupDrive = 1.0 + 5.2 * cleanBreakupU * cleanBreakupU;
         if (amp == Amp::HotRod)
         {
             hotRodPreamp.SetSupply(hotRodPower.PreampSupply());
-            const double preIn = (ch == 0) ? (0.24 * input)
-                               : (ch == 1) ? (0.18 * input)
-                                           : (2.00 * filters::OnePole::StepHigh(input, tightG[0], tightState));
+            const double preIn = (ch == 0) ? (0.165 * gatedInput)
+                               : (ch == 1) ? (0.18 * gatedInput)
+                                           : (2.00 * filters::OnePole::StepHigh(gatedInput, tightG[0], tightState));
             drive = hotRodPreamp.Process(preIn);
             if (ch == 0)
-                drive *= (1.15 + 2.05 * amps::AudioTaper(controls.master, 0.25));
+                drive *= 0.25 * cleanBreakupDrive;
             current = hotRodPreamp.SupplyCurrent();
         }
         else if (amp == Amp::BritishCrunch)
         {
             britishPreamp.SetSupply(britishPower.PreampSupply());
-            const double preIn = (ch == 0) ? (0.23 * input)
-                               : (ch == 1) ? (0.90 * input)
-                                           : (1.45 * filters::OnePole::StepHigh(input, tightG[1], tightState));
+            const double preIn = (ch == 0) ? (0.14 * gatedInput)
+                               : (ch == 1) ? (0.90 * gatedInput)
+                                           : (1.45 * filters::OnePole::StepHigh(gatedInput, tightG[1], tightState));
             drive = britishPreamp.Process(preIn);
             if (ch == 0)
-                drive *= 7.20;
+                drive *= 0.78 * cleanBreakupDrive;
             current = britishPreamp.SupplyCurrent();
         }
         else if (amp == Amp::CaliforniaLead)
         {
             californiaPreamp.SetSupply(californiaPower.PreampSupply());
-            const double preIn = (ch == 0) ? (0.21 * input)
-                               : (ch == 1) ? (0.95 * input)
-                                           : (1.35 * filters::OnePole::StepHigh(input, tightG[2], tightState));
+            const double preIn = (ch == 0) ? (0.11 * gatedInput)
+                               : (ch == 1) ? (0.95 * gatedInput)
+                                           : (1.35 * filters::OnePole::StepHigh(gatedInput, tightG[2], tightState));
             drive = californiaPreamp.Process(preIn);
             if (ch == 0)
-                drive *= 8.40;
+                drive *= 1.10 * cleanBreakupDrive;
             current = californiaPreamp.SupplyCurrent();
         }
         if (supplyCurrent)
@@ -410,29 +428,37 @@ public:
     {
         double velocity = 0.0;
         double vSpk = 0.0;
+        double cleanVelMakeup = 1.0;
         if (amp == Amp::HotRod)
         {
             vSpk = hotRodPower.Process(drive, preampAmps);
             velocity = hotRodPower.ConeVelocity();
+            if (activeChannel == 0)
+                cleanVelMakeup = 2.0;
         }
         else if (amp == Amp::BritishCrunch)
         {
             vSpk = britishPower.Process(drive, preampAmps);
             velocity = britishPower.ConeVelocity();
+            if (activeChannel == 0)
+                cleanVelMakeup = 2.2;
         }
         else if (amp == Amp::CaliforniaLead)
         {
             vSpk = californiaPower.Process(drive, preampAmps);
             velocity = californiaPower.ConeVelocity();
+            if (activeChannel == 0)
+                cleanVelMakeup = 2.2;
         }
         else
         {
             velocity = bassAmp.Process(drive, &vSpk);
         }
         Fade(rigOptions.powerAmpAtRoomRate);
+        const double scale = fade * cleanVelMakeup;
         if (speakerVoltage)
-            *speakerVoltage = fade * vSpk;
-        return fade * velocity;
+            *speakerVoltage = scale * vSpk;
+        return scale * velocity;
     }
 
     // One sample at the amp's rate: the instrument's volts at the amp's input.
@@ -703,7 +729,7 @@ private:
             h.bass = controls.bass;
             h.middle = controls.middle;
             h.treble = controls.treble;
-            h.master = controls.master;
+            h.master = (channel == 0) ? (0.42 + 0.18 * controls.master) : controls.master;
             if (amp == Amp::HotRod)
             {
                 hotRodPreamp.SetChannel(static_cast<amps::HotRodPreamp::Channel>(channel));

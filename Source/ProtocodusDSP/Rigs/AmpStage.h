@@ -4,25 +4,29 @@
 // product carries its own halfband, control smoothing, warmup, bypass
 // crossfade, or NaN sanitization:
 //
-//   - 2x Kaiser (23-tap, beta 7.5) halfband upsampler/decimator around
-//     AmpRig::ProcessAmp whenever hostRate < 88.2 kHz (1x above).
+//   - Selectable 1x/2x/4x Kaiser halfband oversampling (plus adaptive lead mode).
 //   - 10 ms (configurable) continuous control smoothing (per-sample for bass
-//     biquad tone stacks, every 16 samples for tube HotRod circuits so
-//     moving pots never clicks or overworks circuit refactorization).
+//     biquad tone stacks, every 16 samples for tube circuits so moving pots
+//     never clicks or overworks circuit refactorization).
 //   - Glitch-free bypass crossfade (10 ms) with optional warmup silence and
 //     zero CPU when bypassed.
+//   - Optional pre-cabinet physical 3-spring guitar reverb (`useSpringReverb`),
+//     voiced studio/hall DiffuseRoom capture (`useCaptureRoom`), single-mic
+//     automatic mono centering (`monoSingleMic`), and true dual-mono two-rig
+//     processing (`enableDualMono` + `ProcessDual`) with opposite-side room bleed.
 //   - Non-finite input and parameter sanitization.
 //   - Optional per-cabinet nominal output normalization (for bass cabinets
 //     calibrated to nominal DI level) alongside caller input/output scales.
 //
-// Large (~300 KB inside AmpRig): allocate on the heap once at setup; zero
-// heap allocations or libm calls after Prepare().
+// Large: allocate on the heap once at setup; zero heap allocations or libm
+// calls after Prepare().
 
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Oversampling/LinearPhaseHalfband.h"
-#include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
+#include "ProtocodusDSP/Reverbs/Room.h"
+#include "ProtocodusDSP/Reverbs/SpringReverb.h"
 #include "ProtocodusDSP/Rigs/AmpRig.h"
 
 #include <array>
@@ -44,6 +48,9 @@ struct AmpStageConfig
     bool hybridPowerAmpRate = false;
     bool adaptiveLeadPreamp = false;
     bool useCaptureRoom = false;
+    bool useSpringReverb = false;
+    bool enableDualMono = false;
+    bool monoSingleMic = false;
 };
 
 struct AmpStageSettings
@@ -64,6 +71,9 @@ struct AmpStageSettings
     //   4 = 4x (up to 384 kHz internal, 15 host samples latency)
     int oversampling = 0;
 
+    double spring = 0.0;
+    bool doubleMode = false;
+
     bool operator==(const AmpStageSettings& o) const noexcept
     {
         auto sameMic = [](const MicPlacement& a, const MicPlacement& b) noexcept {
@@ -75,7 +85,7 @@ struct AmpStageSettings
             && controls.treble == o.controls.treble && controls.presence == o.controls.presence
             && controls.master == o.controls.master && controls.contour == o.controls.contour
             && cabinet == o.cabinet && sameMic(mics[0], o.mics[0]) && sameMic(mics[1], o.mics[1]) && room == o.room
-            && oversampling == o.oversampling;
+            && oversampling == o.oversampling && spring == o.spring && doubleMode == o.doubleMode;
     }
 };
 
@@ -111,18 +121,70 @@ public:
         config = cfg;
         rate = math::Clamp(hostRate, 8000.0, 384000.0);
         factor = ResolveOversampling(current.oversampling, rate);
+
         if (config.useCaptureRoom)
         {
             if (!captureRoom)
-                captureRoom = std::make_unique<reverbs::LongCaptureRoom>();
-            captureRoom->Prepare(rate);
+                captureRoom = std::make_unique<reverbs::DiffuseRoom>();
+            reverbs::DiffuseRoomConfig roomCfg;
+            roomCfg.rt60 = 0.825;
+            roomCfg.trebleShare = 0.250;
+            roomCfg.width = 0.72;
+            roomCfg.earlyCornerHz = 2000.0;
+            roomCfg.lateCornerHz = 3000.0;
+            roomCfg.diffuserGain = 0.7;
+            roomCfg.earCoherenceHz = 220.0;
+            roomCfg.useMultiAnchor = false;
+            roomCfg.scatterDepth = 0.0;
+            captureRoom->Prepare(roomCfg, rate);
         }
         else
         {
             captureRoom.reset();
         }
-        roomSendHpf.Set(180.0, rate);
-        roomSendLpf.Set(4200.0, rate);
+
+        if (config.useSpringReverb)
+        {
+            if (!springReverb)
+                springReverb = std::make_unique<reverbs::SpringReverb>();
+            springReverb->Prepare(rate);
+        }
+        else
+        {
+            springReverb.reset();
+        }
+
+        if (config.enableDualMono)
+        {
+            if (!dual)
+                dual = std::make_unique<DualChannel>();
+            if (config.useSpringReverb)
+            {
+                if (!dual->springReverb)
+                    dual->springReverb = std::make_unique<reverbs::SpringReverb>();
+                dual->springReverb->Prepare(rate);
+            }
+            else
+            {
+                dual->springReverb.reset();
+            }
+            dual->roomSendHpfR.Set(160.0, rate);
+            dual->crossLpfL.Set(2000.0, rate);
+            dual->crossLpfR.Set(2000.0, rate);
+            dual->crossDelaySamples = math::Clamp(math::RoundToInt(0.0115 * rate), 1, kCrossRoomMaxDelay - 1);
+            dual->up.Design();
+            dual->down.Design();
+            dual->downDirect.Design();
+            dual->up2.Design();
+            dual->down2.Design();
+            dual->downDirect2.Design();
+        }
+        else
+        {
+            dual.reset();
+        }
+
+        roomSendHpf.Set(160.0, rate);
         PrepareRig();
         up.Design();
         down.Design();
@@ -148,12 +210,15 @@ public:
     {
         ClearResamplers();
         rig.Reset();
+        if (dual)
+            dual->Reset();
         lastPreampFactor = EffectivePreampFactor(rig.ActiveAmp());
         ampMix = 0.0;
         cabMix = 0.0;
         cabScaleCurrent = TargetCabScale();
         warm = current.on ? warmSamples : 0;
         ResetCaptureRoomState();
+        ResetSpringState();
         SyncControls();
     }
 
@@ -165,6 +230,7 @@ public:
         const bool factorChanged = newFactor != factor;
         const bool ampWaking = clean.on && !current.on && ampMix == 0.0;
         const bool cabWaking = clean.cabinetOn && !current.cabinetOn && cabMix == 0.0;
+        const bool doubleWaking = clean.doubleMode && !current.doubleMode;
         current = clean;
         if (factorChanged)
         {
@@ -179,11 +245,26 @@ public:
             warm = warmSamples;
             ClearResamplers();
             rig.ResetAmp();
+            if (dual)
+                dual->rig.ResetAmp();
         }
         if (cabWaking && !factorChanged)
         {
             rig.ClearRoom();
+            if (dual)
+            {
+                dual->rig.ClearRoom();
+                dual->ClearCross();
+            }
             ResetCaptureRoomState();
+        }
+        if (doubleWaking && dual && !factorChanged)
+        {
+            dual->ClearResamplers();
+            dual->ClearCross();
+            if (dual->springReverb)
+                dual->springReverb->Reset();
+            dual->rig.Reset();
         }
         Apply(wasBypassed || factorChanged);
         if (factorChanged)
@@ -221,185 +302,39 @@ public:
         {
             const bool runAmp = current.on || ampMix > 0.0;
             const bool runCab = current.cabinetOn || cabMix > 0.0;
-            if (runAmp && controlsMoving)
-            {
-                if (controlCountdown <= 0)
-                {
-                    StepControls(controlCoeff16);
-                    controlCountdown = kControlStepSamples;
-                }
-                --controlCountdown;
-            }
+            StepControlsIfNeeded(runAmp);
+
             const float dryF = math::IsFinite(input[i]) ? input[i] : 0.0f;
             const double dry = static_cast<double>(dryF);
 
             double ampVelocity = 0.0;
             double ampDirect = 0.0;
             if (runAmp)
-            {
-                const double ampIn = config.ampVoltsPerInput * dry;
-                const Amp activeAmp = rig.ActiveAmp();
-                const int preampFactor = EffectivePreampFactor(activeAmp);
-                if (preampFactor != lastPreampFactor)
-                {
-                    ClearResamplers();
-                    lastPreampFactor = preampFactor;
-                }
-                if (config.hybridPowerAmpRate && IsGuitarAmp(activeAmp))
-                {
-                    double drive = ampIn;
-                    double preampAmps = 0.0;
-                    if (preampFactor == 4)
-                    {
-                        double mid0 = 0.0, mid1 = 0.0;
-                        up.Upsample(ampIn, mid0, mid1);
-                        double q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;
-                        up2.Upsample(mid0, q0, q1);
-                        up2.Upsample(mid1, q2, q3);
-                        double i0 = 0.0, i1 = 0.0, i2 = 0.0, i3 = 0.0;
-                        const double d0 = rig.ProcessPreamp(q0, &i0);
-                        const double d1 = rig.ProcessPreamp(q1, &i1);
-                        const double d2 = rig.ProcessPreamp(q2, &i2);
-                        const double d3 = rig.ProcessPreamp(q3, &i3);
-                        const double s0 = down2.Decimate(d0, d1);
-                        const double s1 = down2.Decimate(d2, d3);
-                        drive = down.Decimate(delay2xVel, s0);
-                        delay2xVel = s1;
-                        preampAmps = 0.25 * (i0 + i1 + i2 + i3);
-                    }
-                    else if (preampFactor == 2)
-                    {
-                        double first = 0.0, second = 0.0;
-                        up.Upsample(ampIn, first, second);
-                        double i0 = 0.0, i1 = 0.0;
-                        const double d0 = rig.ProcessPreamp(first, &i0);
-                        const double d1 = rig.ProcessPreamp(second, &i1);
-                        drive = down.Decimate(d0, d1);
-                        preampAmps = 0.5 * (i0 + i1);
-                    }
-                    else
-                    {
-                        drive = rig.ProcessPreamp(ampIn, &preampAmps);
-                    }
-                    ampVelocity = rig.ProcessPowerAmp(drive, preampAmps, &ampDirect);
-                }
-                else if (preampFactor == 4)
-                {
-                    double mid0 = 0.0, mid1 = 0.0;
-                    up.Upsample(ampIn, mid0, mid1);
-                    double q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;
-                    up2.Upsample(mid0, q0, q1);
-                    up2.Upsample(mid1, q2, q3);
-                    double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
-                    const double v0 = rig.ProcessAmp(q0, &d0);
-                    const double v1 = rig.ProcessAmp(q1, &d1);
-                    const double v2 = rig.ProcessAmp(q2, &d2);
-                    const double v3 = rig.ProcessAmp(q3, &d3);
-                    const double s0 = down2.Decimate(v0, v1);
-                    const double s1 = down2.Decimate(v2, v3);
-                    ampVelocity = down.Decimate(delay2xVel, s0);
-                    delay2xVel = s1;
-                    const double ds0 = downDirect2.Decimate(d0, d1);
-                    const double ds1 = downDirect2.Decimate(d2, d3);
-                    if (cabMix >= 1.0 && ampMix >= 1.0)
-                    {
-                        downDirect.Push(delay2xDirect);
-                        downDirect.Push(ds0);
-                    }
-                    else
-                    {
-                        ampDirect = downDirect.Decimate(delay2xDirect, ds0);
-                    }
-                    delay2xDirect = ds1;
-                }
-                else if (preampFactor == 2)
-                {
-                    double first = 0.0, second = 0.0;
-                    up.Upsample(ampIn, first, second);
-                    double d0 = 0.0, d1 = 0.0;
-                    const double v0 = rig.ProcessAmp(first, &d0);
-                    const double v1 = rig.ProcessAmp(second, &d1);
-                    ampVelocity = down.Decimate(v0, v1);
-                    if (cabMix >= 1.0 && ampMix >= 1.0)
-                    {
-                        downDirect.Push(d0);
-                        downDirect.Push(d1);
-                    }
-                    else
-                    {
-                        ampDirect = downDirect.Decimate(d0, d1);
-                    }
-                }
-                else
-                {
-                    ampVelocity = rig.ProcessAmp(ampIn, &ampDirect);
-                }
-            }
+                ProcessMonoAmpSample(rig, *this, dry, cabMix, ampMix, ampVelocity, ampDirect);
 
-            if (warm > 0 && current.on)
-                --warm;
-            else
-                ampMix = current.on ? math::Min(ampMix + mixStep, 1.0) : math::Max(ampMix - mixStep, 0.0);
-
-            cabMix = current.cabinetOn ? math::Min(cabMix + mixStep, 1.0) : math::Max(cabMix - mixStep, 0.0);
+            AdvanceMixes();
+            AdvanceSpring();
 
             double wetL = 0.0, wetR = 0.0;
             if (runCab)
             {
+                const double outScale = rig.OutputScale() * ampMix + (1.0 - ampMix);
                 double velocity = ampVelocity;
-                if (ampMix < 1.0)
+                if (ampMix < 1.0 && (current.cabinetOn || !runAmp))
                 {
                     const double directVel =
-                        rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * dry, !runAmp);
+                        rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * dry, !runAmp) / outScale;
                     velocity = directVel + ampMix * (ampVelocity - directVel);
                 }
+                if (config.useSpringReverb && springReverb)
+                    velocity = ApplySpringToVelocity(*springReverb, velocity);
                 double l = 0.0, r = 0.0;
                 rig.Process(velocity, l, r);
-                const double targetCabScale = TargetCabScale();
-                if (cabScaleCurrent != targetCabScale)
-                {
-                    const double step = 12.0 * mixStep;
-                    cabScaleCurrent = targetCabScale > cabScaleCurrent
-                                          ? math::Min(cabScaleCurrent + step, targetCabScale)
-                                          : math::Max(cabScaleCurrent - step, targetCabScale);
-                }
-                const double scale = config.outputVoltsPerPascal * cabScaleCurrent;
+                const double scale = NextCabScale() * outScale;
                 wetL = scale * l;
                 wetR = scale * r;
                 if (config.useCaptureRoom && captureRoom)
-                {
-                    const double targetRoom = current.room;
-                    const double returnTarget = targetRoom > 0.0 ? 1.0 : 0.0;
-                    const bool roomWaking = roomReturnMix == 0.0 && returnTarget > 0.0;
-                    roomAmount = targetRoom > roomAmount ? math::Min(roomAmount + mixStep, targetRoom)
-                                                         : math::Max(roomAmount - mixStep, targetRoom);
-                    roomReturnMix = returnTarget > roomReturnMix ? math::Min(roomReturnMix + mixStep, returnTarget)
-                                                                 : math::Max(roomReturnMix - mixStep, returnTarget);
-                    if (roomWaking)
-                    {
-                        captureRoom->Reset();
-                        roomSendHpf.Reset();
-                        roomSendLpf.Reset();
-                    }
-                    if (roomAmount > 0.0 || roomReturnMix > 0.0)
-                    {
-                        if (roomAmount != roomSendFor)
-                        {
-                            roomSendFor = roomAmount;
-                            roomSendGain = roomAmount > 0.0 ? 0.79432823 * math::Pow(roomAmount, 1.66) : 0.0;
-                        }
-                        const double midIn = roomSendGain * 0.5 * (wetL + wetR);
-                        const double send = roomSendHpf.High(roomSendLpf.Low(midIn));
-                        double revL = 0.0, revR = 0.0;
-                        captureRoom->Process(send, revL, revR);
-                        const double revScale = roomReturnMix * kCaptureRoomTrim;
-                        double l0 = 0.0, r0 = 0.0, l1 = 0.0, r1 = 0.0;
-                        rig.MicRoutingGains(0, l0, r0);
-                        rig.MicRoutingGains(1, l1, r1);
-                        wetL += revScale * (l0 * revL + l1 * revR);
-                        wetR += revScale * (r0 * revL + r1 * revR);
-                    }
-                }
+                    ApplySingleCaptureRoom(wetL, wetR);
             }
 
             if (cabMix >= 1.0 && ampMix >= 1.0)
@@ -409,7 +344,10 @@ public:
             }
             else
             {
-                const double directSig = dry + ampMix * (config.directOutPerSpeakerVolt * ampDirect - dry);
+                double directAmpOut = rig.OutputScale() * config.directOutPerSpeakerVolt * ampDirect;
+                if (runAmp && !runCab && config.useSpringReverb && springReverb)
+                    directAmpOut = ApplySpringToDirect(*springReverb, directAmpOut);
+                const double directSig = dry + ampMix * (directAmpOut - dry);
                 if (!runCab)
                 {
                     left[i] = static_cast<float>(directSig);
@@ -424,23 +362,480 @@ public:
         }
     }
 
+    // Dual-mono processing for Double Mode: left/right inputs run through two
+    // independent mono amp rigs and two opposite-side cabinets (Left Cab -> Left Mic,
+    // Right Cab -> Right Mic) sharing the studio DiffuseRoom and cross-room bleed.
+    // Falls back cleanly to Process(inL, outL, outR, samples) when dual is disabled.
+    void ProcessDual(const float* inL, const float* inR, float* outL, float* outR, int samples) noexcept
+    {
+        if (!inL || !inR || !outL || !outR || samples <= 0)
+            return;
+        if (!dual)
+        {
+            Process(inL, outL, outR, samples);
+            return;
+        }
+        if (!Engaged())
+        {
+            if (controlsMoving)
+                SyncControls();
+            for (int i = 0; i < samples; ++i)
+            {
+                const float l = math::IsFinite(inL[i]) ? inL[i] : 0.0f;
+                const float r = math::IsFinite(inR[i]) ? inR[i] : 0.0f;
+                outL[i] = l;
+                outR[i] = r;
+            }
+            return;
+        }
+        for (int i = 0; i < samples; ++i)
+        {
+            const bool runAmp = current.on || ampMix > 0.0;
+            const bool runCab = current.cabinetOn || cabMix > 0.0;
+            StepControlsIfNeeded(runAmp);
+
+            const double dryL = static_cast<double>(math::IsFinite(inL[i]) ? inL[i] : 0.0f);
+            const double dryR = static_cast<double>(math::IsFinite(inR[i]) ? inR[i] : 0.0f);
+
+            double ampVelL = 0.0, ampDirL = 0.0;
+            double ampVelR = 0.0, ampDirR = 0.0;
+            if (runAmp)
+            {
+                ProcessMonoAmpSample(rig, *this, dryL, cabMix, ampMix, ampVelL, ampDirL);
+                ProcessMonoAmpSample(dual->rig, *dual, dryR, cabMix, ampMix, ampVelR, ampDirR);
+            }
+
+            AdvanceMixes();
+            AdvanceSpring();
+
+            double wetL = 0.0, wetR = 0.0;
+            if (runCab)
+            {
+                const double outScaleL = rig.OutputScale() * ampMix + (1.0 - ampMix);
+                const double outScaleR = dual->rig.OutputScale() * ampMix + (1.0 - ampMix);
+                double velL = ampVelL;
+                double velR = ampVelR;
+                if (ampMix < 1.0 && (current.cabinetOn || !runAmp))
+                {
+                    const double dirVelL =
+                        rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * dryL, !runAmp) / outScaleL;
+                    const double dirVelR =
+                        dual->rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * dryR, !runAmp) / outScaleR;
+                    velL = dirVelL + ampMix * (ampVelL - dirVelL);
+                    velR = dirVelR + ampMix * (ampVelR - dirVelR);
+                }
+                if (config.useSpringReverb && springReverb && dual->springReverb)
+                {
+                    velL = ApplySpringToVelocity(*springReverb, velL);
+                    velR = ApplySpringToVelocity(*dual->springReverb, velR);
+                }
+                double ll = 0.0, lr = 0.0, rl = 0.0, rr = 0.0;
+                rig.Process(velL, ll, lr);
+                dual->rig.Process(velR, rl, rr);
+                const double cabScale = NextCabScale();
+                const double scaleL = cabScale * outScaleL;
+                const double scaleR = cabScale * outScaleR;
+                wetL = scaleL * ll + scaleR * rl;
+                wetR = scaleL * lr + scaleR * rr;
+                if (config.useCaptureRoom && captureRoom)
+                    ApplyDualCaptureRoom(scaleL * (ll + lr), scaleR * (rl + rr), wetL, wetR);
+            }
+
+            if (cabMix >= 1.0 && ampMix >= 1.0)
+            {
+                outL[i] = static_cast<float>(wetL);
+                outR[i] = static_cast<float>(wetR);
+            }
+            else
+            {
+                double dirAmpL = rig.OutputScale() * config.directOutPerSpeakerVolt * ampDirL;
+                double dirAmpR = dual->rig.OutputScale() * config.directOutPerSpeakerVolt * ampDirR;
+                if (runAmp && !runCab && config.useSpringReverb && springReverb && dual->springReverb)
+                {
+                    dirAmpL = ApplySpringToDirect(*springReverb, dirAmpL);
+                    dirAmpR = ApplySpringToDirect(*dual->springReverb, dirAmpR);
+                }
+                const double directSigL = dryL + ampMix * (dirAmpL - dryL);
+                const double directSigR = dryR + ampMix * (dirAmpR - dryR);
+                if (!runCab)
+                {
+                    outL[i] = static_cast<float>(directSigL);
+                    outR[i] = static_cast<float>(directSigR);
+                }
+                else
+                {
+                    outL[i] = static_cast<float>(directSigL + cabMix * (wetL - directSigL));
+                    outR[i] = static_cast<float>(directSigR + cabMix * (wetR - directSigR));
+                }
+            }
+        }
+    }
+
 private:
     static constexpr int kControlStepSamples = 16;
-    static constexpr double kCaptureRoomTrim = 0.55;
+    static constexpr double kCaptureRoomTrim = 0.48;
+    static constexpr double kCrossRoomBleed = 0.14;
+    static constexpr int kCrossRoomMaxDelay = 4096;
+    static constexpr double kSpringVelScale = 0.35;
+    static constexpr double kSpringMixTrim = 0.95;
+    static constexpr double kSpringDirectScale = 0.35;
 
     using KaiserHalfband2x = oversampling::KaiserHalfband2x<6>;
     using KaiserHalfband2xStage2 = oversampling::KaiserHalfband2x<4>;
+
+    struct DualChannel
+    {
+        AmpRig rig;
+        std::unique_ptr<reverbs::SpringReverb> springReverb;
+        KaiserHalfband2x up, down, downDirect;
+        KaiserHalfband2xStage2 up2, down2, downDirect2;
+        double delay2xVel = 0.0, delay2xDirect = 0.0;
+        filters::OnePole roomSendHpfR {};
+        filters::OnePole crossLpfL {}, crossLpfR {};
+        std::array<float, kCrossRoomMaxDelay> crossBufL {};
+        std::array<float, kCrossRoomMaxDelay> crossBufR {};
+        int crossDelaySamples = 552;
+        int crossWrite = 0;
+        int crossWritten = 0;
+
+        void ClearResamplers() noexcept
+        {
+            up.Clear();
+            down.Clear();
+            downDirect.Clear();
+            up2.Clear();
+            down2.Clear();
+            downDirect2.Clear();
+            delay2xVel = 0.0;
+            delay2xDirect = 0.0;
+        }
+
+        void ClearCross() noexcept
+        {
+            roomSendHpfR.Reset();
+            crossLpfL.Reset();
+            crossLpfR.Reset();
+            crossWrite = 0;
+            crossWritten = 0;
+        }
+
+        void Reset() noexcept
+        {
+            ClearResamplers();
+            rig.Reset();
+            if (springReverb)
+                springReverb->Reset();
+            ClearCross();
+        }
+    };
+
+    void StepControlsIfNeeded(bool runAmp) noexcept
+    {
+        if (runAmp && controlsMoving)
+        {
+            if (controlCountdown <= 0)
+            {
+                StepControls(controlCoeff16);
+                controlCountdown = kControlStepSamples;
+            }
+            --controlCountdown;
+        }
+    }
+
+    template <typename ResamplerHolder>
+    void ProcessMonoAmpSample(AmpRig& targetRig, ResamplerHolder& res, double dry,
+                              double curCabMix, double curAmpMix,
+                              double& ampVelocity, double& ampDirect) noexcept
+    {
+        const double ampIn = config.ampVoltsPerInput * dry;
+        const Amp activeAmp = targetRig.ActiveAmp();
+        const int preampFactor = EffectivePreampFactor(activeAmp);
+        if (&targetRig == &rig && preampFactor != lastPreampFactor)
+        {
+            ClearResamplers();
+            lastPreampFactor = preampFactor;
+        }
+        if (config.hybridPowerAmpRate && IsGuitarAmp(activeAmp))
+        {
+            double drive = ampIn;
+            double preampAmps = 0.0;
+            if (preampFactor == 4)
+            {
+                double mid0 = 0.0, mid1 = 0.0;
+                res.up.Upsample(ampIn, mid0, mid1);
+                double q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;
+                res.up2.Upsample(mid0, q0, q1);
+                res.up2.Upsample(mid1, q2, q3);
+                double i0 = 0.0, i1 = 0.0, i2 = 0.0, i3 = 0.0;
+                const double d0 = targetRig.ProcessPreamp(q0, &i0);
+                const double d1 = targetRig.ProcessPreamp(q1, &i1);
+                const double d2 = targetRig.ProcessPreamp(q2, &i2);
+                const double d3 = targetRig.ProcessPreamp(q3, &i3);
+                const double s0 = res.down2.Decimate(d0, d1);
+                const double s1 = res.down2.Decimate(d2, d3);
+                drive = res.down.Decimate(res.delay2xVel, s0);
+                res.delay2xVel = s1;
+                preampAmps = 0.25 * (i0 + i1 + i2 + i3);
+            }
+            else if (preampFactor == 2)
+            {
+                double first = 0.0, second = 0.0;
+                res.up.Upsample(ampIn, first, second);
+                double i0 = 0.0, i1 = 0.0;
+                const double d0 = targetRig.ProcessPreamp(first, &i0);
+                const double d1 = targetRig.ProcessPreamp(second, &i1);
+                drive = res.down.Decimate(d0, d1);
+                preampAmps = 0.5 * (i0 + i1);
+            }
+            else
+            {
+                drive = targetRig.ProcessPreamp(ampIn, &preampAmps);
+            }
+            ampVelocity = targetRig.ProcessPowerAmp(drive, preampAmps, &ampDirect);
+        }
+        else if (preampFactor == 4)
+        {
+            double mid0 = 0.0, mid1 = 0.0;
+            res.up.Upsample(ampIn, mid0, mid1);
+            double q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;
+            res.up2.Upsample(mid0, q0, q1);
+            res.up2.Upsample(mid1, q2, q3);
+            double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+            const double v0 = targetRig.ProcessAmp(q0, &d0);
+            const double v1 = targetRig.ProcessAmp(q1, &d1);
+            const double v2 = targetRig.ProcessAmp(q2, &d2);
+            const double v3 = targetRig.ProcessAmp(q3, &d3);
+            const double s0 = res.down2.Decimate(v0, v1);
+            const double s1 = res.down2.Decimate(v2, v3);
+            ampVelocity = res.down.Decimate(res.delay2xVel, s0);
+            res.delay2xVel = s1;
+            const double ds0 = res.downDirect2.Decimate(d0, d1);
+            const double ds1 = res.downDirect2.Decimate(d2, d3);
+            if (curCabMix >= 1.0 && curAmpMix >= 1.0)
+            {
+                res.downDirect.Push(res.delay2xDirect);
+                res.downDirect.Push(ds0);
+            }
+            else
+            {
+                ampDirect = res.downDirect.Decimate(res.delay2xDirect, ds0);
+            }
+            res.delay2xDirect = ds1;
+        }
+        else if (preampFactor == 2)
+        {
+            double first = 0.0, second = 0.0;
+            res.up.Upsample(ampIn, first, second);
+            double d0 = 0.0, d1 = 0.0;
+            const double v0 = targetRig.ProcessAmp(first, &d0);
+            const double v1 = targetRig.ProcessAmp(second, &d1);
+            ampVelocity = res.down.Decimate(v0, v1);
+            if (curCabMix >= 1.0 && curAmpMix >= 1.0)
+            {
+                res.downDirect.Push(d0);
+                res.downDirect.Push(d1);
+            }
+            else
+            {
+                ampDirect = res.downDirect.Decimate(d0, d1);
+            }
+        }
+        else
+        {
+            ampVelocity = targetRig.ProcessAmp(ampIn, &ampDirect);
+        }
+    }
+
+    void AdvanceMixes() noexcept
+    {
+        if (warm > 0 && current.on)
+            --warm;
+        else
+            ampMix = current.on ? math::Min(ampMix + mixStep, 1.0) : math::Max(ampMix - mixStep, 0.0);
+        cabMix = current.cabinetOn ? math::Min(cabMix + mixStep, 1.0) : math::Max(cabMix - mixStep, 0.0);
+    }
+
+    void AdvanceSpring() noexcept
+    {
+        if (!config.useSpringReverb || !springReverb)
+            return;
+        const double targetSpring = current.spring;
+        const bool springWaking = springAmount == 0.0 && targetSpring > 0.0;
+        springAmount = targetSpring > springAmount ? math::Min(springAmount + mixStep, targetSpring)
+                                                   : math::Max(springAmount - mixStep, targetSpring);
+        if (springWaking)
+        {
+            springReverb->Reset();
+            if (dual && dual->springReverb)
+                dual->springReverb->Reset();
+        }
+        if (springAmount != springMixFor)
+        {
+            springMixFor = springAmount;
+            springMixGain = springAmount > 0.0 ? kSpringMixTrim * math::Pow(springAmount, 1.35) : 0.0;
+        }
+    }
+
+    double ApplySpringToVelocity(reverbs::SpringReverb& tank, double velocity) const noexcept
+    {
+        if (springAmount <= 0.0)
+            return velocity;
+        const double rev = tank.Process(velocity / kSpringVelScale);
+        return velocity + springMixGain * kSpringVelScale * rev;
+    }
+
+    double ApplySpringToDirect(reverbs::SpringReverb& tank, double directSig) const noexcept
+    {
+        if (springAmount <= 0.0)
+            return directSig;
+        const double rev = tank.Process(directSig / kSpringDirectScale);
+        return directSig + springMixGain * kSpringDirectScale * rev;
+    }
+
+    double NextCabScale() noexcept
+    {
+        const double targetCabScale = TargetCabScale();
+        if (cabScaleCurrent != targetCabScale)
+        {
+            const double step = 12.0 * mixStep;
+            cabScaleCurrent = targetCabScale > cabScaleCurrent
+                                  ? math::Min(cabScaleCurrent + step, targetCabScale)
+                                  : math::Max(cabScaleCurrent - step, targetCabScale);
+        }
+        return config.outputVoltsPerPascal * cabScaleCurrent;
+    }
+
+    void StepRoomEnvelope() noexcept
+    {
+        const double targetRoom = current.room;
+        const double returnTarget = targetRoom > 0.0 ? 1.0 : 0.0;
+        const bool roomWaking = roomReturnMix == 0.0 && returnTarget > 0.0;
+        roomAmount = targetRoom > roomAmount ? math::Min(roomAmount + mixStep, targetRoom)
+                                             : math::Max(roomAmount - mixStep, targetRoom);
+        roomReturnMix = returnTarget > roomReturnMix ? math::Min(roomReturnMix + mixStep, returnTarget)
+                                                     : math::Max(roomReturnMix - mixStep, returnTarget);
+        if (roomWaking)
+        {
+            captureRoom->Reset();
+            roomSendHpf.Reset();
+            if (dual)
+                dual->ClearCross();
+        }
+        if (roomAmount != roomSendFor)
+        {
+            roomSendFor = roomAmount;
+            roomSendGain = roomAmount > 0.0 ? math::Pow(roomAmount, 1.5) : 0.0;
+        }
+    }
+
+    void ApplySingleCaptureRoom(double& wetL, double& wetR) noexcept
+    {
+        StepRoomEnvelope();
+        if (roomAmount <= 0.0 && roomReturnMix <= 0.0)
+            return;
+        const double mono = 0.5 * (wetL + wetR);
+        const double send = roomSendHpf.High(roomSendGain * mono);
+        double revL = 0.0, revR = 0.0;
+        captureRoom->Process(send, send, revL, revR);
+        const double revScale = roomReturnMix * kCaptureRoomTrim;
+        double l0 = 0.0, r0 = 0.0, l1 = 0.0, r1 = 0.0;
+        rig.MicRoutingGains(0, l0, r0);
+        rig.MicRoutingGains(1, l1, r1);
+        wetL += revScale * (l0 * revL + l1 * revR);
+        wetR += revScale * (r0 * revL + r1 * revR);
+    }
+
+    void ApplyDualCaptureRoom(double monoCabL, double monoCabR, double& wetL, double& wetR) noexcept
+    {
+        StepRoomEnvelope();
+        if (roomAmount <= 0.0 && roomReturnMix <= 0.0)
+            return;
+
+        double l0 = 0.0, r0 = 0.0, l1 = 0.0, r1 = 0.0;
+        rig.MicRoutingGains(0, l0, r0);
+        dual->rig.MicRoutingGains(1, l1, r1);
+
+        // Opposite-side cabinet room cross-bleed (~11.5 ms, dark 2 kHz, scaled by room).
+        const int readIdx = (dual->crossWrite - dual->crossDelaySamples) & (kCrossRoomMaxDelay - 1);
+        const bool crossValid = dual->crossDelaySamples <= dual->crossWritten;
+        const double delayedL = crossValid ? static_cast<double>(dual->crossBufL[static_cast<std::size_t>(readIdx)]) : 0.0;
+        const double delayedR = crossValid ? static_cast<double>(dual->crossBufR[static_cast<std::size_t>(readIdx)]) : 0.0;
+        dual->crossBufL[static_cast<std::size_t>(dual->crossWrite)] = static_cast<float>(monoCabL);
+        dual->crossBufR[static_cast<std::size_t>(dual->crossWrite)] = static_cast<float>(monoCabR);
+        dual->crossWrite = (dual->crossWrite + 1) & (kCrossRoomMaxDelay - 1);
+        if (dual->crossWritten < kCrossRoomMaxDelay)
+            ++dual->crossWritten;
+
+        const double bleedScale = kCrossRoomBleed * roomSendGain * roomReturnMix;
+        const double bleedToRightMic = bleedScale * dual->crossLpfL.Low(delayedL);
+        const double bleedToLeftMic = bleedScale * dual->crossLpfR.Low(delayedR);
+        wetL += l0 * bleedToLeftMic + l1 * bleedToRightMic;
+        wetR += r0 * bleedToLeftMic + r1 * bleedToRightMic;
+
+        const double sendL = roomSendHpf.High(roomSendGain * monoCabL);
+        const double sendR = dual->roomSendHpfR.High(roomSendGain * monoCabR);
+        double revL = 0.0, revR = 0.0;
+        captureRoom->Process(sendL, sendR, revL, revR);
+        const double revScale = roomReturnMix * kCaptureRoomTrim;
+        wetL += revScale * (l0 * revL + l1 * revR);
+        wetR += revScale * (r0 * revL + r1 * revR);
+    }
+
+    MicPlacement EffectiveMic(int side) const noexcept
+    {
+        MicPlacement m = current.mics[static_cast<std::size_t>(side)];
+        if (config.monoSingleMic && (current.mics[0].on != current.mics[1].on) && m.on)
+            m.pan = 0.0;
+        return m;
+    }
+
+    void ApplyMicrophonesToRigs(bool force) noexcept
+    {
+        const MicPlacement m0 = EffectiveMic(0);
+        const MicPlacement m1 = EffectiveMic(1);
+        const MicPlacement offMic {false, 5, 0.0, 0.03, 0.0, 1.0, 0.0, false};
+
+        if (current.doubleMode && dual)
+        {
+            rig.SetMicrophone(0, m0);
+            rig.SetMicrophone(1, offMic);
+            dual->rig.SetMicrophone(0, offMic);
+            dual->rig.SetMicrophone(1, m1);
+            if (force)
+            {
+                rig.SnapMicrophones();
+                dual->rig.SnapMicrophones();
+            }
+            return;
+        }
+        rig.SetMicrophone(0, m0);
+        rig.SetMicrophone(1, m1);
+        if (force)
+            rig.SnapMicrophones();
+    }
 
     void ResetCaptureRoomState() noexcept
     {
         if (captureRoom)
             captureRoom->Reset();
         roomSendHpf.Reset();
-        roomSendLpf.Reset();
+        if (dual)
+            dual->ClearCross();
         roomAmount = current.room;
         roomReturnMix = (config.useCaptureRoom && current.room > 0.0) ? 1.0 : 0.0;
         roomSendFor = -1.0;
         roomSendGain = 0.0;
+    }
+
+    void ResetSpringState() noexcept
+    {
+        if (springReverb)
+            springReverb->Reset();
+        if (dual && dual->springReverb)
+            dual->springReverb->Reset();
+        springAmount = (config.useSpringReverb) ? current.spring : 0.0;
+        springMixFor = -1.0;
+        springMixGain = 0.0;
     }
 
     static bool IsGuitarAmp(Amp a) noexcept
@@ -470,6 +865,8 @@ private:
         downDirect2.Clear();
         delay2xVel = 0.0;
         delay2xDirect = 0.0;
+        if (dual)
+            dual->ClearResamplers();
     }
 
     void PrepareRig() noexcept
@@ -481,6 +878,8 @@ private:
         opts.adaptiveLeadOnlyPreamp = AdaptiveLeadActive();
         const int maxFactor = AdaptiveLeadActive() ? 2 : factor;
         rig.Prepare(static_cast<double>(maxFactor) * rate, rate, opts);
+        if (dual)
+            dual->rig.Prepare(static_cast<double>(maxFactor) * rate, rate, opts);
     }
 
     static double CleanUnit(double v, double fallback) noexcept
@@ -507,6 +906,7 @@ private:
         out.oversampling = (s.oversampling <= 0) ? 0
                          : (s.oversampling == 1 ? 1
                          : (s.oversampling == 2 ? 2 : 4));
+        out.spring = CleanUnit(s.spring, 0.0);
         for (std::size_t side = 0; side < 2; ++side)
         {
             auto& m = out.mics[side];
@@ -547,11 +947,15 @@ private:
         slewedControls = current.controls;
         controlsMoving = false;
         controlCountdown = 0;
-        if (applied.amp != current.amp || !SameControls(slewedControls, applied.controls))
+        if (applied.amp != current.amp || !SameControls(slewedControls, applied.controls)
+            || applied.doubleMode != current.doubleMode)
         {
             rig.SetAmp(current.amp, slewedControls);
+            if (dual)
+                dual->rig.SetAmp(current.amp, slewedControls);
             applied.amp = current.amp;
             applied.controls = slewedControls;
+            applied.doubleMode = current.doubleMode;
         }
     }
 
@@ -574,6 +978,8 @@ private:
         if (applied.amp != current.amp || !SameControls(slewedControls, applied.controls))
         {
             rig.SetAmp(current.amp, slewedControls);
+            if (dual && current.doubleMode)
+                dual->rig.SetAmp(current.amp, slewedControls);
             applied.amp = current.amp;
             applied.controls = slewedControls;
         }
@@ -587,18 +993,18 @@ private:
             controlsMoving = false;
             controlCountdown = 0;
             rig.SnapState(current.amp, slewedControls, current.cabinet);
-            for (int side = 0; side < 2; ++side)
-            {
-                const auto idx = static_cast<std::size_t>(side);
-                if (fresh || !SameMic(current.mics[idx], applied.mics[idx]))
-                    rig.SetMicrophone(side, current.mics[idx]);
-            }
+            if (dual)
+                dual->rig.SnapState(current.amp, slewedControls, current.cabinet);
+            ApplyMicrophonesToRigs(true);
             if (fresh || current.room != applied.room)
             {
                 rig.SetRoom(config.useCaptureRoom ? 0.0 : current.room);
+                if (dual)
+                    dual->rig.SetRoom(0.0);
                 ResetCaptureRoomState();
             }
-            rig.SnapMicrophones();
+            if (fresh || current.spring != applied.spring)
+                ResetSpringState();
             cabScaleCurrent = TargetCabScale();
             applied = current;
             fresh = false;
@@ -611,6 +1017,8 @@ private:
             controlsMoving = false;
             controlCountdown = 0;
             rig.SetAmp(current.amp, slewedControls);
+            if (dual && current.doubleMode)
+                dual->rig.SetAmp(current.amp, slewedControls);
             applied.amp = current.amp;
             applied.controls = slewedControls;
         }
@@ -620,15 +1028,31 @@ private:
         }
 
         if (current.cabinet != applied.cabinet)
-            rig.SetCabinet(current.cabinet);
-        for (int side = 0; side < 2; ++side)
         {
-            const auto idx = static_cast<std::size_t>(side);
-            if (!SameMic(current.mics[idx], applied.mics[idx]))
-                rig.SetMicrophone(side, current.mics[idx]);
+            rig.SetCabinet(current.cabinet);
+            if (dual)
+                dual->rig.SetCabinet(current.cabinet);
         }
+
+        const bool doubleChanged = current.doubleMode != applied.doubleMode;
+        if (doubleChanged && dual && current.doubleMode)
+        {
+            dual->rig.SnapState(current.amp, slewedControls, current.cabinet);
+            dual->rig.SetRoom(0.0);
+        }
+
+        const bool micsChanged = !SameMic(current.mics[0], applied.mics[0])
+                              || !SameMic(current.mics[1], applied.mics[1])
+                              || doubleChanged;
+        if (micsChanged)
+            ApplyMicrophonesToRigs(doubleChanged && current.doubleMode);
+
         if (current.room != applied.room)
+        {
             rig.SetRoom(config.useCaptureRoom ? 0.0 : current.room);
+            if (dual)
+                dual->rig.SetRoom(0.0);
+        }
 
         const Amp savedAmp = applied.amp;
         const AmpControls savedControls = applied.controls;
@@ -640,10 +1064,13 @@ private:
     AmpStageConfig config {};
     double rate = 48000.0;
     AmpRig rig;
-    std::unique_ptr<reverbs::LongCaptureRoom> captureRoom;
-    filters::OnePole roomSendHpf, roomSendLpf;
+    std::unique_ptr<DualChannel> dual;
+    std::unique_ptr<reverbs::DiffuseRoom> captureRoom;
+    std::unique_ptr<reverbs::SpringReverb> springReverb;
+    filters::OnePole roomSendHpf;
     double roomAmount = 1.0, roomReturnMix = 0.0;
     double roomSendFor = -1.0, roomSendGain = 0.0;
+    double springAmount = 0.0, springMixFor = -1.0, springMixGain = 0.0;
     AmpStageSettings current {}, applied {};
     AmpControls slewedControls {};
     bool fresh = true;

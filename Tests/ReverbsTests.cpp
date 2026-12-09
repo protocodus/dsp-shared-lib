@@ -13,6 +13,7 @@
 #include "ProtocodusDSP/Reverbs/HouseholderRoom.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "ProtocodusDSP/Reverbs/Room.h"
+#include "ProtocodusDSP/Reverbs/SpringReverb.h"
 #include "ProtocodusDSP/Reverbs/StudioRoom.h"
 
 #include <cmath>
@@ -1512,6 +1513,70 @@ void AbsorptionRelaxationCrossfadeAndBlockParity()
     }
 }
 
+void SpringReverbDispersionAndStability()
+{
+    static_assert(alignof(reverbs::SpringReverb) <= 8, "Rack heap alignment");
+    for (double rate : {8000.0, 44100.0, 48000.0, 96000.0, 192000.0})
+    {
+        auto tank = std::make_unique<reverbs::SpringReverb>();
+        tank->Prepare(rate);
+        CHECK(tank->IsResting());
+        CHECK(tank->Process(0.0) == 0.0);
+        CHECK(tank->IsResting());
+
+        const int len = static_cast<int>(2.5 * rate);
+        const int burstN = std::max(1, static_cast<int>(0.005 * rate));
+        double tailEnergy = 0.0;
+        for (int n = 0; n < len; ++n)
+        {
+            const double x = (n < burstN) ? 0.4 * std::sin(2.0 * kPi * 1200.0 * n / rate) : 0.0;
+            const double y = tank->Process(x);
+            CHECK(std::isfinite(y));
+            if (n >= static_cast<int>(0.35 * rate))
+                tailEnergy += y * y / rate * kRate;
+        }
+        CHECK(tailEnergy > 1.0e-3);
+
+        tank->Reset();
+        CHECK(tank->IsResting());
+        CHECK(tank->Process(0.0) == 0.0);
+    }
+
+    // Helical dispersion check at 48 kHz: group-delay peak near 3.4-4.2 kHz
+    // arrives measurably later than low-frequency (< 400 Hz) energy on an impulse.
+    auto tank = std::make_unique<reverbs::SpringReverb>();
+    tank->Prepare(kRate);
+    std::vector<double> ir(static_cast<size_t>(0.20 * kRate), 0.0);
+    for (size_t n = 0; n < ir.size(); ++n)
+        ir[n] = tank->Process(n == 0 ? 0.6 : 0.0);
+    auto energyWeightedMs = [&](double f0, double q) {
+        filters::Biquad bp = filters::Design(filters::Shape::BandPass, f0, q, 0.0, kRate);
+        double num = 0.0, den = 0.0;
+        const size_t windowStart = static_cast<size_t>(0.025 * kRate);
+        const size_t windowEnd = static_cast<size_t>(0.058 * kRate);
+        for (size_t n = 0; n < windowEnd; ++n)
+        {
+            const double v = bp.Process(ir[n]);
+            if (n < windowStart)
+                continue;
+            const double e = v * v;
+            const double ms = 1000.0 * static_cast<double>(n) / kRate;
+            num += ms * e;
+            den += e;
+        }
+        return num / std::fmax(den, 1.0e-18);
+    };
+    const double lowCentroidMs = energyWeightedMs(450.0, 0.9);
+    const double dispCentroidMs = energyWeightedMs(3800.0, 2.0);
+    std::printf("SpringReverb centroids @48k: 450 Hz=%.2f ms, 3.8 kHz=%.2f ms\n", lowCentroidMs, dispCentroidMs);
+    CHECK(dispCentroidMs > lowCentroidMs + 2.5);
+
+    // Silence sleep check (~5.5 s)
+    for (int n = 0; n < static_cast<int>(5.5 * kRate); ++n)
+        (void)tank->Process(0.0);
+    CHECK(tank->IsResting());
+}
+
 } // namespace
 
 int main()
@@ -1535,5 +1600,6 @@ int main()
     ConcertHallStereoBalanceAndWalshOrthogonality();
     DiffuseRoomScatterAbsorptionAndDecay();
     AbsorptionRelaxationCrossfadeAndBlockParity();
+    SpringReverbDispersionAndStability();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");
 }
