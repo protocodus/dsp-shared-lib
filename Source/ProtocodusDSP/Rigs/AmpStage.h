@@ -37,6 +37,9 @@ struct AmpStageConfig
     double controlSmoothSeconds = 0.010;
     double directOutPerSpeakerVolt = 0.08;
     double directCabinetVoltsPerInput = 2.0;
+    bool fastPowerAmp = false;
+    bool hybridPowerAmpRate = false;
+    bool adaptiveLeadPreamp = false;
 };
 
 struct AmpStageSettings
@@ -104,7 +107,7 @@ public:
         config = cfg;
         rate = math::Clamp(hostRate, 8000.0, 384000.0);
         factor = ResolveOversampling(current.oversampling, rate);
-        rig.Prepare(factor * rate, rate);
+        PrepareRig();
         up.Design();
         down.Design();
         downDirect.Design();
@@ -127,15 +130,9 @@ public:
 
     void Reset() noexcept
     {
-        up.Clear();
-        down.Clear();
-        downDirect.Clear();
-        up2.Clear();
-        down2.Clear();
-        downDirect2.Clear();
-        delay2xVel = 0.0;
-        delay2xDirect = 0.0;
+        ClearResamplers();
         rig.Reset();
+        lastPreampFactor = EffectivePreampFactor(rig.ActiveAmp());
         ampMix = 0.0;
         cabMix = 0.0;
         cabScaleCurrent = TargetCabScale();
@@ -155,39 +152,30 @@ public:
         if (factorChanged)
         {
             factor = newFactor;
-            up.Clear();
-            down.Clear();
-            downDirect.Clear();
-            up2.Clear();
-            down2.Clear();
-            downDirect2.Clear();
-            delay2xVel = 0.0;
-            delay2xDirect = 0.0;
-            rig.Prepare(factor * rate, rate);
+            ClearResamplers();
+            PrepareRig();
             warm = clean.on ? warmSamples : 0;
             fresh = true;
         }
         else if (ampWaking)
         {
             warm = warmSamples;
-            up.Clear();
-            down.Clear();
-            downDirect.Clear();
-            up2.Clear();
-            down2.Clear();
-            downDirect2.Clear();
-            delay2xVel = 0.0;
-            delay2xDirect = 0.0;
+            ClearResamplers();
             rig.ResetAmp();
         }
         if (cabWaking && !factorChanged)
             rig.ClearRoom();
         Apply(wasBypassed || factorChanged);
+        if (factorChanged)
+            lastPreampFactor = EffectivePreampFactor(rig.ActiveAmp());
     }
 
     const AmpStageSettings& Settings() const noexcept { return current; }
     bool Engaged() const noexcept { return current.on || current.cabinetOn || ampMix > 0.0 || cabMix > 0.0; }
-    int DelaySamples() const noexcept { return (current.on || ampMix > 0.0) ? OversamplingDelaySamples(factor) : 0; }
+    int DelaySamples() const noexcept
+    {
+        return (current.on || ampMix > 0.0) ? OversamplingDelaySamples(EffectivePreampFactor(current.amp)) : 0;
+    }
 
     AmpRig& Rig() noexcept { return rig; }
     const AmpRig& Rig() const noexcept { return rig; }
@@ -230,7 +218,52 @@ public:
             if (runAmp)
             {
                 const double ampIn = config.ampVoltsPerInput * dry;
-                if (factor == 4)
+                const Amp activeAmp = rig.ActiveAmp();
+                const int preampFactor = EffectivePreampFactor(activeAmp);
+                if (preampFactor != lastPreampFactor)
+                {
+                    ClearResamplers();
+                    lastPreampFactor = preampFactor;
+                }
+                if (config.hybridPowerAmpRate && IsGuitarAmp(activeAmp))
+                {
+                    double drive = ampIn;
+                    double preampAmps = 0.0;
+                    if (preampFactor == 4)
+                    {
+                        double mid0 = 0.0, mid1 = 0.0;
+                        up.Upsample(ampIn, mid0, mid1);
+                        double q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;
+                        up2.Upsample(mid0, q0, q1);
+                        up2.Upsample(mid1, q2, q3);
+                        double i0 = 0.0, i1 = 0.0, i2 = 0.0, i3 = 0.0;
+                        const double d0 = rig.ProcessPreamp(q0, &i0);
+                        const double d1 = rig.ProcessPreamp(q1, &i1);
+                        const double d2 = rig.ProcessPreamp(q2, &i2);
+                        const double d3 = rig.ProcessPreamp(q3, &i3);
+                        const double s0 = down2.Decimate(d0, d1);
+                        const double s1 = down2.Decimate(d2, d3);
+                        drive = down.Decimate(delay2xVel, s0);
+                        delay2xVel = s1;
+                        preampAmps = 0.25 * (i0 + i1 + i2 + i3);
+                    }
+                    else if (preampFactor == 2)
+                    {
+                        double first = 0.0, second = 0.0;
+                        up.Upsample(ampIn, first, second);
+                        double i0 = 0.0, i1 = 0.0;
+                        const double d0 = rig.ProcessPreamp(first, &i0);
+                        const double d1 = rig.ProcessPreamp(second, &i1);
+                        drive = down.Decimate(d0, d1);
+                        preampAmps = 0.5 * (i0 + i1);
+                    }
+                    else
+                    {
+                        drive = rig.ProcessPreamp(ampIn, &preampAmps);
+                    }
+                    ampVelocity = rig.ProcessPowerAmp(drive, preampAmps, &ampDirect);
+                }
+                else if (preampFactor == 4)
                 {
                     double mid0 = 0.0, mid1 = 0.0;
                     up.Upsample(ampIn, mid0, mid1);
@@ -259,7 +292,7 @@ public:
                     }
                     delay2xDirect = ds1;
                 }
-                else if (factor == 2)
+                else if (preampFactor == 2)
                 {
                     double first = 0.0, second = 0.0;
                     up.Upsample(ampIn, first, second);
@@ -342,6 +375,46 @@ private:
 
     using KaiserHalfband2x = oversampling::KaiserHalfband2x<6>;
     using KaiserHalfband2xStage2 = oversampling::KaiserHalfband2x<4>;
+
+    static bool IsGuitarAmp(Amp a) noexcept
+    {
+        return a == Amp::HotRod || a == Amp::BritishCrunch || a == Amp::CaliforniaLead;
+    }
+
+    bool AdaptiveLeadActive() const noexcept
+    {
+        return config.hybridPowerAmpRate && config.adaptiveLeadPreamp && factor == 1 && rate < 88200.0;
+    }
+
+    int EffectivePreampFactor(Amp a) const noexcept
+    {
+        if (IsGuitarAmp(a) && AdaptiveLeadActive())
+            return (a == Amp::CaliforniaLead) ? 2 : 1;
+        return factor;
+    }
+
+    void ClearResamplers() noexcept
+    {
+        up.Clear();
+        down.Clear();
+        downDirect.Clear();
+        up2.Clear();
+        down2.Clear();
+        downDirect2.Clear();
+        delay2xVel = 0.0;
+        delay2xDirect = 0.0;
+    }
+
+    void PrepareRig() noexcept
+    {
+        AmpRigOptions opts;
+        opts.guitarPowerAmpMode = config.fastPowerAmp ? amps::PowerAmpMode::FastImplicit
+                                                      : amps::PowerAmpMode::FullCircuit;
+        opts.powerAmpAtRoomRate = config.hybridPowerAmpRate;
+        opts.adaptiveLeadOnlyPreamp = AdaptiveLeadActive();
+        const int maxFactor = AdaptiveLeadActive() ? 2 : factor;
+        rig.Prepare(static_cast<double>(maxFactor) * rate, rate, opts);
+    }
 
     static double CleanUnit(double v, double fallback) noexcept
     {
@@ -505,6 +578,7 @@ private:
     KaiserHalfband2xStage2 up2, down2, downDirect2;
     double delay2xVel = 0.0, delay2xDirect = 0.0;
     int factor = 2;
+    int lastPreampFactor = 2;
     int controlCountdown = 0;
     double controlCoeff1 = 1.0, controlCoeff16 = 1.0;
     double ampMix = 0.0, cabMix = 0.0, mixStep = 0.0;

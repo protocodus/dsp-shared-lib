@@ -41,12 +41,19 @@
 #include "ProtocodusDSP/Circuits/LinearCircuit.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/HermiteTable.h"
 #include "ProtocodusDSP/Semiconductors/Diode.h"
 #include "ProtocodusDSP/Speakers/Loudspeaker.h"
 #include "ProtocodusDSP/Tubes/Pentode.h"
 #include "ProtocodusDSP/Tubes/Triode.h"
 
 namespace protocodus::dsp::amps {
+
+enum class PowerAmpMode
+{
+    FullCircuit,
+    FastImplicit,
+};
 
 struct PushPullDesign
 {
@@ -102,9 +109,13 @@ public:
                const PushPullDesign& design, const speakers::DriverParameters* driver,
                const speakers::Cabinet& cabinet) noexcept
     {
+        invTube = &inverterTube;
+        pwrTubes = &powerTubes;
         d = design;
         invRectifierPeak = 1.0 / d.rectifierPeak;
         rectifierScale = 2.0 * d.rectifierPeak / (math::kPi * d.windingResistance);
+        halfTurns = 0.5 * math::Sqrt(d.plateToPlate / d.ratedLoad);
+        toSecondary = 1.0 / (4.0 * halfTurns * halfTurns);
         // The output transformer's primary makes the currents a poor
         // unknown (TubeCircuit::SolveForVoltages).
         amp.SolveForVoltages();
@@ -112,15 +123,51 @@ public:
         BuildOutput(powerTubes, driver, cabinet);
         amp.MarkRuntimeOutputs();
         RegisterDiagnostics();
+        BuildFastLoad(driver, cabinet);
         BuildSupply();
+        hasFlyback = d.flyback.saturation > 0.0;
+        if (hasFlyback)
+        {
+            semiconductors::DiodeParameters flyEff = d.flyback;
+            flyEff.resistance += d.primaryResistance;
+            flybackFast.Prepare(flyEff, -2.0, 20.0);
+        }
     }
+
+    // Setup/control-path only (re-settles the amp); do not call per-sample on the audio thread.
+    void SetMode(PowerAmpMode newMode) noexcept
+    {
+        if (newMode == mode)
+            return;
+        mode = newMode;
+        if (hasIdle)
+        {
+            if (mode == PowerAmpMode::FullCircuit && fullCircuitDirty)
+            {
+                amp.Update();
+                fullCircuitDirty = false;
+            }
+            else if (mode == PowerAmpMode::FastImplicit && fastLoadDirty)
+            {
+                loadCkt.Update();
+                fastLoadDirty = false;
+            }
+            Settle();
+        }
+    }
+
+    PowerAmpMode Mode() const noexcept { return mode; }
 
     // Discretises at the rate and settles at idle with the preamp drawing
     // `preampIdle` amps; as often as the rate changes.
     void Prepare(double sampleRate, double preampIdle) noexcept
     {
-        amp.Circuit().Prepare(sampleRate);
-        supply.Prepare(sampleRate);
+        rate = math::Clamp(sampleRate, 8000.0, 384000.0);
+        amp.Circuit().Prepare(rate);
+        supply.Prepare(rate);
+        loadCkt.Prepare(rate);
+        fullCircuitDirty = false;
+        fastLoadDirty = false;
         preampCurrent = preampIdle;
         Settle();
     }
@@ -133,7 +180,19 @@ public:
         const auto load = speakers::Load(driver, cabinet);
         velocityPerVolt = load.velocityPerVolt;
         speakers::SetLoudspeaker(amp.Circuit(), speakerParts, load);
-        amp.Update();
+        speakers::SetLoudspeaker(loadCkt, fastSpeakerParts, load);
+        if (mode == PowerAmpMode::FullCircuit)
+        {
+            amp.Update();
+            fullCircuitDirty = false;
+            fastLoadDirty = true;
+        }
+        else
+        {
+            loadCkt.Update();
+            fastLoadDirty = false;
+            fullCircuitDirty = true;
+        }
     }
 
     // 0 to 1; the rheostat's resistance falls as presence rises (linear).
@@ -144,15 +203,29 @@ public:
             return;
         lastPresence = clamped;
         hasPresence = true;
-        const double ohms = d.presenceOhms * (1.0 - clamped);
-        amp.Circuit().SetResistance(presenceResistor, math::Max(ohms, 1.0));
-        amp.Update();
+        const double ohms = math::Max(d.presenceOhms * (1.0 - clamped), 1.0);
+        amp.Circuit().SetResistance(presenceResistor, ohms);
+        loadCkt.SetResistance(fastPresenceRes, ohms);
+        if (mode == PowerAmpMode::FullCircuit)
+        {
+            amp.Update();
+            fullCircuitDirty = false;
+            fastLoadDirty = true;
+        }
+        else
+        {
+            loadCkt.Update();
+            fastLoadDirty = false;
+            fullCircuitDirty = true;
+        }
     }
 
     // One sample: `drive` volts at the inverter's input capacitor, and the
     // current the preamp draws from node X. Returns the speaker's voltage.
     double Process(double drive, double preampAmps) noexcept
     {
+        if (mode == PowerAmpMode::FastImplicit)
+            return ProcessFast(drive, preampAmps);
         preampCurrent = preampAmps;
         RunSupply();
         amp.SetInput(inDrive, drive);
@@ -162,7 +235,10 @@ public:
     }
 
     // Each cone's velocity this sample, m/s.
-    double ConeVelocity() const noexcept { return amp.Output(motionalOutput) * velocityPerVolt; }
+    double ConeVelocity() const noexcept
+    {
+        return (mode == PowerAmpMode::FastImplicit ? motionalLast : amp.Output(motionalOutput)) * velocityPerVolt;
+    }
 
     // The preamp's supply, node X, as of the last sample.
     double PreampSupply() const noexcept { return supplyVolts[kX]; }
@@ -171,57 +247,58 @@ public:
     double BPlus() const noexcept { return supplyVolts[kBPlus]; }
     double ScreenSupply() const noexcept { return supplyVolts[kScreen]; }
     double InverterSupply() const noexcept { return supplyVolts[kY]; }
-    double PlateCurrent(int side) const noexcept { return amp.Current(side == 0 ? tubeA : tubeB, 0); }
-    double ScreenCurrent(int side) const noexcept { return amp.Current(side == 0 ? tubeA : tubeB, 1); }
-    double InverterCurrent() const noexcept { return amp.Current(triodeA, 0) + amp.Current(triodeB, 0); }
-    double PowerGrid(int side) const noexcept { return amp.Sensed(side == 0 ? tubeA : tubeB, 0); }
+    double PlateCurrent(int side) const noexcept
+    {
+        if (mode == PowerAmpMode::FastImplicit)
+            return side == 0 ? ipLastA : ipLastB;
+        return amp.Current(side == 0 ? tubeA : tubeB, 0);
+    }
+    double ScreenCurrent(int side) const noexcept
+    {
+        if (mode == PowerAmpMode::FastImplicit)
+            return side == 0 ? ig2LastA : ig2LastB;
+        return amp.Current(side == 0 ? tubeA : tubeB, 1);
+    }
+    double InverterCurrent() const noexcept
+    {
+        if (mode == PowerAmpMode::FastImplicit)
+            return idleInvCurrent;
+        return amp.Current(triodeA, 0) + amp.Current(triodeB, 0);
+    }
+    double PowerGrid(int side) const noexcept
+    {
+        if (mode == PowerAmpMode::FastImplicit)
+            return side == 0 ? gridLastA : gridLastB;
+        return amp.Sensed(side == 0 ? tubeA : tubeB, 0);
+    }
     double BiasVolts() const noexcept { return bias; }
-    double InverterTail() const noexcept { return amp.Output(tailOutput); }
-    double InverterPlate(int side) const noexcept { return amp.Output(side == 0 ? plateOutputA : plateOutputB); }
-    double PowerPlate(int side) const noexcept { return amp.Output(side == 0 ? powerPlateA : powerPlateB); }
+    double InverterTail() const noexcept
+    {
+        return mode == PowerAmpMode::FastImplicit ? idleTailVolts : amp.Output(tailOutput);
+    }
+    double InverterPlate(int side) const noexcept
+    {
+        if (mode == PowerAmpMode::FastImplicit)
+            return side == 0 ? invPlateLastA : invPlateLastB;
+        return amp.Output(side == 0 ? plateOutputA : plateOutputB);
+    }
+    double PowerPlate(int side) const noexcept
+    {
+        if (mode == PowerAmpMode::FastImplicit)
+            return side == 0 ? vPlateLastA : vPlateLastB;
+        return amp.Output(side == 0 ? powerPlateA : powerPlateB);
+    }
 
     // The idle operating point: the amp settles with the supply's voltages
     // and the supply with the amp's currents, until the supply stops moving.
     void Settle() noexcept
     {
-        supplyVolts = {d.rectifierPeak, d.rectifierPeak, d.rectifierPeak, d.rectifierPeak};
-        bias = d.biasVolts;
-        amp.SetInput(inDrive, 0.0);
-        for (int pass = 0; pass < 50; ++pass)
+        if (mode == PowerAmpMode::FastImplicit)
         {
-            SupplyAmp();
-            if (d.idleCurrent > 0.0)
-                SetBias();
-            amp.SetInput(inBias, bias);
-            amp.Settle();
-            // The reservoir's top where the rectifier delivers what the
-            // stages draw, and the source behind the winding that gives it.
-            const double total = TotalCurrent();
-            rectifierVolts = RectifierTop(total) + d.windingResistance * total;
-            const auto last = supplyVolts;
-            SupplyInputs(rectifierVolts);
-            // Settled, a sample reads the steady voltages; settle again so
-            // that sample leaves no trace.
-            double y[5] {};
-            supply.Settle(supplyInputs);
-            supply.Process(supplyInputs, y);
-            supply.Settle(supplyInputs);
-            rectifierTop = y[kTop];
-            double moved = 0.0;
-            for (int k = 0; k < 4; ++k)
-            {
-                moved = math::Max(moved, math::Abs(y[k] - last[k]));
-                supplyVolts[k] = y[k];
-            }
-            if (moved < 1e-9)
-                break;
+            SettleFast();
+            return;
         }
-        idle.amp = amp.SaveIdle();
-        idle.supply = supply.SaveState();
-        idle.supplyVolts = supplyVolts;
-        idle.rectifierTop = rectifierTop;
-        idle.preampCurrent = preampCurrent;
-        hasIdle = true;
+        SettleFull();
     }
 
     // Restores the last settled idle operating point in O(1) without solving.
@@ -229,6 +306,29 @@ public:
     {
         if (!hasIdle)
             return;
+        if (mode == PowerAmpMode::FastImplicit)
+        {
+            supply.RestoreState(idle.supply);
+            supplyVolts = idle.supplyVolts;
+            rectifierTop = idle.rectifierTop;
+            preampCurrent = idle.preampCurrent;
+            loadCkt.RestoreState(idle.load);
+            hpfX1 = hpfY1 = 0.0;
+            lpY1 = 0.0;
+            vBlockA = vBlockB = 0.0;
+            lastISec = 0.0;
+            iFlyLastA = iFlyLastB = 0.0;
+            ipLastA = ipLastB = idleIp;
+            ig2LastA = ig2LastB = idleIg2;
+            gridLastA = gridLastB = bias;
+            invPlateLastA = idlePlateVoltsA;
+            invPlateLastB = idlePlateVoltsB;
+            vPlateLastA = supplyVolts[kBPlus] - idleIp * d.primaryResistance;
+            vPlateLastB = vPlateLastA;
+            speakerLast = 0.0;
+            motionalLast = 0.0;
+            return;
+        }
         amp.RestoreIdle(idle.amp);
         supply.RestoreState(idle.supply);
         supplyVolts = idle.supplyVolts;
@@ -424,6 +524,549 @@ private:
         supply.AddVoltageOutput(2);
     }
 
+    double ProcessFast(double drive, double preampAmps) noexcept
+    {
+        preampCurrent = math::IsFinite(preampAmps) ? preampAmps : 0.0;
+        RunSupplyFast();
+
+        const double driveSafe = math::IsFinite(drive) ? drive : 0.0;
+        const double hpRaw = hpfB0 * driveSafe + hpfB1 * hpfX1 - hpfA1 * hpfY1;
+        const double hpOut = math::IsFinite(hpRaw) ? hpRaw : 0.0;
+        hpfX1 = driveSafe;
+        hpfY1 = math::FlushDenormal(hpOut);
+
+        const double lpRaw = lpB0 * hpOut + lpA1 * lpY1;
+        const double vIn = math::IsFinite(lpRaw) ? lpRaw : 0.0;
+        lpY1 = math::FlushDenormal(vIn);
+
+        const double tailDrive = gTailFeed * vIn;
+        loadCkt.Ready();
+        const double rSec = loadCkt.D(fastSecOut, 0);
+        const double rFb = loadCkt.D(fastFbOut, 0);
+        const double vSec0 = loadCkt.Offset(fastSecOut) + loadCkt.D(fastSecOut, 1) * tailDrive;
+        const double vFb0 = loadCkt.Offset(fastFbOut) + loadCkt.D(fastFbOut, 1) * tailDrive;
+        const double vScreenA = math::Max(supplyVolts[kScreen] - ig2LastA * d.screenResistor, 10.0);
+        const double vScreenB = math::Max(supplyVolts[kScreen] - ig2LastB * d.screenResistor, 10.0);
+
+        double iSec = math::IsFinite(lastISec) ? lastISec : 0.0;
+        double iFlyA = 0.0, iFlyB = 0.0;
+        double lo = 0.0, hi = 0.0;
+        bool hasLo = false, hasHi = false;
+        double swingA = 0.0, swingB = 0.0;
+        double vCoupA = bias + vBlockA, vCoupB = bias + vBlockB;
+        double vgA = vCoupA, vgB = vCoupB;
+        double vpA_raw = supplyVolts[kBPlus], vpB_raw = supplyVolts[kBPlus];
+        tubes::PentodeCurrentsPair pOut {};
+
+        const double yScale = math::Clamp(supplyVolts[kY] / math::Max(idleY, 20.0), 0.25, 1.5);
+        const double vCutADyn = vCutA * yScale;
+        const double vCutBDyn = vCutB * yScale;
+        const double vDropADyn = vDropA * yScale;
+        const double vDropBDyn = vDropB * yScale;
+
+        const double maxUnbracketedStep = math::Max(supplyVolts[kBPlus] / (halfTurns * math::Max(rSec, 1.0)), 0.5);
+
+        for (int iter = 0; iter < 16; ++iter)
+        {
+            const double vSec = vSec0 + rSec * iSec;
+            const double vFb = vFb0 + rFb * iSec;
+            const double rawA = -gDriveA * vIn + gFbA * vFb;
+            const double rawB = gDriveB * vIn - gFbB * vFb;
+            const double limA = rawA >= 0.0 ? vCutADyn : vDropADyn;
+            const double limB = rawB >= 0.0 ? vCutBDyn : vDropBDyn;
+            const double tA = math::TanhFast(rawA / limA);
+            const double tB = math::TanhFast(rawB / limB);
+            swingA = limA * tA;
+            swingB = limB * tB;
+            const double dSwingA_diSec = (1.0 - tA * tA) * gFbA * rFb;
+            const double dSwingB_diSec = -(1.0 - tB * tB) * gFbB * rFb;
+
+            vCoupA = bias + vBlockA + swingA;
+            vCoupB = bias + vBlockB + swingB;
+            const auto gc = gridClampTable.EvaluatePair(math::Double2::Of(vCoupA, vCoupB));
+            vgA = gc.value[0];
+            vgB = gc.value[1];
+            const double dVgA = gc.slope[0];
+            const double dVgB = gc.slope[1];
+
+            const double vPri = halfTurns * vSec;
+            const double vIdealA = supplyVolts[kBPlus] + vPri;
+            const double vIdealB = supplyVolts[kBPlus] - vPri;
+            double gFlyA = 0.0, gFlyB = 0.0;
+            iFlyA = 0.0;
+            iFlyB = 0.0;
+            if (hasFlyback)
+            {
+                if (vIdealA < 2.0)
+                {
+                    const auto ev = flybackFast.Evaluate(-vIdealA);
+                    iFlyA = math::Max(ev.current, 0.0);
+                    gFlyA = ev.current > 0.0 ? ev.slope : 0.0;
+                }
+                if (vIdealB < 2.0)
+                {
+                    const auto ev = flybackFast.Evaluate(-vIdealB);
+                    iFlyB = math::Max(ev.current, 0.0);
+                    gFlyB = ev.current > 0.0 ? ev.slope : 0.0;
+                }
+            }
+            vpA_raw = vIdealA + (iFlyA - ipLastA) * d.primaryResistance;
+            vpB_raw = vIdealB + (iFlyB - ipLastB) * d.primaryResistance;
+            const double vpA = math::Max(vpA_raw, 0.0);
+            const double vpB = math::Max(vpB_raw, 0.0);
+            const double dVpA_diSec = vpA_raw > 0.0 ? (halfTurns * rSec) : 0.0;
+            const double dVpB_diSec = vpB_raw > 0.0 ? (-halfTurns * rSec) : 0.0;
+
+            pOut = pwrTubes->EvaluatePair(math::Double2::Of(vgA, vgB),
+                                          math::Double2::Of(vpA, vpB),
+                                          math::Double2::Of(vScreenA, vScreenB));
+            const double f = halfTurns * ((pOut.plate[1] - iFlyB) - (pOut.plate[0] - iFlyA)) - iSec;
+            const double dipA = pOut.plateByGrid[0] * (dVgA * dSwingA_diSec) + pOut.plateByPlate[0] * dVpA_diSec;
+            const double dipB = pOut.plateByGrid[1] * (dVgB * dSwingB_diSec) + pOut.plateByPlate[1] * dVpB_diSec;
+            const double dFlyTerm = -(gFlyA + gFlyB) * halfTurns * rSec;
+            const double df = math::Min(halfTurns * (dipB - dipA + dFlyTerm) - 1.0, -1.0);
+
+            if (f > 0.0)
+            {
+                lo = iSec;
+                hasLo = true;
+            }
+            else
+            {
+                hi = iSec;
+                hasHi = true;
+            }
+            if (math::Abs(f) <= 1.0e-7 || iter == 15)
+                break;
+
+            const double cap = (hasLo && hasHi) ? 50.0 : maxUnbracketedStep;
+            const double step = math::Clamp(-f / df, -cap, cap);
+            double next = iSec + step;
+            if (hasLo && hasHi && (next <= lo || next >= hi || math::Abs(step) > 0.65 * (hi - lo)))
+                next = 0.5 * (lo + hi);
+            if (math::Abs(next - iSec) <= 1.0e-8 * (1.0 + math::Abs(iSec)))
+            {
+                iSec = next;
+                break;
+            }
+            iSec = next;
+        }
+
+        iSec = math::IsFinite(iSec) ? iSec : 0.0;
+        lastISec = math::FlushDenormal(iSec);
+        iFlyLastA = math::IsFinite(iFlyA) ? math::FlushDenormal(iFlyA) : 0.0;
+        iFlyLastB = math::IsFinite(iFlyB) ? math::FlushDenormal(iFlyB) : 0.0;
+
+        const double invSrc = 1.0 / math::Max(rGridSrc, 1.0);
+        const double igA = (vCoupA - vgA) * invSrc;
+        const double igB = (vCoupB - vgB) * invSrc;
+        const double nextBlkA = math::Clamp(aBlk * vBlockA - igA * invCouplingRate, -80.0, 0.0);
+        const double nextBlkB = math::Clamp(aBlk * vBlockB - igB * invCouplingRate, -80.0, 0.0);
+        vBlockA = math::IsFinite(nextBlkA) ? math::FlushDenormal(nextBlkA) : 0.0;
+        vBlockB = math::IsFinite(nextBlkB) ? math::FlushDenormal(nextBlkB) : 0.0;
+
+        const double uLoad[2] {iSec, tailDrive};
+        const double spkOut = loadCkt.Output(fastSpkOut, uLoad);
+        const double motOut = loadCkt.Output(fastMotionalOut, uLoad);
+        if (math::IsFinite(spkOut) && math::IsFinite(motOut))
+        {
+            loadCkt.Advance(uLoad);
+            speakerLast = spkOut;
+            motionalLast = motOut;
+        }
+        else
+        {
+            loadCkt.RestoreState(idle.load);
+            speakerLast = 0.0;
+            motionalLast = 0.0;
+        }
+
+        ipLastA = math::IsFinite(pOut.plate[0]) ? pOut.plate[0] : idleIp;
+        ipLastB = math::IsFinite(pOut.plate[1]) ? pOut.plate[1] : idleIp;
+        ig2LastA = math::IsFinite(pOut.screen[0]) ? pOut.screen[0] : idleIg2;
+        ig2LastB = math::IsFinite(pOut.screen[1]) ? pOut.screen[1] : idleIg2;
+        gridLastA = math::IsFinite(vgA) ? vgA : bias;
+        gridLastB = math::IsFinite(vgB) ? vgB : bias;
+        invPlateLastA = math::IsFinite(swingA) ? (idlePlateVoltsA + swingA) : idlePlateVoltsA;
+        invPlateLastB = math::IsFinite(swingB) ? (idlePlateVoltsB + swingB) : idlePlateVoltsB;
+        vPlateLastA = math::IsFinite(vpA_raw) ? vpA_raw : supplyVolts[kBPlus];
+        vPlateLastB = math::IsFinite(vpB_raw) ? vpB_raw : supplyVolts[kBPlus];
+        return speakerLast;
+    }
+
+    void BuildFastLoad(const speakers::DriverParameters* driver, const speakers::Cabinet& cabinet) noexcept
+    {
+        loadCkt = {};
+        inSec = loadCkt.AddCurrentInput(1, 0);
+        inTailDrive = loadCkt.AddCurrentInput(7, 0);
+        loadCkt.AddInductor(1, 0, d.magnetising * toSecondary);
+        loadCkt.AddInductor(1, 2, d.leakage * toSecondary);
+        loadCkt.AddResistor(2, 3, d.secondaryResistance);
+        if (driver != nullptr)
+        {
+            const auto load = speakers::Load(*driver, cabinet);
+            velocityPerVolt = load.velocityPerVolt;
+            fastSpeakerParts = speakers::AddLoudspeaker(loadCkt, 3, 0, 4, 5, load, 6);
+            fastMotionalOut = fastSpeakerParts.motional;
+        }
+        else
+        {
+            loadCkt.AddResistor(3, 0, d.ratedLoad);
+            fastMotionalOut = loadCkt.AddVoltageOutput(0);
+        }
+        loadCkt.AddResistor(3, 7, d.feedbackResistor);
+        loadCkt.AddResistor(7, 0, d.feedbackShunt);
+        loadCkt.AddCapacitor(7, 8, d.presenceCap);
+        const double presOhms = hasPresence ? math::Max(d.presenceOhms * (1.0 - lastPresence), 1.0) : d.presenceOhms;
+        fastPresenceRes = loadCkt.AddResistor(8, 0, presOhms);
+        fastTailLoadRes = loadCkt.AddResistor(7, 0, 1.0e6);
+        fastSecOut = loadCkt.AddVoltageOutput(1);
+        fastSpkOut = loadCkt.AddVoltageOutput(3);
+        fastFbOut = loadCkt.AddVoltageOutput(7);
+    }
+
+    void SolveInverterIdle() noexcept
+    {
+        const double rFbDc = (d.feedbackShunt * d.feedbackResistor) / (d.feedbackShunt + d.feedbackResistor);
+        double vCath = 0.0;
+        double vpkA = math::Max(supplyVolts[kY] * 0.55, 20.0);
+        double vpkB = vpkA;
+        double vgk = -1.0;
+        tubes::TriodeCurrents tA {}, tB {};
+        for (int outer = 0; outer < 24; ++outer)
+        {
+            double lo = -12.0, hi = 1.0;
+            for (int k = 0; k < 36; ++k)
+            {
+                const double mid = 0.5 * (lo + hi);
+                const auto evalA = invTube->Evaluate(mid, vpkA);
+                const auto evalB = invTube->Evaluate(mid, vpkB);
+                const double ikTotal = (evalA.plate + evalA.grid) + (evalB.plate + evalB.grid);
+                const double f = mid + d.cathodeResistor * ikTotal;
+                if (f < 0.0)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+            vgk = 0.5 * (lo + hi);
+            tA = invTube->Evaluate(vgk, vpkA);
+            tB = invTube->Evaluate(vgk, vpkB);
+            idleInvCurrent = (tA.plate + tA.grid) + (tB.plate + tB.grid);
+            idleTailVolts = idleInvCurrent * (d.tailResistor + rFbDc);
+            vCath = idleTailVolts + idleInvCurrent * d.cathodeResistor;
+            idlePlateVoltsA = supplyVolts[kY] - tA.plate * d.plateFirst;
+            idlePlateVoltsB = supplyVolts[kY] - tB.plate * d.plateSecond;
+            const double targetA = math::Max(idlePlateVoltsA - vCath, 15.0);
+            const double targetB = math::Max(idlePlateVoltsB - vCath, 15.0);
+            vpkA += 0.35 * (targetA - vpkA);
+            vpkB += 0.35 * (targetB - vpkB);
+        }
+        idleCathVolts = vCath;
+        tA = invTube->Evaluate(vgk, vpkA);
+        tB = invTube->Evaluate(vgk, vpkB);
+        gmInvA = tA.plateByGrid;
+        gpInvA = tA.plateByPlate;
+        gmInvB = tB.plateByGrid;
+        gpInvB = tB.plateByPlate;
+    }
+
+    void EvalPowerIdle(double vg) noexcept
+    {
+        const double vp = math::Max(supplyVolts[kBPlus] - idleIp * d.primaryResistance, 30.0);
+        const double vg2 = math::Max(supplyVolts[kScreen] - idleIg2 * d.screenResistor, 20.0);
+        const auto ev = pwrTubes->Evaluate(vg, vp, vg2);
+        idleIp = ev.plate;
+        idleIg2 = ev.screen;
+    }
+
+    void SolvePowerBias() noexcept
+    {
+        const double target = d.idleCurrent * d.tubesPerSide;
+        const double vp = math::Max(supplyVolts[kBPlus] - idleIp * d.primaryResistance, 40.0);
+        const double vg2 = math::Max(supplyVolts[kScreen] - idleIg2 * d.screenResistor, 30.0);
+        double lo = -120.0, hi = -2.0;
+        for (int k = 0; k < 40; ++k)
+        {
+            const double mid = 0.5 * (lo + hi);
+            const auto ev = pwrTubes->Evaluate(mid, vp, vg2);
+            const double ik = ev.plate + ev.screen;
+            if (ik < target)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        bias = 0.5 * (lo + hi);
+        EvalPowerIdle(bias);
+    }
+
+    static bool Solve4x4(double m[4][5]) noexcept
+    {
+        for (int col = 0; col < 4; ++col)
+        {
+            int piv = col;
+            double best = math::Abs(m[col][col]);
+            for (int r = col + 1; r < 4; ++r)
+            {
+                const double mag = math::Abs(m[r][col]);
+                if (mag > best)
+                {
+                    best = mag;
+                    piv = r;
+                }
+            }
+            if (best < 1.0e-30)
+                return false;
+            if (piv != col)
+                for (int c = col; c < 5; ++c)
+                {
+                    const double tmp = m[col][c];
+                    m[col][c] = m[piv][c];
+                    m[piv][c] = tmp;
+                }
+            const double inv = 1.0 / m[col][col];
+            for (int c = col + 1; c < 5; ++c)
+                m[col][c] *= inv;
+            m[col][col] = 1.0;
+            for (int r = 0; r < 4; ++r)
+            {
+                if (r == col || m[r][col] == 0.0)
+                    continue;
+                const double f = m[r][col];
+                for (int c = col + 1; c < 5; ++c)
+                    m[r][c] -= f * m[col][c];
+                m[r][col] = 0.0;
+            }
+        }
+        return true;
+    }
+
+    void DeriveLtpFast() noexcept
+    {
+        const double gk = 1.0 / d.cathodeResistor;
+        const double gt = 1.0 / d.tailResistor;
+        const double gg = 1.0 / d.gridLeak;
+        const double gp1 = 1.0 / d.plateFirst + 1.0 / d.biasFeed;
+        const double gp2 = 1.0 / d.plateSecond + 1.0 / d.biasFeed;
+
+        const auto buildLtp = [&](double vGridA, double vFb, double m[4][5]) noexcept {
+            m[0][0] = gk + gmInvA + gpInvA + gmInvB + gpInvB;
+            m[0][1] = -gk;
+            m[0][2] = -gpInvA;
+            m[0][3] = -gpInvB;
+            m[0][4] = gmInvA * vGridA + gmInvB * vFb;
+
+            m[1][0] = -gk;
+            m[1][1] = gk + gt + 2.0 * gg;
+            m[1][2] = 0.0;
+            m[1][3] = 0.0;
+            m[1][4] = gg * vGridA + (gt + gg) * vFb;
+
+            m[2][0] = -(gmInvA + gpInvA);
+            m[2][1] = 0.0;
+            m[2][2] = gp1 + gpInvA;
+            m[2][3] = 0.0;
+            m[2][4] = -gmInvA * vGridA;
+
+            m[3][0] = -(gmInvB + gpInvB);
+            m[3][1] = 0.0;
+            m[3][2] = 0.0;
+            m[3][3] = gp2 + gpInvB;
+            m[3][4] = -gmInvB * vFb;
+        };
+
+        double vTailDrive1 = 0.0;
+        double yFbLoad = gt + gg;
+
+        double m1[4][5] {};
+        buildLtp(1.0, 0.0, m1);
+        if (Solve4x4(m1))
+        {
+            vTailDrive1 = m1[1][4];
+            gDriveA = -m1[2][4];
+            gDriveB = m1[3][4];
+            gTailFeed = (gt + gg) * vTailDrive1;
+        }
+
+        double m2[4][5] {};
+        buildLtp(0.0, 1.0, m2);
+        if (Solve4x4(m2))
+        {
+            gFbA = m2[2][4];
+            gFbB = -m2[3][4];
+            yFbLoad = (gt + gg) * (1.0 - m2[1][4]);
+        }
+
+        double rOutA = 1.0 / gp1;
+        double rOutB = 1.0 / gp2;
+        double m3[4][5] {};
+        buildLtp(0.0, 0.0, m3);
+        m3[2][4] = 1.0;
+        if (Solve4x4(m3))
+            rOutA = m3[2][4];
+        double m4[4][5] {};
+        buildLtp(0.0, 0.0, m4);
+        m4[3][4] = 1.0;
+        if (Solve4x4(m4))
+            rOutB = m4[3][4];
+        const double rOutMean = math::Max(0.5 * (rOutA + rOutB), 100.0);
+        rGridSrc = rOutMean + d.gridStopper;
+
+        const auto& diode = pwrTubes->GridDiode();
+        gridClampTable.Build([&](double vTh) {
+            double lo = -2.0;
+            double hi = math::Max(vTh, 0.0) + 1.0;
+            for (int k = 0; k < 44; ++k)
+            {
+                const double mid = 0.5 * (lo + hi);
+                const double f = mid + rGridSrc * diode.Evaluate(mid).current - vTh;
+                if (f < 0.0)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+            const double vg = 0.5 * (lo + hi);
+            const double deriv = 1.0 / (1.0 + rGridSrc * diode.Evaluate(vg).slope);
+            return math::HermiteTable<256>::Sample {vg, deriv};
+        }, -0.5, 48.0);
+
+        loadCkt.SetResistance(fastTailLoadRes, 1.0 / math::Max(yFbLoad, 1.0e-9));
+        if (hasPresence)
+            loadCkt.SetResistance(fastPresenceRes, math::Max(d.presenceOhms * (1.0 - lastPresence), 1.0));
+        loadCkt.Prepare(rate);
+        const double zeroU[2] {0.0, 0.0};
+        loadCkt.Settle(zeroU);
+
+        idleY = math::Max(supplyVolts[kY], 20.0);
+        vCutA = math::Max(supplyVolts[kY] - idlePlateVoltsA, 20.0);
+        vCutB = math::Max(supplyVolts[kY] - idlePlateVoltsB, 20.0);
+        vDropA = math::Max(idlePlateVoltsA - idleCathVolts - 15.0, 20.0);
+        vDropB = math::Max(idlePlateVoltsB - idleCathVolts - 15.0, 20.0);
+
+        const double rInEff = d.gridLeak / math::Max(1.0 - vTailDrive1, 0.05);
+        const double fcHpf = 1.0 / (math::kTwoPi * d.inputCap * rInEff);
+        const double wHpf = math::Tan(math::kPi * math::Clamp(fcHpf, 1.0, 0.2 * rate) / rate);
+        const double invHpf = 1.0 / (1.0 + wHpf);
+        hpfB0 = invHpf;
+        hpfB1 = -invHpf;
+        hpfA1 = (wHpf - 1.0) * invHpf;
+
+        const double cUl = 2.0 * d.plateCap + invTube->Parameters().cgp
+                         + pwrTubes->Parameters().cg1k + 3.0 * pwrTubes->Parameters().cpg1;
+        const double fcLp = math::Clamp(1.0 / (math::kTwoPi * rOutMean * math::Max(cUl, 20.0e-12)), 10000.0, 0.45 * rate);
+        lpA1 = math::Exp(-math::kTwoPi * fcLp / rate);
+        lpB0 = 1.0 - lpA1;
+
+        aBlk = math::Exp(-1.0 / (math::Max(d.couplingCap * (d.biasFeed + rOutMean), 0.002) * rate));
+        invCouplingRate = 1.0 / (math::Max(d.couplingCap, 1.0e-9) * rate);
+    }
+
+    void SettleFast() noexcept
+    {
+        supplyVolts = {d.rectifierPeak, d.rectifierPeak, d.rectifierPeak, d.rectifierPeak};
+        bias = d.biasVolts;
+        idleIp = d.idleCurrent * d.tubesPerSide;
+        idleIg2 = 0.1 * idleIp;
+        for (int pass = 0; pass < 35; ++pass)
+        {
+            SolveInverterIdle();
+            if (d.idleCurrent > 0.0)
+                SolvePowerBias();
+            else
+                EvalPowerIdle(bias);
+            const double total = 2.0 * idleIp + 2.0 * idleIg2 + idleInvCurrent + preampCurrent;
+            rectifierVolts = RectifierTop(total) + d.windingResistance * total;
+            const auto last = supplyVolts;
+            supplyInputs[rectifierInput] = rectifierVolts;
+            supplyInputs[plateLoad] = 2.0 * idleIp;
+            supplyInputs[screenLoad] = 2.0 * idleIg2;
+            supplyInputs[inverterLoad] = idleInvCurrent;
+            supplyInputs[preampLoad] = preampCurrent;
+            double y[5] {};
+            supply.Settle(supplyInputs);
+            supply.Process(supplyInputs, y);
+            supply.Settle(supplyInputs);
+            rectifierTop = y[kTop];
+            double moved = 0.0;
+            for (int k = 0; k < 4; ++k)
+            {
+                moved = math::Max(moved, math::Abs(y[k] - last[k]));
+                supplyVolts[k] = y[k];
+            }
+            if (moved < 1e-9)
+                break;
+        }
+        DeriveLtpFast();
+        idle.supply = supply.SaveState();
+        idle.load = loadCkt.SaveState();
+        idle.supplyVolts = supplyVolts;
+        idle.rectifierTop = rectifierTop;
+        idle.preampCurrent = preampCurrent;
+        hasIdle = true;
+        Reset();
+    }
+
+    void SettleFull() noexcept
+    {
+        supplyVolts = {d.rectifierPeak, d.rectifierPeak, d.rectifierPeak, d.rectifierPeak};
+        bias = d.biasVolts;
+        amp.SetInput(inDrive, 0.0);
+        for (int pass = 0; pass < 50; ++pass)
+        {
+            SupplyAmp();
+            if (d.idleCurrent > 0.0)
+                SetBias();
+            amp.SetInput(inBias, bias);
+            amp.Settle();
+            const double total = TotalCurrent();
+            rectifierVolts = RectifierTop(total) + d.windingResistance * total;
+            const auto last = supplyVolts;
+            SupplyInputs(rectifierVolts);
+            double y[5] {};
+            supply.Settle(supplyInputs);
+            supply.Process(supplyInputs, y);
+            supply.Settle(supplyInputs);
+            rectifierTop = y[kTop];
+            double moved = 0.0;
+            for (int k = 0; k < 4; ++k)
+            {
+                moved = math::Max(moved, math::Abs(y[k] - last[k]));
+                supplyVolts[k] = y[k];
+            }
+            if (moved < 1e-9)
+                break;
+        }
+        idle.amp = amp.SaveIdle();
+        idle.supply = supply.SaveState();
+        idle.supplyVolts = supplyVolts;
+        idle.rectifierTop = rectifierTop;
+        idle.preampCurrent = preampCurrent;
+        hasIdle = true;
+    }
+
+    void RunSupplyFast() noexcept
+    {
+        supplyInputs[rectifierInput] = rectifierTop + d.windingResistance * RectifierCurrent(rectifierTop);
+        supplyInputs[plateLoad] = (ipLastA - iFlyLastA) + (ipLastB - iFlyLastB);
+        supplyInputs[screenLoad] = ig2LastA + ig2LastB;
+        supplyInputs[inverterLoad] = idleInvCurrent;
+        supplyInputs[preampLoad] = preampCurrent;
+        double y[5];
+        supply.Process(supplyInputs, y);
+        bool ok = true;
+        for (int k = 0; k < 5; ++k)
+            ok = ok && math::IsFinite(y[k]);
+        if (!ok)
+        {
+            supply.RestoreState(idle.supply);
+            supplyVolts = idle.supplyVolts;
+            rectifierTop = idle.rectifierTop;
+            return;
+        }
+        for (int k = 0; k < 4; ++k)
+            supplyVolts[k] = y[k];
+        rectifierTop = y[kTop];
+    }
+
     void SupplyAmp() noexcept
     {
         amp.SetInput(inSupply, supplyVolts[kY]);
@@ -508,34 +1151,61 @@ private:
         rectifierTop = y[kTop];
     }
 
+    const tubes::TriodeModel* invTube = nullptr;
+    const tubes::PentodeModel* pwrTubes = nullptr;
+    PowerAmpMode mode = PowerAmpMode::FullCircuit;
     PushPullDesign d {};
+    double rate = 48000.0;
+    double halfTurns = 1.0, toSecondary = 1.0;
+
     // 4 tubes and 2 diodes, 12 currents: the triodes' plates and grids, the
     // pentodes' plates, screens and grids, the diodes. Up to 23 reactive parts
     // with a speaker: 9 in the inverter (plateCap the tenth), 6 in the power
     // tubes, 2 in the transformer, 3 in the speaker.
     TubeCircuit<kNodes, 23, 5, 7, 12> amp;
+    circuits::LinearCircuit<9, 8, 2, 4> loadCkt;
     circuits::LinearCircuit<7, 5, 5, 5> supply;
-    semiconductors::DiodeModel flyback;
+    semiconductors::DiodeModel flyback, flybackFast;
 
     int inDrive = 0, inSupply = 0, inBias = 0, inBPlus = 0, inScreen = 0, presenceResistor = 0;
     int triodeA = 0, triodeB = 0, tubeA = 0, tubeB = 0;
     int tailOutput = 0, plateOutputA = 0, plateOutputB = 0;
     int speakerOutput = 0, motionalOutput = 0, powerPlateA = 0, powerPlateB = 0;
+    int inSec = 0, inTailDrive = 0, fastPresenceRes = 0, fastTailLoadRes = 0;
+    int fastSecOut = 0, fastSpkOut = 0, fastMotionalOut = 0, fastFbOut = 0;
     int rectifierInput = 0, plateLoad = 0, screenLoad = 0, inverterLoad = 0, preampLoad = 0;
     double velocityPerVolt = 0.0;
     speakers::LoudspeakerParts speakerParts {};
+    speakers::LoudspeakerParts fastSpeakerParts {};
 
     double supplyInputs[5] {};
     std::array<double, 4> supplyVolts {};
     double bias = 0.0, rectifierVolts = 0.0, rectifierTop = 0.0, preampCurrent = 0.0;
     double invRectifierPeak = 1.0, rectifierScale = 0.0;
     double lastPresence = 0.0;
-    bool hasPresence = false;
+    bool hasPresence = false, hasFlyback = false;
+    bool fullCircuitDirty = false, fastLoadDirty = false;
+
+    double idleIp = 0.03, idleIg2 = 0.003;
+    double idleInvCurrent = 0.002, idleTailVolts = 30.0, idleCathVolts = 31.0, idleY = 400.0;
+    double idlePlateVoltsA = 300.0, idlePlateVoltsB = 300.0;
+    double gmInvA = 0.0018, gpInvA = 1.6e-5, gmInvB = 0.0018, gpInvB = 1.6e-5;
+    double gDriveA = 15.0, gDriveB = 15.0, gFbA = 15.0, gFbB = 15.0, gTailFeed = 0.0;
+    double vCutA = 100.0, vCutB = 100.0, vDropA = 100.0, vDropB = 100.0;
+    double hpfB0 = 1.0, hpfB1 = -1.0, hpfA1 = 0.0, hpfX1 = 0.0, hpfY1 = 0.0;
+    double lpB0 = 1.0, lpA1 = 0.0, lpY1 = 0.0;
+    double aBlk = 0.999, invCouplingRate = 0.2, rGridSrc = 35000.0;
+    math::HermiteTable<256> gridClampTable;
+    double vBlockA = 0.0, vBlockB = 0.0, lastISec = 0.0, iFlyLastA = 0.0, iFlyLastB = 0.0;
+    double ipLastA = 0.0, ipLastB = 0.0, ig2LastA = 0.0, ig2LastB = 0.0;
+    double gridLastA = 0.0, gridLastB = 0.0, invPlateLastA = 0.0, invPlateLastB = 0.0;
+    double vPlateLastA = 0.0, vPlateLastB = 0.0, speakerLast = 0.0, motionalLast = 0.0;
 
     struct IdleState
     {
         TubeCircuit<kNodes, 23, 5, 7, 12>::IdleState amp {};
         circuits::LinearCircuit<7, 5, 5, 5>::State supply {};
+        circuits::LinearCircuit<9, 8, 2, 4>::State load {};
         std::array<double, 4> supplyVolts {};
         double rectifierTop = 0.0, preampCurrent = 0.0;
     };

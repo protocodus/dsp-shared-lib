@@ -217,6 +217,16 @@ public:
             ++samplesWritten;
     }
 
+    bool IsFull() const noexcept { return samplesWritten >= kHistory; }
+
+    // Unchecked four-point Lagrange read once the history horizon is full.
+    math::Double2 ReadPairFull(const DelayTap& tap) const noexcept
+    {
+        const int base = head - tap.whole;
+        return InterpolateTap(buffer[(base + 1) & (kHistory - 1)], buffer[base & (kHistory - 1)],
+                              buffer[(base - 1) & (kHistory - 1)], buffer[(base - 2) & (kHistory - 1)], tap);
+    }
+
     // Both parts at a precomputed tap, {low, high}.
     math::Double2 ReadPair(const DelayTap& tap) const noexcept
     {
@@ -278,6 +288,7 @@ public:
                                   gain * PistonLevel(distance, cone.InnerRadius()));
         Retune(0, PistonAngle(cone.Radius(), sine), cone.Rate());
         Retune(1, PistonAngle(cone.InnerRadius(), sine), cone.Rate());
+        anyAngle = angleActive[0] || angleActive[1];
     }
 
     void Clear() noexcept { angle.Clear(); }
@@ -285,7 +296,14 @@ public:
     // The pressure arriving now, Pa.
     double Process(const Cone& cone) noexcept
     {
-        return math::Sum(gains * angle.Process(cone.ReadPair(tap)));
+        const math::Double2 pair = cone.ReadPair(tap);
+        return math::Sum(gains * (anyAngle ? angle.Process(pair) : pair));
+    }
+
+    double ProcessFull(const Cone& cone) noexcept
+    {
+        const math::Double2 pair = cone.ReadPairFull(tap);
+        return math::Sum(gains * (anyAngle ? angle.Process(pair) : pair));
     }
 
     double DelaySamples() const noexcept { return delay; }
@@ -298,15 +316,21 @@ private:
         if (s.hertz >= 0.45 * rate)
         {
             angle.Set(lane, filters::Biquad {});
+            angle.z1.v[lane] = 0.0;
+            angle.z2.v[lane] = 0.0;
+            angleActive[lane] = false;
             return;
         }
         angle.Set(lane, filters::Design(s, rate));
+        angleActive[lane] = true;
     }
 
     double delay = 1.0;
     Cone::DelayTap tap {};
     math::Double2 gains = math::Double2::Splat(0.0);
     filters::BiquadPair angle;
+    bool angleActive[2] {false, false};
+    bool anyAngle = false;
 };
 
 // What the cone radiates in every direction, for a room's diffuse field: the

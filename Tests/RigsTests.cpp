@@ -1036,6 +1036,166 @@ void SelectableOversamplingModes()
     }
 }
 
+void LowCpuHybridAndAdaptiveLeadModes()
+{
+    static_assert(alignof(rigs::AmpRig) <= 8, "Rack heap alignment");
+    static_assert(alignof(rigs::AmpStage) <= 8, "Rack heap alignment");
+
+    const rigs::AmpStageConfig pCfg {0.234, 0.0216, false, 0.0, 0.002, 0.010, 0.04, 40.0, true, true, true};
+    auto stage = std::make_unique<rigs::AmpStage>();
+    stage->Prepare(48000.0, pCfg);
+    CHECK(stage->Rig().GuitarPowerAmpMode() == amps::PowerAmpMode::FastImplicit);
+    CHECK(stage->Rig().Options().powerAmpAtRoomRate);
+    {
+        rigs::AmpStageSettings initOs;
+        initOs.oversampling = 1;
+        stage->SetSettings(initOs);
+        CHECK(stage->Rig().Options().adaptiveLeadOnlyPreamp);
+    }
+
+    // At 48 kHz + 1x: CaliforniaLead gets 2x (11 delay), HotRod & BritishCrunch get 1x (0 delay).
+    // At 2x / 4x: all 3 guitar amps get 11 / 15 delay.
+    for (int os : {1, 2, 4})
+    {
+        for (auto amp : {rigs::Amp::HotRod, rigs::Amp::BritishCrunch, rigs::Amp::CaliforniaLead})
+        {
+            rigs::AmpStageSettings s;
+            s.on = true;
+            s.cabinetOn = true;
+            s.amp = amp;
+            s.oversampling = os;
+            stage->SetSettings(s);
+            const int expected = (os == 1) ? (amp == rigs::Amp::CaliforniaLead ? 11 : 0)
+                                           : (os == 2 ? 11 : 15);
+            CHECK(stage->DelaySamples() == expected);
+        }
+    }
+
+    // At 96 kHz + 1x: all 3 guitar amps run at 1x (0 delay).
+    stage->Prepare(96000.0, pCfg);
+    for (auto amp : {rigs::Amp::HotRod, rigs::Amp::BritishCrunch, rigs::Amp::CaliforniaLead})
+    {
+        rigs::AmpStageSettings s;
+        s.on = true;
+        s.cabinetOn = true;
+        s.amp = amp;
+        s.oversampling = 1;
+        stage->SetSettings(s);
+        CHECK(stage->DelaySamples() == 0);
+    }
+
+    // Direct-out impulse peak latency in P mode at 48 kHz: 0/11/15 for HotRod (1x/2x/4x) and 11 for CalLead at 1x.
+    {
+        const rigs::AmpStageConfig directPCfg {0.25, 1.0, false, 0.0, 0.0001, 0.010, 1.0, 1.0, true, true, true};
+        struct Case { rigs::Amp amp; int os; int expected; };
+        const Case cases[] = {
+            {rigs::Amp::HotRod, 1, 0},
+            {rigs::Amp::HotRod, 2, 11},
+            {rigs::Amp::HotRod, 4, 15},
+            {rigs::Amp::CaliforniaLead, 1, 11},
+        };
+        for (const auto& tc : cases)
+        {
+            auto s = std::make_unique<rigs::AmpStage>();
+            s->Prepare(48000.0, directPCfg);
+            rigs::AmpStageSettings st;
+            st.on = true;
+            st.cabinetOn = false;
+            st.amp = tc.amp;
+            st.oversampling = tc.os;
+            s->SetSettings(st);
+            CHECK(s->DelaySamples() == tc.expected);
+            for (int i = 0; i < 64; ++i)
+            {
+                float z = 0.0f, l = 0.0f, r = 0.0f;
+                s->Process(&z, &l, &r, 1);
+            }
+            int peakIdx = -1;
+            float peakVal = 0.0f;
+            for (int i = 0; i < 64; ++i)
+            {
+                const float x = (i == 0) ? 0.2f : 0.0f;
+                float l = 0.0f, r = 0.0f;
+                s->Process(&x, &l, &r, 1);
+                CHECK(std::isfinite(l));
+                if (std::fabs(l) > peakVal)
+                {
+                    peakVal = std::fabs(l);
+                    peakIdx = i;
+                }
+            }
+            CHECK(peakVal > 0.0f && peakIdx >= tc.expected && peakIdx <= tc.expected + 2);
+        }
+    }
+
+    // Live click-free switching HotRod -> CaliforniaLead -> BritishCrunch -> HotRod at 1x (48 kHz) + NaN recovery.
+    {
+        auto sw = std::make_unique<rigs::AmpStage>();
+        sw->Prepare(48000.0, pCfg);
+        rigs::AmpStageSettings s;
+        s.on = true;
+        s.cabinetOn = true;
+        s.oversampling = 1;
+        s.controls = {1, 0.7, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+        s.amp = rigs::Amp::HotRod;
+        sw->SetSettings(s);
+        sw->Reset();
+        float prev = 0.0f, switchJump = 0.0f, steadyJump = 0.0f;
+        int phaseIdx = 0;
+        const auto runSeg = [&](rigs::Amp targetAmp, bool measureSwitch) {
+            s.amp = targetAmp;
+            sw->SetSettings(s);
+            for (int i = 0; i < 4800; ++i, ++phaseIdx)
+            {
+                const float x = (i == 100) ? std::numeric_limits<float>::quiet_NaN()
+                                           : static_cast<float>(0.25 * std::sin(2.0 * kPi * 196.0 * phaseIdx / 48000.0));
+                float l = 0.0f, r = 0.0f;
+                sw->Process(&x, &l, &r, 1);
+                CHECK(std::isfinite(l) && std::isfinite(r));
+                const float diff = std::fabs(l - prev);
+                if (measureSwitch && i < 3600)
+                    switchJump = std::max(switchJump, diff);
+                else if (i >= 3600)
+                    steadyJump = std::max(steadyJump, diff);
+                prev = l;
+            }
+        };
+        runSeg(rigs::Amp::HotRod, false);
+        runSeg(rigs::Amp::CaliforniaLead, true);
+        runSeg(rigs::Amp::BritishCrunch, true);
+        runSeg(rigs::Amp::HotRod, true);
+        CHECK(switchJump <= 2.0f * steadyJump + 1.0e-3f && steadyJump > 1.0e-3f);
+    }
+
+    // Full-quality config explicitly keeps FullCircuit and uniform rate.
+    {
+        const rigs::AmpStageConfig fullCfg {0.234, 0.0216, false, 0.0, 0.002, 0.010, 0.04, 40.0, false, false, false};
+        auto fullStage = std::make_unique<rigs::AmpStage>();
+        fullStage->Prepare(48000.0, fullCfg);
+        CHECK(fullStage->Rig().GuitarPowerAmpMode() == amps::PowerAmpMode::FullCircuit);
+        CHECK(!fullStage->Rig().Options().powerAmpAtRoomRate);
+        rigs::AmpStageSettings s;
+        s.on = true;
+        s.cabinetOn = true;
+        s.amp = rigs::Amp::CaliforniaLead;
+        s.oversampling = 1;
+        fullStage->SetSettings(s);
+        CHECK(fullStage->DelaySamples() == 0);
+        double rms = 0.0;
+        for (int n = 0; n < 2400; ++n)
+        {
+            const float x = static_cast<float>(0.25 * std::sin(2.0 * kPi * 220.0 * n / 48000.0));
+            float l = 0.0f, r = 0.0f;
+            fullStage->Process(&x, &l, &r, 1);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+            if (n >= 1200)
+                rms += l * l;
+        }
+        CHECK(std::sqrt(rms / 1200) > 0.01);
+    }
+    std::printf("AmpStage P-mode adaptive lead, FullCircuit toggle, and NaN recovery verified\n");
+}
+
 } // namespace
 
 int main()
@@ -1050,5 +1210,6 @@ int main()
     IndependentAmpAndCabinetModes();
     RigRoomCost();
     SelectableOversamplingModes();
+    LowCpuHybridAndAdaptiveLeadModes();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Rigs");
 }

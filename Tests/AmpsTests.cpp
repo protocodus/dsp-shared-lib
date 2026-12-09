@@ -18,6 +18,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <limits>
 #include <memory>
 
 using namespace protocodus::dsp;
@@ -919,6 +920,107 @@ void BassAmpEqSlewIsClickFree()
     CHECK(std::fabs(s0 - s1) < 1.0e-12);
 }
 
+void PowerAmpFastImplicitAndModeSwitch()
+{
+    static_assert(alignof(amps::PushPullAmp) <= 8, "Rack heap alignment");
+    tubes::TriodeModel inv;
+    inv.Prepare(tubes::k12AX7);
+    tubes::PentodeModel p6l6, pEl34, pQuad;
+    p6l6.Prepare(tubes::k6L6GC);
+    pEl34.Prepare(tubes::kEL34);
+    pQuad.Prepare(tubes::InParallel(tubes::k6L6GC, 2));
+
+    struct DesignCase
+    {
+        const tubes::PentodeModel* tubes;
+        amps::PushPullDesign design;
+        const speakers::DriverParameters* driver;
+        speakers::Cabinet cab;
+    };
+    const DesignCase cases[3] = {
+        {&p6l6, amps::HotRodDeluxe(), &speakers::kCelestionAType, {}},
+        {&pEl34, amps::British50(), &speakers::kCelestionG12T75, {2, 2, 0.03}},
+        {&pQuad, amps::California100(), &speakers::kCelestionVintage30, {2, 2, 0.03}},
+    };
+
+    for (const auto& c : cases)
+    {
+        auto full = std::make_unique<amps::PushPullAmp>();
+        auto fast = std::make_unique<amps::PushPullAmp>();
+        CHECK(full->Mode() == amps::PowerAmpMode::FullCircuit);
+        full->Build(inv, *c.tubes, c.design, c.driver, c.cab);
+        fast->Build(inv, *c.tubes, c.design, c.driver, c.cab);
+        fast->SetMode(amps::PowerAmpMode::FastImplicit);
+        CHECK(fast->Mode() == amps::PowerAmpMode::FastImplicit);
+        full->Prepare(48000.0, 3.5e-3);
+        fast->Prepare(48000.0, 3.5e-3);
+        full->SetPresence(0.5);
+        fast->SetPresence(0.5);
+
+        CHECK(std::fabs(fast->BPlus() - full->BPlus()) < 2.0);
+        CHECK(std::fabs(fast->BiasVolts() - full->BiasVolts()) < 0.5);
+
+        // 1 kHz gain match within tolerance
+        constexpr int period = 48;
+        constexpr int settle = 10 * period;
+        constexpr int measure = 10 * period;
+        std::complex<double> fundFull = 0.0, fundFast = 0.0;
+        for (int n = 0; n < settle + measure; ++n)
+        {
+            const double ph = 2.0 * kPi * n / period;
+            const double drv = 1.0 * std::sin(ph);
+            const double vFull = full->Process(drv, 3.5e-3);
+            const double vFast = fast->Process(drv, 3.5e-3);
+            CHECK(std::isfinite(vFull) && std::isfinite(vFast));
+            if (n >= settle)
+            {
+                const auto turn = std::polar(1.0, -ph);
+                fundFull += vFull * turn;
+                fundFast += vFast * turn;
+            }
+        }
+        const double gainFull = std::abs(fundFull);
+        const double gainFast = std::abs(fundFast);
+        CHECK(gainFull > 1.0 && Near(gainFast, gainFull, 0.10));
+
+        // Heavy-drive stability + O(1) Reset determinism
+        for (int n = 0; n < 2400; ++n)
+        {
+            const double v = fast->Process(35.0 * std::sin(2.0 * kPi * 110.0 * n / 48000.0), 4.0e-3);
+            CHECK(std::isfinite(v));
+        }
+        fast->Reset();
+        const double r0 = fast->Process(0.0, 3.5e-3);
+        fast->Reset();
+        const double r1 = fast->Process(0.0, 3.5e-3);
+        CHECK(std::fabs(r0 - r1) < 1.0e-12);
+
+        // NaN recovery on drive and preampAmps
+        const double nanVal = std::numeric_limits<double>::quiet_NaN();
+        (void)fast->Process(nanVal, nanVal);
+        for (int n = 0; n < 128; ++n)
+        {
+            const double rec = fast->Process(0.5 * std::sin(2.0 * kPi * 220.0 * n / 48000.0), 3.5e-3);
+            CHECK(std::isfinite(rec));
+        }
+    }
+
+    // Switching FastImplicit -> update load & presence -> SetMode(FullCircuit) syncs dirty full circuit cleanly.
+    auto sw = std::make_unique<amps::PushPullAmp>();
+    sw->Build(inv, p6l6, amps::HotRodDeluxe(), &speakers::kCelestionAType, {});
+    sw->SetMode(amps::PowerAmpMode::FastImplicit);
+    sw->Prepare(48000.0, 3.5e-3);
+    sw->SetPresence(0.9);
+    sw->SetLoad(speakers::kCelestionVintage30, {2, 2, 0.03});
+    for (int n = 0; n < 256; ++n)
+        CHECK(std::isfinite(sw->Process(2.0 * std::sin(2.0 * kPi * 220.0 * n / 48000.0), 3.5e-3)));
+    sw->SetMode(amps::PowerAmpMode::FullCircuit);
+    CHECK(sw->Mode() == amps::PowerAmpMode::FullCircuit);
+    for (int n = 0; n < 256; ++n)
+        CHECK(std::isfinite(sw->Process(2.0 * std::sin(2.0 * kPi * 220.0 * n / 48000.0), 3.5e-3)));
+    std::printf("PowerAmp FastImplicit & FullCircuit mode switching verified\n");
+}
+
 } // namespace
 
 int main()
@@ -940,5 +1042,6 @@ int main()
     HotRodPreampResetRestoresSettledIdle();
     BritishAndCaliforniaAmpsWork();
     BassAmpEqSlewIsClickFree();
+    PowerAmpFastImplicitAndModeSwitch();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Amps");
 }

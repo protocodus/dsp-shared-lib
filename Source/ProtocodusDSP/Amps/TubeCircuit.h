@@ -1036,7 +1036,8 @@ private:
             }
             if (size * fraction < kTolerance + kRelativeTolerance * scale)
                 break;
-            chord = !chord && sample && fraction == 1.0 && size < kChordStep * scale;
+            const double chordLim = sample ? kSampleChordStep : kChordStep;
+            chord = !chord && sample && fraction == 1.0 && size < chordLim * scale;
         }
         if (!math::IsFinite(x0))
         {
@@ -1171,7 +1172,8 @@ private:
             }
             if (size * fraction < kTolerance + kRelativeTolerance * scale)
                 break;
-            chord = !chord && sample && fraction == 1.0 && size < kChordStep * scale;
+            const double chordLim = sample ? kSampleChordStep : kChordStep;
+            chord = !chord && sample && fraction == 1.0 && size < chordLim * scale;
         }
         if (!math::IsFinite(x0) || !math::IsFinite(x1))
         {
@@ -1255,7 +1257,8 @@ private:
             }
             if (size * fraction < kTolerance + kRelativeTolerance * scale)
                 break;
-            chord = !chord && sample && fraction == 1.0 && size < kChordStep * scale;
+            const double chordLim = sample ? kSampleChordStep : kChordStep;
+            chord = !chord && sample && fraction == 1.0 && size < chordLim * scale;
         }
         for (int k = 0; k < currentCount; ++k)
             if (!math::IsFinite(x[k]))
@@ -1441,6 +1444,7 @@ private:
                 {
                     squares = next;
                     accepted = true;
+                    break;
                 }
             }
             if (!accepted)
@@ -1462,7 +1466,7 @@ private:
     // dB, for a sixth fewer Jacobians (rig at 96 kHz, as above).
     static constexpr double kVoltTolerance = 1.0e-9;
     static constexpr double kQuickVolts = 1.0e-2;
-    static constexpr int kVoltageIterations = 8;
+    static constexpr int kVoltageIterations = 12;
     static constexpr int kVoltageHalvings = 8;
 
     // The sum of the residuals' squares at x, and the largest in worst,
@@ -1486,6 +1490,7 @@ private:
     static constexpr double kRelativeTolerance = 1.0e-9;
     static constexpr double kQuadraticTolerance = 1.0e-6;
     static constexpr double kChordStep = 1.0e-4;
+    static constexpr double kSampleChordStep = 1.0e-3;
     // Armijo's rule as usual: a step keeps 1e-4 of the fall it promised,
     // which for a sum of squares along Newton's direction is twice the sum.
     static constexpr double kArmijo = 1.0e-4;

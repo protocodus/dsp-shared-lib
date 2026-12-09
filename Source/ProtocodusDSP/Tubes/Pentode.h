@@ -98,28 +98,32 @@ public:
         // than a power stage's grid reaches through its stopper, it is a
         // straight line of slope 1/R to within 1e-4.
         grid.Prepare({kGridSaturation, kThermalVoltage, p.gridResistance}, -1.0, 16.0);
+        screenPowTable.Build([&](double v) {
+            const double y = math::Pow(v, p.ex);
+            return Table256::Sample {y, p.ex * y / v};
+        }, 1.0, 750.0);
+        atanTable.Build([](double w) {
+            if (w >= 1.0)
+                return Table256::Sample {math::kHalfPi, 1.0};
+            const double omw = 1.0 - w;
+            const double u = w / omw;
+            return Table256::Sample {math::Atan(u), 1.0 / (omw * omw + w * w)};
+        }, 0.0, 1.0);
+        mantissaPowTable.Build([&](double m) {
+            const double y = math::Pow(m, p.ex);
+            return Table256::Sample {y, p.ex * y / m};
+        }, 1.0, 2.0);
+        for (int k = 0; k < 64; ++k)
+            exp2PowTable[k] = math::Exp2(static_cast<double>(k - 40) * p.ex);
     }
 
     // Vg2k is the screen's voltage over the cathode, at least a few volts.
     PentodeCurrents Evaluate(double vg1k, double vpk, double vg2k) const noexcept
     {
-        const PentodeParameters& p = parameters;
         const double screenVolts = math::Max(vg2k, 1.0);
         const double z = screenVolts * invMu + vg1k;
-        double screenPower = 0.0, zPower = 0.0;
-        if (vpk > 0.0 && z > 0.0)
-        {
-            const math::Double2 powers = math::Exp(p.ex * math::Log(math::Double2::Of(screenVolts, z)));
-            screenPower = powers[0];
-            zPower = powers[1];
-        }
-        else
-        {
-            if (vpk > 0.0)
-                screenPower = math::Exp(p.ex * math::Log(screenVolts)); // Vg2k^Ex
-            if (z > 0.0)
-                zPower = math::Exp(p.ex * math::Log(z));
-        }
+        const double screenPower = vpk > 0.0 ? FastScreenPow(screenVolts) : 0.0;
+        const double zPower = z > 0.0 ? FastZPow(z) : 0.0;
         // A plate below its cathode collects no electrons. Koren fitted the
         // arctangent to plates above it; below, it would run the current
         // backwards and make the tube a source of power.
@@ -144,10 +148,11 @@ public:
             const math::Double2 invScreen = 1.0 / screenVolts;
             const math::Double2 t = vg1k * invScreen;
             const auto h = drive.EvaluatePair(t);
-            const math::Double2 screenPower = math::Exp(p.ex * math::Log(screenVolts));
+            const math::Double2 screenPower = FastScreenPowPair(screenVolts);
             const math::Double2 e1Power = math::Max(h.value, math::Double2::Splat(0.0)) * screenPower;
             const math::Double2 u = vpk * invKvb;
-            const math::Double2 angle = math::Atan(u);
+            const math::Double2 w = u / (math::Double2::Splat(1.0) + u);
+            const math::Double2 angle = atanTable.EvaluatePair(w).value;
             const math::Double2 angleSlope = invKvb / math::MulAdd(math::Double2::Splat(1.0), u, u);
             const math::Double2 scale = twoOverKg1 * e1Power;
             out.plate = scale * angle;
@@ -164,8 +169,7 @@ public:
                 if (vpk[lane] > 0.0)
                 {
                     PentodeCurrents s;
-                    EvaluatePlate(vg1k[lane], vpk[lane], screenVolts[lane],
-                                  math::Exp(p.ex * math::Log(screenVolts[lane])), s);
+                    EvaluatePlate(vg1k[lane], vpk[lane], screenVolts[lane], FastScreenPow(screenVolts[lane]), s);
                     out.plate.v[lane] = s.plate;
                     out.plateByGrid.v[lane] = s.plateByGrid;
                     out.plateByPlate.v[lane] = s.plateByPlate;
@@ -176,7 +180,7 @@ public:
         const math::Double2 z = math::MulAdd(vg1k, screenVolts, math::Double2::Splat(invMu));
         if (z[0] > 0.0 && z[1] > 0.0)
         {
-            const math::Double2 zPower = math::Exp(p.ex * math::Log(z));
+            const math::Double2 zPower = FastZPowPair(z);
             out.screen = zPower * invKg2;
             out.screenByGrid = p.ex * out.screen / z;
             out.screenByScreen = out.screenByGrid * invMu;
@@ -187,7 +191,7 @@ public:
                 if (z[lane] > 0.0)
                 {
                     PentodeCurrents s;
-                    EvaluateScreen(z[lane], math::Exp(p.ex * math::Log(z[lane])), s);
+                    EvaluateScreen(z[lane], FastZPow(z[lane]), s);
                     out.screen.v[lane] = s.screen;
                     out.screenByGrid.v[lane] = s.screenByGrid;
                     out.screenByScreen.v[lane] = s.screenByScreen;
@@ -201,6 +205,7 @@ public:
     }
 
     const PentodeParameters& Parameters() const noexcept { return parameters; }
+    const semiconductors::DiodeModel& GridDiode() const noexcept { return grid; }
 
 private:
     void EvaluatePlate(double vg1k, double vpk, double screenVolts, double screenPower,
@@ -212,7 +217,7 @@ private:
         const auto h = drive.Evaluate(t);
         const double e1Power = math::Max(h.value, 0.0) * screenPower; // E1^Ex
         const double u = vpk * invKvb;
-        const double angle = math::Atan(u);
+        const double angle = atanTable.Value(u / (1.0 + u));
         const double angleSlope = invKvb / (1.0 + u * u);
         const double scale = twoOverKg1 * e1Power;
         out.plate = scale * angle;
@@ -225,6 +230,48 @@ private:
         out.plateByScreen = twoOverKg1Angle * byScreen;
     }
 
+    double FastScreenPow(double screenVolts) const noexcept
+    {
+        if (screenVolts <= 750.0)
+            return screenPowTable.Value(screenVolts);
+        return math::Exp(parameters.ex * math::Log(screenVolts));
+    }
+
+    math::Double2 FastScreenPowPair(math::Double2 screenVolts) const noexcept
+    {
+        if (screenVolts[0] <= 750.0 && screenVolts[1] <= 750.0)
+            return screenPowTable.EvaluatePair(screenVolts).value;
+        return math::Double2::Of(FastScreenPow(screenVolts[0]), FastScreenPow(screenVolts[1]));
+    }
+
+    double FastZPow(double z) const noexcept
+    {
+        const std::uint64_t bits = math::BitsOf(z);
+        const int idx = static_cast<int>((bits >> 52) & 0x7ffu) - 1023 + 40;
+        if (static_cast<unsigned>(idx) < 64u)
+        {
+            const double mantissa = math::DoubleFromBits((bits & 0x000fffffffffffffull) | 0x3ff0000000000000ull);
+            return exp2PowTable[idx] * mantissaPowTable.Value(mantissa);
+        }
+        return math::Exp(parameters.ex * math::Log(z));
+    }
+
+    math::Double2 FastZPowPair(math::Double2 z) const noexcept
+    {
+        const std::uint64_t b0 = math::BitsOf(z[0]);
+        const std::uint64_t b1 = math::BitsOf(z[1]);
+        const int i0 = static_cast<int>((b0 >> 52) & 0x7ffu) - 1023 + 40;
+        const int i1 = static_cast<int>((b1 >> 52) & 0x7ffu) - 1023 + 40;
+        if (static_cast<unsigned>(i0) < 64u && static_cast<unsigned>(i1) < 64u)
+        {
+            const double m0 = math::DoubleFromBits((b0 & 0x000fffffffffffffull) | 0x3ff0000000000000ull);
+            const double m1 = math::DoubleFromBits((b1 & 0x000fffffffffffffull) | 0x3ff0000000000000ull);
+            const auto mp = mantissaPowTable.EvaluatePair(math::Double2::Of(m0, m1));
+            return math::Double2::Of(exp2PowTable[i0], exp2PowTable[i1]) * mp.value;
+        }
+        return math::Double2::Of(FastZPow(z[0]), FastZPow(z[1]));
+    }
+
     void EvaluateScreen(double z, double zPower, PentodeCurrents& out) const noexcept
     {
         out.screen = zPower * invKg2;
@@ -232,6 +279,7 @@ private:
         out.screenByScreen = out.screenByGrid * invMu;
     }
     using Table = math::HermiteTable<1024>;
+    using Table256 = math::HermiteTable<256>;
     // Koren's grid diode: Is 1 nA (reported, his DX model), at room
     // temperature (kT/q at 300 K).
     static constexpr double kGridSaturation = 1.0e-9;
@@ -239,6 +287,10 @@ private:
     PentodeParameters parameters {};
     double invMu = 1.0 / 8.7, invKvb = 1.0 / 12.0, twoOverKg1 = 2.0 / 1460.0, invKg2 = 1.0 / 4500.0;
     Table drive;
+    Table256 screenPowTable;
+    Table256 atanTable;
+    Table256 mantissaPowTable;
+    std::array<double, 64> exp2PowTable {};
     semiconductors::DiodeModel grid;
 };
 

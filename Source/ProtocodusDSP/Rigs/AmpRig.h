@@ -114,14 +114,22 @@ struct MicPlacement
     bool phaseInvert = false; // true inverts polarity (-1x)
 };
 
+struct AmpRigOptions
+{
+    amps::PowerAmpMode guitarPowerAmpMode = amps::PowerAmpMode::FullCircuit;
+    bool powerAmpAtRoomRate = false;
+    bool adaptiveLeadOnlyPreamp = false;
+};
+
 class AmpRig
 {
 public:
     // Builds and settles everything: not real time, and the rig is large,
-    // so it lives on the heap. `ampRate` is the rate ProcessAmp runs at,
-    // `roomRate` Process's.
-    void Prepare(double ampRate, double roomRate) noexcept
+    // so it lives on the heap. `ampRate` is the rate ProcessAmp / ProcessPreamp
+    // runs at, `roomRate` Process's (and ProcessPowerAmp's when powerAmpAtRoomRate is set).
+    void Prepare(double ampRate, double roomRate, const AmpRigOptions& options = {}) noexcept
     {
+        rigOptions = options;
         if (!built)
         {
             inverterTube.Prepare(tubes::k12AX7);
@@ -152,19 +160,25 @@ public:
         }
         // The preamp's draw at idle, as the drawing gives it (47 V across
         // R75's 10 k): close enough to start from, the supply finds the rest.
-        hotRodPower.Prepare(ampRate, (392.0 - 345.0) / 10e3);
-        hotRodPreamp.Prepare(ampRate, hotRodPower.PreampSupply());
-        britishPower.Prepare(ampRate, 3.0e-3);
-        britishPreamp.Prepare(ampRate, britishPower.PreampSupply());
-        californiaPower.Prepare(ampRate, 3.5e-3);
+        hotRodPower.SetMode(options.guitarPowerAmpMode);
+        britishPower.SetMode(options.guitarPowerAmpMode);
+        californiaPower.SetMode(options.guitarPowerAmpMode);
+        const double powerRate = options.powerAmpAtRoomRate ? roomRate : ampRate;
+        const double lowGainPreRate = options.adaptiveLeadOnlyPreamp ? roomRate : ampRate;
+        const double bassRate = options.adaptiveLeadOnlyPreamp ? roomRate : ampRate;
+        hotRodPower.Prepare(powerRate, (392.0 - 345.0) / 10e3);
+        hotRodPreamp.Prepare(lowGainPreRate, hotRodPower.PreampSupply());
+        britishPower.Prepare(powerRate, 3.0e-3);
+        britishPreamp.Prepare(lowGainPreRate, britishPower.PreampSupply());
+        californiaPower.Prepare(powerRate, 3.5e-3);
         californiaPreamp.Prepare(ampRate, californiaPower.PreampSupply());
-        bassAmp.Prepare(ampRate);
+        bassAmp.Prepare(bassRate);
         directLoad.Prepare(roomRate);
         directLoad.Update();
         ampRateHz = ampRate;
         roomRateHz = roomRate;
         ApplyControls();
-        fadeStep = 1.0 / (kFadeSeconds * ampRate);
+        fadeStep = 1.0 / (kFadeSeconds * powerRate);
         roomFadeStep = 1.0 / (kFadeSeconds * roomRate);
         fade = 1.0;
         switching = false;
@@ -261,6 +275,8 @@ public:
 
     Amp ActiveAmp() const noexcept { return amp; }
     Cabinet ActiveCabinet() const noexcept { return ampCabinet; }
+    const AmpRigOptions& Options() const noexcept { return rigOptions; }
+    amps::PowerAmpMode GuitarPowerAmpMode() const noexcept { return hotRodPower.Mode(); }
 
     // Per-cabinet calibration multiplier to align bass cabinet output levels
     // to nominal DI (-11 VU); 1.0 for guitar rigs.
@@ -318,41 +334,75 @@ public:
         }
     }
 
-    // One sample at the amp's rate: the instrument's volts at the amp's input.
-    // Returns the cone's velocity, m/s, and optionally the speaker's voltage.
-    double ProcessAmp(double input, double* speakerVoltage = nullptr) noexcept
+    // One sample at the preamp's rate: the instrument's volts at the amp's input.
+    // Returns the drive volts into the power amp's inverter, and optionally the
+    // preamp supply current draw (amps). For bass amps, passes `input` through.
+    double ProcessPreamp(double input, double* supplyCurrent = nullptr) noexcept
+    {
+        double drive = input;
+        double current = 0.0;
+        if (amp == Amp::HotRod)
+        {
+            hotRodPreamp.SetSupply(hotRodPower.PreampSupply());
+            drive = hotRodPreamp.Process(input);
+            current = hotRodPreamp.SupplyCurrent();
+        }
+        else if (amp == Amp::BritishCrunch)
+        {
+            britishPreamp.SetSupply(britishPower.PreampSupply());
+            drive = britishPreamp.Process(input);
+            current = britishPreamp.SupplyCurrent();
+        }
+        else if (amp == Amp::CaliforniaLead)
+        {
+            californiaPreamp.SetSupply(californiaPower.PreampSupply());
+            drive = californiaPreamp.Process(input);
+            current = californiaPreamp.SupplyCurrent();
+        }
+        if (supplyCurrent)
+            *supplyCurrent = current;
+        return drive;
+    }
+
+    // One sample of the power stage (called at `roomRate` when powerAmpAtRoomRate
+    // is set, or `ampRate` otherwise): `drive` volts into the inverter and
+    // `preampAmps` draw from node X. Returns cone velocity, m/s.
+    double ProcessPowerAmp(double drive, double preampAmps, double* speakerVoltage = nullptr) noexcept
     {
         double velocity = 0.0;
         double vSpk = 0.0;
         if (amp == Amp::HotRod)
         {
-            hotRodPreamp.SetSupply(hotRodPower.PreampSupply());
-            const double drive = hotRodPreamp.Process(input);
-            vSpk = hotRodPower.Process(drive, hotRodPreamp.SupplyCurrent());
+            vSpk = hotRodPower.Process(drive, preampAmps);
             velocity = hotRodPower.ConeVelocity();
         }
         else if (amp == Amp::BritishCrunch)
         {
-            britishPreamp.SetSupply(britishPower.PreampSupply());
-            const double drive = britishPreamp.Process(input);
-            vSpk = britishPower.Process(drive, britishPreamp.SupplyCurrent());
+            vSpk = britishPower.Process(drive, preampAmps);
             velocity = britishPower.ConeVelocity();
         }
         else if (amp == Amp::CaliforniaLead)
         {
-            californiaPreamp.SetSupply(californiaPower.PreampSupply());
-            const double drive = californiaPreamp.Process(input);
-            vSpk = californiaPower.Process(drive, californiaPreamp.SupplyCurrent());
+            vSpk = californiaPower.Process(drive, preampAmps);
             velocity = californiaPower.ConeVelocity();
         }
         else
         {
-            velocity = bassAmp.Process(input, &vSpk);
+            velocity = bassAmp.Process(drive, &vSpk);
         }
-        Fade(false);
+        Fade(rigOptions.powerAmpAtRoomRate);
         if (speakerVoltage)
             *speakerVoltage = fade * vSpk;
         return fade * velocity;
+    }
+
+    // One sample at the amp's rate: the instrument's volts at the amp's input.
+    // Returns the cone's velocity, m/s, and optionally the speaker's voltage.
+    double ProcessAmp(double input, double* speakerVoltage = nullptr) noexcept
+    {
+        double preampAmps = 0.0;
+        const double drive = ProcessPreamp(input, &preampAmps);
+        return ProcessPowerAmp(drive, preampAmps, speakerVoltage);
     }
 
     // One sample at the room's rate when the amp is bypassed and the cabinet is
@@ -378,14 +428,13 @@ public:
             PrepareRoom();
         }
         cone.Process(velocity);
-        double power = front.Process(cone);
-        if (Geometry().openBack)
-            power -= rear.Process(cone);
         double diffuse[2] {0.0, 0.0};
         const bool roomWaking = roomGain == 0.0 && room > 0.0;
         roomGain = room > roomGain ? math::Min(roomGain + micStep, room) : math::Max(roomGain - micStep, room);
         if (roomWaking)
         {
+            front.Clear();
+            rear.Clear();
             field.Clear();
             for (int side = 0; side < 2; ++side)
                 for (int n = 0; n < count[side]; ++n)
@@ -393,7 +442,12 @@ public:
                         arrivals[side][n].path.Clear();
         }
         if (roomGain > 0.0)
+        {
+            double power = front.Process(cone);
+            if (Geometry().openBack)
+                power -= rear.Process(cone);
             field.Process(power, diffuse[0], diffuse[1]);
+        }
         left = 0.0;
         right = 0.0;
         const double levelStep = 2.0 * micStep;
@@ -680,6 +734,7 @@ private:
         const double reflection = reverbs::Reflection(reverbs::kLivingRoom);
         count[side] = 0;
         directCount[side] = 0;
+        reflCount[side] = 0;
         // The cone it is aimed at.
         {
             const Point3 c = g.cone[0];
@@ -709,6 +764,8 @@ private:
             a.reflection = isReflection;
             if (!isReflection)
                 directIndices[side][directCount[side]++] = idx;
+            else
+                reflIndices[side][reflCount[side]++] = idx;
         };
         const double rearPath = 2.0 * g.depth;
         if (g.centroidReflections)
@@ -767,50 +824,65 @@ private:
 
     // The room's share multiplies its terms' weights, so at a share of one
     // every sum is what it was without it, bit for bit.
-    template <int RoomMode>
+    template <int RoomMode, bool Full>
     double HearMode(int side, double diffuse) noexcept
     {
         const double rg = roomGain;
+        const auto evalPath = [this](speakers::ConePath& path) noexcept {
+            if constexpr (Full)
+                return path.ProcessFull(cone);
+            else
+                return path.Process(cone);
+        };
         double around = (rg * diffuseShare[side]) * diffuse, aroundNear = 0.0;
-        if constexpr (RoomMode == 0)
+        const int dCount = directCount[side];
+        for (int i = 0; i < dCount; ++i)
         {
-            const int dCount = directCount[side];
-            for (int i = 0; i < dCount; ++i)
-            {
-                Arrival& a = arrivals[side][directIndices[side][i]];
-                const double p = a.path.Process(cone);
-                around += a.pattern * p;
-                aroundNear += a.near * p;
-            }
-            return makeup[side] * microphones[side].Process(direct[side].Process(cone), around, aroundNear);
+            Arrival& a = arrivals[side][directIndices[side][i]];
+            const double p = evalPath(a.path);
+            around += a.pattern * p;
+            aroundNear += a.near * p;
         }
-        const int nCount = count[side];
-        for (int n = 0; n < nCount; ++n)
+        if constexpr (RoomMode != 0)
         {
-            Arrival& a = arrivals[side][n];
-            const double p = a.path.Process(cone);
+            const int rCount = reflCount[side];
+            double reflAround = 0.0, reflNear = 0.0;
+            for (int i = 0; i < rCount; ++i)
+            {
+                Arrival& a = arrivals[side][reflIndices[side][i]];
+                const double p = evalPath(a.path);
+                reflAround += a.pattern * p;
+                reflNear += a.near * p;
+            }
             if constexpr (RoomMode == 1)
             {
-                around += a.pattern * p;
-                aroundNear += a.near * p;
+                around += reflAround;
+                aroundNear += reflNear;
             }
             else
             {
-                const double share = !a.reflection ? 1.0 : rg;
-                around += (share * a.pattern) * p;
-                aroundNear += (share * a.near) * p;
+                around += rg * reflAround;
+                aroundNear += rg * reflNear;
             }
         }
-        return makeup[side] * microphones[side].Process(direct[side].Process(cone), around, aroundNear);
+        return makeup[side] * microphones[side].Process(evalPath(direct[side]), around, aroundNear);
     }
 
     double Hear(int side, double diffuse) noexcept
     {
+        if (cone.IsFull())
+        {
+            if (roomGain == 0.0)
+                return HearMode<0, true>(side, diffuse);
+            if (roomGain == 1.0)
+                return HearMode<1, true>(side, diffuse);
+            return HearMode<2, true>(side, diffuse);
+        }
         if (roomGain == 0.0)
-            return HearMode<0>(side, diffuse);
+            return HearMode<0, false>(side, diffuse);
         if (roomGain == 1.0)
-            return HearMode<1>(side, diffuse);
-        return HearMode<2>(side, diffuse);
+            return HearMode<1, false>(side, diffuse);
+        return HearMode<2, false>(side, diffuse);
     }
 
     // The amp: shared tube curve tables deduplicated across heads.
@@ -826,6 +898,7 @@ private:
     Amp amp = Amp::HotRod, nextAmp = Amp::HotRod;
     AmpControls controls {};
     Cabinet ampCabinet = Cabinet::OpenCombo, nextCabinet = Cabinet::OpenCombo;
+    AmpRigOptions rigOptions {};
     bool built = false, switching = false;
     double fade = 1.0, fadeStep = 0.0, roomFadeStep = 0.0;
     int hold = 0;
@@ -868,7 +941,8 @@ private:
     speakers::ConePath direct[2];
     Arrival arrivals[2][kMaxArrivals];
     int directIndices[2][kMaxArrivals] {};
-    int count[2] {}, directCount[2] {};
+    int reflIndices[2][kMaxArrivals] {};
+    int count[2] {}, directCount[2] {}, reflCount[2] {};
     double makeup[2] {1.0, 1.0}, diffuseShare[2] {1.0, 1.0}, micGain[2] {1.0, 1.0}, micStep = 0.0;
     double micLevel[2] {1.0, 1.0}, micPan[2] {-1.0, 1.0}, panL[2] {1.0, 0.0}, panR[2] {0.0, 1.0};
     double room = 1.0, roomGain = 1.0;
