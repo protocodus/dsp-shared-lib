@@ -18,12 +18,15 @@
 // Large (~300 KB inside AmpRig): allocate on the heap once at setup; zero
 // heap allocations or libm calls after Prepare().
 
+#include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Oversampling/LinearPhaseHalfband.h"
+#include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "ProtocodusDSP/Rigs/AmpRig.h"
 
 #include <array>
+#include <memory>
 
 namespace protocodus::dsp::rigs {
 
@@ -40,6 +43,7 @@ struct AmpStageConfig
     bool fastPowerAmp = false;
     bool hybridPowerAmpRate = false;
     bool adaptiveLeadPreamp = false;
+    bool useCaptureRoom = false;
 };
 
 struct AmpStageSettings
@@ -107,6 +111,18 @@ public:
         config = cfg;
         rate = math::Clamp(hostRate, 8000.0, 384000.0);
         factor = ResolveOversampling(current.oversampling, rate);
+        if (config.useCaptureRoom)
+        {
+            if (!captureRoom)
+                captureRoom = std::make_unique<reverbs::LongCaptureRoom>();
+            captureRoom->Prepare(rate);
+        }
+        else
+        {
+            captureRoom.reset();
+        }
+        roomSendHpf.Set(180.0, rate);
+        roomSendLpf.Set(4200.0, rate);
         PrepareRig();
         up.Design();
         down.Design();
@@ -137,6 +153,7 @@ public:
         cabMix = 0.0;
         cabScaleCurrent = TargetCabScale();
         warm = current.on ? warmSamples : 0;
+        ResetCaptureRoomState();
         SyncControls();
     }
 
@@ -164,7 +181,10 @@ public:
             rig.ResetAmp();
         }
         if (cabWaking && !factorChanged)
+        {
             rig.ClearRoom();
+            ResetCaptureRoomState();
+        }
         Apply(wasBypassed || factorChanged);
         if (factorChanged)
             lastPreampFactor = EffectivePreampFactor(rig.ActiveAmp());
@@ -346,6 +366,37 @@ public:
                 const double scale = config.outputVoltsPerPascal * cabScaleCurrent;
                 wetL = scale * l;
                 wetR = scale * r;
+                if (config.useCaptureRoom && captureRoom)
+                {
+                    const double targetRoom = current.room;
+                    const double returnTarget = targetRoom > 0.0 ? 1.0 : 0.0;
+                    const bool roomWaking = roomReturnMix == 0.0 && returnTarget > 0.0;
+                    roomAmount = targetRoom > roomAmount ? math::Min(roomAmount + mixStep, targetRoom)
+                                                         : math::Max(roomAmount - mixStep, targetRoom);
+                    roomReturnMix = returnTarget > roomReturnMix ? math::Min(roomReturnMix + mixStep, returnTarget)
+                                                                 : math::Max(roomReturnMix - mixStep, returnTarget);
+                    if (roomWaking)
+                    {
+                        captureRoom->Reset();
+                        roomSendHpf.Reset();
+                        roomSendLpf.Reset();
+                    }
+                    if (roomAmount > 0.0 || roomReturnMix > 0.0)
+                    {
+                        if (roomAmount != roomSendFor)
+                        {
+                            roomSendFor = roomAmount;
+                            roomSendGain = roomAmount > 0.0 ? 0.79432823 * math::Pow(roomAmount, 1.66) : 0.0;
+                        }
+                        const double midIn = roomSendGain * 0.5 * (wetL + wetR);
+                        const double send = roomSendHpf.High(roomSendLpf.Low(midIn));
+                        double revL = 0.0, revR = 0.0;
+                        captureRoom->Process(send, revL, revR);
+                        const double revScale = roomReturnMix * kCaptureRoomTrim;
+                        wetL += revScale * revL;
+                        wetR += revScale * revR;
+                    }
+                }
             }
 
             if (cabMix >= 1.0 && ampMix >= 1.0)
@@ -372,9 +423,22 @@ public:
 
 private:
     static constexpr int kControlStepSamples = 16;
+    static constexpr double kCaptureRoomTrim = 0.55;
 
     using KaiserHalfband2x = oversampling::KaiserHalfband2x<6>;
     using KaiserHalfband2xStage2 = oversampling::KaiserHalfband2x<4>;
+
+    void ResetCaptureRoomState() noexcept
+    {
+        if (captureRoom)
+            captureRoom->Reset();
+        roomSendHpf.Reset();
+        roomSendLpf.Reset();
+        roomAmount = current.room;
+        roomReturnMix = (config.useCaptureRoom && current.room > 0.0) ? 1.0 : 0.0;
+        roomSendFor = -1.0;
+        roomSendGain = 0.0;
+    }
 
     static bool IsGuitarAmp(Amp a) noexcept
     {
@@ -527,7 +591,10 @@ private:
                     rig.SetMicrophone(side, current.mics[idx]);
             }
             if (fresh || current.room != applied.room)
-                rig.SetRoom(current.room);
+            {
+                rig.SetRoom(config.useCaptureRoom ? 0.0 : current.room);
+                ResetCaptureRoomState();
+            }
             rig.SnapMicrophones();
             cabScaleCurrent = TargetCabScale();
             applied = current;
@@ -558,7 +625,7 @@ private:
                 rig.SetMicrophone(side, current.mics[idx]);
         }
         if (current.room != applied.room)
-            rig.SetRoom(current.room);
+            rig.SetRoom(config.useCaptureRoom ? 0.0 : current.room);
 
         const Amp savedAmp = applied.amp;
         const AmpControls savedControls = applied.controls;
@@ -570,6 +637,10 @@ private:
     AmpStageConfig config {};
     double rate = 48000.0;
     AmpRig rig;
+    std::unique_ptr<reverbs::LongCaptureRoom> captureRoom;
+    filters::OnePole roomSendHpf, roomSendLpf;
+    double roomAmount = 1.0, roomReturnMix = 0.0;
+    double roomSendFor = -1.0, roomSendGain = 0.0;
     AmpStageSettings current {}, applied {};
     AmpControls slewedControls {};
     bool fresh = true;

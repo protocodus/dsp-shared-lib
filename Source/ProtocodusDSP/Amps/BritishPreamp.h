@@ -49,18 +49,18 @@ public:
         ApplyControls();
 
         const Channel chosen = channel;
-        for (Channel c : {Channel::Normal, Channel::MoreDrive})
+        for (Channel c : {Channel::Normal, Channel::Drive, Channel::MoreDrive})
         {
             channel = c;
             ApplyChannel();
             second.Prepare(rate);
             second.Process();
-            v1bMiller[c == Channel::MoreDrive] = Miller(second.IncrementalGain(secondIn, v2aPlate));
+            v1bMiller[static_cast<int>(c)] = Miller(second.IncrementalGain(secondIn, v2aPlate));
         }
         channel = chosen;
         ApplyChannel();
         second.Prepare(rate);
-        first.Circuit().SetReactance(v1bMillerCap, v1bMiller[channel == Channel::MoreDrive]);
+        first.Circuit().SetReactance(v1bMillerCap, v1bMiller[static_cast<int>(channel)]);
         first.Prepare(rate);
         Settle();
     }
@@ -77,7 +77,7 @@ public:
             return;
         channel = c;
         ApplyChannel();
-        first.Circuit().SetReactance(v1bMillerCap, v1bMiller[channel == Channel::MoreDrive]);
+        first.Circuit().SetReactance(v1bMillerCap, v1bMiller[static_cast<int>(channel)]);
         first.Update();
         second.Update();
     }
@@ -130,7 +130,7 @@ public:
         second.RestoreIdle(idleSecond);
         first.SetCathode(v2aLoad, second.Output(v2aCathode));
         ApplyChannel();
-        first.Circuit().SetReactance(v1bMillerCap, v1bMiller[channel == Channel::MoreDrive]);
+        first.Circuit().SetReactance(v1bMillerCap, v1bMiller[static_cast<int>(channel)]);
         ApplyControls();
         first.Update();
         second.Update();
@@ -164,13 +164,13 @@ private:
         c.AddResistor(5, 3, 100e3);
         c.AddResistor(4, 0, 2.7e3);
         c.AddCapacitor(4, 0, 0.68e-6);
-        // Coupling to Preamp Volume pot + 1000pF bright cap.
+        // Coupling to Preamp Volume pot + moderate 120pF bright cap.
         c.AddCapacitor(3, 6, 22e-9);
         volumePot = c.AddPot(0, 7, 6, 1e6, circuits::Taper::Linear, 0.5);
-        c.AddCapacitor(6, 7, 1.0e-9);
-        // 470k || 470pF peaking network into V1B (Drive/MoreDrive) or Normal bypass to V2A.
+        c.AddCapacitor(6, 7, 120.0e-12);
+        // 470k || 220pF warm peaking network into V1B (Drive/MoreDrive) or Normal bypass to V2A.
         c.AddResistor(7, 8, 470e3);
-        c.AddCapacitor(7, 8, 470e-12);
+        c.AddCapacitor(7, 8, 220e-12);
         c.AddResistor(8, 0, 470e3);
         kNormalBypass = c.AddResistor(7, 13, kOpen);
         // V1B gain stage: 100k plate, 10k cathode (2204 warm limit) + switchable 1.5k/1uF boost.
@@ -242,18 +242,24 @@ private:
         const bool normal = channel == Channel::Normal;
         const bool more = channel == Channel::MoreDrive;
         auto& a = first.Circuit();
-        a.SetResistance(kNormalBypass, normal ? 180e3 : kOpen);
-        a.SetResistance(kDriveStage, normal ? kOpen : 22e3);
-        a.SetResistance(kMoreCathode, more ? 1.5e3 : kOpen);
-        second.Circuit().SetResistance(kV2aBypass, more ? 470.0 : kOpen);
+        // High-headroom clean bypass on Normal, dynamic classic crunch on Drive,
+        // and hot-rodded cascaded saturation on MoreDrive.
+        a.SetResistance(kNormalBypass, normal ? 270e3 : kOpen);
+        a.SetResistance(kDriveStage, normal ? kOpen : (more ? 10e3 : 140e3));
+        a.SetResistance(kMoreCathode, more ? 1.2e3 : kOpen);
+        second.Circuit().SetResistance(kV2aBypass, more ? 330.0 : kOpen);
     }
 
     void ApplyControls() noexcept
     {
         controlsApplied = true;
         appliedChannel = channel;
-        const double gainPos = channel == Channel::Normal ? controls.volume : controls.drive;
-        first.Circuit().SetPot(volumePot, AudioTaper(gainPos, 0.15));
+        const double gainTaper = (channel == Channel::Normal)
+            ? AudioTaper(controls.volume, 0.10)
+            : (channel == Channel::MoreDrive
+                   ? AudioTaper(math::Clamp(0.18 + 0.82 * controls.drive, 0.0, 1.0), 0.22)
+                   : AudioTaper(controls.drive, 0.14));
+        first.Circuit().SetPot(volumePot, gainTaper);
         auto& b = second.Circuit();
         b.SetPot(treblePot, AudioTaper(controls.treble, 0.30));
         b.SetPot(bassPot, AudioTaper(controls.bass, 0.15));
@@ -267,7 +273,7 @@ private:
     Channel appliedChannel = Channel::Normal;
     Controls controls {};
     bool controlsApplied = false;
-    double v1bMiller[2] {};
+    double v1bMiller[3] {};
 
     TubeCircuit<13, 13, 2, 2, 5> first;
     TubeCircuit<13, 10, 2, 4, 4> second;

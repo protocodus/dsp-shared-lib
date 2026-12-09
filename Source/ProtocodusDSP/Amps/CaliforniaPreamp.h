@@ -161,14 +161,14 @@ private:
         c.AddResistor(5, 3, 150e3);
         c.AddResistor(4, 0, 1.8e3);
         c.AddCapacitor(4, 0, 22e-6);
-        // Gain pot with 470pF modern bright cap.
+        // Gain pot with tame 100pF bright cap and warm 470k/220pF peaker.
         c.AddCapacitor(3, 6, 22e-9);
         c.AddResistor(6, 0, 1e6);
         gainPot = c.AddPot(0, 7, 6, 1e6, circuits::Taper::Linear, 0.5);
-        c.AddCapacitor(6, 7, 470e-12);
-        // 470k/470pF treble peaker into V1B or Normal bypass directly to V2A.
+        c.AddCapacitor(6, 7, 100e-12);
+        // 470k/220pF treble peaker into V1B or Normal bypass directly to V2A.
         c.AddResistor(7, 8, 470e3);
-        c.AddCapacitor(7, 8, 470e-12);
+        c.AddCapacitor(7, 8, 220e-12);
         c.AddResistor(8, 0, 470e3);
         kNormalBypass = c.AddResistor(7, 13, kOpen);
         // V1B: 220k plate (high gain) + 39k SLO/California cold-clipper cathode
@@ -243,23 +243,27 @@ private:
         const bool normal = channel == Channel::Normal;
         const bool more = channel == Channel::MoreDrive;
         auto& a = first.Circuit();
+        // Sparkling high-headroom clean on Normal, muscular crunch on Drive,
+        // and tight modern high-gain saturation on MoreDrive.
         a.SetResistance(kNormalBypass, normal ? 330e3 : kOpen);
-        a.SetResistance(kDriveStage, normal ? kOpen : 22e3);
+        a.SetResistance(kDriveStage, normal ? kOpen : (more ? 10e3 : 15e3));
         a.SetResistance(kModernCathode, more ? 680.0 : kOpen);
 
         auto& b = second.Circuit();
         b.SetResistance(kColdCathode, 1.5e3);
-        b.SetResistance(kNormalCathodeBypass, normal ? kClosed : 470.0);
+        b.SetResistance(kNormalCathodeBypass, normal ? 2.2e3 : (more ? 330.0 : 1.2e3));
     }
 
     void ApplyControls() noexcept
     {
         controlsApplied = true;
         appliedChannel = channel;
-        const double gainPos = channel == Channel::Normal
-            ? math::Clamp(0.24 + 0.76 * controls.volume, 0.0, 1.0)
-            : math::Clamp(0.20 + 0.80 * controls.drive, 0.0, 1.0);
-        first.Circuit().SetPot(gainPot, AudioTaper(gainPos, 0.14));
+        const double gainTaper = (channel == Channel::Normal)
+            ? AudioTaper(controls.volume, 0.10)
+            : (channel == Channel::MoreDrive
+                   ? AudioTaper(math::Clamp(0.18 + 0.82 * controls.drive, 0.0, 1.0), 0.22)
+                   : AudioTaper(controls.drive, 0.18));
+        first.Circuit().SetPot(gainPot, gainTaper);
         auto& b = second.Circuit();
         b.SetPot(treblePot, AudioTaper(controls.treble, 0.28));
         b.SetPot(bassPot, AudioTaper(controls.bass, 0.16));

@@ -49,6 +49,7 @@
 #include "ProtocodusDSP/Amps/CaliforniaPreamp.h"
 #include "ProtocodusDSP/Amps/HotRodPreamp.h"
 #include "ProtocodusDSP/Amps/PowerAmp.h"
+#include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Microphones/Microphone.h"
@@ -172,6 +173,15 @@ public:
         britishPreamp.Prepare(lowGainPreRate, britishPower.PreampSupply());
         californiaPower.Prepare(powerRate, 3.5e-3);
         californiaPreamp.Prepare(ampRate, californiaPower.PreampSupply());
+        {
+            filters::OnePole hp;
+            hp.Set(240.0, lowGainPreRate);
+            tightG[0] = hp.G;
+            hp.Set(180.0, lowGainPreRate);
+            tightG[1] = hp.G;
+            hp.Set(160.0, ampRate);
+            tightG[2] = hp.G;
+        }
         bassAmp.Prepare(bassRate);
         directLoad.Prepare(roomRate);
         directLoad.Update();
@@ -212,6 +222,7 @@ public:
         californiaPreamp.Reset();
         californiaPower.Reset();
         bassAmp.Reset();
+        tightState = 0.0;
     }
 
     void ClearRoom() noexcept
@@ -230,7 +241,7 @@ public:
     void SetAmp(Amp a, const AmpControls& c) noexcept
     {
         const bool switched = switching ? (a != nextAmp || c.channel != controls.channel)
-                                        : (a != amp || c.channel != controls.channel);
+                                        : (a != amp || c.channel != activeChannel);
         controls = c;
         nextAmp = a;
         if (switched)
@@ -254,6 +265,8 @@ public:
         const bool ampChanged = a != amp;
         amp = nextAmp = a;
         controls = c;
+        activeChannel = math::Clamp(c.channel, 0, 2);
+        tightState = 0.0;
         ampCabinet = nextCabinet = cab;
         if (cabChanged)
         {
@@ -341,22 +354,38 @@ public:
     {
         double drive = input;
         double current = 0.0;
+        const int ch = activeChannel;
         if (amp == Amp::HotRod)
         {
             hotRodPreamp.SetSupply(hotRodPower.PreampSupply());
-            drive = hotRodPreamp.Process(input);
+            const double preIn = (ch == 0) ? (0.24 * input)
+                               : (ch == 1) ? (0.18 * input)
+                                           : (2.00 * filters::OnePole::StepHigh(input, tightG[0], tightState));
+            drive = hotRodPreamp.Process(preIn);
+            if (ch == 0)
+                drive *= (1.15 + 2.05 * amps::AudioTaper(controls.master, 0.25));
             current = hotRodPreamp.SupplyCurrent();
         }
         else if (amp == Amp::BritishCrunch)
         {
             britishPreamp.SetSupply(britishPower.PreampSupply());
-            drive = britishPreamp.Process(input);
+            const double preIn = (ch == 0) ? (0.23 * input)
+                               : (ch == 1) ? (0.90 * input)
+                                           : (1.45 * filters::OnePole::StepHigh(input, tightG[1], tightState));
+            drive = britishPreamp.Process(preIn);
+            if (ch == 0)
+                drive *= 7.20;
             current = britishPreamp.SupplyCurrent();
         }
         else if (amp == Amp::CaliforniaLead)
         {
             californiaPreamp.SetSupply(californiaPower.PreampSupply());
-            drive = californiaPreamp.Process(input);
+            const double preIn = (ch == 0) ? (0.21 * input)
+                               : (ch == 1) ? (0.95 * input)
+                                           : (1.35 * filters::OnePole::StepHigh(input, tightG[2], tightState));
+            drive = californiaPreamp.Process(preIn);
+            if (ch == 0)
+                drive *= 8.40;
             current = californiaPreamp.SupplyCurrent();
         }
         if (supplyCurrent)
@@ -636,6 +665,8 @@ private:
                 && nextAmp != Amp::CaliforniaLead)
                 bassAmp.Reset();
             amp = nextAmp;
+            activeChannel = math::Clamp(controls.channel, 0, 2);
+            tightState = 0.0;
             ApplyControls();
             switching = false;
             hold = static_cast<int>(kHoldSeconds * (atRoomRate ? roomRateHz : ampRateHz));
@@ -655,7 +686,9 @@ private:
         if (amp == Amp::HotRod || amp == Amp::BritishCrunch || amp == Amp::CaliforniaLead)
         {
             amps::HotRodPreamp::Controls h;
-            h.volume = channel == 0 ? controls.gain : 0.5;
+            h.volume = (channel == 0 && amp == Amp::HotRod)
+                ? (0.65 * controls.gain + 0.35 * controls.gain * controls.gain)
+                : (channel == 0 ? controls.gain : 0.5);
             h.drive = controls.gain;
             h.bass = controls.bass;
             h.middle = controls.middle;
@@ -896,9 +929,12 @@ private:
     amps::PushPullAmp californiaPower;
     amps::BassAmplifier bassAmp;
     Amp amp = Amp::HotRod, nextAmp = Amp::HotRod;
+    int activeChannel = 0;
     AmpControls controls {};
     Cabinet ampCabinet = Cabinet::OpenCombo, nextCabinet = Cabinet::OpenCombo;
     AmpRigOptions rigOptions {};
+    double tightG[3] {};
+    double tightState = 0.0;
     bool built = false, switching = false;
     double fade = 1.0, fadeStep = 0.0, roomFadeStep = 0.0;
     int hold = 0;
