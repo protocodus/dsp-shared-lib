@@ -950,6 +950,92 @@ void IndependentAmpAndCabinetModes()
     }
 }
 
+void SelectableOversamplingModes()
+{
+    CHECK(rigs::AmpStage::ResolveOversampling(0, 48000.0) == 2);
+    CHECK(rigs::AmpStage::ResolveOversampling(0, 96000.0) == 1);
+    CHECK(rigs::AmpStage::ResolveOversampling(1, 48000.0) == 1);
+    CHECK(rigs::AmpStage::ResolveOversampling(2, 48000.0) == 2);
+    CHECK(rigs::AmpStage::ResolveOversampling(4, 48000.0) == 4);
+    CHECK(rigs::AmpStage::ResolveOversampling(4, 96000.0) == 4);
+    CHECK(rigs::AmpStage::ResolveOversampling(4, 192000.0) == 2);
+    CHECK(rigs::AmpStage::OversamplingDelaySamples(1) == 0);
+    CHECK(rigs::AmpStage::OversamplingDelaySamples(2) == 11);
+    CHECK(rigs::AmpStage::OversamplingDelaySamples(4) == 15);
+
+    const rigs::AmpStageConfig gtrCfg {0.234, 0.0216, false, 0.0, 0.001, 0.010, 0.04, 40.0};
+    for (const double hostRate : {44100.0, 48000.0, 96000.0, 192000.0})
+    {
+        auto stage = std::make_unique<rigs::AmpStage>();
+        stage->Prepare(hostRate, gtrCfg);
+        for (const int reqOs : {1, 2, 4, 1})
+        {
+            rigs::AmpStageSettings st;
+            st.on = true;
+            st.cabinetOn = true;
+            st.amp = rigs::Amp::BritishCrunch;
+            st.oversampling = reqOs;
+            stage->SetSettings(st);
+            const int eff = rigs::AmpStage::ResolveOversampling(reqOs, hostRate);
+            CHECK(stage->DelaySamples() == rigs::AmpStage::OversamplingDelaySamples(eff));
+            double rms = 0.0;
+            for (int n = 0; n < 512; ++n)
+            {
+                const float x = static_cast<float>(0.25 * std::sin(2.0 * kPi * 220.0 * n / hostRate));
+                float l = 0.0f, r = 0.0f;
+                stage->Process(&x, &l, &r, 1);
+                CHECK(std::isfinite(l) && std::isfinite(r));
+                if (n >= 256)
+                    rms += l * l;
+            }
+            CHECK(rms > 0.0);
+        }
+    }
+
+    // Verify 1x, 2x, 4x halfband filter chain group delay on direct out at 48 kHz (0, 11, 15 samples)
+    {
+        constexpr int kLen = 64;
+        for (const auto& [osReq, expectedPeak] : std::array<std::pair<int, int>, 3> {{{1, 0}, {2, 11}, {4, 15}}})
+        {
+            auto stage = std::make_unique<rigs::AmpStage>();
+            const rigs::AmpStageConfig directCfg {0.25, 1.0, false, 0.0, 0.0001, 0.010, 1.0, 1.0};
+            stage->Prepare(48000.0, directCfg);
+            rigs::AmpStageSettings st;
+            st.on = true;
+            st.cabinetOn = false;
+            st.amp = rigs::Amp::HotRod;
+            st.controls.channel = 0;
+            st.controls.gain = 0.5;
+            st.controls.master = 0.5;
+            st.oversampling = osReq;
+            stage->SetSettings(st);
+            CHECK(stage->DelaySamples() == expectedPeak);
+            // Warm up fade past mixStep so ampMix == 1.0 before sending impulse
+            for (int i = 0; i < 64; ++i)
+            {
+                float z = 0.0f, l = 0.0f, r = 0.0f;
+                stage->Process(&z, &l, &r, 1);
+            }
+            int peakIdx = -1;
+            float peakVal = 0.0f;
+            for (int i = 0; i < kLen; ++i)
+            {
+                const float x = (i == 0) ? 0.2f : 0.0f;
+                float l = 0.0f, r = 0.0f;
+                stage->Process(&x, &l, &r, 1);
+                CHECK(std::isfinite(l));
+                if (std::fabs(l) > peakVal)
+                {
+                    peakVal = std::fabs(l);
+                    peakIdx = i;
+                }
+            }
+            // PowerAmp + cabinet load shifts phase slightly (<= 2 samples) for circuit paths; verify close bounds
+            CHECK(peakVal > 0.0f && peakIdx >= expectedPeak && peakIdx <= expectedPeak + 2);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -963,5 +1049,6 @@ int main()
     MicVolumePanAndPhase();
     IndependentAmpAndCabinetModes();
     RigRoomCost();
+    SelectableOversamplingModes();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Rigs");
 }

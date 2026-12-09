@@ -50,6 +50,13 @@ struct AmpStageSettings
         {{true, 5, 0.03, 0.03, 0.0, 1.0, -1.0, false}, {true, 6, 0.0, 0.15, 0.0, 1.0, 1.0, false}}};
     double room = 1.0;
 
+    // Requested oversampling factor:
+    //   0 = Auto (2x below 88.2 kHz, 1x at/above — default for legacy callers)
+    //   1 = 1x (no oversampling, 0 samples latency)
+    //   2 = 2x (up to 384 kHz internal, 11 host samples latency)
+    //   4 = 4x (up to 384 kHz internal, 15 host samples latency)
+    int oversampling = 0;
+
     bool operator==(const AmpStageSettings& o) const noexcept
     {
         auto sameMic = [](const MicPlacement& a, const MicPlacement& b) noexcept {
@@ -60,22 +67,52 @@ struct AmpStageSettings
             && controls.gain == o.controls.gain && controls.bass == o.controls.bass && controls.middle == o.controls.middle
             && controls.treble == o.controls.treble && controls.presence == o.controls.presence
             && controls.master == o.controls.master && controls.contour == o.controls.contour
-            && cabinet == o.cabinet && sameMic(mics[0], o.mics[0]) && sameMic(mics[1], o.mics[1]) && room == o.room;
+            && cabinet == o.cabinet && sameMic(mics[0], o.mics[0]) && sameMic(mics[1], o.mics[1]) && room == o.room
+            && oversampling == o.oversampling;
     }
 };
 
 class AmpStage
 {
 public:
+    static int ResolveOversampling(int requested, double hostRate) noexcept
+    {
+        if (requested <= 0)
+            return hostRate < 88200.0 ? 2 : 1;
+        if (requested <= 1)
+            return 1;
+        if (requested == 2)
+            return (hostRate * 2.0 <= 384000.0) ? 2 : 1;
+        if (hostRate * 4.0 <= 384000.0)
+            return 4;
+        if (hostRate * 2.0 <= 384000.0)
+            return 2;
+        return 1;
+    }
+
+    static int OversamplingDelaySamples(int effectiveFactor) noexcept
+    {
+        if (effectiveFactor == 2)
+            return KaiserHalfband2x::kSpan;
+        if (effectiveFactor == 4)
+            return KaiserHalfband2x::kSpan + (KaiserHalfband2xStage2::kSpan + 1) / 2;
+        return 0;
+    }
+
     void Prepare(double hostRate, const AmpStageConfig& cfg = {}) noexcept
     {
         config = cfg;
         rate = math::Clamp(hostRate, 8000.0, 384000.0);
-        factor = rate < 88200.0 ? 2 : 1;
+        factor = ResolveOversampling(current.oversampling, rate);
         rig.Prepare(factor * rate, rate);
         up.Design();
         down.Design();
         downDirect.Design();
+        up2.Design();
+        down2.Design();
+        downDirect2.Design();
+        delay2xVel = 0.0;
+        delay2xDirect = 0.0;
         mixStep = 1.0 / (math::Max(config.fadeSeconds, 1.0e-4) * rate);
         warmSamples = static_cast<int>(math::Max(config.warmSeconds, 0.0) * rate);
         const double tauSamples = math::Max(config.controlSmoothSeconds, 1.0e-4) * rate;
@@ -93,6 +130,11 @@ public:
         up.Clear();
         down.Clear();
         downDirect.Clear();
+        up2.Clear();
+        down2.Clear();
+        downDirect2.Clear();
+        delay2xVel = 0.0;
+        delay2xDirect = 0.0;
         rig.Reset();
         ampMix = 0.0;
         cabMix = 0.0;
@@ -105,25 +147,47 @@ public:
     {
         const bool wasBypassed = !Engaged();
         const AmpStageSettings clean = Sanitize(s);
+        const int newFactor = ResolveOversampling(clean.oversampling, rate);
+        const bool factorChanged = newFactor != factor;
         const bool ampWaking = clean.on && !current.on && ampMix == 0.0;
         const bool cabWaking = clean.cabinetOn && !current.cabinetOn && cabMix == 0.0;
         current = clean;
-        if (ampWaking)
+        if (factorChanged)
+        {
+            factor = newFactor;
+            up.Clear();
+            down.Clear();
+            downDirect.Clear();
+            up2.Clear();
+            down2.Clear();
+            downDirect2.Clear();
+            delay2xVel = 0.0;
+            delay2xDirect = 0.0;
+            rig.Prepare(factor * rate, rate);
+            warm = clean.on ? warmSamples : 0;
+            fresh = true;
+        }
+        else if (ampWaking)
         {
             warm = warmSamples;
             up.Clear();
             down.Clear();
             downDirect.Clear();
+            up2.Clear();
+            down2.Clear();
+            downDirect2.Clear();
+            delay2xVel = 0.0;
+            delay2xDirect = 0.0;
             rig.ResetAmp();
         }
-        if (cabWaking)
+        if (cabWaking && !factorChanged)
             rig.ClearRoom();
-        Apply(wasBypassed);
+        Apply(wasBypassed || factorChanged);
     }
 
     const AmpStageSettings& Settings() const noexcept { return current; }
     bool Engaged() const noexcept { return current.on || current.cabinetOn || ampMix > 0.0 || cabMix > 0.0; }
-    int DelaySamples() const noexcept { return ((current.on || ampMix > 0.0) && factor == 2) ? KaiserHalfband2x::kSpan : 0; }
+    int DelaySamples() const noexcept { return (current.on || ampMix > 0.0) ? OversamplingDelaySamples(factor) : 0; }
 
     AmpRig& Rig() noexcept { return rig; }
     const AmpRig& Rig() const noexcept { return rig; }
@@ -166,7 +230,36 @@ public:
             if (runAmp)
             {
                 const double ampIn = config.ampVoltsPerInput * dry;
-                if (factor == 2)
+                if (factor == 4)
+                {
+                    double mid0 = 0.0, mid1 = 0.0;
+                    up.Upsample(ampIn, mid0, mid1);
+                    double q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;
+                    up2.Upsample(mid0, q0, q1);
+                    up2.Upsample(mid1, q2, q3);
+                    double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+                    const double v0 = rig.ProcessAmp(q0, &d0);
+                    const double v1 = rig.ProcessAmp(q1, &d1);
+                    const double v2 = rig.ProcessAmp(q2, &d2);
+                    const double v3 = rig.ProcessAmp(q3, &d3);
+                    const double s0 = down2.Decimate(v0, v1);
+                    const double s1 = down2.Decimate(v2, v3);
+                    ampVelocity = down.Decimate(delay2xVel, s0);
+                    delay2xVel = s1;
+                    const double ds0 = downDirect2.Decimate(d0, d1);
+                    const double ds1 = downDirect2.Decimate(d2, d3);
+                    if (cabMix >= 1.0 && ampMix >= 1.0)
+                    {
+                        downDirect.Push(delay2xDirect);
+                        downDirect.Push(ds0);
+                    }
+                    else
+                    {
+                        ampDirect = downDirect.Decimate(delay2xDirect, ds0);
+                    }
+                    delay2xDirect = ds1;
+                }
+                else if (factor == 2)
                 {
                     double first = 0.0, second = 0.0;
                     up.Upsample(ampIn, first, second);
@@ -248,6 +341,7 @@ private:
     static constexpr int kControlStepSamples = 16;
 
     using KaiserHalfband2x = oversampling::KaiserHalfband2x<6>;
+    using KaiserHalfband2xStage2 = oversampling::KaiserHalfband2x<4>;
 
     static double CleanUnit(double v, double fallback) noexcept
     {
@@ -270,6 +364,9 @@ private:
         out.controls.master = CleanUnit(s.controls.master, 0.5);
         out.controls.contour = CleanUnit(s.controls.contour, 0.5);
         out.room = CleanUnit(s.room, 1.0);
+        out.oversampling = (s.oversampling <= 0) ? 0
+                         : (s.oversampling == 1 ? 1
+                         : (s.oversampling == 2 ? 2 : 4));
         for (std::size_t side = 0; side < 2; ++side)
         {
             auto& m = out.mics[side];
@@ -405,6 +502,8 @@ private:
     bool fresh = true;
     bool controlsMoving = false;
     KaiserHalfband2x up, down, downDirect;
+    KaiserHalfband2xStage2 up2, down2, downDirect2;
+    double delay2xVel = 0.0, delay2xDirect = 0.0;
     int factor = 2;
     int controlCountdown = 0;
     double controlCoeff1 = 1.0, controlCoeff16 = 1.0;
