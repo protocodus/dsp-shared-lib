@@ -51,6 +51,7 @@ struct AmpStageConfig
     bool useSpringReverb = false;
     bool enableDualMono = false;
     bool monoSingleMic = false;
+    bool buildBassAmps = true;
 };
 
 struct AmpStageSettings
@@ -876,6 +877,7 @@ private:
                                                       : amps::PowerAmpMode::FullCircuit;
         opts.powerAmpAtRoomRate = config.hybridPowerAmpRate;
         opts.adaptiveLeadOnlyPreamp = AdaptiveLeadActive();
+        opts.buildBassAmps = config.buildBassAmps;
         const int maxFactor = AdaptiveLeadActive() ? 2 : factor;
         rig.Prepare(static_cast<double>(maxFactor) * rate, rate, opts);
         if (dual)

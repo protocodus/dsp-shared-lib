@@ -120,6 +120,7 @@ struct AmpRigOptions
     amps::PowerAmpMode guitarPowerAmpMode = amps::PowerAmpMode::FullCircuit;
     bool powerAmpAtRoomRate = false;
     bool adaptiveLeadOnlyPreamp = false;
+    bool buildBassAmps = true;
 };
 
 class AmpRig
@@ -135,12 +136,9 @@ public:
         {
             inverterTube.Prepare(tubes::k12AX7);
             preampTube.Prepare(tubes::k12AX7EHX);
-            studioPreampTube.Prepare(tubes::k6SL7);
-            rockDriverTube.Prepare(tubes::k12AU7);
             powerTubes.Prepare(tubes::k6L6GC);
             powerTubesQuad.Prepare(tubes::InParallel(tubes::k6L6GC, 2));
             powerTubesEL34.Prepare(tubes::kEL34);
-            powerTubes6550.Prepare(tubes::InParallel(tubes::k6550, 3));
 
             hotRodPreamp.Build(preampTube);
             hotRodPower.Build(inverterTube, powerTubes, amps::HotRodDeluxe(), &Driver(ampCabinet), Box(ampCabinet));
@@ -149,8 +147,6 @@ public:
             californiaPreamp.Build(preampTube);
             californiaPower.Build(inverterTube, powerTubesQuad, amps::California100(), &Driver(ampCabinet), Box(ampCabinet));
 
-            bassAmp.Build(preampTube, inverterTube, powerTubes, powerTubes6550, Driver(ampCabinet), Box(ampCabinet),
-                          &studioPreampTube, &rockDriverTube);
             directLoad = {};
             directLoad.AddVoltageInput(1, 0);
             directLoad.AddResistor(1, 2, 0.25);
@@ -158,6 +154,15 @@ public:
             directVelocityPerVolt = directSpec.velocityPerVolt;
             directParts = speakers::AddLoudspeaker(directLoad, 2, 0, 3, 4, directSpec, 5);
             built = true;
+        }
+        if (options.buildBassAmps && !bassBuilt)
+        {
+            studioPreampTube.Prepare(tubes::k6SL7);
+            rockDriverTube.Prepare(tubes::k12AU7);
+            powerTubes6550.Prepare(tubes::InParallel(tubes::k6550, 3));
+            bassAmp.Build(preampTube, inverterTube, powerTubes, powerTubes6550, Driver(ampCabinet), Box(ampCabinet),
+                          &studioPreampTube, &rockDriverTube);
+            bassBuilt = true;
         }
         // The preamp's draw at idle, as the drawing gives it (47 V across
         // R75's 10 k): close enough to start from, the supply finds the rest.
@@ -182,7 +187,8 @@ public:
             hp.Set(160.0, ampRate);
             tightG[2] = hp.G;
         }
-        bassAmp.Prepare(bassRate);
+        if (bassBuilt)
+            bassAmp.Prepare(bassRate);
         directLoad.Prepare(roomRate);
         directLoad.Update();
         ampRateHz = ampRate;
@@ -221,7 +227,8 @@ public:
         britishPower.Reset();
         californiaPreamp.Reset();
         californiaPower.Reset();
-        bassAmp.Reset();
+        if (bassBuilt)
+            bassAmp.Reset();
         tightState = 0.0;
     }
 
@@ -274,11 +281,12 @@ public:
             hotRodPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
             britishPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
             californiaPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
-            bassAmp.SetLoad(Driver(ampCabinet), Box(ampCabinet));
+            if (bassBuilt)
+                bassAmp.SetLoad(Driver(ampCabinet), Box(ampCabinet));
             SetDirectLoad(ampCabinet);
             PrepareRoom();
         }
-        if (ampChanged && amp != Amp::HotRod && amp != Amp::BritishCrunch && amp != Amp::CaliforniaLead)
+        if (bassBuilt && ampChanged && amp != Amp::HotRod && amp != Amp::BritishCrunch && amp != Amp::CaliforniaLead)
             bassAmp.Reset();
         ApplyControls();
         switching = false;
@@ -450,7 +458,7 @@ public:
             if (activeChannel == 0)
                 cleanVelMakeup = 2.2;
         }
-        else
+        else if (bassBuilt)
         {
             velocity = bassAmp.Process(drive, &vSpk);
         }
@@ -694,10 +702,11 @@ private:
                 hotRodPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
                 britishPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
                 californiaPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
-                bassAmp.SetLoad(Driver(ampCabinet), Box(ampCabinet));
+                if (bassBuilt)
+                    bassAmp.SetLoad(Driver(ampCabinet), Box(ampCabinet));
                 SetDirectLoad(ampCabinet);
             }
-            if (nextAmp != amp && nextAmp != Amp::HotRod && nextAmp != Amp::BritishCrunch
+            if (bassBuilt && nextAmp != amp && nextAmp != Amp::HotRod && nextAmp != Amp::BritishCrunch
                 && nextAmp != Amp::CaliforniaLead)
                 bassAmp.Reset();
             amp = nextAmp;
@@ -750,6 +759,8 @@ private:
             }
             return;
         }
+        if (!bassBuilt)
+            return;
         amps::BassModel m = amps::BassModel::TubeStudio;
         if (amp == Amp::BassRockStack)
             m = amps::BassModel::RockStack;
@@ -971,7 +982,7 @@ private:
     AmpRigOptions rigOptions {};
     double tightG[3] {};
     double tightState = 0.0;
-    bool built = false, switching = false;
+    bool built = false, bassBuilt = false, switching = false;
     double fade = 1.0, fadeStep = 0.0, roomFadeStep = 0.0;
     int hold = 0;
 
