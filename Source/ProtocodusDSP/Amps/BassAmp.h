@@ -102,6 +102,7 @@ public:
         const auto load = speakers::Load(driver, cabinet);
         loadVelocityPerVolt = load.velocityPerVolt;
         loadParts = speakers::AddLoudspeaker(speakerLoad, 2, 0, 3, 4, load, 5);
+        InvalidateToneCache();
         built = true;
     }
 
@@ -135,6 +136,7 @@ public:
         speakerLoad.Prepare(rate);
         UpdateSpeakerLoad();
         UpdateTopologyFilters();
+        InvalidateToneCache();
         UpdateToneFilters();
         Settle();
         Reset();
@@ -201,14 +203,20 @@ public:
 
     void SetControls(const Controls& c) noexcept
     {
-        const bool eqChanged = c.bass != controls.bass || c.middle != controls.middle
-                            || c.treble != controls.treble || c.contour != controls.contour;
-        controls.gain = math::Clamp(c.gain, 0.0, 1.0);
-        controls.bass = math::Clamp(c.bass, 0.0, 1.0);
-        controls.middle = math::Clamp(c.middle, 0.0, 1.0);
-        controls.treble = math::Clamp(c.treble, 0.0, 1.0);
-        controls.contour = math::Clamp(c.contour, 0.0, 1.0);
-        controls.master = math::Clamp(c.master, 0.0, 1.0);
+        const double gain = math::Clamp(c.gain, 0.0, 1.0);
+        const double bass = math::Clamp(c.bass, 0.0, 1.0);
+        const double middle = math::Clamp(c.middle, 0.0, 1.0);
+        const double treble = math::Clamp(c.treble, 0.0, 1.0);
+        const double contour = math::Clamp(c.contour, 0.0, 1.0);
+        const double master = math::Clamp(c.master, 0.0, 1.0);
+        const bool eqChanged = bass != controls.bass || middle != controls.middle
+                            || treble != controls.treble || contour != controls.contour;
+        controls.gain = gain;
+        controls.bass = bass;
+        controls.middle = middle;
+        controls.treble = treble;
+        controls.contour = contour;
+        controls.master = master;
         UpdateGainAndMaster();
         if (eqChanged)
             UpdateToneFilters();
@@ -491,39 +499,75 @@ private:
         UpdateChannelParams();
     }
 
+    void InvalidateToneCache() noexcept
+    {
+        lastToneBass = -1.0;
+        lastToneMid = -1.0;
+        lastToneTreble = -1.0;
+        lastToneContour = -1.0;
+    }
+
     void UpdateToneFilters() noexcept
     {
+        const bool bassChanged = controls.bass != lastToneBass;
+        const bool midChanged = controls.middle != lastToneMid;
+        const bool trebleChanged = controls.treble != lastToneTreble;
+        const bool contourChanged = controls.contour != lastToneContour;
+        const bool modelChanged = model != lastToneModel;
+
         // Update passive James circuit pots at control rate (preserves reactive state).
-        toneStack.SetPot(toneBassPot, controls.bass);
-        toneStack.SetPot(toneTreblePot, controls.treble);
-        toneStack.Update();
+        if (bassChanged || trebleChanged)
+        {
+            if (bassChanged)
+                toneStack.SetPot(toneBassPot, controls.bass);
+            if (trebleChanged)
+                toneStack.SetPot(toneTreblePot, controls.treble);
+            toneStack.Update();
+        }
 
         // Trim/focus active mid and contour using SetCoefficients (never wipes z1/z2!).
-        const double bDb = (controls.bass - 0.5) * 4.0;
-        const double mDb = (controls.middle - 0.5) * 14.0;
-        const double tDb = (controls.treble - 0.5) * 5.0;
-        const double c = controls.contour - 0.5;
+        if (bassChanged || modelChanged)
+        {
+            const double bDb = (controls.bass - 0.5) * 4.0;
+            if (model == BassModel::TubeStudio)
+                bassFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 65.0, 0.55, bDb, rate));
+            else if (model == BassModel::RockStack)
+                bassFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 75.0, 0.60, bDb, rate));
+            else
+                bassFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 75.0, 0.65, bDb, rate));
+        }
+        if (midChanged || modelChanged)
+        {
+            const double mDb = (controls.middle - 0.5) * 14.0;
+            if (model == BassModel::TubeStudio)
+                midFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 340.0, 0.75, mDb, rate));
+            else if (model == BassModel::RockStack)
+                midFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 420.0, 0.85, mDb + 0.8, rate));
+            else
+                midFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 400.0, 0.85, mDb, rate));
+        }
+        if (trebleChanged || modelChanged)
+        {
+            const double tDb = (controls.treble - 0.5) * 5.0;
+            if (model == BassModel::TubeStudio)
+                trebleFilter.SetCoefficients(filters::Design(filters::Shape::HighShelf, 1200.0, 0.65, tDb, rate));
+            else if (model == BassModel::RockStack)
+                trebleFilter.SetCoefficients(filters::Design(filters::Shape::HighShelf, 1600.0, 0.70, tDb, rate));
+            else
+                trebleFilter.SetCoefficients(filters::Design(filters::Shape::HighShelf, 1800.0, 0.70, tDb, rate));
+        }
+        if (contourChanged)
+        {
+            const double c = controls.contour - 0.5;
+            contourMid.SetCoefficients(filters::Design(filters::Shape::Peak, 420.0, 0.70, -7.5 * c, rate));
+            contourHigh.SetCoefficients(filters::Design(filters::Shape::HighShelf, 2400.0, 0.70, 4.0 * c, rate));
+        }
 
-        if (model == BassModel::TubeStudio)
-        {
-            bassFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 65.0, 0.55, bDb, rate));
-            midFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 340.0, 0.75, mDb, rate));
-            trebleFilter.SetCoefficients(filters::Design(filters::Shape::HighShelf, 1200.0, 0.65, tDb, rate));
-        }
-        else if (model == BassModel::RockStack)
-        {
-            bassFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 75.0, 0.60, bDb, rate));
-            midFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 420.0, 0.85, mDb + 0.8, rate));
-            trebleFilter.SetCoefficients(filters::Design(filters::Shape::HighShelf, 1600.0, 0.70, tDb, rate));
-        }
-        else
-        {
-            bassFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 75.0, 0.65, bDb, rate));
-            midFilter.SetCoefficients(filters::Design(filters::Shape::Peak, 400.0, 0.85, mDb, rate));
-            trebleFilter.SetCoefficients(filters::Design(filters::Shape::HighShelf, 1800.0, 0.70, tDb, rate));
-        }
-        contourMid.SetCoefficients(filters::Design(filters::Shape::Peak, 420.0, 0.70, -7.5 * c, rate));
-        contourHigh.SetCoefficients(filters::Design(filters::Shape::HighShelf, 2400.0, 0.70, 4.0 * c, rate));
+        lastToneBass = controls.bass;
+        lastToneMid = controls.middle;
+        lastToneTreble = controls.treble;
+        lastToneContour = controls.contour;
+        lastToneModel = model;
     }
 
     double rate = 96000.0;
@@ -531,6 +575,8 @@ private:
     BassModel model = BassModel::TubeStudio;
     BassChannel channel = BassChannel::Clean;
     Controls controls {};
+    double lastToneBass = -1.0, lastToneMid = -1.0, lastToneTreble = -1.0, lastToneContour = -1.0;
+    BassModel lastToneModel = BassModel::TubeStudio;
 
     double ampOutGain = 1.0;
     double chDriveBase = 1.0, chDriveSpan = 2.8, chAsym = 0.08, chS2Drive = 0.9, chSubShare = 0.0, chLevel = 1.0;

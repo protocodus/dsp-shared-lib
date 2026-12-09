@@ -392,38 +392,41 @@ private:
         {
             const Device& device = devices[n];
             const int c = device.firstCurrent, s = device.firstSensed;
-            if ((device.kind == Kind::Pentode || device.kind == Kind::PentodeNoGrid)
-                && n + 1 < deviceCount && devices[n + 1].kind == device.kind
-                && device.pentode == devices[n + 1].pentode)
+            if constexpr (kMaxCurrents >= 4)
             {
-                const Device& next = devices[n + 1];
-                const int cn = next.firstCurrent, sn = next.firstSensed;
-                const auto t = device.pentode->EvaluatePair(math::Double2::Of(voltage[s], voltage[sn]),
-                                                            math::Double2::Of(voltage[s + 1], voltage[sn + 1]),
-                                                            math::Double2::Of(voltage[s + 2], voltage[sn + 2]));
-                model[c] = t.plate[0];
-                model[cn] = t.plate[1];
-                model[c + 1] = t.screen[0];
-                model[cn + 1] = t.screen[1];
-                slope[c][s] = t.plateByGrid[0];
-                slope[cn][sn] = t.plateByGrid[1];
-                slope[c][s + 1] = t.plateByPlate[0];
-                slope[cn][sn + 1] = t.plateByPlate[1];
-                slope[c][s + 2] = t.plateByScreen[0];
-                slope[cn][sn + 2] = t.plateByScreen[1];
-                slope[c + 1][s] = t.screenByGrid[0];
-                slope[cn + 1][sn] = t.screenByGrid[1];
-                slope[c + 1][s + 2] = t.screenByScreen[0];
-                slope[cn + 1][sn + 2] = t.screenByScreen[1];
-                if (device.kind == Kind::Pentode)
+                if ((device.kind == Kind::Pentode || device.kind == Kind::PentodeNoGrid)
+                    && n + 1 < deviceCount && devices[n + 1].kind == device.kind
+                    && device.pentode == devices[n + 1].pentode)
                 {
-                    model[c + 2] = t.grid[0];
-                    model[cn + 2] = t.grid[1];
-                    slope[c + 2][s] = t.gridByGrid[0];
-                    slope[cn + 2][sn] = t.gridByGrid[1];
+                    const Device& next = devices[n + 1];
+                    const int cn = next.firstCurrent, sn = next.firstSensed;
+                    const auto t = device.pentode->EvaluatePair(math::Double2::Of(voltage[s], voltage[sn]),
+                                                                math::Double2::Of(voltage[s + 1], voltage[sn + 1]),
+                                                                math::Double2::Of(voltage[s + 2], voltage[sn + 2]));
+                    model[c] = t.plate[0];
+                    model[cn] = t.plate[1];
+                    model[c + 1] = t.screen[0];
+                    model[cn + 1] = t.screen[1];
+                    slope[c][s] = t.plateByGrid[0];
+                    slope[cn][sn] = t.plateByGrid[1];
+                    slope[c][s + 1] = t.plateByPlate[0];
+                    slope[cn][sn + 1] = t.plateByPlate[1];
+                    slope[c][s + 2] = t.plateByScreen[0];
+                    slope[cn][sn + 2] = t.plateByScreen[1];
+                    slope[c + 1][s] = t.screenByGrid[0];
+                    slope[cn + 1][sn] = t.screenByGrid[1];
+                    slope[c + 1][s + 2] = t.screenByScreen[0];
+                    slope[cn + 1][sn + 2] = t.screenByScreen[1];
+                    if (device.kind == Kind::Pentode)
+                    {
+                        model[c + 2] = t.grid[0];
+                        model[cn + 2] = t.grid[1];
+                        slope[c + 2][s] = t.gridByGrid[0];
+                        slope[cn + 2][sn] = t.gridByGrid[1];
+                    }
+                    ++n;
+                    continue;
                 }
-                ++n;
-                continue;
             }
             switch (device.kind)
             {
@@ -480,9 +483,94 @@ private:
         }
     }
 
+    // Specialized Linearise for 1- or 2-current circuits (avoids PairedRows loop overhead).
+    void LineariseAt1(double x0) noexcept
+    {
+        if (sensedCount > 0)
+        {
+            const math::Double2 xv0 = math::Double2::Splat(x0);
+            math::Double2 v0 = math::MulAdd(math::Double2::Load(base.data()), gain.Pair(0, 0), xv0);
+            v0.Store(voltage.data());
+            if (sensedCount > 2)
+            {
+                math::Double2 v1 = math::MulAdd(math::Double2::Load(base.data() + 2), gain.Pair(1, 0), xv0);
+                v1.Store(voltage.data() + 2);
+            }
+        }
+        Evaluate();
+    }
+
+    void LineariseAt2(double x0, double x1) noexcept
+    {
+        if (sensedCount > 0)
+        {
+            const math::Double2 xv0 = math::Double2::Splat(x0);
+            const math::Double2 xv1 = math::Double2::Splat(x1);
+            math::Double2 v0 = math::Double2::Load(base.data());
+            v0 = math::MulAdd(v0, gain.Pair(0, 0), xv0);
+            v0 = math::MulAdd(v0, gain.Pair(0, 1), xv1);
+            v0.Store(voltage.data());
+            if (sensedCount > 2)
+            {
+                math::Double2 v1 = math::Double2::Load(base.data() + 2);
+                v1 = math::MulAdd(v1, gain.Pair(1, 0), xv0);
+                v1 = math::MulAdd(v1, gain.Pair(1, 1), xv1);
+                v1.Store(voltage.data() + 2);
+            }
+        }
+        Evaluate();
+    }
+
+    template <int K>
+    bool BuildJacobianRow2(math::Double2& rowOut) const noexcept
+    {
+        const Device& device = devices[owner[K]];
+        const int first = device.firstSensed, end = first + device.sensedPairs;
+        bool firstTerm = true;
+        math::Double2 rowVec = math::Double2::Splat(0.0);
+        for (int s = first; s < end; ++s)
+        {
+            const double by = slope[K][s];
+            if (math::Abs(by) * reach[s] < kNegligible)
+                continue;
+            const math::Double2 minus = math::Double2::Splat(-by);
+            const math::Double2 dVec = math::Double2::Load(gainRows[s].data());
+            if (firstTerm)
+            {
+                rowVec = minus * dVec;
+                rowVec.v[K] += 1.0;
+                firstTerm = false;
+            }
+            else
+            {
+                rowVec = math::MulAdd(rowVec, minus, dVec);
+            }
+        }
+        rowOut = rowVec;
+        return !firstTerm;
+    }
+
     // The voltages at x, and the devices' currents and slopes there.
     void Linearise() noexcept
     {
+        if constexpr (kMaxCurrents <= 2)
+        {
+            if constexpr (kMaxCurrents == 2)
+            {
+                if (currentCount == 2)
+                {
+                    LineariseAt2(x[0], x[1]);
+                    return;
+                }
+            }
+            if (currentCount == 1)
+            {
+                LineariseAt1(x[0]);
+                return;
+            }
+            Evaluate();
+            return;
+        }
         gain.MultiplyAdd(base.data(), x.data(), currentCount, voltage.data(), (sensedCount + 1) / 2);
         Evaluate();
     }
@@ -499,6 +587,39 @@ private:
     void Jacobian() noexcept
     {
         activeCount = passiveCount = 0;
+        if constexpr (kMaxCurrents <= 2)
+        {
+            if (currentCount >= 1)
+            {
+                math::Double2 row0 {};
+                if (BuildJacobianRow2<0>(row0))
+                {
+                    row0.Store(jacobian[activeCount].data());
+                    active[activeCount++] = 0;
+                }
+                else
+                {
+                    passive[passiveCount++] = 0;
+                }
+            }
+            if constexpr (kMaxCurrents == 2)
+            {
+                if (currentCount == 2)
+                {
+                    math::Double2 row1 {};
+                    if (BuildJacobianRow2<1>(row1))
+                    {
+                        row1.Store(jacobian[activeCount].data());
+                        active[activeCount++] = 1;
+                    }
+                    else
+                    {
+                        passive[passiveCount++] = 1;
+                    }
+                }
+            }
+            return;
+        }
         for (int k = 0; k < currentCount; ++k)
         {
             const Device& device = devices[owner[k]];
@@ -604,6 +725,36 @@ private:
 
     void Factor() noexcept
     {
+        if constexpr (kMaxCurrents <= 2)
+        {
+            if (activeCount == 2)
+            {
+                double m00 = jacobian[0][0], m01 = jacobian[0][1];
+                double m10 = jacobian[1][0], m11 = jacobian[1][1];
+                const int piv = math::Abs(m10) > math::Abs(m00) ? 1 : 0;
+                pivots[0] = piv;
+                if (piv != 0)
+                {
+                    const double t0 = m00, t1 = m01;
+                    m00 = m10;
+                    m01 = m11;
+                    m10 = t0;
+                    m11 = t1;
+                }
+                const double inv0 = 1.0 / m00;
+                const double factor = m10 * inv0;
+                m11 -= factor * m01;
+                lu[0][1] = m01;
+                lowerCols[0][1] = factor;
+                invDiag[0] = inv0;
+                invDiag[1] = 1.0 / m11;
+            }
+            else if (activeCount == 1)
+            {
+                invDiag[0] = 1.0 / jacobian[0][active[0]];
+            }
+            return;
+        }
         switch (activeCount)
         {
         case 0: return;
@@ -686,6 +837,36 @@ private:
 
     void Substitute(std::array<double, kMaxCurrents>& rhs) const noexcept
     {
+        if constexpr (kMaxCurrents <= 2)
+        {
+            if (activeCount == 2)
+            {
+                double b0 = rhs[0], b1 = rhs[1];
+                if (pivots[0] != 0)
+                {
+                    const double t = b0;
+                    b0 = b1;
+                    b1 = t;
+                }
+                b1 -= lowerCols[0][1] * b0;
+                b1 *= invDiag[1];
+                b0 = (b0 - lu[0][1] * b1) * invDiag[0];
+                rhs[0] = b0;
+                rhs[1] = b1;
+            }
+            else if (activeCount == 1)
+            {
+                const int a0 = active[0];
+                double sum = rhs[a0];
+                if (passiveCount > 0)
+                {
+                    const int p0 = passive[0];
+                    sum -= jacobian[0][p0] * rhs[p0];
+                }
+                rhs[a0] = sum * invDiag[0];
+            }
+            return;
+        }
         const int n = activeCount;
         if (n == 0)
             return;
@@ -796,8 +977,231 @@ private:
     // a Hot Rod Deluxe's time, which stays as close to a solve run to 1e-13
     // as before (rig at 96 kHz, clean, mid and heavy drive). A chord step
     // that fails Armijo's test is taken again with a fresh Jacobian.
+    void SolveOneCurrent(int iterations, bool sample) noexcept
+    {
+        const auto residual = [&](double c0) noexcept {
+            LineariseAt1(c0);
+            const double r0 = c0 - model[0];
+            worst = math::Max(0.0, math::Abs(r0));
+            return r0 * r0;
+        };
+        double x0 = x[0];
+        double squares = residual(x0);
+        bool chord = false;
+        bool active = false;
+        double fInv0 = 0.0;
+
+        for (int n = 0; n < iterations && worst > kTolerance; ++n)
+        {
+            double step0 = model[0] - x0;
+            if (!chord)
+            {
+                math::Double2 row0 {};
+                active = BuildJacobianRow2<0>(row0);
+                if (active)
+                    fInv0 = 1.0 / row0[0];
+            }
+            if (active)
+                step0 *= fInv0;
+
+            const double start0 = x0;
+            const double size = math::Max(0.0, math::Abs(step0));
+            const double scale = math::Max(0.0, math::Abs(start0));
+            if (sample && size < kTolerance + kQuadraticTolerance * scale)
+            {
+                x0 += step0;
+                break;
+            }
+            double fraction = 1.0;
+            bool accepted = false;
+            for (int halving = 0; halving < 30; ++halving, fraction *= 0.5)
+            {
+                x0 = start0 + fraction * step0;
+                const double next = residual(x0);
+                if (next <= (1.0 - 2.0 * kArmijo * fraction) * squares || worst <= kTolerance)
+                {
+                    squares = next;
+                    accepted = true;
+                    break;
+                }
+                if (chord)
+                    break;
+            }
+            if (chord && !accepted)
+            {
+                x0 = start0;
+                squares = residual(x0);
+                chord = false;
+                continue;
+            }
+            if (size * fraction < kTolerance + kRelativeTolerance * scale)
+                break;
+            chord = !chord && sample && fraction == 1.0 && size < kChordStep * scale;
+        }
+        if (!math::IsFinite(x0))
+        {
+            x = before;
+            return;
+        }
+        x[0] = x0;
+    }
+
+    void SolveTwoCurrents(int iterations, bool sample) noexcept
+    {
+        const auto residual = [&](double c0, double c1) noexcept {
+            LineariseAt2(c0, c1);
+            const double r0 = c0 - model[0];
+            const double r1 = c1 - model[1];
+            double sq = r0 * r0;
+            sq += r1 * r1;
+            const double w = math::Max(0.0, math::Abs(r0));
+            worst = math::Max(w, math::Abs(r1));
+            return sq;
+        };
+        double x0 = x[0], x1 = x[1];
+        double squares = residual(x0, x1);
+        bool chord = false;
+        int activeMask = 0, piv = 0;
+        double fInv0 = 0.0, fInv1 = 0.0, fFactor = 0.0, fU01 = 0.0;
+
+        for (int n = 0; n < iterations && worst > kTolerance; ++n)
+        {
+            double step0 = model[0] - x0;
+            double step1 = model[1] - x1;
+            if (!chord)
+            {
+                math::Double2 row0 {}, row1 {};
+                const bool a0 = BuildJacobianRow2<0>(row0);
+                const bool a1 = BuildJacobianRow2<1>(row1);
+                if (a0 && a1)
+                {
+                    activeMask = 3;
+                    double m00 = row0[0], m01 = row0[1];
+                    double m10 = row1[0], m11 = row1[1];
+                    piv = math::Abs(m10) > math::Abs(m00) ? 1 : 0;
+                    if (piv != 0)
+                    {
+                        const double t0 = m00, t1 = m01;
+                        m00 = m10;
+                        m01 = m11;
+                        m10 = t0;
+                        m11 = t1;
+                    }
+                    fInv0 = 1.0 / m00;
+                    fFactor = m10 * fInv0;
+                    m11 -= fFactor * m01;
+                    fU01 = m01;
+                    fInv1 = 1.0 / m11;
+                }
+                else if (a0)
+                {
+                    activeMask = 1;
+                    fInv0 = 1.0 / row0[0];
+                    fU01 = row0[1];
+                }
+                else if (a1)
+                {
+                    activeMask = 2;
+                    fInv0 = 1.0 / row1[1];
+                    fU01 = row1[0];
+                }
+                else
+                {
+                    activeMask = 0;
+                }
+            }
+            if (activeMask == 3)
+            {
+                double b0 = step0, b1 = step1;
+                if (piv != 0)
+                {
+                    const double t = b0;
+                    b0 = b1;
+                    b1 = t;
+                }
+                b1 -= fFactor * b0;
+                b1 *= fInv1;
+                b0 = (b0 - fU01 * b1) * fInv0;
+                step0 = b0;
+                step1 = b1;
+            }
+            else if (activeMask == 1)
+            {
+                step0 = (step0 - fU01 * step1) * fInv0;
+            }
+            else if (activeMask == 2)
+            {
+                step1 = (step1 - fU01 * step0) * fInv0;
+            }
+
+            const double start0 = x0, start1 = x1;
+            double size = math::Max(0.0, math::Abs(step0));
+            size = math::Max(size, math::Abs(step1));
+            double scale = math::Max(0.0, math::Abs(start0));
+            scale = math::Max(scale, math::Abs(start1));
+            if (sample && size < kTolerance + kQuadraticTolerance * scale)
+            {
+                x0 += step0;
+                x1 += step1;
+                break;
+            }
+            double fraction = 1.0;
+            bool accepted = false;
+            for (int halving = 0; halving < 30; ++halving, fraction *= 0.5)
+            {
+                x0 = start0 + fraction * step0;
+                x1 = start1 + fraction * step1;
+                const double next = residual(x0, x1);
+                if (next <= (1.0 - 2.0 * kArmijo * fraction) * squares || worst <= kTolerance)
+                {
+                    squares = next;
+                    accepted = true;
+                    break;
+                }
+                if (chord)
+                    break;
+            }
+            if (chord && !accepted)
+            {
+                x0 = start0;
+                x1 = start1;
+                squares = residual(x0, x1);
+                chord = false;
+                continue;
+            }
+            if (size * fraction < kTolerance + kRelativeTolerance * scale)
+                break;
+            chord = !chord && sample && fraction == 1.0 && size < kChordStep * scale;
+        }
+        if (!math::IsFinite(x0) || !math::IsFinite(x1))
+        {
+            x = before;
+            return;
+        }
+        x[0] = x0;
+        x[1] = x1;
+    }
+
     void Solve(int iterations, bool sample) noexcept
     {
+        if constexpr (kMaxCurrents <= 2)
+        {
+            if constexpr (kMaxCurrents == 2)
+            {
+                if (currentCount == 2)
+                {
+                    SolveTwoCurrents(iterations, sample);
+                    return;
+                }
+            }
+            if (currentCount == 1)
+            {
+                SolveOneCurrent(iterations, sample);
+                return;
+            }
+            worst = 0.0;
+            return;
+        }
         double squares = Residual();
         bool chord = false;
         for (int n = 0; n < iterations && worst > kTolerance; ++n)

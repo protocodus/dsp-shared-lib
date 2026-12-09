@@ -679,6 +679,7 @@ private:
         auto& mic = microphones[side];
         const double reflection = reverbs::Reflection(reverbs::kLivingRoom);
         count[side] = 0;
+        directCount[side] = 0;
         // The cone it is aimed at.
         {
             const Point3 c = g.cone[0];
@@ -699,12 +700,15 @@ private:
             // (estimate: no plot shows a cone's back).
             const double along = (facing.x * out.x + facing.y * out.y + facing.z * out.z) / straight;
             const double sine = along > 0.0 ? math::Sqrt(math::Max(1.0 - along * along, 0.0)) : 1.0;
-            Arrival& a = arrivals[side][count[side]++];
+            const int idx = count[side]++;
+            Arrival& a = arrivals[side][idx];
             a.path.Aim(cone, r, sine, gain);
             const double cosine = -Dot(axis, out) / straight;
             a.pattern = microphones::Microphone::Pattern(gradient, cosine);
             a.near = cosine * speakers::kSoundSpeed / r;
             a.reflection = isReflection;
+            if (!isReflection)
+                directIndices[side][directCount[side]++] = idx;
         };
         const double rearPath = 2.0 * g.depth;
         if (g.centroidReflections)
@@ -768,13 +772,22 @@ private:
     {
         const double rg = roomGain;
         double around = (rg * diffuseShare[side]) * diffuse, aroundNear = 0.0;
+        if constexpr (RoomMode == 0)
+        {
+            const int dCount = directCount[side];
+            for (int i = 0; i < dCount; ++i)
+            {
+                Arrival& a = arrivals[side][directIndices[side][i]];
+                const double p = a.path.Process(cone);
+                around += a.pattern * p;
+                aroundNear += a.near * p;
+            }
+            return makeup[side] * microphones[side].Process(direct[side].Process(cone), around, aroundNear);
+        }
         const int nCount = count[side];
         for (int n = 0; n < nCount; ++n)
         {
             Arrival& a = arrivals[side][n];
-            if constexpr (RoomMode == 0)
-                if (a.reflection)
-                    continue;
             const double p = a.path.Process(cone);
             if constexpr (RoomMode == 1)
             {
@@ -783,7 +796,7 @@ private:
             }
             else
             {
-                const double share = (RoomMode == 0 || !a.reflection) ? 1.0 : rg;
+                const double share = !a.reflection ? 1.0 : rg;
                 around += (share * a.pattern) * p;
                 aroundNear += (share * a.near) * p;
             }
@@ -854,7 +867,8 @@ private:
     microphones::Microphone microphones[2];
     speakers::ConePath direct[2];
     Arrival arrivals[2][kMaxArrivals];
-    int count[2] {};
+    int directIndices[2][kMaxArrivals] {};
+    int count[2] {}, directCount[2] {};
     double makeup[2] {1.0, 1.0}, diffuseShare[2] {1.0, 1.0}, micGain[2] {1.0, 1.0}, micStep = 0.0;
     double micLevel[2] {1.0, 1.0}, micPan[2] {-1.0, 1.0}, panL[2] {1.0, 0.0}, panR[2] {0.0, 1.0};
     double room = 1.0, roomGain = 1.0;
