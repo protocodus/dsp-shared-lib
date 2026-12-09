@@ -1684,24 +1684,41 @@ public:
 
         std::array<double, kLines> out {};
         TurnDrift();
-        for (int i = 0; i < kLines; ++i)
+        if (PROTOCODUSDSP_ROOM_LIKELY(samplesWritten_ >= kMaxLine))
         {
-            const std::size_t idx = static_cast<std::size_t>(i);
-            const auto& buffer = lineBuffer_[idx];
-            const double effLen = math::Clamp(lineLength_[idx] + drift_ * driftSin_[idx],
-                                              1.0, static_cast<double>(kMaxLine - 2));
-            const int whole = math::FloorToInt(effLen);
-            const double r = effLen - static_cast<double>(whole);
-            const int ageAt = (r > 0.0) ? (whole + 1) : whole;
-            const int ageNext = whole;
-            const double frac = (r > 0.0) ? (1.0 - r) : 0.0;
-            const double sAt = (ageAt <= samplesWritten_)
-                ? static_cast<double>(buffer[static_cast<std::size_t>((lineWrite_ - ageAt) & (kMaxLine - 1))])
-                : 0.0;
-            const double sNext = (ageNext <= samplesWritten_)
-                ? static_cast<double>(buffer[static_cast<std::size_t>((lineWrite_ - ageNext) & (kMaxLine - 1))])
-                : 0.0;
-            out[idx] = sAt + frac * (sNext - sAt);
+            for (int i = 0; i < kLines; ++i)
+            {
+                const std::size_t idx = static_cast<std::size_t>(i);
+                const auto& buffer = lineBuffer_[idx];
+                const double effLen = math::Clamp(lineLength_[idx] + drift_ * driftSin_[idx],
+                                                  1.0, static_cast<double>(kMaxLine - 2));
+                const int whole = math::FloorToInt(effLen);
+                const double r = effLen - static_cast<double>(whole);
+                const double s0 = static_cast<double>(
+                    buffer[static_cast<std::size_t>((lineWrite_ - whole) & (kMaxLine - 1))]);
+                const double s1 = static_cast<double>(
+                    buffer[static_cast<std::size_t>((lineWrite_ - whole - 1) & (kMaxLine - 1))]);
+                out[idx] = s0 + r * (s1 - s0);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < kLines; ++i)
+            {
+                const std::size_t idx = static_cast<std::size_t>(i);
+                const auto& buffer = lineBuffer_[idx];
+                const double effLen = math::Clamp(lineLength_[idx] + drift_ * driftSin_[idx],
+                                                  1.0, static_cast<double>(kMaxLine - 2));
+                const int whole = math::FloorToInt(effLen);
+                const double r = effLen - static_cast<double>(whole);
+                const double s0 = (whole <= samplesWritten_)
+                    ? static_cast<double>(buffer[static_cast<std::size_t>((lineWrite_ - whole) & (kMaxLine - 1))])
+                    : 0.0;
+                const double s1 = (whole + 1 <= samplesWritten_)
+                    ? static_cast<double>(buffer[static_cast<std::size_t>((lineWrite_ - whole - 1) & (kMaxLine - 1))])
+                    : 0.0;
+                out[idx] = s0 + r * (s1 - s0);
+            }
         }
 
         if (config_.useMultiAnchor)

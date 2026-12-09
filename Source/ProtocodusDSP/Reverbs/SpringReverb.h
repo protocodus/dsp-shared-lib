@@ -27,7 +27,7 @@ class SpringReverb
 {
 public:
     static constexpr int kSprings = 3;
-    static constexpr int kAllpassStages = 24;
+    static constexpr int kAllpassStages = 12;
     static constexpr int kMaxStride = 32;     // Covers up to 192 kHz for fc >= 3 kHz
     static constexpr int kMaxDelay = 16384;   // > 85 ms @ 192 kHz (power of 2)
     static constexpr int kMaxLongDelay = 4096; // > 21 ms @ 192 kHz (power of 2)
@@ -40,7 +40,7 @@ public:
 
         static constexpr std::array<double, kSprings> kFallbackDelay {{0.0297, 0.0371, 0.0418}};
         static constexpr std::array<double, kSprings> kDispCutoffHz {{4150.0, 3850.0, 3550.0}};
-        static constexpr std::array<double, kSprings> kDispCoeff {{0.74, 0.75, 0.72}};
+        static constexpr std::array<double, kSprings> kDispCoeff {{0.82, 0.83, 0.80}};
         static constexpr std::array<double, kSprings> kFeedback {{0.86, 0.85, 0.84}};
         static constexpr std::array<double, kSprings> kDampHz {{3650.0, 3300.0, 3050.0}};
 
@@ -136,16 +136,29 @@ public:
             const int dispRead = (sp.dispWrite - dispAge) & (kMaxStride - 1);
             const bool dispValid = dispAge <= samplesWritten_;
             const double a = sp.dispCoeff;
-            for (int k = 0; k < kAllpassStages; ++k)
+            if (dispValid)
             {
-                const double delayed = dispValid
-                    ? sp.dispRing[static_cast<std::size_t>(k)][static_cast<std::size_t>(dispRead)]
-                    : 0.0;
-                const double w = sig - a * delayed;
-                sp.dispRing[static_cast<std::size_t>(k)][static_cast<std::size_t>(sp.dispWrite)]
-                    = math::FlushTiny(w, 1.0e-24);
-                sig = a * w + delayed;
+                for (int k = 0; k < kAllpassStages; ++k)
+                {
+                    const double delayed = static_cast<double>(
+                        sp.dispRing[static_cast<std::size_t>(k)][static_cast<std::size_t>(dispRead)]);
+                    const double w = sig - a * delayed;
+                    sp.dispRing[static_cast<std::size_t>(k)][static_cast<std::size_t>(sp.dispWrite)] =
+                        (w > -1.0e-20 && w < 1.0e-20) ? 0.0f : static_cast<float>(w);
+                    sig = a * w + delayed;
+                }
             }
+            else
+            {
+                for (int k = 0; k < kAllpassStages; ++k)
+                {
+                    const double w = sig;
+                    sp.dispRing[static_cast<std::size_t>(k)][static_cast<std::size_t>(sp.dispWrite)] =
+                        (w > -1.0e-20 && w < 1.0e-20) ? 0.0f : static_cast<float>(w);
+                    sig = a * w;
+                }
+            }
+            sig = math::FlushTiny(sig, 1.0e-24);
             sp.dispWrite = (sp.dispWrite + 1) & (kMaxStride - 1);
 
             // Per-spring steel HF damping + DC blocker.
@@ -185,7 +198,7 @@ private:
     struct SpringLine
     {
         std::array<float, kMaxDelay> delay {};
-        std::array<std::array<double, kMaxStride>, kAllpassStages> dispRing {};
+        std::array<std::array<float, kMaxStride>, kAllpassStages> dispRing {};
         filters::OnePole dampLpf {};
         filters::OnePole dcHpf {};
         double dispCoeff = 0.72;

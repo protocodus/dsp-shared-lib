@@ -317,10 +317,10 @@ public:
         const double masterGate = controls.master < 0.02 ? math::Max(0.0, controls.master * 50.0) : 1.0;
         const double cleanMaster = masterGate * (0.45 + 1.15 * amps::AudioTaper(controls.master, 0.25));
         if (amp == Amp::HotRod)
-            return 5.6 * cleanMaster;
+            return 18.0 * cleanMaster;
         if (amp == Amp::BritishCrunch)
-            return 10.0 * cleanMaster;
-        return 9.0 * cleanMaster;
+            return 12.5 * cleanMaster;
+        return 12.5 * cleanMaster;
     }
 
     // Per-cabinet calibration multiplier to align bass cabinet output levels
