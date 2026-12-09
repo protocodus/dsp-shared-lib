@@ -291,6 +291,16 @@ public:
     const AmpRigOptions& Options() const noexcept { return rigOptions; }
     amps::PowerAmpMode GuitarPowerAmpMode() const noexcept { return hotRodPower.Mode(); }
 
+    // Per-mic smoothed routing gains (mute fade * polarity * pan, excluding volume)
+    // so external room returns obey mic muting, polarity, and stereo panning identically.
+    void MicRoutingGains(int side, double& outL, double& outR) const noexcept
+    {
+        const double sign = micLevel[side] < 0.0 ? -1.0 : 1.0;
+        const double g = micGain[side] * sign;
+        outL = panL[side] * g;
+        outR = panR[side] * g;
+    }
+
     // Per-cabinet calibration multiplier to align bass cabinet output levels
     // to nominal DI (-11 VU); 1.0 for guitar rigs.
     static constexpr double NominalCabinetScale(Amp a, Cabinet c) noexcept

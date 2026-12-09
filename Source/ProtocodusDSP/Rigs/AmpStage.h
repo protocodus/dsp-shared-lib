@@ -393,8 +393,11 @@ public:
                         double revL = 0.0, revR = 0.0;
                         captureRoom->Process(send, revL, revR);
                         const double revScale = roomReturnMix * kCaptureRoomTrim;
-                        wetL += revScale * revL;
-                        wetR += revScale * revR;
+                        double l0 = 0.0, r0 = 0.0, l1 = 0.0, r1 = 0.0;
+                        rig.MicRoutingGains(0, l0, r0);
+                        rig.MicRoutingGains(1, l1, r1);
+                        wetL += revScale * (l0 * revL + l1 * revR);
+                        wetR += revScale * (r0 * revL + r1 * revR);
                     }
                 }
             }

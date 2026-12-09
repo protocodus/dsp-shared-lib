@@ -1324,6 +1324,47 @@ void AmpStageCaptureRoomMode()
             maxAbs = std::max(maxAbs, std::max(std::fabs(l), std::fabs(r)));
     }
     CHECK(maxAbs < 1.0e-5f);
+
+    // CaptureRoom obeys hard panning, single-mic centering, and double-mic muting.
+    rigs::AmpStageSettings route = inv;
+    route.mics[0] = {true, 5, 0.0, 0.05, 0.0, 1.0, -1.0, false};
+    route.mics[1] = {false, 5, 0.0, 0.05, 0.0, 1.0, 1.0, false};
+    stage->SetSettings(route);
+    stage->Reset();
+    double hardLSum = 0.0;
+    float hardRMax = 0.0f;
+    for (int n = 0; n < 2400; ++n)
+    {
+        const float x = static_cast<float>(0.5 * std::sin(2.0 * kPi * 196.0 * n / 48000.0));
+        float l = 0.0f, r = 0.0f;
+        stage->Process(&x, &l, &r, 1);
+        hardLSum += std::fabs(l);
+        if (n >= 1200)
+            hardRMax = std::max(hardRMax, std::fabs(r));
+    }
+    CHECK(hardLSum > 1.0 && hardRMax == 0.0f);
+
+    route.mics[0].pan = 0.0;
+    stage->SetSettings(route);
+    for (int n = 0; n < 2400; ++n)
+    {
+        const float x = static_cast<float>(0.5 * std::sin(2.0 * kPi * 196.0 * n / 48000.0));
+        float l = 0.0f, r = 0.0f;
+        stage->Process(&x, &l, &r, 1);
+        if (n >= 1200)
+            CHECK(l == r);
+    }
+
+    route.mics[0].on = false;
+    stage->SetSettings(route);
+    for (int n = 0; n < 2400; ++n)
+    {
+        const float x = static_cast<float>(0.5 * std::sin(2.0 * kPi * 196.0 * n / 48000.0));
+        float l = 0.0f, r = 0.0f;
+        stage->Process(&x, &l, &r, 1);
+        if (n >= 1200)
+            CHECK(l == 0.0f && r == 0.0f);
+    }
 }
 
 } // namespace
