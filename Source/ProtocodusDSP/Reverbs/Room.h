@@ -1503,7 +1503,8 @@ public:
         {
             const std::size_t idx = static_cast<std::size_t>(i);
             lineLength_[idx] = math::Clamp(kLineSeconds[idx] * config_.sizeScale * rate_,
-                                           4.0, static_cast<double>(kMaxLine) - drift_ - 2.0);
+                                           math::Max(4.0, drift_ + 1.5),
+                                           static_cast<double>(kMaxLine) - drift_ - 2.0);
             const double share = static_cast<double>((i * 7) % kLines) / static_cast<double>(kLines - 1);
             const double step = math::kTwoPi * (kSlowestDrift + share * (kFastestDrift - kSlowestDrift)) / rate_;
             math::SinCos(step, turnSin_[idx], turnCos_[idx]);
@@ -1690,9 +1691,8 @@ public:
             {
                 const std::size_t idx = static_cast<std::size_t>(i);
                 const auto& buffer = lineBuffer_[idx];
-                const double effLen = math::Clamp(lineLength_[idx] + drift_ * driftSin_[idx],
-                                                  1.0, static_cast<double>(kMaxLine - 2));
-                const int whole = math::FloorToInt(effLen);
+                const double effLen = lineLength_[idx] + drift_ * driftSin_[idx];
+                const int whole = static_cast<int>(effLen);
                 const double r = effLen - static_cast<double>(whole);
                 const double s0 = static_cast<double>(
                     buffer[static_cast<std::size_t>((lineWrite_ - whole) & (kMaxLine - 1))]);
@@ -1736,22 +1736,25 @@ public:
         }
         else
         {
-            for (int i = 0; i < kLines; ++i)
+            for (int i = 0; i < kLines; i += 2)
             {
-                const std::size_t idx = static_cast<std::size_t>(i);
-                lineLow_[idx] = lineGain_[idx] * out[idx] + linePole_[idx] * lineLow_[idx];
-                if (math::Abs(lineLow_[idx]) < kSettled)
-                    lineLow_[idx] = 0.0;
-                out[idx] = lineLow_[idx];
+                const math::Double2 gain = math::Double2::Load(lineGain_.data() + i);
+                const math::Double2 pole = math::Double2::Load(linePole_.data() + i);
+                const math::Double2 prev = math::Double2::Load(lineLow_.data() + i);
+                const math::Double2 sample = math::Double2::Load(out.data() + i);
+                const math::Double2 next = math::FlushTiny(gain * sample + pole * prev, kSettled);
+                next.Store(lineLow_.data() + i);
+                next.Store(out.data() + i);
             }
         }
 
         if (config_.scatterDepth > 0.0)
             CayleyScatter<kLines / 2>::Apply(out.data(), kScatterPairs, scatter_.Next());
 
-        double sum = 0.0;
-        for (int i = 0; i < kLines; ++i)
-            sum += out[static_cast<std::size_t>(i)];
+        math::Double2 sum2 = math::Double2::Splat(0.0);
+        for (int i = 0; i < kLines; i += 2)
+            sum2 += math::Double2::Load(out.data() + i);
+        const double sum = sum2[0] + sum2[1];
 
         double input = 0.5 * (left + right);
         earlyBuffer_[static_cast<std::size_t>(earlyWrite_)] = Settled(input);
@@ -1894,14 +1897,19 @@ private:
 
     void TurnDrift() noexcept
     {
-        for (int i = 0; i < kLines; ++i)
+        const math::Double2 half = math::Double2::Splat(0.5);
+        const math::Double2 threeHalf = math::Double2::Splat(1.5);
+        for (int i = 0; i < kLines; i += 2)
         {
-            const std::size_t idx = static_cast<std::size_t>(i);
-            const double c = driftCos_[idx] * turnCos_[idx] - driftSin_[idx] * turnSin_[idx];
-            const double s = driftSin_[idx] * turnCos_[idx] + driftCos_[idx] * turnSin_[idx];
-            const double norm = 1.5 - 0.5 * (c * c + s * s);
-            driftCos_[idx] = c * norm;
-            driftSin_[idx] = s * norm;
+            const math::Double2 dc = math::Double2::Load(driftCos_.data() + i);
+            const math::Double2 ds = math::Double2::Load(driftSin_.data() + i);
+            const math::Double2 tc = math::Double2::Load(turnCos_.data() + i);
+            const math::Double2 ts = math::Double2::Load(turnSin_.data() + i);
+            const math::Double2 c = dc * tc - ds * ts;
+            const math::Double2 s = ds * tc + dc * ts;
+            const math::Double2 norm = threeHalf - half * (c * c + s * s);
+            (c * norm).Store(driftCos_.data() + i);
+            (s * norm).Store(driftSin_.data() + i);
         }
     }
 

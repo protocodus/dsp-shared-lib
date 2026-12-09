@@ -649,6 +649,10 @@ private:
 
     void AdvanceMixes() noexcept
     {
+        const double targetAmp = current.on ? 1.0 : 0.0;
+        const double targetCab = current.cabinetOn ? 1.0 : 0.0;
+        if (warm == 0 && ampMix == targetAmp && cabMix == targetCab)
+            return;
         if (warm > 0 && current.on)
             --warm;
         else
@@ -661,6 +665,8 @@ private:
         if (!config.useSpringReverb || !springReverb)
             return;
         const double targetSpring = current.spring;
+        if (springAmount == targetSpring && springAmount == springMixFor)
+            return;
         const bool springWaking = springAmount == 0.0 && targetSpring > 0.0;
         springAmount = targetSpring > springAmount ? math::Min(springAmount + mixStep, targetSpring)
                                                    : math::Max(springAmount - mixStep, targetSpring);
@@ -710,6 +716,8 @@ private:
     {
         const double targetRoom = current.room;
         const double returnTarget = targetRoom > 0.0 ? 1.0 : 0.0;
+        if (roomAmount == targetRoom && roomReturnMix == returnTarget && roomAmount == roomSendFor)
+            return;
         const bool roomWaking = roomReturnMix == 0.0 && returnTarget > 0.0;
         roomAmount = targetRoom > roomAmount ? math::Min(roomAmount + mixStep, targetRoom)
                                              : math::Max(roomAmount - mixStep, targetRoom);
