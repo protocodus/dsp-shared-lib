@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cfenv>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -1027,6 +1028,11 @@ __attribute__((noinline))
 #endif
 float CallNarrowAbove(double x, float threshold) noexcept
 {
+// Clang takes a quiet compare for a signalling one unless the code that holds
+// it is compiled to keep the flags, as GCC compiles everything.
+#if defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#endif
     return m::NarrowAbove(x, threshold);
 }
 
@@ -1318,6 +1324,23 @@ void Builtins()
         CHECK(CallNarrowAbove(-0.25, 1.0e-20f) == -0.25f);
     }
 
+    // IsFinite: the C library's answer for every class, and no flag on any NaN,
+    // a signalling one included.
+    {
+        const volatile float fs[] = { 0.0f, -0.0f, 1.0f, -fDenorm, std::numeric_limits<float>::max(), fInf, -fInf,
+                                      fNan, -fNan, std::numeric_limits<float>::signaling_NaN() };
+        const volatile double ds[] = { 0.0, -0.0, 1.0, -dDenorm, std::numeric_limits<double>::max(), dInf, -dInf,
+                                       dNan, -dNan, std::numeric_limits<double>::signaling_NaN() };
+        std::feclearexcept(FE_INVALID);
+        bool agree = true;
+        for (int i = 0; i < 10; ++i)
+            agree = agree && m::IsFinite(fs[i]) == (i < 5) && m::IsFinite(ds[i]) == (i < 5);
+        CHECK(agree);
+        CHECK(std::fetestexcept(FE_INVALID) == 0);
+        for (int i = 0; i < 9; ++i)
+            CHECK(m::IsFinite(fs[i]) == std::isfinite(fs[i]) && m::IsFinite(ds[i]) == std::isfinite(ds[i]));
+    }
+
     // FlushTiny(double) compares as a double; it must give the bits of the integer
     // compare of magnitudes it replaced, for every class of x and of threshold, and
     // raise nothing on a NaN.
@@ -1424,6 +1447,510 @@ void FloatOverloads()
         const float x = static_cast<float>(rng.Bipolar());
         CHECK(std::fabs(m::Atan2(y, x) - std::atan2(y, x)) < 1.0e-6f);
     }
+}
+
+// The ulp bounds FastMath.h states. First at the inputs where measuring
+// found each function's error largest (L15 audit, 2026-12-10: at least 2e6
+// points per function over its domain and around each branch and zero,
+// 1e8 more in the worst region, against 80-bit long double, with and without
+// fused multiply-adds), against mpmath at 300 bits given as hi + lo, so the
+// bound is held to a fraction of an ulp on any platform. Then over seeded
+// sweeps against the C library, with a margin for its own error.
+struct UlpReference { double x, hi, lo; };
+struct UlpReference2 { double y, x, hi, lo; };
+
+constexpr UlpReference kExp2Worst[] = {
+    {-140.02746327246587, 7.039362629387266e-43, -3.905027692240368e-59},
+    {-0.37893425420125193, 0.7690054595804895, -5.447509910627999e-17},
+    {0.925692865017588, 1.8995963181201467, -1.0878509358310927e-16},
+    {386.9257210461258, 2.9939747185888117e+116, -1.7183130861028882e+100},
+    {1023.996093749604, 1.7928322729580408e+308, -9.786823769453783e+291},
+};
+constexpr UlpReference kExpWorst[] = {
+    {-419.64922896601547, 5.606031388935628e-183, -4.101109943724325e-199},
+    {-0.22466900762397302, 0.7987805652858494, -5.458053122009045e-17},
+    {1.2156586777706075, 3.3725147333745693, -2.1844104778022754e-16},
+    {664.617159035353, 4.3607857240719395e+288, -2.6619125404206524e+272},
+    {708.9081957398334, 7.497519186279947e+307, -4.9311519378874466e+291},
+    {709.0817852767751, 8.918802846961849e+307, -4.929309164764313e+291},
+    {709.7149965105563, 1.679990045987528e+308, -9.816955095727049e+291},
+};
+constexpr UlpReference kLogWorst[] = {
+    {2.225681361160925e-308, -708.3961455436913, -5.681251579166981e-14},
+    {0.6869873513744903, -0.37543939832012324, -2.756894109971308e-17},
+    {0.987529503594527, -0.012548905595421699, -8.535179958744785e-19},
+    {0.9960876851376458, -0.003919987985800364, -2.931022741218783e-19},
+    {0.9991167504909116, -0.0008836398037713249, 5.413573782087974e-20},
+    {1.0078162566148907, 0.007785867928952912, -2.2963297033755132e-19},
+    {1.0078175355539105, 0.007787136948181275, -2.171108191076302e-19},
+    {1.0078247516907586, 0.0077942970845742855, -2.1651796320085328e-19},
+    {1.015965844342098, 0.01583973081767457, -1.6362675119935908e-18},
+    {1.3739218956563852, 0.31766934768400035, -2.7550389092204523e-17},
+};
+constexpr UlpReference kLog2Worst[] = {
+    {2.225073858506237e-308, -1022.0000000000007, 5.681217278488873e-14},
+    {0.6874979887498909, -0.5405726019078703, -5.5219281632766695e-17},
+    {0.9958780510988421, -0.005959005050279862, 4.247511563351512e-19},
+    {0.9960853691436578, -0.0056587016278546775, -1.28378379471134e-19},
+    {0.9960876851376458, -0.0056553472274585015, -1.7892312311633824e-19},
+    {0.9960895835226772, -0.0056525976823115125, -1.282950729001309e-19},
+    {0.9960923382086445, -0.005648607914368206, -1.2380055018235117e-19},
+    {0.9991474345589135, -0.0012305165564011338, 1.08273995696784e-19},
+    {1.0388155192055362, 0.05493947218404351, 3.2345376592480845e-18},
+    {1.374171930353369, 0.4585625191127141, 2.7459788432655184e-17},
+};
+constexpr UlpReference kTanhWorst[] = {
+    {-0.6882928167660118, -0.5968841563835742, -5.1737451458057547e-17},
+    {-0.6591501699674499, -0.577797576780737, 4.291281193869342e-17},
+    {-0.6361050576588052, -0.5622416969063627, -4.03253776890582e-17},
+    {-0.6252458626320704, -0.5547699391302, -4.4166089000808593e-17},
+    {-0.6250842316014814, -0.5546580431985262, 4.627676286102061e-17},
+    {0.6250097302711025, 0.5546064597390508, -4.70672698408931e-17},
+    {0.625061213057326, 0.5546421060034558, 4.4023315412709666e-17},
+    {0.6255800486760933, 0.5550012299515122, 4.398834429850619e-17},
+    {0.6315394868549096, 0.559111361151806, 3.7768694544378867e-17},
+    {0.6321051050012108, 0.5595000409877261, 2.9436226052649175e-17},
+    {0.632575111172768, 0.5598228313808153, -4.2895111729616753e-17},
+    {0.6385564720363945, 0.5639158698039065, 5.3202102701209966e-17},
+    {21.999999999985448, 1.0, -1.5562264482720514e-19},
+};
+constexpr UlpReference kAtanWorst[] = {
+    {-2.4139212688211464, -1.1780544352725382, -2.62090441992398e-17},
+    {-2.4128170047165383, -1.177892622931615, -2.8852379301028815e-17},
+    {-2.2906070763551085, -1.159170530156871, -3.431749146108949e-17},
+    {-1.5244826400358702, -0.9902425347468681, 2.057036345828623e-17},
+    {0.6603805884247392, 0.5836380681777108, -1.2589477671549013e-17},
+    {1.6883007224174105, 1.036049286485558, 2.1365268741532568e-17},
+    {1.8142130681287116, 1.0670298437904189, 3.2888108599110074e-17},
+    {2.4137793854516327, 1.1780336515963248, 2.92053787739624e-17},
+};
+constexpr UlpReference2 kAtan2Worst[] = {
+    {-7.474875434817456e-19, -0.0033635563157434767, -3.141592653589793, 9.976663519155622e-17},
+    {-5.153907962740462e-175, 3.699970292017576e-175, -0.9481602770831342, -4.8704718675171695e-17},
+    {0.993503190001732, 0.41152235807679993, 1.1780973632125116, 9.814244512245596e-18},
+    {-0.7590266979627667, 0.520153554612139, -0.9700110857178701, 3.611979630821521e-17},
+    {-2.6654203037160737, 1.1040539015678217, -1.178097032992316, -8.850350122440474e-18},
+    {2.380964771711645, 1.5714378722423339, 0.9874229912828214, -3.501273671560691e-17},
+    {1.5491976024835072e+16, 1.721794633312101, 1.5707963267948966, -4.990871981137358e-17},
+    {-1.7391398149214763, 1.739139485537292, -0.7853982580948995, -3.3057607343216835e-17},
+    {1.1112973866542675, 2.6829082365750807, 0.392699211648914, -5.0133427009536945e-18},
+    {1.8782063441512664, 2.8457657895279462, 0.5833732329366997, 2.315368850509553e-17},
+    {-5.051940179666868, 3.334277463643285, -0.9874237410227136, 3.114597139401604e-17},
+    {1.439234954506715, 3.4746176724970095, 0.39269937414897577, -4.075920988395022e-18},
+    {-3.3942469859814686e+275, 2.473248132917774e+275, -0.9410940335143565, 3.921922789734495e-17},
+};
+constexpr UlpReference kSinWorst[] = {
+    {-502008.4917853154, -0.741496213303572, -2.562631020910316e-17},
+    {-158197.23499374953, 0.7206021669337971, 2.612808095551198e-17},
+    {-4755.577386352068, 0.7130866785170902, 2.969326003865069e-17},
+    {-0.8108174402019248, -0.7248505560582279, -2.590051760958526e-17},
+    {0.7854895025031962, 0.7071713647378829, 2.3534579785959343e-17},
+    {0.786265461064291, 0.7077197872264974, 2.297204953622398e-17},
+    {3.1426683889231355, -0.0010757351258676106, -1.0840449189154629e-19},
+    {3.9519013114872004, -0.7244999590020339, -2.5934757476860704e-17},
+    {6.284545039874357, 0.0013597322757748036, 1.0840076565517299e-19},
+    {9.432258193544836, -0.007480163017640825, -4.3352889856801997e-19},
+    {47.88946325478511, -0.6929505620614117, 2.974515430719512e-17},
+    {313.85611867801776, -0.29852487778223374, 2.600744897862071e-17},
+    {314.4726006721329, 0.3082332644541626, -2.6085602302668607e-17},
+    {3140.7391275942396, -0.7536028277598769, 2.671570036876842e-17},
+    {3140.7480450531893, -0.7477112283688035, 2.6508085018736446e-17},
+    {31423.004676532775, 0.7138323208658385, -2.6279032442078764e-17},
+    {314455.37570247025, 0.7177976959902783, 2.8624893214109374e-17},
+    {413441.44719405076, 1.0, -2.5893005528851475e-32},
+    {897259.2822174933, 1.0, -1.6066831571029749e-24},
+    {3139314.1473616264, 0.7523053184329714, -2.7086973440109887e-17},
+};
+constexpr UlpReference kCosWorst[] = {
+    {-291116.4593746818, -0.7136300505138905, -2.484964050865404e-17},
+    {-51218.12610380764, -0.7377450729440898, -2.9318088606301517e-17},
+    {-3.9147196999566702, -0.7157303159770253, -2.7727887999296707e-17},
+    {1.5721027730554291, -0.0013064458888917153, -1.083881862463316e-19},
+    {4.708905671123754, -0.003483302216851255, -2.1669904139888372e-19},
+    {7.055740454083173, 0.7161296002093805, 2.588609129132647e-17},
+    {7.846368430537143, 0.007613129892908618, 4.3345097664517946e-19},
+    {18.12109664049054, 0.7462009761705167, 2.850726790394013e-17},
+    {315.607388697003, 0.12236554280064109, 6.5243396963399674e-18},
+    {316.0414009077309, -0.30633374852544887, 2.5769641312142032e-17},
+    {3145.4489306074684, -0.7553001399976428, -2.892874477357762e-17},
+    {31410.428176159807, 0.7075115505900506, 2.785054580345489e-17},
+    {313946.42079441826, 0.7082812134293669, 2.546966712630908e-17},
+    {314406.6675331049, -0.7083450090039168, -2.8773690699366397e-17},
+    {413441.44719405076, -2.2756539951781544e-16, 3.109935946163732e-33},
+    {897259.2822174933, 1.7925864872317737e-12, -1.0084189853368305e-28},
+    {3138649.6934695877, -0.7569284856121151, -2.6184195806545414e-17},
+    {3143839.6285863835, -0.7409924279111865, -2.527049010657527e-17},
+};
+constexpr UlpReference kSinTurnsWorst[] = {
+    {0.12501895019568782, 0.7071909696750861, -2.4611052042438993e-17},
+    {0.12511871568003063, 0.7076340242949202, -2.4427394270215986e-17},
+    {0.1266238406217275, 0.7142843855751994, -2.3999059925406772e-17},
+    {0.12777884005443496, 0.7193444368067822, -2.3328370264026583e-17},
+    {0.49999999999984546, 9.71022589845603e-13, 1.0096100134984864e-28},
+    {0.9997101189783104, -0.0018213751692681029, -1.084066021742726e-19},
+    {999.6313644295143, -0.7348103650061736, 2.7044746042914842e-17},
+    {16814.369370114833, 0.7316721333066051, -2.772558671862244e-17},
+    {28826.87208624969, -0.7199330126115594, 2.5105056596826856e-17},
+    {999816.6268274811, -0.7151792733772554, 2.6749659304900763e-17},
+};
+constexpr UlpReference kCosTurnsWorst[] = {
+    {-300436.6227252776, -0.7171405412740267, -2.8421926327259385e-17},
+    {-68.38004725702599, -0.7291718541947195, 2.914024112890637e-17},
+    {-0.3856634169929445, -0.7528611387438348, 2.5883913210240173e-17},
+    {0.24999999999992273, 4.855112949228015e-13, 5.0480500732146975e-29},
+    {0.3754525989277189, -0.7091147633500962, 2.6111839524198917e-17},
+    {0.7499999999996909, -1.942045179691206e-12, -2.0192200178413477e-28},
+    {1000.8809999384313, 0.7332550831840913, -2.866538970216932e-17},
+    {999782.3789661922, -0.7245067320337455, 2.5471917382664247e-17},
+};
+constexpr UlpReference kTanWorst[] = {
+    {-0.7853791612224595, -0.9999619963721694, -5.302512186788188e-17},
+    {-0.7851476022273888, -0.999499003179746, -1.6531116353891767e-17},
+    {-0.7850398339750015, -0.9992835978324194, -3.173843805001516e-17},
+    {-0.7841789550672401, -0.9975645514520014, -4.7971214153433725e-17},
+    {-0.7832666070293525, -0.9957459485714122, 5.2865460236357365e-17},
+    {-0.7274232531791863, -0.8902877899920811, 5.383020230246904e-18},
+    {0.7739484340894279, 0.9773587877339032, 2.2988054217246937e-17},
+    {0.7847416473592348, 0.9986878291962294, 4.164299997413423e-17},
+    {0.7852802860461502, 0.9997642730831765, 2.689243990574793e-17},
+    {1.6335258047037153, -15.920553248741061, -5.286565595339294e-16},
+    {3.140802492581415, -0.0007901611728250346, -4.049074741053543e-21},
+    {4.743685214490332, -31.94229345769498, -1.370528179153607e-15},
+    {6.282168549556636, -0.0010167579733237923, -8.177952602085218e-21},
+    {3142.661113081542, 1.8203641733662297, -6.328314249060154e-17},
+    {3143.289059289984, -7.9192754062579045, -2.465229417037446e-16},
+    {327629.1003683156, -3.8126482514841284, -1.4219135464589834e-16},
+    {413441.44719405076, -4394341152560466.0, -0.08293540933769941},
+    {566405.4670544065, 7.866513608304178, -2.947168536365039e-16},
+    {1569311.8602241208, 15.593410716546263, 3.3734180617185257e-16},
+};
+constexpr UlpReference kLog10Worst[] = {
+    {1.0869563586450089e-195, -194.96378789250997, 2.8609505287289127e-15},
+    {0.995924288917768, -0.0017736757881677198, -5.384084916872513e-20},
+    {0.9960839033818256, -0.0017040780009813983, 6.53368745296792e-20},
+    {0.9960888911712317, -0.0017019033207308985, -1.0682421490374759e-19},
+    {1.000194067950335, 8.427446272308878e-05, 1.3097205945822438e-21},
+    {9.992223062993634, 0.9996621205167938, 1.07431730177895e-17},
+};
+constexpr UlpReference kExp10Worst[] = {
+    {-151.4380805736738, 3.6468628122723828e-152, -2.071893929007858e-168},
+    {-0.6055947688578531, 0.24797347673958645, -1.3581742288431669e-17},
+    {0.24087092577089098, 1.7412892776518192, -1.0852032318665369e-16},
+    {290.4810058787248, 3.0269544014779688e+290, -1.6960594363452197e+274},
+    {308.2534999997992, 1.7926685515366843e+308, -9.725110133603593e+291},
+    {308.2534999998999, 1.7926685519522258e+308, -9.812027182943367e+291},
+};
+constexpr UlpReference kAsinhWorst[] = {
+    {-0.500191994143168, -0.4813835432473976, 2.321951816501332e-17},
+    {-0.5000612760878879, -0.48126663138708575, -2.5990056470089358e-17},
+    {-0.2460492212813447, -0.243631869465207, 7.378359390263533e-18},
+    {-0.232506602990619, -0.23046112399960153, -8.45141611595215e-18},
+    {-0.23166172520418815, -0.22963812029406844, -3.467407351424239e-18},
+    {3.728714381547402e-09, 3.728714381547402e-09, -8.640245908327555e-27},
+    {0.2318922896131412, 0.22986273052593842, 8.995339418543148e-18},
+    {0.23582368111289087, 0.2336908346972333, 9.687974574881875e-18},
+    {0.5002333809128806, 0.4814205575500474, 2.2078501259176793e-17},
+    {0.5002490210191174, 0.4814345451365476, -2.5529560420344627e-17},
+    {268539407.1961968, 20.101655409659816, -8.584301544909886e-17},
+};
+constexpr UlpReference kAtanhWorst[] = {
+    {-0.20291281992783144, -0.20576859318382548, 6.934462542365931e-18},
+    {-0.20164364080763444, -0.20444526804585506, 8.848587634187579e-18},
+    {-0.20006769604211705, -0.20280307175927298, -1.2822207467872661e-17},
+    {-0.1717388484444518, -0.17345780733095342, 1.0842066041639729e-17},
+    {0.17166631277116612, 0.17338306821576452, 1.0949720122346246e-17},
+    {0.20082387131467277, 0.20359090087748796, 2.6451205592729087e-18},
+    {0.20112097482381724, 0.20390050945330243, -2.5099869831571563e-18},
+    {0.49964254466261143, 0.5488296507315871, 3.619050172409969e-17},
+    {0.9990239274615252, 3.812316338633721, -1.6854378160754515e-16},
+    {0.9990242553405673, 3.8124844071974975, -1.452684381868142e-16},
+};
+constexpr UlpReference kAcosWorst[] = {
+    {-0.9993594529359148, 3.105798367476171, -9.089960764613396e-17},
+    {-0.50014075773949, 2.0945576430581245, 1.6632230448180342e-16},
+    {-0.5000200413493584, 2.094418244304691, 1.4893197408862394e-16},
+    {0.4999522214675695, 1.0472527202151285, 1.0133334110615242e-16},
+    {0.5631894886515423, 0.9725557462664699, -5.05196205270342e-17},
+    {0.5825469774721818, 0.9489375461002224, 1.586582769941181e-17},
+    {0.8793799745416822, 0.4962379410258213, 9.468901011280885e-18},
+    {0.9997158446122129, 0.023839834151591816, -1.5400189640733585e-18},
+};
+constexpr UlpReference kAsinWorst[] = {
+    {-0.540117228535006, -0.5705763973249168, 1.6891960015089538e-17},
+    {-0.500208202458739, -0.523839203778884, -8.993626856216813e-18},
+    {7.455014437515133e-09, 7.455014437515133e-09, 6.905485476034671e-26},
+    {0.5001300953109978, 0.5237490032394335, 1.1203888122583228e-17},
+    {0.5048779577939416, 0.5292405744935368, 3.2302566137285935e-17},
+    {0.5093653360033038, 0.534447119759791, 2.296405461019995e-17},
+    {0.528931599955211, 0.557341151457417, -4.600612125299536e-17},
+    {0.9992572759695318, 1.5322524300403393, -4.1453414994569933e-17},
+};
+constexpr UlpReference kExpm1Worst[] = {
+    {-39.96047390487715, -1.0, 4.419637897166435e-18},
+    {-0.35003623678672274, -0.2953374454506407, 3.56133195906744e-19},
+    {-0.34966102105953, -0.2950729953679975, -2.7340887037266175e-17},
+    {-0.003134401248047601, -0.003129494140742353, 7.698922783784067e-20},
+    {-0.003086946376499533, -0.0030821866564603277, 1.5707234358436045e-19},
+    {-0.0030001131003439385, -0.002995617258171997, 2.1592655827602185e-19},
+    {-0.003000106995544924, -0.002995611171660605, -2.0624264503785462e-19},
+    {-0.0030000000000006055, -0.0029955044966276274, -2.1641314779624476e-19},
+    {0.0029992986513649516, 0.003003801047783529, 2.1576533583382016e-19},
+    {0.0030018349830966446, 0.003006345001377289, -1.1785587438662e-19},
+    {0.003002286913508884, 0.0030067982905506913, 2.1615524068006366e-19},
+    {0.013543467272074006, 0.013635595466848541, 6.745143789364188e-20},
+    {0.013563418406518535, 0.013655818848630494, 5.382818538944507e-20},
+    {0.3498447384520808, 0.418847239072302, -2.7145677173720384e-17},
+    {0.3500052231539304, 0.41907496062085825, 4.453854086383257e-19},
+    {0.3598275109453084, 0.43308220224588323, 2.25726891331077e-18},
+    {0.7463121079808822, 1.1092071276457445, -4.708198872637216e-19},
+    {0.8366680875005484, 1.3086618881666292, 2.0100793297780745e-18},
+    {0.8748949694876984, 1.3986233520970484, -8.212239833194407e-20},
+    {0.9779044861964263, 1.6588786830622386, 2.1954163597718947e-18},
+    {1.5612013783928036, 3.7645418257599066, 1.0359116534446085e-18},
+    {709.7149965105563, 1.679990045987528e+308, -9.816955095727049e+291},
+};
+constexpr UlpReference kSinhWorst[] = {
+    {-19.989779305893425, -240115862.52445993, -1.3791389049200872e-08},
+    {-19.9806620071847, -237936604.05225775, -1.3796620846084284e-08},
+    {-0.7414251410386208, -0.8112451012435884, -1.2274205752309398e-17},
+    {-0.715252310861274, -0.7778169094752727, 7.116892163436372e-18},
+    {-0.3973743587893068, -0.4079152302325212, 7.041305492674797e-18},
+    {-0.06236114949234728, -0.06240157686627959, -1.0671532295977325e-18},
+    {-0.06223493525611939, -0.062275117629111226, -1.847696831103517e-18},
+    {-0.06212905263006485, -0.06216903023413936, -1.4660778488160203e-18},
+    {-0.00010007485410759944, -0.00010007485427464066, -4.8388810191618244e-21},
+    {0.00010007903613233827, 0.00010007903629940043, -5.053368148603954e-21},
+    {0.003266609427279654, 0.0032666152368045157, -1.009229781848762e-19},
+    {0.0077963242840903835, 0.007796403264567821, 3.9032876777123047e-19},
+    {0.03077823932974111, 0.030783098931013227, 2.9532162866593e-19},
+    {0.8225901495131764, 0.9185480238071935, -1.0893675171052597e-17},
+    {19.985801691380274, 239162671.1554927, 1.3814375271550735e-08},
+    {20.01779241736111, 246937354.47120097, 1.3806697470065874e-08},
+    {709.076521910752, 4.435991622763615e+307, -5.341652013022804e+290},
+    {709.0820364134174, 4.4605214832192415e+307, 6.399353353337843e+290},
+};
+constexpr UlpReference kCbrtWorst[] = {
+    {-6.676861386740479e-232, -8.740255333608299e-78, 4.798775795280133e-94},
+    {-8.559236200811528e-236, -4.4070198208353506e-79, 2.9463735437330673e-96},
+    {6.4360263016579924e-232, 8.633878579060353e-78, -3.214467364609883e-94},
+    {6.445046606485626e-232, 8.637910252092658e-78, -6.236001429454851e-94},
+    {4.005883914728322, 1.5881790150062374, -6.750758513958362e-18},
+    {4.366824373818476, 1.6345137382928867, 1.1381106778722624e-17},
+    {1.536557745058517e+219, 1.1539392934380098e+73, -7.39418533361348e+55},
+    {1.5518667089496479e+231, 1.157758928420248e+77, -4.29241246012006e+60},
+};
+
+// Error in ulp of the exact hi + lo: got - hi is exact (Sterbenz) within a
+// few ulp, so only the division rounds.
+double UlpsFromExact(double got, double hi, double lo)
+{
+    return std::fabs((got - hi) - lo) / std::ldexp(1.0, std::max(std::ilogb(hi), -1022) - 52);
+}
+
+template <std::size_t N, class Fast, class Bound>
+void CheckWorstCases(const char* name, const UlpReference (&cases)[N], Fast fast, Bound bound)
+{
+    double worst = 0.0, where = 0.0;
+    for (const UlpReference& c : cases)
+    {
+        const double error = UlpsFromExact(fast(c.x), c.hi, c.lo);
+        CHECK(error <= bound(c));
+        if (error > worst)
+        {
+            worst = error;
+            where = c.x;
+        }
+    }
+    std::printf("%-8s at its worst inputs: %.3f ulp at %.17g\n", name, worst, where);
+}
+
+// Largest error in ulp of the C library's result over 100000 seeded points
+// from `from` to `to`, or with |x| log-uniform and both signs.
+double WorstUlpsAgainstLibrary(double (*fast)(double), double (*reference)(double), double from, double to,
+                               bool logarithmic, std::uint64_t seed)
+{
+    m::Random random(seed);
+    double worst = 0.0;
+    for (int i = 0; i < 100000; ++i)
+    {
+        const double u = random.Uniform();
+        const double x = logarithmic ? (i & 1 ? -1.0 : 1.0) * std::exp(std::log(from) + (std::log(to) - std::log(from)) * u)
+                                     : from + (to - from) * u;
+        const double want = reference(x);
+        if (want == 0.0 || !std::isfinite(want))
+            continue;
+        worst = std::max(worst, std::fabs(fast(x) - want) / std::ldexp(1.0, std::max(std::ilogb(want), -1022) - 52));
+    }
+    return worst;
+}
+
+double FastLogAbs(double x) { return m::Log(std::fabs(x)); }
+double LibLogAbs(double x) { return std::log(std::fabs(x)); }
+double FastLog2Abs(double x) { return m::Log2(std::fabs(x)); }
+double LibLog2Abs(double x) { return std::log2(std::fabs(x)); }
+double FastLog10Abs(double x) { return m::Log10(std::fabs(x)); }
+double LibLog10Abs(double x) { return std::log10(std::fabs(x)); }
+
+// A float result in float ulps of the C library's double result, whose own
+// error is below 1e-8 of a float ulp.
+double FloatUlps(float got, double want)
+{
+    return std::fabs(static_cast<double>(got) - want) / std::ldexp(1.0, std::max(std::ilogb(want), -126) - 23);
+}
+
+void UlpBounds()
+{
+    const auto bound = [](double ulps) { return [ulps](const UlpReference&) { return ulps; }; };
+    CheckWorstCases("Exp2", kExp2Worst, [](double x) { return m::Exp2(x); }, bound(0.52));
+    CheckWorstCases("Exp", kExpWorst, [](double x) { return m::Exp(x); }, bound(0.52));
+    CheckWorstCases("Log", kLogWorst, [](double x) { return m::Log(x); }, bound(0.76));
+    CheckWorstCases("Log2", kLog2Worst, [](double x) { return m::Log2(x); }, bound(0.9));
+    CheckWorstCases("Tanh", kTanhWorst, [](double x) { return m::Tanh(x); }, bound(2.0));
+    CheckWorstCases("Atan", kAtanWorst, [](double x) { return m::Atan(x); }, bound(2.0));
+    // 1.1 ulp where the result is below 1e-12, 0.8 elsewhere.
+    const auto nearZero = [](const UlpReference& c) { return std::fabs(c.hi) < 1.0e-12 ? 1.1 : 0.8; };
+    CheckWorstCases("Sin", kSinWorst, [](double x) { return m::Sin(x); }, nearZero);
+    CheckWorstCases("Cos", kCosWorst, [](double x) { return m::Cos(x); }, nearZero);
+    CheckWorstCases("SinTurns", kSinTurnsWorst, [](double p) { return m::SinTurns(p); }, bound(0.8));
+    CheckWorstCases("CosTurns", kCosTurnsWorst, [](double p) { return m::CosTurns(p); }, bound(0.8));
+    CheckWorstCases("Tan", kTanWorst, [](double x) { return m::Tan(x); },
+                    [](const UlpReference& c) { return std::fabs(c.x) <= 0.78539816339744830962 ? 1.6 : 2.5; });
+    CheckWorstCases("Expm1", kExpm1Worst, [](double x) { return m::Expm1(x); }, bound(2.0));
+    CheckWorstCases("Sinh", kSinhWorst, [](double x) { return m::Sinh(x); }, bound(2.4));
+    CheckWorstCases("Log10", kLog10Worst, [](double x) { return m::Log10(x); }, bound(1.6));
+    CheckWorstCases("Exp10", kExp10Worst, [](double x) { return m::Exp10(x); }, bound(1.0));
+    CheckWorstCases("Asinh", kAsinhWorst, [](double x) { return m::Asinh(x); }, bound(5.0));
+    CheckWorstCases("Atanh", kAtanhWorst, [](double x) { return m::Atanh(x); }, bound(3.1));
+    CheckWorstCases("Asin", kAsinWorst, [](double x) { return m::Asin(x); }, bound(3.5));
+    CheckWorstCases("Acos", kAcosWorst, [](double x) { return m::Acos(x); }, bound(3.0));
+    CheckWorstCases("Cbrt", kCbrtWorst, [](double x) { return m::Cbrt(x); }, bound(1.0));
+    {
+        double worst = 0.0;
+        for (const UlpReference2& c : kAtan2Worst)
+            worst = std::max(worst, UlpsFromExact(m::Atan2(c.y, c.x), c.hi, c.lo));
+        std::printf("Atan2    at its worst inputs: %.3f ulp\n", worst);
+        CHECK(worst <= 3.0);
+    }
+
+    // The C library is within 1 ulp for these (glibc 2.39: 0.83 at most) and
+    // within 2.5 for tanh, log10, sinh, asinh and atanh (glibc: 2.1).
+    struct Sweep1
+    {
+        const char* name;
+        double (*fast)(double);
+        double (*reference)(double);
+        double from, to;
+        bool logarithmic;
+        double bound, margin;
+    };
+    const Sweep1 sweeps[] = {
+        {"Exp2", m::Exp2, LibExp2, -1022.0, 1023.99, false, 0.52, 1.0},
+        {"Exp", m::Exp, LibExp, -708.0, 709.78, false, 0.52, 1.0},
+        {"Log", FastLogAbs, LibLogAbs, 1.0e-300, 1.0e300, true, 0.76, 1.0},
+        {"Log", m::Log, LibLog, 0.98, 1.02, false, 0.76, 1.0},
+        {"Log2", FastLog2Abs, LibLog2Abs, 1.0e-300, 1.0e300, true, 0.9, 1.0},
+        {"Log2", m::Log2, LibLog2, 0.98, 1.02, false, 0.9, 1.0},
+        {"Tanh", m::Tanh, LibTanh, -25.0, 25.0, false, 2.0, 2.5},
+        {"Atan", m::Atan, LibAtan, 1.0e-300, 1.0e300, true, 2.0, 1.0},
+        {"Sin", m::Sin, LibSin, -1.6e6, 1.6e6, false, 0.8, 1.0},
+        {"Cos", m::Cos, LibCos, -1.6e6, 1.6e6, false, 0.8, 1.0},
+        {"Tan", m::Tan, LibTan, -0.785, 0.785, false, 1.6, 1.0},
+        {"Tan", m::Tan, LibTan, -1.6e6, 1.6e6, false, 2.5, 1.0},
+        {"Expm1", m::Expm1, LibExpm1, -1.0, 1.0, false, 2.0, 1.0},
+        {"Expm1", m::Expm1, LibExpm1, 1.0e-300, 700.0, true, 2.0, 1.0},
+        {"Sinh", m::Sinh, LibSinh, -1.0, 1.0, false, 2.4, 2.5},
+        {"Sinh", m::Sinh, LibSinh, 1.0e-300, 710.0, true, 2.4, 2.5},
+        {"Log10", FastLog10Abs, LibLog10Abs, 1.0e-300, 1.0e300, true, 1.6, 2.5},
+        {"Log10", m::Log10, LibLog10, 0.5, 2.0, false, 1.6, 2.5},
+        {"Exp10", m::Exp10, LibExp10, -307.0, 308.0, false, 1.0, 1.0},
+        {"Asinh", m::Asinh, LibAsinh, -2.0, 2.0, false, 5.0, 2.5},
+        {"Asinh", m::Asinh, LibAsinh, 1.0e-300, 1.0e300, true, 5.0, 2.5},
+        {"Atanh", m::Atanh, LibAtanh, -1.0, 1.0, false, 3.1, 2.5},
+        {"Atanh", m::Atanh, LibAtanh, 1.0e-300, 1.0, true, 3.1, 2.5},
+        {"Asin", m::Asin, LibAsin, -1.0, 1.0, false, 3.5, 1.0},
+        {"Acos", m::Acos, LibAcos, -1.0, 1.0, false, 3.0, 1.0},
+    };
+    std::uint64_t seed = 101;
+    for (const Sweep1& s : sweeps)
+    {
+        const double worst = WorstUlpsAgainstLibrary(s.fast, s.reference, s.from, s.to, s.logarithmic, ++seed);
+        std::printf("%-6s [%g, %g] against the C library: %.3f ulp (bound %g + %g)\n", s.name, s.from, s.to,
+                    worst, s.bound, s.margin);
+        CHECK(worst <= s.bound + s.margin);
+    }
+
+    // The float overloads: each function's worst inputs over every float (the
+    // first of each pair without fused multiply-adds, the second with), then
+    // seeded floats of every binade of its domain.
+    m::Random random(103);
+    const auto anyFloat = [&random](float from, float to) {
+        // A random bit pattern between two positive floats: every binade alike.
+        const std::uint32_t low = m::BitsOf(from), high = m::BitsOf(to);
+        return m::FloatFromBits(low + static_cast<std::uint32_t>(random.Next() % (high - low)));
+    };
+    double worstExp2 = 0.0, worstExp = 0.0, worstLog = 0.0, worstLog2 = 0.0, worstAtan = 0.0;
+    for (const float x : {-0.4959549f, -0.49865904f, -126.356415f})
+        worstExp2 = std::max(worstExp2, FloatUlps(m::Exp2(x), std::exp2(static_cast<double>(x))));
+    for (const float x : {-5.195791f, 5.1991153f, -87.595345f})
+        worstExp = std::max(worstExp, FloatUlps(m::Exp(x), std::exp(static_cast<double>(x))));
+    worstLog = FloatUlps(m::Log(1.1317979f), std::log(static_cast<double>(1.1317979f)));
+    worstLog2 = FloatUlps(m::Log2(1.0901316f), std::log2(static_cast<double>(1.0901316f)));
+    for (const float x : {0.44434485f, 0.41440412f})
+        worstAtan = std::max(worstAtan, FloatUlps(m::detail::AtanPositiveF(x), std::atan(static_cast<double>(x))));
+    for (int i = 0; i < 200000; ++i)
+    {
+        const float e = anyFloat(1.0e-45f, 150.0f) * (i & 1 ? -1.0f : 1.0f);
+        if (e < 128.0f)
+            worstExp2 = std::max(worstExp2, FloatUlps(m::Exp2(e), std::exp2(static_cast<double>(e))));
+        const float ex = anyFloat(1.0e-45f, 104.0f) * (i & 1 ? -1.0f : 1.0f);
+        if (ex < 88.72f)
+            worstExp = std::max(worstExp, FloatUlps(m::Exp(ex), std::exp(static_cast<double>(ex))));
+        const float x = anyFloat(1.0e-45f, 3.0e38f);
+        worstLog = std::max(worstLog, FloatUlps(m::Log(x), std::log(static_cast<double>(x))));
+        worstLog2 = std::max(worstLog2, FloatUlps(m::Log2(x), std::log2(static_cast<double>(x))));
+        worstAtan = std::max(worstAtan, FloatUlps(m::detail::AtanPositiveF(x), std::atan(static_cast<double>(x))));
+    }
+    std::printf("float Exp2 %.3f (bound 1.5), Exp %.3f (1.5), Log %.3f (2.9), Log2 %.3f (4), atan %.3f (3) ulp\n",
+                worstExp2, worstExp, worstLog, worstLog2, worstAtan);
+    CHECK(worstExp2 <= 1.5 && worstExp <= 1.5 && worstLog <= 2.9 && worstLog2 <= 4.0 && worstAtan <= 3.0);
+
+    // SinCos: 2.1 ulp where the result is at least 1/1024, 8.9e-8 absolute.
+    double worstSinCos = 0.0, worstAbsolute = 0.0;
+    const auto sinCos = [&](float x) {
+        float s = 0.0f, c = 0.0f;
+        m::SinCos(x, s, c);
+        const double want[2] = {std::sin(static_cast<double>(x)), std::cos(static_cast<double>(x))};
+        const float got[2] = {s, c};
+        for (int k = 0; k < 2; ++k)
+        {
+            worstAbsolute = std::max(worstAbsolute, std::fabs(static_cast<double>(got[k]) - want[k]));
+            if (std::fabs(want[k]) >= 1.0 / 1024.0)
+                worstSinCos = std::max(worstSinCos, FloatUlps(got[k], want[k]));
+        }
+    };
+    for (const float x : {637.491f, 755.3018f, 147.71739f, 171.1543f, 120.19711f, 2.357761f, 505.79642f, 252.89821f})
+    {
+        sinCos(x);
+        sinCos(-x);
+    }
+    for (int i = 0; i < 400000; ++i)
+        sinCos(anyFloat(1.0e-45f, 1.6e6f) * (i & 1 ? -1.0f : 1.0f));
+    std::printf("float SinCos %.3f ulp (bound 2.1), %.3g absolute (bound 8.9e-8)\n", worstSinCos, worstAbsolute);
+    CHECK(worstSinCos <= 2.1 && worstAbsolute <= 8.9e-8);
+
+    double worstAtan2 = 0.0;
+    const auto atan2 = [&worstAtan2](float y, float x) {
+        worstAtan2 = std::max(worstAtan2, FloatUlps(m::Atan2(y, x), std::atan2(static_cast<double>(y), static_cast<double>(x))));
+    };
+    atan2(-0.38428795f, 0.9114117f);
+    atan2(0.4282708f, 0.9638253f);
+    for (int i = 0; i < 400000; ++i)
+    {
+        atan2(static_cast<float>(random.Bipolar()), static_cast<float>(random.Bipolar()));
+        atan2(anyFloat(1.0e-45f, 3.0e38f) * (i & 1 ? -1.0f : 1.0f), anyFloat(1.0e-45f, 3.0e38f) * (i & 2 ? -1.0f : 1.0f));
+    }
+    std::printf("float Atan2 %.3f ulp (bound 3.5)\n", worstAtan2);
+    CHECK(worstAtan2 <= 3.5);
 }
 
 void CpuFeatures()
@@ -1534,8 +2061,16 @@ void BesselI0AndComplex()
             if (r.x <= 60.0)
                 worstLow = std::max(worstLow, error);
         }
-        std::printf("BesselI0 [0, 60]: worst %.3g (bound 3e-15); [0, 713]: worst %.3g (bound 5e-14)\n", worstLow, worst);
-        CHECK(worstLow <= 3.0e-15 && worst <= 5.0e-14);
+        // The worst of 2e7 points on [30, 60] against long double, its exact
+        // value as hi + lo (mpmath, 300 bits).
+        static constexpr double kWorst[][3] = {
+            { 47.21634162100998, 1.8656179845683057e+19, 39.61326184398201 },
+            { 48.68436358737503, 7.974299821779907e+19, -5555.4170017706165 },
+        };
+        for (const auto& w : kWorst)
+            worstLow = std::max(worstLow, std::fabs(((m::BesselI0(w[0]) - w[1]) - w[2]) / w[1]));
+        std::printf("BesselI0 [0, 60]: worst %.3g (bound 5e-15); [0, 713]: worst %.3g (bound 5e-14)\n", worstLow, worst);
+        CHECK(worstLow <= 5.0e-15 && worst <= 5.0e-14);
         CHECK(m::BesselI0(714.0) == std::numeric_limits<double>::infinity());
     }
 
@@ -1675,6 +2210,7 @@ int main()
     Builtins();
     CpuFeatures();
     FloatOverloads();
+    UlpBounds();
     BesselI0AndComplex();
     Wave1MathExtensions();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");

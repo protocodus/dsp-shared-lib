@@ -1464,7 +1464,24 @@ void OnePoleSectionMatchedAndVicanek()
 void AnalogFilterDiscretizationAndSettling()
 {
     static_assert(alignof(filters::AnalogFilter<1>) <= 8, "AnalogFilter<1> alignment exceeds 8 bytes");
-    static_assert(alignof(filters::AnalogFilter<4>) <= 8, "AnalogFilter<4> alignment exceeds 8 bytes");
+    static_assert(alignof(filters::AnalogFilter<3>) <= 8, "AnalogFilter<3> alignment exceeds 8 bytes");
+
+    // The order limit's ground: a 3rd-order Butterworth low-pass with its corner
+    // at 1e-4 of the sample rate still settles on its DC gain.
+    {
+        const double wc = 2.0 * kPi * 20.0;
+        const std::array<double, 4> b { wc * wc * wc, 0.0, 0.0, 0.0 };
+        const std::array<double, 4> a { wc * wc * wc, 2.0 * wc * wc, 2.0 * wc, 1.0 };
+        filters::AnalogFilter<3> low;
+        low.Design(b, a, 192000.0, 20.0);
+        double y = 0.0, peak = 0.0;
+        for (int i = 0; i < 192000 * 2; ++i)
+        {
+            y = low.Process(1.0);
+            peak = std::max(peak, std::fabs(y));
+        }
+        CHECK(std::fabs(y - 1.0) < 1.0e-7 && peak < 1.1);
+    }
 
     // 2nd-order Butterworth lowpass H(s) = 1 / (1 + sqrt(2)*(s/wc) + (s/wc)^2).
     const double fc = 2500.0;
