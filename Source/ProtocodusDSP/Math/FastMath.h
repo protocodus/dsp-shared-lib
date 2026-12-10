@@ -604,16 +604,21 @@ inline double Expm1(double x) noexcept
         return x;
     if (x <= -40.0)
         return -1.0;
-    if (x >= 709.782712893384)
+    if (x > 709.782712893384) // where Exp(x) is infinite
         return detail::kInfinity;
     const double a = Abs(x);
-    if (a < 0.003)
+    // The series to 0.01 (the first term left out, x^8/8!, is below 3e-19 x),
+    // then the table to 0.69, where 2^(k/128) s - 1 is exact (Sterbenz). Each
+    // would lose up to 2.5 ulp in the other's place: the table cancels at
+    // k = +-1 and +-2, and from 0.22 Exp(x) - 1 rounds e^x in a binade two
+    // above its result's.
+    if (a < 0.01)
     {
         const double x2 = x * x;
         return x + x2 * (0.5 + x * ((1.0 / 6.0) + x * ((1.0 / 24.0)
                + x * ((1.0 / 120.0) + x * ((1.0 / 720.0) + x * (1.0 / 5040.0))))));
     }
-    if (a < 0.35)
+    if (a < 0.69)
     {
         double kf = 0.0;
         const std::int64_t k = detail::RoundScaled<0>(x * (128.0 * kLog2e), kf);
@@ -655,7 +660,7 @@ inline double Exp10(double x) noexcept
     return detail::FromExp2Table(k, p);
 }
 
-// Hyperbolic sine, within 2 ulp across the finite range.
+// Hyperbolic sine, within 2.4 ulp across the finite range.
 inline double Sinh(double x) noexcept
 {
     if (x != x || x == 0.0)
