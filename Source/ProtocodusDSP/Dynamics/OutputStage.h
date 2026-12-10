@@ -334,7 +334,10 @@ private:
             for (std::size_t ch = 0; ch < Channels; ++ch) {
                 const double absSample = static_cast<double>(math::Abs(frame[ch]));
                 const std::size_t g = channelGroup_[ch];
-                groupPeak[g] = math::Max(groupPeak[g], absSample);
+                // The new value first: Max(a, b) is a > b ? a : b, so a NaN here
+                // is passed over. The other way round it replaced the peak, and
+                // a NaN in a later channel hid a finite over in an earlier one.
+                groupPeak[g] = math::Max(absSample, groupPeak[g]);
             }
         } else {
             const std::size_t write = static_cast<std::size_t>(firWrite_);
@@ -374,7 +377,7 @@ private:
                         chPeak = math::Max(chPeak, math::Abs(static_cast<double>(sum)));
                     }
                 }
-                groupPeak[g] = math::Max(groupPeak[g], chPeak);
+                groupPeak[g] = math::Max(chPeak, groupPeak[g]); // a NaN passed over, as above
             }
             firWrite_ = firWrite_ + 1 == detail::kTruePeakTaps ? 0 : firWrite_ + 1;
         }
