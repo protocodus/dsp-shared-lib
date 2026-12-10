@@ -15,6 +15,7 @@
 
 #include "ProtocodusDSP/Control/Smoother.h"
 #include "ProtocodusDSP/Filters/Biquad.h"
+#include "ProtocodusDSP/Filters/DelayLine.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
@@ -860,12 +861,7 @@ public:
         const double y0  = buffer[static_cast<std::size_t>(i0)     & kMask];
         const double y1  = buffer[static_cast<std::size_t>(i0 + 1) & kMask];
         const double y2  = buffer[static_cast<std::size_t>(i0 + 2) & kMask];
-
-        const double c0 = y0;
-        const double c1 = 0.5 * (y1 - ym1);
-        const double c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
-        const double c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
-        return ((c3 * frac + c2) * frac + c1) * frac + c0;
+        return filters::InterpolateHermite3(ym1, y0, y1, y2, frac);
     }
 
     inline double Process(double x, double wowDepth, double amDepth) noexcept

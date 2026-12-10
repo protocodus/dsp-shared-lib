@@ -113,7 +113,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Rigs/AmpRig.h`: `Amp` (`HotRod`, `BassTubeStudio`, `BassRockStack`, `BassSolidPunch`, `BritishCrunch`, `CaliforniaLead`), `Cabinet`, `AmpControls`, `kMicrophoneTypes` (`10`), `kMicrophoneList`, `MicPlacement`, `AmpRig`.
   - `Rigs/AmpStage.h`: `AmpStageConfig`, `AmpStageSettings`, `AmpStage` (stereo host-rate wrapper with 2x Kaiser oversampling < 88.2 kHz via `Oversampling/LinearPhaseHalfband.h`, `DelaySamples()`, 16-sample control stepping, warmup, delay-aligned bypass crossfade, amp and cabinet dry/wet mix with dry polarity switches).
 - **`Tape/`** (`protocodus::dsp::tape`)
-  - `Tape/TapeMachine.h`: `SignalPath`, `EngineMode`, `TapeSpeed`, `TapeFormulation`, `EmphasisStandard`, `Parameters`, `FormulationSpec`, `Biquad`, `Allpass1`, `Allpass2`, `kDenormalFloor`, `TapeMachine` (uses `Filters/OnePole.h`, `Control/Smoother.h`, and `Oversampling/PolyphaseHalfband.h`).
+  - `Tape/TapeMachine.h`: `SignalPath`, `EngineMode`, `TapeSpeed`, `TapeFormulation`, `EmphasisStandard`, `Parameters`, `FormulationSpec`, `Biquad`, `Allpass1`, `Allpass2`, `kDenormalFloor`, `TapeMachine` (uses `Filters/OnePole.h`, `Filters/DelayLine.h`, `Control/Smoother.h`, and `Oversampling/PolyphaseHalfband.h`).
 - **`Spectral/`** (`protocodus::dsp::spectral`)
   - `Spectral/Fft.h`: `ComplexFft<T, Size>`, `RealFft<T, Size>`, `RealPairFft<MaxSize>` (runtime power-of-two `Prepare(size)`, `Double2` radix-4 butterflies, `ForwardPair`/`InversePair`), `BuildHannWindow`, `BuildSqrtHannWindow`, `BuildSkewedHannWindow`.
   - `Spectral/PartitionedConvolver.h`: `PartitionedConvolver<T, MaxBlockSize, MaxPartitions>` (zero-alloc uniform overlap-save convolver, runtime `Prepare(blockSize)`).
