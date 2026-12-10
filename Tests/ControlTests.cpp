@@ -196,6 +196,20 @@ void CheckQuinticGlide()
         prev = v;
     }
     CHECK(qg.Settled() && qg.Next() == 3.0);
+
+    // The n-th sample lands, for every n: n steps of 1/n once fell just short
+    // of 1 (n = 7, 10, 30, 480) and took n + 1.
+    for (int n = 2; n <= 4096; ++n)
+    {
+        qg.Snap(0.0);
+        qg.Retarget(1.0, n);
+        for (int i = 1; i < n; ++i)
+        {
+            const double v = qg.Next();
+            CHECK(!qg.Settled() && v < 1.0);
+        }
+        CHECK(qg.Next() == 1.0 && qg.Settled());
+    }
 }
 
 void CheckPendingCrossfader()

@@ -319,7 +319,8 @@ inline double QuinticDerivative(double u) noexcept
     return 30.0 * t * t * om * om;
 }
 
-// Stateful quintic transition between endpoints over an integer sample count.
+// Stateful quintic transition between endpoints over an integer sample count:
+// after Retarget(target, n), the n-th Next() returns target exactly.
 struct QuinticGlide
 {
     double from = 0.0;
@@ -355,7 +356,9 @@ struct QuinticGlide
         if (phase >= 1.0)
             return value;
         phase += step;
-        if (phase >= 1.0)
+        // n steps of 1/n add up to just under 1 for most n (7, 10, 30, 480),
+        // which once took an extra sample; the drift is far below half a step.
+        if (phase >= 1.0 - 0.5 * step)
         {
             phase = 1.0;
             value = to;
