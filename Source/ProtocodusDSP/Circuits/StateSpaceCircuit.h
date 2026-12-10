@@ -346,20 +346,23 @@ public:
         if (activeInputCount > 0 && activeInputs == nullptr)
             return false;
 
-        activeStateCount_ = activeStateCount;
-        activeInputCount_ = activeInputCount;
         for (std::size_t i = 0; i < activeStateCount; ++i)
         {
             if (activeStates[i] >= numStates_)
                 return false;
-            activeRows_[i] = activeStates[i];
         }
         for (std::size_t c = 0; c < activeInputCount; ++c)
         {
             if (activeInputs[c] >= numInputs_)
                 return false;
-            activeInputs_[c] = activeInputs[c];
         }
+
+        activeStateCount_ = activeStateCount;
+        activeInputCount_ = activeInputCount;
+        for (std::size_t i = 0; i < activeStateCount; ++i)
+            activeRows_[i] = activeStates[i];
+        for (std::size_t c = 0; c < activeInputCount; ++c)
+            activeInputs_[c] = activeInputs[c];
 
         for (std::size_t j = 0; j < activeStateCount; ++j)
         {
@@ -386,16 +389,22 @@ public:
     // Advances the discrete state by one sample and writes `numOutputs_` outputs.
     void Process(const double* inputs, double* outputs) noexcept
     {
-        if (numStates_ == 0)
+        const std::size_t nStates = math::Min(numStates_, MaxStates);
+        const std::size_t nInputs = math::Min(numInputs_, MaxInputs);
+        const std::size_t nOutputs = math::Min(numOutputs_, MaxOutputs);
+        const std::size_t nActStates = math::Min(activeStateCount_, MaxStates);
+        const std::size_t nActInputs = math::Min(activeInputCount_, MaxInputs);
+
+        if (nStates == 0)
         {
             if (outputs != nullptr)
-                for (std::size_t o = 0; o < numOutputs_; ++o)
+                for (std::size_t o = 0; o < nOutputs; ++o)
                     outputs[o] = 0.0;
             return;
         }
 
         bool allInputsZero = true;
-        for (std::size_t k = 0; k < numInputs_; ++k)
+        for (std::size_t k = 0; k < nInputs; ++k)
         {
             const double u = (inputs != nullptr) ? inputs[k] : 0.0;
             if (u != 0.0)
@@ -405,18 +414,18 @@ public:
         if (idle_ && allInputsZero)
         {
             if (outputs != nullptr)
-                for (std::size_t o = 0; o < numOutputs_; ++o)
+                for (std::size_t o = 0; o < nOutputs; ++o)
                     outputs[o] = 0.0;
             return;
         }
 
         std::array<double, MaxStates> activeState {};
-        for (std::size_t j = 0; j < activeStateCount_; ++j)
+        for (std::size_t j = 0; j < nActStates; ++j)
             activeState[j] = state_[activeRows_[j]];
 
         std::array<double, MaxInputs> prevIn {};
         std::array<double, MaxInputs> currIn {};
-        for (std::size_t c = 0; c < activeInputCount_; ++c)
+        for (std::size_t c = 0; c < nActInputs; ++c)
         {
             const std::size_t k = activeInputs_[c];
             prevIn[c] = lastInput_[k];
@@ -427,15 +436,15 @@ public:
 
         // Vertical 2-row Double2 stepping preserves exact row accumulation order.
         std::size_t i = 0;
-        for (; i + 1 < activeStateCount_; i += 2)
+        for (; i + 1 < nActStates; i += 2)
         {
             math::Double2 sum = math::Double2::Splat(0.0);
-            for (std::size_t j = 0; j < activeStateCount_; ++j)
+            for (std::size_t j = 0; j < nActStates; ++j)
             {
                 const math::Double2 col = math::Double2::Of(activePhiCol_[j][i], activePhiCol_[j][i + 1]);
                 sum += col * math::Double2::Splat(activeState[j]);
             }
-            for (std::size_t c = 0; c < activeInputCount_; ++c)
+            for (std::size_t c = 0; c < nActInputs; ++c)
             {
                 const math::Double2 prevW = math::Double2::Of(activePrevCol_[c][i], activePrevCol_[c][i + 1]);
                 const math::Double2 currW = math::Double2::Of(activeCurrCol_[c][i], activeCurrCol_[c][i + 1]);
@@ -446,36 +455,36 @@ public:
             next[activeRows_[i]] = math::Abs(v0) < 1.0e-30 ? 0.0 : v0;
             next[activeRows_[i + 1]] = math::Abs(v1) < 1.0e-30 ? 0.0 : v1;
         }
-        if (i < activeStateCount_)
+        if (i < nActStates)
         {
             double sum = 0.0;
-            for (std::size_t j = 0; j < activeStateCount_; ++j)
+            for (std::size_t j = 0; j < nActStates; ++j)
                 sum += activePhiCol_[j][i] * activeState[j];
-            for (std::size_t c = 0; c < activeInputCount_; ++c)
+            for (std::size_t c = 0; c < nActInputs; ++c)
                 sum += activePrevCol_[c][i] * prevIn[c] + activeCurrCol_[c][i] * currIn[c];
             next[activeRows_[i]] = math::Abs(sum) < 1.0e-30 ? 0.0 : sum;
         }
 
         state_ = next;
-        for (std::size_t k = 0; k < numInputs_; ++k)
+        for (std::size_t k = 0; k < nInputs; ++k)
             lastInput_[k] = (inputs != nullptr) ? inputs[k] : 0.0;
 
         bool zeroAll = allInputsZero;
         if (zeroAll)
         {
-            for (std::size_t s = 0; s < numStates_; ++s)
+            for (std::size_t s = 0; s < nStates; ++s)
                 zeroAll = zeroAll && (state_[s] == 0.0);
         }
         idle_ = zeroAll;
 
         if (outputs != nullptr)
         {
-            for (std::size_t o = 0; o < numOutputs_; ++o)
+            for (std::size_t o = 0; o < nOutputs; ++o)
             {
                 double y = 0.0;
-                for (std::size_t s = 0; s < numStates_; ++s)
+                for (std::size_t s = 0; s < nStates; ++s)
                     y += c_[o * MaxStates + s] * state_[s];
-                for (std::size_t k = 0; k < numInputs_; ++k)
+                for (std::size_t k = 0; k < nInputs; ++k)
                     y += d_[o * MaxInputs + k] * lastInput_[k];
                 outputs[o] = y;
             }

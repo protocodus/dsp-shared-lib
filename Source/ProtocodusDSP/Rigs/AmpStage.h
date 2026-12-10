@@ -268,6 +268,8 @@ public:
                 dual->springReverb->Reset();
             dual->rig.Reset();
         }
+        if (wasBypassed && (clean.on || clean.cabinetOn) && !factorChanged)
+            ResetSpringState();
         Apply(wasBypassed || factorChanged);
         if (factorChanged)
             lastPreampFactor = EffectivePreampFactor(rig.ActiveAmp());
@@ -277,7 +279,7 @@ public:
     bool Engaged() const noexcept { return current.on || current.cabinetOn || ampMix > 0.0 || cabMix > 0.0; }
     int DelaySamples() const noexcept
     {
-        return (current.on || ampMix > 0.0) ? OversamplingDelaySamples(EffectivePreampFactor(current.amp)) : 0;
+        return current.on ? OversamplingDelaySamples(EffectivePreampFactor(current.amp)) : 0;
     }
 
     AmpRig& Rig() noexcept { return rig; }
@@ -318,6 +320,7 @@ public:
             AdvanceSpring();
 
             double wetL = 0.0, wetR = 0.0;
+            double springRev = 0.0;
             if (runCab)
             {
                 const double outScale = rig.OutputScale() * ampMix + (1.0 - ampMix);
@@ -329,7 +332,10 @@ public:
                     velocity = directVel + ampMix * (ampVelocity - directVel);
                 }
                 if (config.useSpringReverb && springReverb)
-                    velocity = ApplySpringToVelocity(*springReverb, velocity);
+                {
+                    springRev = StepSpringVelocity(*springReverb, velocity);
+                    velocity += springMixGain * kSpringVelScale * springRev;
+                }
                 double l = 0.0, r = 0.0;
                 rig.Process(velocity, l, r);
                 const double micGain = NextSingleMicGain();
@@ -348,8 +354,13 @@ public:
             else
             {
                 double directAmpOut = rig.OutputScale() * config.directOutPerSpeakerVolt * ampDirect;
-                if (runAmp && !runCab && config.useSpringReverb && springReverb)
-                    directAmpOut = ApplySpringToDirect(*springReverb, directAmpOut);
+                if (runAmp && config.useSpringReverb && springReverb)
+                {
+                    if (!runCab)
+                        directAmpOut = ApplySpringToDirect(*springReverb, directAmpOut);
+                    else
+                        directAmpOut += springMixGain * kSpringDirectScale * springRev;
+                }
                 const double directSig = dry + ampMix * (directAmpOut - dry);
                 if (!runCab)
                 {
@@ -412,6 +423,7 @@ public:
             AdvanceSpring();
 
             double wetL = 0.0, wetR = 0.0;
+            double springRevL = 0.0, springRevR = 0.0;
             if (runCab)
             {
                 const double outScaleL = rig.OutputScale() * ampMix + (1.0 - ampMix);
@@ -429,8 +441,10 @@ public:
                 }
                 if (config.useSpringReverb && springReverb && dual->springReverb)
                 {
-                    velL = ApplySpringToVelocity(*springReverb, velL);
-                    velR = ApplySpringToVelocity(*dual->springReverb, velR);
+                    springRevL = StepSpringVelocity(*springReverb, velL);
+                    springRevR = StepSpringVelocity(*dual->springReverb, velR);
+                    velL += springMixGain * kSpringVelScale * springRevL;
+                    velR += springMixGain * kSpringVelScale * springRevR;
                 }
                 double ll = 0.0, lr = 0.0, rl = 0.0, rr = 0.0;
                 rig.Process(velL, ll, lr);
@@ -459,10 +473,18 @@ public:
             {
                 double dirAmpL = rig.OutputScale() * config.directOutPerSpeakerVolt * ampDirL;
                 double dirAmpR = dual->rig.OutputScale() * config.directOutPerSpeakerVolt * ampDirR;
-                if (runAmp && !runCab && config.useSpringReverb && springReverb && dual->springReverb)
+                if (runAmp && config.useSpringReverb && springReverb && dual->springReverb)
                 {
-                    dirAmpL = ApplySpringToDirect(*springReverb, dirAmpL);
-                    dirAmpR = ApplySpringToDirect(*dual->springReverb, dirAmpR);
+                    if (!runCab)
+                    {
+                        dirAmpL = ApplySpringToDirect(*springReverb, dirAmpL);
+                        dirAmpR = ApplySpringToDirect(*dual->springReverb, dirAmpR);
+                    }
+                    else
+                    {
+                        dirAmpL += springMixGain * kSpringDirectScale * springRevL;
+                        dirAmpR += springMixGain * kSpringDirectScale * springRevR;
+                    }
                 }
                 const double directSigL = dryL + ampMix * (dirAmpL - dryL);
                 const double directSigR = dryR + ampMix * (dirAmpR - dryR);
@@ -694,12 +716,9 @@ private:
         }
     }
 
-    double ApplySpringToVelocity(reverbs::SpringReverb& tank, double velocity) const noexcept
+    double StepSpringVelocity(reverbs::SpringReverb& tank, double velocity) const noexcept
     {
-        if (springAmount <= 0.0)
-            return velocity;
-        const double rev = tank.Process(velocity / kSpringVelScale);
-        return velocity + springMixGain * kSpringVelScale * rev;
+        return springAmount > 0.0 ? tank.Process(velocity / kSpringVelScale) : 0.0;
     }
 
     double ApplySpringToDirect(reverbs::SpringReverb& tank, double directSig) const noexcept
@@ -793,6 +812,15 @@ private:
         rig.MicRoutingGains(0, l0, r0);
         dual->rig.MicRoutingGains(1, l1, r1);
 
+        // Remove constant-power pan sum (|l + r| / sqrt(l^2 + r^2) in [1, sqrt(2)])
+        // so room & cross-bleed send stays invariant across pan -1..0..+1 while preserving mic mute fades.
+        const double mag0Sq = l0 * l0 + r0 * r0;
+        const double mag1Sq = l1 * l1 + r1 * r1;
+        const double panSum0 = mag0Sq > 1.0e-24 ? math::Abs(l0 + r0) / math::Sqrt(mag0Sq) : 1.0;
+        const double panSum1 = mag1Sq > 1.0e-24 ? math::Abs(l1 + r1) / math::Sqrt(mag1Sq) : 1.0;
+        monoCabL = (mag0Sq > 1.0e-24 && panSum0 > 1.0e-12) ? (monoCabL / panSum0) : 0.0;
+        monoCabR = (mag1Sq > 1.0e-24 && panSum1 > 1.0e-12) ? (monoCabR / panSum1) : 0.0;
+
         // Opposite-side cabinet room cross-bleed (~11.5 ms, dark 2 kHz, scaled by room).
         const int readIdx = (dual->crossWrite - dual->crossDelaySamples) & (kCrossRoomMaxDelay - 1);
         const bool crossValid = dual->crossDelaySamples <= dual->crossWritten;
@@ -827,7 +855,7 @@ private:
         return m;
     }
 
-    void ApplyMicrophonesToRigs(bool force) noexcept
+    void ApplyMicrophonesToRigs(bool forceMain, bool forceDual) noexcept
     {
         const MicPlacement m0 = EffectiveMic(0);
         const MicPlacement m1 = EffectiveMic(1);
@@ -839,16 +867,15 @@ private:
             rig.SetMicrophone(1, offMic);
             dual->rig.SetMicrophone(0, offMic);
             dual->rig.SetMicrophone(1, m1);
-            if (force)
-            {
+            if (forceMain)
                 rig.SnapMicrophones();
+            if (forceDual)
                 dual->rig.SnapMicrophones();
-            }
             return;
         }
         rig.SetMicrophone(0, m0);
         rig.SetMicrophone(1, m1);
-        if (force)
+        if (forceMain)
             rig.SnapMicrophones();
     }
 
@@ -1034,7 +1061,7 @@ private:
             rig.SnapState(current.amp, slewedControls, current.cabinet);
             if (dual)
                 dual->rig.SnapState(current.amp, slewedControls, current.cabinet);
-            ApplyMicrophonesToRigs(true);
+            ApplyMicrophonesToRigs(true, true);
             if (fresh || current.room != applied.room)
             {
                 rig.SetRoom(config.useCaptureRoom ? 0.0 : current.room);
@@ -1085,7 +1112,7 @@ private:
                               || !SameMic(current.mics[1], applied.mics[1])
                               || doubleChanged;
         if (micsChanged)
-            ApplyMicrophonesToRigs(doubleChanged && current.doubleMode);
+            ApplyMicrophonesToRigs(false, doubleChanged && current.doubleMode);
 
         if (current.room != applied.room)
         {

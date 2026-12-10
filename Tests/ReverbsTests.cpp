@@ -1515,6 +1515,7 @@ void AbsorptionRelaxationCrossfadeAndBlockParity()
 
 void SpringReverbDispersionAndStability()
 {
+    static_assert(alignof(reverbs::SpringReverbConfig) <= 8, "Rack heap alignment");
     static_assert(alignof(reverbs::SpringReverb) <= 8, "Rack heap alignment");
     for (double rate : {8000.0, 44100.0, 48000.0, 96000.0, 192000.0})
     {
@@ -1542,36 +1543,102 @@ void SpringReverbDispersionAndStability()
         CHECK(tank->Process(0.0) == 0.0);
     }
 
-    // Helical dispersion check at 48 kHz: group-delay peak near 3.4-4.2 kHz
-    // arrives measurably later than low-frequency (< 400 Hz) energy on an impulse.
-    auto tank = std::make_unique<reverbs::SpringReverb>();
-    tank->Prepare(kRate);
-    std::vector<double> ir(static_cast<size_t>(0.20 * kRate), 0.0);
-    for (size_t n = 0; n < ir.size(); ++n)
-        ir[n] = tank->Process(n == 0 ? 0.6 : 0.0);
-    auto energyWeightedMs = [&](double f0, double q) {
-        filters::Biquad bp = filters::Design(filters::Shape::BandPass, f0, q, 0.0, kRate);
-        double num = 0.0, den = 0.0;
-        const size_t windowStart = static_cast<size_t>(0.025 * kRate);
-        const size_t windowEnd = static_cast<size_t>(0.058 * kRate);
-        for (size_t n = 0; n < windowEnd; ++n)
-        {
-            const double v = bp.Process(ir[n]);
-            if (n < windowStart)
-                continue;
-            const double e = v * v;
-            const double ms = 1000.0 * static_cast<double>(n) / kRate;
-            num += ms * e;
-            den += e;
-        }
-        return num / std::fmax(den, 1.0e-18);
+    // Sample-rate-invariant helical dispersion check across 44.1 / 48 / 96 kHz:
+    // group-delay peak near 3.5-4.3 kHz arrives measurably later than < 500 Hz
+    // energy on an impulse and stays consistent across host sample rates.
+    auto measureDispersionDeltaMs = [&](double sr) {
+        auto t = std::make_unique<reverbs::SpringReverb>();
+        t->Prepare(sr);
+        std::vector<double> ir(static_cast<size_t>(0.20 * sr), 0.0);
+        for (size_t n = 0; n < ir.size(); ++n)
+            ir[n] = t->Process(n == 0 ? 0.6 : 0.0);
+        auto energyWeightedMs = [&](double f0, double q) {
+            filters::Biquad bp = filters::Design(filters::Shape::BandPass, f0, q, 0.0, sr);
+            double num = 0.0, den = 0.0;
+            const size_t windowStart = static_cast<size_t>(0.025 * sr);
+            const size_t windowEnd = static_cast<size_t>(0.058 * sr);
+            for (size_t n = 0; n < windowEnd; ++n)
+            {
+                const double v = bp.Process(ir[n]);
+                if (n < windowStart)
+                    continue;
+                const double e = v * v;
+                const double ms = 1000.0 * static_cast<double>(n) / sr;
+                num += ms * e;
+                den += e;
+            }
+            return num / std::fmax(den, 1.0e-18);
+        };
+        const double lowMs = energyWeightedMs(450.0, 0.9);
+        const double highMs = energyWeightedMs(3800.0, 2.0);
+        std::printf("SpringReverb centroids @%.0f Hz: 450 Hz=%.2f ms, 3.8 kHz=%.2f ms (delta=%.2f ms)\n",
+                    sr, lowMs, highMs, highMs - lowMs);
+        CHECK(highMs > lowMs + 2.5);
+        return highMs - lowMs;
     };
-    const double lowCentroidMs = energyWeightedMs(450.0, 0.9);
-    const double dispCentroidMs = energyWeightedMs(3800.0, 2.0);
-    std::printf("SpringReverb centroids @48k: 450 Hz=%.2f ms, 3.8 kHz=%.2f ms\n", lowCentroidMs, dispCentroidMs);
-    CHECK(dispCentroidMs > lowCentroidMs + 2.5);
+    const double d44 = measureDispersionDeltaMs(44100.0);
+    const double d48 = measureDispersionDeltaMs(48000.0);
+    const double d96 = measureDispersionDeltaMs(96000.0);
+    CHECK(std::fabs(d44 - d48) < 1.2 && std::fabs(d96 - d48) < 1.2);
+
+    // RT60 decay control & ProcessBlock parity + live SetConfig stability.
+    {
+        auto renderLateRms = [](double decaySec) {
+            auto t = std::make_unique<reverbs::SpringReverb>();
+            reverbs::SpringReverbConfig cfg;
+            cfg.decaySeconds = decaySec;
+            t->Prepare(cfg, kRate);
+            const int total = static_cast<int>(2.0 * kRate);
+            double sq = 0.0;
+            int count = 0;
+            for (int n = 0; n < total; ++n)
+            {
+                const double x = (n < 240) ? 0.5 * std::sin(2.0 * kPi * 1000.0 * n / kRate) : 0.0;
+                const double y = t->Process(x);
+                if (n >= static_cast<int>(1.2 * kRate))
+                {
+                    sq += y * y;
+                    ++count;
+                }
+            }
+            return std::sqrt(sq / std::max(1, count));
+        };
+        const double shortTail = renderLateRms(1.2);
+        const double longTail = renderLateRms(3.2);
+        std::printf("SpringReverb RT60 late tail (1.2-2.0 s): short=%.3e, long=%.3e\n", shortTail, longTail);
+        CHECK(longTail > 3.0 * shortTail);
+
+        auto tScalar = std::make_unique<reverbs::SpringReverb>();
+        auto tBlock = std::make_unique<reverbs::SpringReverb>();
+        reverbs::SpringReverbConfig highDrip;
+        highDrip.drip = 0.95;
+        tScalar->Prepare(highDrip, kRate);
+        tBlock->Prepare(highDrip, kRate);
+        std::vector<float> in(512, 0.0f), outBlock(512, 0.0f);
+        for (int n = 0; n < 128; ++n)
+            in[static_cast<size_t>(n)] = static_cast<float>(0.4 * std::sin(2.0 * kPi * 880.0 * n / kRate));
+        tBlock->ProcessBlock(in.data(), outBlock.data(), 512);
+        double maxDiff = 0.0;
+        for (int n = 0; n < 512; ++n)
+        {
+            const float ref = static_cast<float>(tScalar->Process(static_cast<double>(in[static_cast<size_t>(n)])));
+            maxDiff = std::max(maxDiff, static_cast<double>(std::fabs(ref - outBlock[static_cast<size_t>(n)])));
+        }
+        CHECK(maxDiff < 1.0e-7);
+
+        reverbs::SpringReverbConfig lowDrip = highDrip;
+        lowDrip.drip = 0.05;
+        lowDrip.toneHz = 2400.0;
+        tBlock->SetConfig(lowDrip);
+        tBlock->ProcessBlock(in.data(), outBlock.data(), 512);
+        for (float v : outBlock)
+            CHECK(std::isfinite(v));
+    }
 
     // Silence sleep check (~5.5 s)
+    auto tank = std::make_unique<reverbs::SpringReverb>();
+    tank->Prepare(kRate);
+    (void)tank->Process(0.6);
     for (int n = 0; n < static_cast<int>(5.5 * kRate); ++n)
         (void)tank->Process(0.0);
     CHECK(tank->IsResting());

@@ -1569,6 +1569,172 @@ void AmpStageCaptureRoomMode()
     }
 }
 
+void CommercialReleaseFixesTests()
+{
+    rigs::AmpStageConfig cfg {};
+    cfg.ampVoltsPerInput = 1.0;
+    cfg.outputVoltsPerPascal = 0.25;
+    cfg.directOutPerSpeakerVolt = 0.25;
+    cfg.directCabinetVoltsPerInput = 0.5;
+    cfg.useCaptureRoom = true;
+    cfg.useSpringReverb = true;
+    cfg.monoSingleMic = true;
+    cfg.enableDualMono = true;
+    cfg.warmSeconds = 0.0;
+    cfg.fadeSeconds = 0.01;
+    cfg.controlSmoothSeconds = 0.015;
+
+    // 1. DelaySamples drops to 0 immediately when amp turns off (even while ampMix fades).
+    {
+        auto stage = std::make_unique<rigs::AmpStage>();
+        stage->Prepare(48000.0, cfg);
+        rigs::AmpStageSettings s;
+        s.on = true;
+        s.cabinetOn = true;
+        s.oversampling = 2;
+        s.amp = rigs::Amp::HotRod;
+        stage->SetSettings(s);
+        float in = 0.1f, l = 0.0f, r = 0.0f;
+        for (int n = 0; n < 64; ++n)
+            stage->Process(&in, &l, &r, 1);
+        CHECK(stage->DelaySamples() > 0);
+        s.on = false;
+        stage->SetSettings(s);
+        stage->Process(&in, &l, &r, 1); // mid-fade: ampMix > 0, current.on == false
+        CHECK(stage->DelaySamples() == 0);
+    }
+
+    // 2. Toggling cabinetOn Off -> On with active Spring reverb has no 1-sample step click.
+    {
+        auto stage = std::make_unique<rigs::AmpStage>();
+        stage->Prepare(48000.0, cfg);
+        rigs::AmpStageSettings s;
+        s.on = true;
+        s.cabinetOn = false;
+        s.oversampling = 1;
+        s.amp = rigs::Amp::HotRod;
+        s.controls = {0, 0.4, 0.5, 0.5, 0.5, 0.5, 0.6, 0.5};
+        s.spring = 0.85;
+        s.room = 0.0;
+        stage->SetSettings(s);
+        stage->Reset();
+        float lastL = 0.0f;
+        for (int n = 0; n < 4800; ++n)
+        {
+            const float x = (n < 2400) ? static_cast<float>(0.4 * std::sin(2.0 * kPi * 196.0 * n / 48000.0)) : 0.0f;
+            float l = 0.0f, r = 0.0f;
+            stage->Process(&x, &l, &r, 1);
+            lastL = l;
+        }
+        // Now decaying spring tail with dry input = 0: engage cabinet.
+        s.cabinetOn = true;
+        stage->SetSettings(s);
+        float firstCabL = 0.0f, secondCabL = 0.0f, r = 0.0f;
+        const float zero = 0.0f;
+        stage->Process(&zero, &firstCabL, &r, 1);
+        stage->Process(&zero, &secondCabL, &r, 1);
+        const float jump = std::fabs(firstCabL - lastL);
+        const float maxPreCab = std::fabs(lastL);
+        std::printf("Cab Off->On spring toggle: lastL=%.5f firstCabL=%.5f jump=%.5f\n",
+                    lastL, firstCabL, jump);
+        CHECK(maxPreCab > 1.0e-4f);
+        CHECK(jump < 0.15f * maxPreCab + 1.0e-4f);
+    }
+
+    // 3. Bypassing completely and waking later resets stale spring reverb tail.
+    {
+        auto runBypassWake = [&](bool exciteBeforeBypass) {
+            auto stage = std::make_unique<rigs::AmpStage>();
+            stage->Prepare(48000.0, cfg);
+            rigs::AmpStageSettings s;
+            s.on = true;
+            s.cabinetOn = true;
+            s.oversampling = 1;
+            s.amp = rigs::Amp::HotRod;
+            s.spring = 0.9;
+            s.room = 0.0;
+            stage->SetSettings(s);
+            stage->Reset();
+            for (int n = 0; n < 2400; ++n)
+            {
+                const float x = exciteBeforeBypass
+                    ? static_cast<float>(0.5 * std::sin(2.0 * kPi * 220.0 * n / 48000.0))
+                    : 0.0f;
+                float l = 0.0f, r = 0.0f;
+                stage->Process(&x, &l, &r, 1);
+            }
+            s.on = false;
+            s.cabinetOn = false;
+            stage->SetSettings(s);
+            for (int n = 0; n < 1000; ++n)
+            {
+                const float zero = 0.0f;
+                float l = 0.0f, r = 0.0f;
+                stage->Process(&zero, &l, &r, 1);
+            }
+            CHECK(!stage->Engaged());
+            s.on = true;
+            s.cabinetOn = true;
+            stage->SetSettings(s);
+            std::vector<float> out(2400);
+            for (int n = 0; n < 2400; ++n)
+            {
+                const float zero = 0.0f;
+                float r = 0.0f;
+                stage->Process(&zero, &out[static_cast<std::size_t>(n)], &r, 1);
+            }
+            return out;
+        };
+        const auto silentWake = runBypassWake(false);
+        const auto excitedWake = runBypassWake(true);
+        float maxSpringDiff = 0.0f;
+        for (std::size_t n = 0; n < silentWake.size(); ++n)
+            maxSpringDiff = std::max(maxSpringDiff, std::fabs(excitedWake[n] - silentWake[n]));
+        std::printf("Bypass wakeup spring diff max=%.3e\n", maxSpringDiff);
+        CHECK(maxSpringDiff < 1.0e-5f);
+    }
+
+    // 4. ProcessDual room send is invariant when panning Left Mic from -1.0 to 0.0.
+    // Right Mic stays on at pan=+1 (l1=0, r1=1), so Left output isolates l0 * revL:
+    // invariant room send makes rmsL(panL=0) * sqrt(2) match rmsL(panL=-1) within 0.05 dB.
+    {
+        auto measureDualRoomTailLeft = [&](double panL) {
+            auto stage = std::make_unique<rigs::AmpStage>();
+            stage->Prepare(48000.0, cfg);
+            rigs::AmpStageSettings s;
+            s.on = true;
+            s.cabinetOn = true;
+            s.oversampling = 1;
+            s.amp = rigs::Amp::BritishCrunch;
+            s.controls = {1, 0.5, 0.5, 0.5, 0.5, 0.5, 0.6, 0.5};
+            s.doubleMode = true;
+            s.room = 0.85;
+            s.spring = 0.0;
+            s.mics[0] = {true, 5, 0.0, 0.05, 0.0, 1.0, panL, false};
+            s.mics[1] = {true, 5, 0.0, 0.05, 0.0, 1.0, 1.0, false};
+            stage->SetSettings(s);
+            stage->Reset();
+            double sumSqL = 0.0;
+            for (int n = 0; n < 19200; ++n)
+            {
+                const float xL = (n < 4800) ? static_cast<float>(0.4 * std::sin(2.0 * kPi * 196.0 * n / 48000.0)) : 0.0f;
+                const float xR = 0.0f;
+                float outL = 0.0f, outR = 0.0f;
+                stage->ProcessDual(&xL, &xR, &outL, &outR, 1);
+                if (n >= 9600)
+                    sumSqL += static_cast<double>(outL) * outL;
+            }
+            return std::sqrt(sumSqL / 9600.0);
+        };
+        const double rmsHard = measureDualRoomTailLeft(-1.0);
+        const double rmsCenterComp = measureDualRoomTailLeft(0.0) * std::sqrt(2.0);
+        const double dbDiff = 20.0 * std::log10(std::max(1.0e-12, rmsCenterComp) / std::max(1.0e-12, rmsHard));
+        std::printf("DualMode room send pan invariance: hardL=%.3e center*sqrt2=%.3e diff=%.4f dB\n",
+                    rmsHard, rmsCenterComp, dbDiff);
+        CHECK(rmsHard > 1.0e-4 && std::fabs(dbDiff) < 0.05);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1586,5 +1752,6 @@ int main()
     LowCpuHybridAndAdaptiveLeadModes();
     CleanHeadroomAndDriveDistinction();
     AmpStageCaptureRoomMode();
+    CommercialReleaseFixesTests();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Rigs");
 }
