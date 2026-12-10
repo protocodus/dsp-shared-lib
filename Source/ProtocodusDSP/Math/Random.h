@@ -72,7 +72,8 @@ struct Ziggurat
     double density[kLayers + 1] = {}; // exp(-edge^2 / 2)
     double core[kLayers] = {};        // edge[i + 1] / edge[i]: below it a layer always accepts
 
-    // Standard normal (mean 0, variance 1) from any 64-bit uniform bit generator.
+    // Standard normal (mean 0, variance 1) from any uniform bit generator of
+    // 64-bit words, or of 32-bit words (two to a word).
     template <typename NextWord>
     static double Gaussian(NextWord&& nextWord) noexcept;
 
@@ -105,6 +106,24 @@ constexpr Ziggurat MakeZiggurat() noexcept
 
 inline constexpr Ziggurat kZiggurat = MakeZiggurat();
 
+// The next 64-bit word from a generator of 64-bit words, or two draws of one
+// that returns 32 (an xorshift32), high word first. Cast alone, a 32-bit word
+// left the top bits, which set the abscissa, at 0, and every Gaussian came
+// out within 1e-9 of 0. A 32-bit generator must fill all 32 bits.
+template <typename NextWord>
+inline std::uint64_t NextWord64(NextWord& next) noexcept
+{
+    constexpr std::size_t bytes = sizeof(decltype(next()));
+    static_assert(bytes == 8 || bytes == 4, "the ziggurat needs a generator of 64-bit or 32-bit words");
+    if constexpr (bytes == 8)
+        return static_cast<std::uint64_t>(next());
+    else
+    {
+        const std::uint64_t high = static_cast<std::uint32_t>(next());
+        return (high << 32) | static_cast<std::uint32_t>(next());
+    }
+}
+
 // A layer from the word's low 7 bits and a signed abscissa from its top 53:
 // (j + 1/2) / 2^52 in (-1, 1), symmetric, never 0.
 struct ZigguratProposal
@@ -134,7 +153,7 @@ PROTOCODUSDSP_NOINLINE inline double GaussianBeyondCore(std::uint64_t word, Next
     {
         if (attempt > 0)
         {
-            p = Propose(static_cast<std::uint64_t>(more()));
+            p = Propose(NextWord64(more));
             if (Abs(p.u) < z.core[p.layer])
                 return p.u * z.edge[p.layer];
         }
@@ -145,8 +164,8 @@ PROTOCODUSDSP_NOINLINE inline double GaussianBeyondCore(std::uint64_t word, Next
             double excess = 0.0;
             for (int proposal = 0; proposal < 16; ++proposal)
             {
-                excess = -Log(OpenUnit(static_cast<std::uint64_t>(more()))) / Ziggurat::kTail;
-                if (-2.0 * Log(OpenUnit(static_cast<std::uint64_t>(more()))) >= excess * excess)
+                excess = -Log(OpenUnit(NextWord64(more))) / Ziggurat::kTail;
+                if (-2.0 * Log(OpenUnit(NextWord64(more))) >= excess * excess)
                     break;
             }
             return Copysign(Ziggurat::kTail + excess, p.u);
@@ -155,7 +174,7 @@ PROTOCODUSDSP_NOINLINE inline double GaussianBeyondCore(std::uint64_t word, Next
         // within the layer, accepted under the curve.
         x = p.u * z.edge[p.layer];
         const double height = z.density[p.layer]
-                              + OpenUnit(static_cast<std::uint64_t>(more())) * (z.density[p.layer + 1] - z.density[p.layer]);
+                              + OpenUnit(NextWord64(more)) * (z.density[p.layer + 1] - z.density[p.layer]);
         if (height < Exp(-0.5 * x * x))
             return x;
     }
@@ -167,7 +186,7 @@ PROTOCODUSDSP_NOINLINE inline double GaussianBeyondCore(std::uint64_t word, Next
 template <typename NextWord>
 inline double Ziggurat::Gaussian(NextWord&& nextWord) noexcept
 {
-    const std::uint64_t word = static_cast<std::uint64_t>(nextWord());
+    const std::uint64_t word = detail::NextWord64(nextWord);
     const detail::ZigguratProposal p = detail::Propose(word);
     if (Abs(p.u) < detail::kZiggurat.core[p.layer])
         return p.u * detail::kZiggurat.edge[p.layer];

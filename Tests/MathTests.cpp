@@ -561,6 +561,27 @@ void Randomness()
     CHECK(std::fabs(zigMoments[0] / kGaussians) < 5.0 / std::sqrt(static_cast<double>(kGaussians)));
     CHECK(std::fabs(zigMoments[1] / kGaussians - 1.0) < 5.0 * std::sqrt(2.0 / kGaussians));
 
+    // A 32-bit generator (xorshift32) takes two draws a word; cast to 64 bits
+    // alone, its words once gave variance 8e-20, silence.
+    std::uint32_t x32 = 2463534242u;
+    const auto xorshift32 = [&x32]() noexcept {
+        x32 ^= x32 << 13;
+        x32 ^= x32 >> 17;
+        x32 ^= x32 << 5;
+        return x32;
+    };
+    double narrowMoments[2] = {};
+    for (int i = 0; i < kGaussians; ++i)
+    {
+        const double x = m::Ziggurat::Gaussian(xorshift32);
+        narrowMoments[0] += x;
+        narrowMoments[1] += x * x;
+    }
+    std::printf("Gaussian from xorshift32: mean %.2e, variance %.5f\n", narrowMoments[0] / kGaussians,
+                narrowMoments[1] / kGaussians);
+    CHECK(std::fabs(narrowMoments[0] / kGaussians) < 5.0 / std::sqrt(static_cast<double>(kGaussians)));
+    CHECK(std::fabs(narrowMoments[1] / kGaussians - 1.0) < 5.0 * std::sqrt(2.0 / kGaussians));
+
     // Random::Gaussian deterministic reproduction.
     m::Random g1(12345), g2(12345);
     for (int i = 0; i < 64; ++i)
