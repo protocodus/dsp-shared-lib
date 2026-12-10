@@ -130,9 +130,10 @@ inline double LogEdge(double x) noexcept { return x == 0.0 ? -kInfinity : (x > 0
 
 // x = n pi/2 + r + rLo with |r| <= pi/4 and rLo below r's last bit: fdlibm's
 // medium reduction, pi/2 in 33-bit parts whose products with n are exact
-// while |n| < 2^20, that is |x| < 1.6e6, and r + rLo good to 118 bits
-// there however close x comes to a multiple of pi/2. Beyond that the result
-// degrades, and from 2^51 n means nothing.
+// while |n| < 2^20, that is |x| < 1.6e6, and r + rLo within 2^-100 of
+// x - n pi/2 there, which is near r's last bit only where x comes within
+// 1e-12 of a multiple of pi/2. Beyond that the result degrades, and from
+// 2^51 n means nothing.
 inline double ReduceHalfPi(double x, std::int64_t& n, double& rLo) noexcept
 {
     double nf = 0.0;
@@ -204,7 +205,7 @@ inline double TwiceAtanh(double s) noexcept
                      + z * (1.0 / 19.0 + z * (1.0 / 21.0)))))))))));
 }
 
-// Single-precision atan(|x|) on [0, +inf), within 2 ulp.
+// Single-precision atan(|x|) on [0, +inf), within 3 ulp.
 inline float AtanPositiveF(float a) noexcept
 {
     float base = 0.0f;
@@ -293,7 +294,7 @@ inline double Exp(double x) noexcept
     return detail::FromExp2Table(k, p);
 }
 
-// Natural logarithm, within 0.75 ulp: log(x) = e ln 2 + log(c) + log(1 + u),
+// Natural logarithm, within 0.76 ulp: log(x) = e ln 2 + log(c) + log(1 + u),
 // summed so that only the last addition rounds. -infinity at 0, NaN below.
 inline double Log(double x) noexcept
 {
@@ -306,7 +307,7 @@ inline double Log(double x) noexcept
     return sum + (carry + (r.e * detail::kLn2Lo + r.lo + detail::Log1pTail(r.u)));
 }
 
-// Base-2 logarithm, within 0.85 ulp, as Log with the table's log2(c) and
+// Base-2 logarithm, within 0.9 ulp, as Log with the table's log2(c) and
 // u log2(e) taken in two parts so that its rounding does not reach the sum.
 inline double Log2(double x) noexcept
 {
@@ -494,8 +495,9 @@ inline double Atan2(double y, double x) noexcept
     return Copysign(Copysign(1.0, x) < 0.0 ? kPi - angle : angle, y);
 }
 
-// Sine and cosine in radians, within 0.8 ulp for |x| < 1.6e6 (see
-// ReduceHalfPi); NaN at infinity. SinCos gives both for one reduction.
+// Sine and cosine in radians, within 0.8 ulp for |x| < 1.6e6, and 1.1 ulp
+// where the result is below 1e-12 and the reduction's last bits reach it
+// (see ReduceHalfPi); NaN at infinity. SinCos gives both for one reduction.
 // Outside that domain the error grows (6.6e-10 from 2^23, 0.125 at 2^50),
 // and from 2^52 the result is meaningless and can leave [-1, 1]
 // (Sin(1e20) = 2.7e27): reduce a growing phase first, or use SinTurns.
@@ -569,7 +571,7 @@ inline double SinTurnsFast(double p) noexcept
 }
 inline double CosTurnsFast(double p) noexcept { return SinTurnsFast(p + 0.25); }
 
-// Tangent in radians, within 1.4 ulp below pi/4, where a filter's prewarp
+// Tangent in radians, within 1.6 ulp below pi/4, where a filter's prewarp
 // tan(pi fc / fs) mostly falls and there is no reduction, and 2.5 ulp beyond
 // for |x| < 1.6e6. Beyond that it degrades as Sin does, and from 2^52 the
 // result is meaningless.
@@ -625,7 +627,8 @@ inline double Expm1(double x) noexcept
     return Exp(x) - 1.0;
 }
 
-// Base-10 logarithm and exponential, within 1 ulp across the normal range.
+// Base-10 logarithm, within 1.6 ulp across the normal range: Log2's error,
+// scaled by log10(2), can span up to two of the result's ulps.
 inline double Log10(double x) noexcept
 {
     if (!(x > 0.0 && x < detail::kInfinity))
@@ -635,6 +638,7 @@ inline double Log10(double x) noexcept
     return yHi * detail::kLog10_2Hi + ((y - yHi) * detail::kLog10_2Hi + y * detail::kLog10_2Lo);
 }
 
+// 10^x, within 1 ulp across the normal range.
 inline double Exp10(double x) noexcept
 {
     if (!(x > -307.65265556858878))
@@ -673,7 +677,8 @@ inline double Sinh(double x) noexcept
     return Copysign((0.5 * half) * half, x);
 }
 
-// Inverse hyperbolic sine, within 2 ulp.
+// Inverse hyperbolic sine, within 5 ulp: Log1p's error, largest where
+// its argument nears 0.25 (|x| near 0.22).
 inline double Asinh(double x) noexcept
 {
     if (x != x || x == 0.0)
@@ -691,7 +696,8 @@ inline double Asinh(double x) noexcept
     return Copysign(result, x);
 }
 
-// Inverse hyperbolic tangent for |x| <= 1, within 2 ulp.
+// Inverse hyperbolic tangent for |x| <= 1, within 3.1 ulp: Log1p's error,
+// largest just above 0.1716, where Log1p takes over from the series.
 inline double Atanh(double x) noexcept
 {
     if (x != x || x == 0.0)
@@ -706,7 +712,8 @@ inline double Atanh(double x) noexcept
     return Copysign(0.5 * Log1p((2.0 * a) / (1.0 - a)), x);
 }
 
-// Arcsine on [-1, 1], within 3 ulp.
+// Arcsine on [-1, 1], within 3.5 ulp, most just above |x| = 0.5, where the
+// result, pi/2 - 2 atan(...), is half of 2 atan(...) and carries its error.
 inline double Asin(double x) noexcept
 {
     if (x != x || x == 0.0)
@@ -865,7 +872,9 @@ inline double Erfc(double x) noexcept
     return x < 0.0 ? 2.0 - pos : pos;
 }
 
-// Single-precision fast overloads (within 1.5 ulp in float).
+// Single-precision fast overloads, each within the float ulps beside it.
+
+// 2^x, within 1.5 ulp.
 inline float Exp2(float x) noexcept
 {
     if (!(x >= -150.0f))
@@ -885,6 +894,7 @@ inline float Exp2(float x) noexcept
     return (p * s1) * s2;
 }
 
+// e^x, within 1.5 ulp.
 inline float Exp(float x) noexcept
 {
     if (!(x > -104.0f))
@@ -904,6 +914,8 @@ inline float Exp(float x) noexcept
     return (p * s1) * s2;
 }
 
+// Natural logarithm, within 2.9 ulp, most for x from 0.71 to 1.41, where
+// the series' float rounding is the whole result.
 inline float Log(float x) noexcept
 {
     if (!(x > 0.0f && x < detail::kInfinityF))
@@ -913,6 +925,7 @@ inline float Log(float x) noexcept
     return ef * 0.693145751953125f + (ef * 1.4286068203094173e-06f + logM);
 }
 
+// Base-2 logarithm, within 4 ulp: Log's error and log2(e)'s rounding.
 inline float Log2(float x) noexcept
 {
     if (!(x > 0.0f && x < detail::kInfinityF))
@@ -922,6 +935,10 @@ inline float Log2(float x) noexcept
     return ef + logM * static_cast<float>(kLog2e);
 }
 
+// Sine and cosine for |x| < 1.6e6 (beyond, as the double SinCos), within
+// 2.1 ulp where the result is at least 1/1024 and 8.9e-8 absolute
+// everywhere: near a zero the reduction's float rounding is more than a
+// small result's ulp.
 inline void SinCos(float x, float& s, float& c) noexcept
 {
     if (!IsFinite(x))
@@ -960,7 +977,7 @@ inline void SinCos(float x, float& s, float& c) noexcept
 }
 
 // Modified Bessel function of the first kind, order zero: I_0(x), within
-// 3e-15 up to 60 and 5e-14 (the terms' rounding adding up) to 713.98, where
+// 5e-15 up to 60 and 5e-14 (the terms' rounding adding up) to 713.98, where
 // it overflows to infinity. Used by
 // Kaiser-windowed FIR/interpolation table design at setup time. The series
 // needs about x/1.5 terms for large x (480 at 713), so the cap is set where
@@ -978,6 +995,7 @@ inline double BesselI0(double x) noexcept
     return sum;
 }
 
+// Four-quadrant arctangent, within 3.5 ulp.
 inline float Atan2(float y, float x) noexcept
 {
     if (x != x || y != y)
