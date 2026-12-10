@@ -400,10 +400,10 @@ struct EmphasisFilter
     filters::OnePoleSection preLF, preHF, deLF, deHF;
     Biquad  hfRecordTrim;
 
+    // Coefficients only: the filters keep their state, so a change while
+    // playing does not click. Reset() clears it.
     void Configure(double fsOs, TapeSpeed speed, EmphasisStandard std, double hfRecordDial) noexcept
     {
-        preLF.Reset(); preHF.Reset(); deLF.Reset(); deHF.Reset(); hfRecordTrim.Reset();
-
         // [estimate] +/-4 dB HF record EQ calibration trim around 6.5 kHz
         const double recGainDb = (hfRecordDial - 5.0) * 0.8;
         hfRecordTrim.SetHighShelf(fsOs, 6500.0, recGainDb, 0.707);
@@ -455,10 +455,9 @@ struct ComplementarySplit3
     Allpass1 ap1;
     Allpass2 ap2;
 
+    // Coefficients only, as EmphasisFilter::Configure; Reset() clears the state.
     void Prepare(double fsOs, double fc) noexcept
     {
-        ap1.Reset();
-        ap2.Reset();
         const double t = math::Tan(math::kPi * math::Clamp(fc, 20.0, fsOs * 0.45) / fsOs);
         ap1.a = (t - 1.0) / (t + 1.0);
         ap2.SetFreqQ(fsOs, fc, 1.0);
@@ -516,16 +515,22 @@ struct JilesAthertonCore
 
     void Prepare(double sampleRateOs, const FormulationSpec& spec, double biasNorm) noexcept
     {
+        Configure(sampleRateOs, spec, biasNorm);
+        Reset();
+    }
+
+    // Prepare without clearing the magnetisation and the filters' state, for a
+    // parameter change while playing.
+    void Configure(double sampleRateOs, const FormulationSpec& spec, double biasNorm) noexcept
+    {
         fsOs   = sampleRateOs;
         msBase = spec.saturationMs;
         aBase  = spec.anhystereticA;
         kBase  = spec.coercivityK;
         cBase  = spec.reversibilityC;
-        m      = 0.0;
-        hPrev  = 0.0;
-        dcBlock.Reset();
+        const double env = envFollower.env;
         envFollower.Prepare(fsOs, 2.5, 45.0);
-        dynHfShelf.Reset();
+        envFollower.env = env;
         dcBlock.SetDcBlocker(fsOs, 3.0);
         UpdateBias(biasNorm);
         dynHfShelf.SetLowPass(fsOs, baseHfCutHz);
@@ -621,10 +626,9 @@ struct HeadContourFilter
     Biquad  bumpDip;
     filters::OnePoleSection gapLoss;
 
+    // Coefficients only, as EmphasisFilter::Configure; Reset() clears the state.
     void Configure(double fsOs, TapeSpeed speed, bool isSync, double bumpFreqScale = 1.0) noexcept
     {
-        bumpPrimary.Reset(); bumpDip.Reset(); gapLoss.Reset();
-
         // [reported] Multi-track 2-inch head contour frequencies scale linearly with tape speed.
         double fBump = 68.0, gainBump = 1.6, qBump = 1.4;
         double fDip  = 153.0, gainDip = -0.5, qDip = 1.7;
@@ -899,9 +903,9 @@ struct StereoCrosstalk
     filters::OnePoleSection hpL, hpR;
     double bleedGain = 0.0;
 
+    // Coefficients only, as EmphasisFilter::Configure; Reset() clears the state.
     void Prepare(double fs1x, double crosstalkDb = -58.0) noexcept
     {
-        hpL.Reset(); hpR.Reset();
         hpL.SetHighPass(fs1x, 1200.0);
         hpR.SetHighPass(fs1x, 1200.0);
         bleedGain = (crosstalkDb <= -119.0) ? 0.0 : math::DecibelsToGain(crosstalkDb);
@@ -991,6 +995,9 @@ public:
         amSmooth.Prepare(fs1x, 25.0, currentParams.amFlutterDepth);
 
         SetParameters(currentParams);
+        for (auto& c : channels)
+            ClearReconfigured(c);
+        crosstalk.Reset();
         inGainSmooth.Snap(inGainSmooth.target);
         outGainSmooth.Snap(outGainSmooth.target);
     }
@@ -1081,8 +1088,11 @@ public:
                 c.noiseHum.humOsc.Prepare(fs1x, math::Clamp(p.mainsHz, 40.0, 70.0), (ch & 1) ? 0.35 : 0.0);
             }
 
+            // These four, and the crosstalk below, keep their state through a
+            // parameter change (clearing it clicked on every change), unless
+            // the oversampling rate changed.
             c.emphasis.Configure(fsOs, p.speed, p.emphasis, hfRec);
-            c.jaCore.Prepare(fsOs, spec, math::Clamp(p.bias + c.offsets.biasDelta, -1.0, 1.0));
+            c.jaCore.Configure(fsOs, spec, math::Clamp(p.bias + c.offsets.biasDelta, -1.0, 1.0));
             c.headContour.Configure(fsOs, p.speed, isSync, c.offsets.headBumpScale);
             if (pathChanged)
                 c.calEq.Reset();
@@ -1090,6 +1100,8 @@ public:
 
             const double hfCrossHz = math::Clamp(3800.0 * speedFactor * (1.0 - 0.18 * p.bias), 1800.0, 8500.0);
             c.hfSplit.Prepare(fsOs, hfCrossHz);
+            if (osChanged)
+                ClearReconfigured(c);
             c.hfClipThresh = spec.hfClipThreshold * (1.0 - 0.22 * p.bias) * speedFactor;
 
             c.formulaSpec = spec;
@@ -1275,6 +1287,16 @@ private:
         FormulationSpec         formulaSpec{};
         double                  hfClipThresh = 0.85;
     };
+
+    // The state SetParameters keeps: cleared when the machine is prepared or
+    // its oversampling rate changes, where the old state belongs to another rate.
+    static void ClearReconfigured(ChannelState& c) noexcept
+    {
+        c.emphasis.Reset();
+        c.jaCore.Reset();
+        c.headContour.Reset();
+        c.hfSplit.Reset();
+    }
 
     inline double ProcessChannelOversampled(ChannelState& c, double x,
                                             bool isInputOnly, bool isPhysical) noexcept

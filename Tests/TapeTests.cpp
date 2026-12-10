@@ -418,6 +418,67 @@ void CheckPeakingEqRetune()
     CHECK(std::fabs(previous - amplitude) < 1.0e-9);
 }
 
+// A parameter change while playing must not clear the emphasis, the core, the
+// head contour or the HF split: each SetParameters once did, which clicked.
+// Setting the same parameters again changes nothing, bit for bit, and a small
+// bias change steps no further than the tone itself does.
+void CheckParameterChangeKeepsState()
+{
+    Parameters p;
+    p.noiseEnabled = false;
+    p.wowFlutterDepth = 0.0;
+    p.amFlutterDepth = 0.0;
+    constexpr int kBlock = 480, kBlocks = 20, kChange = 10;
+    for (const EngineMode engine : { EngineMode::Physical, EngineMode::Behavioral })
+    {
+        p.engine = engine;
+        p.bias = 0.0;
+        TapeMachine steady, same, retuned;
+        for (TapeMachine* tape : { &steady, &same, &retuned })
+        {
+            tape->Prepare(48000.0);
+            tape->SetParameters(p);
+        }
+        std::vector<float> a(kBlock), b(kBlock), c(kBlock), al(kBlock), bl(kBlock), cl(kBlock);
+        bool identical = true;
+        double steadyStep = 0.0, changeStep = 0.0;
+        float lastC = 0.0f;
+        for (int block = 0; block < kBlocks; ++block)
+        {
+            if (block == kChange)
+            {
+                same.SetParameters(p);
+                Parameters q = p;
+                q.bias = 0.05;
+                retuned.SetParameters(q);
+            }
+            for (int i = 0; i < kBlock; ++i)
+            {
+                const float x = static_cast<float>(0.3 * std::sin(2.0 * kPi * 440.0 * (block * kBlock + i) / 48000.0));
+                a[static_cast<std::size_t>(i)] = b[static_cast<std::size_t>(i)] = c[static_cast<std::size_t>(i)] = x;
+                al[static_cast<std::size_t>(i)] = bl[static_cast<std::size_t>(i)] = cl[static_cast<std::size_t>(i)] = -x;
+            }
+            steady.ProcessStereo(a.data(), al.data(), kBlock);
+            same.ProcessStereo(b.data(), bl.data(), kBlock);
+            retuned.ProcessStereo(c.data(), cl.data(), kBlock);
+            for (int i = 0; i < kBlock; ++i)
+            {
+                identical = identical && a[static_cast<std::size_t>(i)] == b[static_cast<std::size_t>(i)];
+                const double step = std::fabs(static_cast<double>(c[static_cast<std::size_t>(i)] - lastC));
+                lastC = c[static_cast<std::size_t>(i)];
+                if (block >= 4 && block < kChange)
+                    steadyStep = std::fmax(steadyStep, step);
+                else if (block >= kChange && block < kChange + 2)
+                    changeStep = std::fmax(changeStep, step);
+            }
+        }
+        std::printf("Tape parameter change (%s): steady step %.3g, step after a bias change %.3g\n",
+                    engine == EngineMode::Physical ? "physical" : "behavioral", steadyStep, changeStep);
+        CHECK(identical);
+        CHECK(changeStep < 1.25 * steadyStep);
+    }
+}
+
 void CheckFloatOutputTails()
 {
 #if defined(__clang__)
@@ -570,6 +631,7 @@ int main()
     CheckCalibrationEqRetune();
     CheckCalibrationEqPathSwitch();
     CheckPeakingEqRetune();
+    CheckParameterChangeKeepsState();
     CheckFloatOutputTails();
     CheckEndToEndEnginesPathsAndCrosstalk();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Tape");
