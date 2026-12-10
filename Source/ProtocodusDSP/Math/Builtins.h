@@ -266,10 +266,12 @@ inline double NextAfter(double from, double to) noexcept
 // Narrow `value` to float when |value| > threshold, returning 0.0f otherwise.
 // Masks the discarded candidate to +0.0 in a 64-bit vector lane before the
 // float narrowing conversion so branchless `fcvt + fcsel` codegen on AArch64
-// never converts a float-subnormal double and raises FE_UNDERFLOW.
+// never converts a float-subnormal double and raises FE_UNDERFLOW. The comparison
+// is the quiet one: `>` on a NaN raises FE_INVALID where the compiler emits a
+// signalling compare, as GCC does on x86-64.
 inline float NarrowAbove(double value, float threshold) noexcept
 {
-    const bool keep = Abs(value) > static_cast<double>(threshold);
+    const bool keep = __builtin_isgreater(Abs(value), static_cast<double>(threshold));
 #if defined(__GNUC__) || defined(__clang__)
     typedef std::uint64_t Bits64 __attribute__((vector_size(8), aligned(8)));
     Bits64 bits;

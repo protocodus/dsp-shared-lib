@@ -76,7 +76,9 @@ double LibAsinh(double x) { return std::asinh(x); }
 double LibAtanh(double x) { return std::atanh(x); }
 double LibAsin(double x) { return std::asin(x); }
 double LibAcos(double x) { return std::acos(x); }
-double LibCbrt(double x) { return std::cbrt(x); }
+// In long double: glibc 2.39's double cbrt is itself up to 3.2 ulp off (-380.5493097253451), more than
+// the bound it is the reference for. Where long double is 64-bit the C library's cbrt is the reference.
+double LibCbrt(double x) { return static_cast<double>(std::cbrt(static_cast<long double>(x))); }
 double LibErfc(double x) { return std::erfc(x); }
 // In long double, with exact quarter-turn reduction first so 2 pi p's rounding
 // stays below the bounds even on platforms where long double is 64-bit.
