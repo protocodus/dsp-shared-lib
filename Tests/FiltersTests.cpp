@@ -2538,6 +2538,154 @@ void BiquadCascade2MatchesScalarAndInPlace()
     CHECK(c.Process(0.0) == 0.0);
 }
 
+// ProcessCascade against the plain chain it stands for: the same sections
+// run one after another through Biquad::Process, sample by sample. Every
+// output is compared by its bits, for 1 to 12 sections, in place and out of
+// place, through blocks of every awkward length (1, shorter than the
+// wavefront, a flush period and either side of it), across a Clear in the
+// middle of the stream, and with an odd count's spare lane left untouched.
+void ProcessCascadeIsTheBiquadChainBitForBit()
+{
+    const Shape shapes[] = { Shape::HighPass, Shape::Peak, Shape::LowShelf, Shape::BandPass,
+                             Shape::HighShelf, Shape::LowPass, Shape::Peak };
+    std::vector<Biquad> designs;
+    for (int k = 0; k < 12; ++k)
+        designs.push_back(filters::Design(shapes[k % 7], 45.0 * (k + 1) * (k + 2), 0.6 + 0.35 * k,
+                                          (k % 3 == 0 ? 7.5 : -5.0), kRate));
+
+    constexpr std::size_t kLength = 3000;
+    std::vector<double> input(kLength);
+    std::uint32_t lcg = 0x2545f491u;
+    for (double& x : input)
+    {
+        lcg = lcg * 1664525u + 1013904223u;
+        x = 0.7 * (static_cast<double>(static_cast<std::int32_t>(lcg)) / 2147483648.0);
+    }
+    const std::size_t pattern[] = { 1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 40, 64, 1, 100, 257, 4, 6 };
+    constexpr std::size_t kClearAt = 1777;
+
+    for (std::size_t sections = 1; sections <= 12; ++sections)
+    {
+        std::vector<Biquad> chain(designs.begin(), designs.begin() + static_cast<std::ptrdiff_t>(sections));
+        std::vector<double> expected(kLength);
+        for (std::size_t i = 0; i < kLength; ++i)
+        {
+            if (i == kClearAt)
+                for (Biquad& f : chain)
+                    f.Clear();
+            double x = input[i];
+            for (Biquad& f : chain)
+                x = f.Process(x);
+            expected[i] = x;
+        }
+
+        for (int inPlace = 0; inPlace < 2; ++inPlace)
+        {
+            const std::size_t stageCount = (sections + 1) / 2;
+            std::vector<filters::BiquadCascade2> stages(stageCount);
+            for (std::size_t k = 0; k < sections; ++k)
+                stages[k / 2].Set(static_cast<int>(k % 2), designs[k]);
+
+            std::vector<double> got(kLength), io(input);
+            std::size_t at = 0, p = static_cast<std::size_t>(inPlace) + sections;
+            while (at < kLength)
+            {
+                std::size_t n = pattern[p++ % (sizeof pattern / sizeof pattern[0])];
+                if (at < kClearAt && at + n > kClearAt)
+                    n = kClearAt - at;
+                if (at + n > kLength)
+                    n = kLength - at;
+                if (at == kClearAt)
+                    for (filters::BiquadCascade2& stage : stages)
+                        stage.Clear();
+                if (inPlace != 0)
+                    filters::ProcessCascade(stages.data(), sections, io.data() + at, io.data() + at, n);
+                else
+                    filters::ProcessCascade(stages.data(), sections, input.data() + at, got.data() + at, n);
+                at += n;
+            }
+            const std::vector<double>& out = inPlace != 0 ? io : got;
+            std::size_t mismatches = 0;
+            for (std::size_t i = 0; i < kLength; ++i)
+                mismatches += math::BitsOf(out[i]) != math::BitsOf(expected[i]) ? 1u : 0u;
+            CHECK(mismatches == 0);
+            for (std::size_t k = 0; k < sections; ++k)
+            {
+                CHECK(math::BitsOf(stages[k / 2].z1.v[k % 2]) == math::BitsOf(chain[k].z1));
+                CHECK(math::BitsOf(stages[k / 2].z2.v[k % 2]) == math::BitsOf(chain[k].z2));
+            }
+        }
+    }
+
+    // The spare lane of an odd count, with no Clear to wipe it.
+    {
+        filters::BiquadCascade2 stages[2];
+        stages[0].Set(0, designs[0]);
+        stages[0].Set(1, designs[1]);
+        stages[1].Set(0, designs[2]);
+        stages[1].Set(1, Biquad {2.0, 0.5, 0.25, -1.5, 0.9});
+        stages[1].z1.v[1] = 0.375;
+        stages[1].z2.v[1] = -0.125;
+        std::vector<double> io(input.begin(), input.begin() + 500);
+        filters::ProcessCascade(stages, 3, io.data(), io.data(), 37);
+        filters::ProcessCascade(stages, 3, io.data() + 37, io.data() + 37, 463);
+        CHECK(stages[1].z1.v[1] == 0.375 && stages[1].z2.v[1] == -0.125);
+        CHECK(stages[1].b0.v[1] == 2.0 && stages[1].a2.v[1] == 0.9);
+    }
+
+    // BiquadCascade2's own block is the two-section cascade.
+    {
+        filters::BiquadCascade2 a, b;
+        a.Set(0, designs[3]);
+        a.Set(1, designs[4]);
+        b = a;
+        std::vector<double> outA(kLength), outB(kLength);
+        a.ProcessBlock(input.data(), outA.data(), 100);
+        a.ProcessBlock(input.data() + 100, outA.data() + 100, kLength - 100);
+        for (std::size_t i = 0; i < kLength; ++i)
+            outB[i] = b.Process(input[i]);
+        std::size_t mismatches = 0;
+        for (std::size_t i = 0; i < kLength; ++i)
+            mismatches += math::BitsOf(outA[i]) != math::BitsOf(outB[i]) ? 1u : 0u;
+        CHECK(mismatches == 0);
+    }
+
+    // Deep in a tail the wavefront flushes every 32 samples, not every
+    // sample: outputs may part from the chain only once the chain's state
+    // has fallen below the flush floor, and both reach exact zero.
+    {
+        constexpr std::size_t sections = 6, tail = 40000;
+        std::vector<Biquad> chain(designs.begin(), designs.begin() + sections);
+        std::vector<filters::BiquadCascade2> stages(3);
+        for (std::size_t k = 0; k < sections; ++k)
+            stages[k / 2].Set(static_cast<int>(k % 2), designs[k]);
+        std::vector<double> io(tail, 0.0);
+        io[0] = 1.0;
+        for (std::size_t at = 0; at < tail; at += 64)
+            filters::ProcessCascade(stages.data(), sections, io.data() + at, io.data() + at, 64);
+        std::size_t parted = 0;
+        bool chainQuietWhereParted = true;
+        for (std::size_t i = 0; i < tail; ++i)
+        {
+            double x = i == 0 ? 1.0 : 0.0;
+            for (Biquad& f : chain)
+                x = f.Process(x);
+            if (math::BitsOf(x) != math::BitsOf(io[i]))
+            {
+                ++parted;
+                chainQuietWhereParted = chainQuietWhereParted && std::fabs(x) < 1.0e-90 && std::fabs(io[i]) < 1.0e-90;
+            }
+        }
+        CHECK(chainQuietWhereParted);
+        CHECK(io[tail - 1] == 0.0);
+        std::printf("ProcessCascade: bit for bit the Biquad chain for 1-12 sections; an impulse's tail parts from "
+                    "it on %zu of %zu samples, all below 1e-90\n",
+                    parted, tail);
+        for (const filters::BiquadCascade2& stage : stages)
+            CHECK(stage.z1[0] == 0.0 && stage.z1[1] == 0.0 && stage.z2[0] == 0.0 && stage.z2[1] == 0.0);
+    }
+}
+
 void BiquadCascade4MatchesScalarAndInPlace()
 {
     static_assert(alignof(filters::BiquadCascade4) <= 8, "BiquadCascade4 alignment exceeds 8 bytes");
@@ -5310,6 +5458,7 @@ int main()
     TptLaneProducts();
     BiquadCascade2MatchesScalarAndInPlace();
     BiquadCascade4MatchesScalarAndInPlace();
+    ProcessCascadeIsTheBiquadChainBitForBit();
     TptSvfMultiModeMatchesAnalogPrototypes<float>();
     TptSvfMultiModeMatchesAnalogPrototypes<double>();
     DelayLineInterpolatorsAndBounds();

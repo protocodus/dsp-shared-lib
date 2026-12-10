@@ -263,9 +263,22 @@ private:
     }
 };
 
+struct BiquadCascade2;
+
+// Runs `sections` serial sections held two to a stage (stage k's lane 0, then
+// its lane 1, then stage k + 1), in place or from in to a disjoint out. See
+// the definition below BiquadCascade2.
+inline void ProcessCascade(BiquadCascade2* stages, std::size_t sections, const double* in, double* out,
+                           std::size_t count) noexcept;
+
+namespace detail {
+inline double StepCascadeLane(BiquadCascade2& stage, int lane, double x) noexcept;
+} // namespace detail
+
 // Two serial double-precision transposed DF-II biquads processed together via
 // a 1-sample staggered diagonal wavefront across Double2 lanes (alignof 8,
-// zero added latency, safe for in-place buffers).
+// zero added latency, safe for in-place buffers). An array of them is a
+// longer cascade: ProcessCascade.
 struct BiquadCascade2
 {
     math::Double2 b0 = math::Double2::Splat(1.0);
@@ -323,55 +336,301 @@ struct BiquadCascade2
         z2 = math::Double2::Splat(0.0);
     }
 
-    double Process(double x) noexcept { return StepStage(1, StepStage(0, x)); }
+    double Process(double x) noexcept
+    {
+        return detail::StepCascadeLane(*this, 1, detail::StepCascadeLane(*this, 0, x));
+    }
 
     void ProcessBlock(const double* in, double* out, std::size_t count) noexcept
     {
-        if (count == 0)
-            return;
-        if (count == 1)
-        {
-            out[0] = Process(in[0]);
-            return;
-        }
-        double carry = StepStage(0, in[0]);
-        const math::Double2 lb0 = b0;
-        const math::Double2 lb1 = b1;
-        const math::Double2 lb2 = b2;
-        const math::Double2 la1 = a1;
-        const math::Double2 la2 = a2;
-        math::Double2 lz1 = z1;
-        math::Double2 lz2 = z2;
-        std::size_t n = 1;
-        while (n < count)
-        {
-            const std::size_t end = (n + 32 < count) ? (n + 32) : count;
-            for (; n < end; ++n)
-            {
-                const math::Double2 x = math::Double2::Of(in[n], carry);
-                const math::Double2 y = math::MulAdd(lz1, lb0, x);
-                lz1 = math::MulSub(math::MulAdd(lz2, lb1, x), la1, y);
-                lz2 = math::MulSub(lb2 * x, la2, y);
-                out[n - 1] = y.v[1];
-                carry = y.v[0];
-            }
-            lz1 = math::FlushDenormal(lz1);
-            lz2 = math::FlushDenormal(lz2);
-        }
-        z1 = lz1;
-        z2 = lz2;
-        out[count - 1] = StepStage(1, carry);
-    }
-
-private:
-    double StepStage(int stage, double x) noexcept
-    {
-        const double y = b0.v[stage] * x + z1.v[stage];
-        z1.v[stage] = math::FlushDenormal((b1.v[stage] * x + z2.v[stage]) - a1.v[stage] * y);
-        z2.v[stage] = math::FlushDenormal(b2.v[stage] * x - a2.v[stage] * y);
-        return y;
+        ProcessCascade(this, 2, in, out, count);
     }
 };
+
+namespace detail {
+
+// One section as Biquad::Process computes it, bit for bit.
+inline double StepCascadeLane(BiquadCascade2& stage, int lane, double x) noexcept
+{
+    const double y = stage.b0.v[lane] * x + stage.z1.v[lane];
+    stage.z1.v[lane] = math::FlushDenormal((stage.b1.v[lane] * x + stage.z2.v[lane]) - stage.a1.v[lane] * y);
+    stage.z2.v[lane] = math::FlushDenormal(stage.b2.v[lane] * x - stage.a2.v[lane] * y);
+    return y;
+}
+
+// One stage of a wavefront, held in locals: its coefficients, its state and
+// its two sections' outputs on the last step.
+struct WavefrontStage
+{
+    math::Double2 b0, b1, b2, a1, a2, z1, z2, y;
+
+    // A stage that holds a cascade's odd last section runs lane 1 as a
+    // zero section, so that nothing in it can overflow or go denormal, and
+    // leaves the stage's own lane 1 as it was.
+    PROTOCODUSDSP_BIQUAD_FORCE_INLINE void Load(const BiquadCascade2& stage, bool lane0Only) noexcept;
+    PROTOCODUSDSP_BIQUAD_FORCE_INLINE void Store(BiquadCascade2& stage, bool lane0Only) const noexcept;
+
+    // Biquad::Process in both lanes, written as its own expressions: a
+    // compiler that fuses multiply-adds within an expression (Clang's
+    // default) then fuses the same products in both, which MulAdd and
+    // MulSub, ordered differently, would not.
+    PROTOCODUSDSP_BIQUAD_FORCE_INLINE void Step(math::Double2 x) noexcept
+    {
+#if defined(PROTOCODUSDSP_VECTOR_LANES)
+        y.v = b0.v * x.v + z1.v;
+        z1.v = (b1.v * x.v + z2.v) - a1.v * y.v;
+        z2.v = b2.v * x.v - a2.v * y.v;
+#else
+        for (int lane = 0; lane < 2; ++lane)
+        {
+            y.v[lane] = b0.v[lane] * x.v[lane] + z1.v[lane];
+            z1.v[lane] = (b1.v[lane] * x.v[lane] + z2.v[lane]) - a1.v[lane] * y.v[lane];
+            z2.v[lane] = b2.v[lane] * x.v[lane] - a2.v[lane] * y.v[lane];
+        }
+#endif
+    }
+
+    PROTOCODUSDSP_BIQUAD_FORCE_INLINE void Flush() noexcept
+    {
+        z1 = math::FlushDenormal(z1);
+        z2 = math::FlushDenormal(z2);
+    }
+};
+
+inline void WavefrontStage::Load(const BiquadCascade2& stage, bool lane0Only) noexcept
+{
+    b0 = stage.b0;
+    b1 = stage.b1;
+    b2 = stage.b2;
+    a1 = stage.a1;
+    a2 = stage.a2;
+    z1 = stage.z1;
+    z2 = stage.z2;
+    y = math::Double2::Splat(0.0);
+    if (lane0Only)
+    {
+        b0.v[1] = b1.v[1] = b2.v[1] = a1.v[1] = a2.v[1] = 0.0;
+        z1.v[1] = z2.v[1] = 0.0;
+    }
+}
+
+inline void WavefrontStage::Store(BiquadCascade2& stage, bool lane0Only) const noexcept
+{
+    stage.z1.v[0] = z1.v[0];
+    stage.z2.v[0] = z2.v[0];
+    if (!lane0Only)
+    {
+        stage.z1.v[1] = z1.v[1];
+        stage.z2.v[1] = z2.v[1];
+    }
+}
+
+// The 2G sections of G stages (2G - 1 when Odd) as one diagonal wavefront:
+// on step i, section s takes sample i - s from section s - 1's output of step
+// i - 1, so every stage's Double2 step in a sample is independent of the
+// others' and the dependency chain a sample waits on is one section's, not
+// the cascade's. On the first and last S - 1 steps the wavefront is partly
+// outside the block, and the sections outside it keep the state they had.
+// The stages are named locals, not an array, so that every compiler keeps
+// them in registers without an unroll pragma.
+//
+// States are flushed below 1e-100 every 32 samples and at the block's end;
+// Biquad::Process flushes every sample. The output is therefore Biquad's, bit
+// for bit, while no state lands strictly between 0 and 1e-100, which takes a
+// tail about 2000 dB below full scale; below that it reaches exact zero up to
+// 31 samples later. Flushing every sample would put the flush on the
+// recursion's critical path.
+template <std::size_t G, bool Odd>
+struct Wavefront
+{
+    static_assert(G >= 1 && G <= 4, "a wavefront spans one to four stages");
+    static constexpr std::size_t S = 2 * G - (Odd ? 1 : 0);
+    static constexpr int lastLane = Odd ? 0 : 1;
+
+    WavefrontStage w0 {}, w1 {}, w2 {}, w3 {};
+
+    PROTOCODUSDSP_BIQUAD_FORCE_INLINE void Load(const BiquadCascade2* st) noexcept
+    {
+        w0.Load(st[0], Odd && G == 1);
+        if constexpr (G > 1)
+            w1.Load(st[1], Odd && G == 2);
+        if constexpr (G > 2)
+            w2.Load(st[2], Odd && G == 3);
+        if constexpr (G > 3)
+            w3.Load(st[3], Odd);
+    }
+
+    PROTOCODUSDSP_BIQUAD_FORCE_INLINE void Store(BiquadCascade2* st) const noexcept
+    {
+        w0.Store(st[0], Odd && G == 1);
+        if constexpr (G > 1)
+            w1.Store(st[1], Odd && G == 2);
+        if constexpr (G > 2)
+            w2.Store(st[2], Odd && G == 3);
+        if constexpr (G > 3)
+            w3.Store(st[3], Odd);
+    }
+
+    // Each stage takes its inputs from the outputs of the step before, so the
+    // last stage steps first.
+    PROTOCODUSDSP_BIQUAD_FORCE_INLINE void Step(double x) noexcept
+    {
+        if constexpr (G > 3)
+            w3.Step(math::Double2::Of(w2.y.v[1], w3.y.v[0]));
+        if constexpr (G > 2)
+            w2.Step(math::Double2::Of(w1.y.v[1], w2.y.v[0]));
+        if constexpr (G > 1)
+            w1.Step(math::Double2::Of(w0.y.v[1], w1.y.v[0]));
+        w0.Step(math::Double2::Of(x, w0.y.v[0]));
+    }
+
+    PROTOCODUSDSP_BIQUAD_FORCE_INLINE double Last() const noexcept
+    {
+        if constexpr (G == 1)
+            return w0.y.v[lastLane];
+        else if constexpr (G == 2)
+            return w1.y.v[lastLane];
+        else if constexpr (G == 3)
+            return w2.y.v[lastLane];
+        else
+            return w3.y.v[lastLane];
+    }
+
+    PROTOCODUSDSP_BIQUAD_FORCE_INLINE void Flush() noexcept
+    {
+        w0.Flush();
+        if constexpr (G > 1)
+            w1.Flush();
+        if constexpr (G > 2)
+            w2.Flush();
+        if constexpr (G > 3)
+            w3.Flush();
+    }
+
+    // A step with the wavefront partly outside the block: the sections
+    // outside it keep the state they had.
+    PROTOCODUSDSP_BIQUAD_FORCE_INLINE void Edge(const double* in, double* out, std::size_t count,
+                                                std::size_t i) noexcept
+    {
+        const Wavefront before = *this;
+        Step(i < count ? in[i] : 0.0);
+        KeepOutside(w0, before.w0, 0, count, i);
+        if constexpr (G > 1)
+            KeepOutside(w1, before.w1, 2, count, i);
+        if constexpr (G > 2)
+            KeepOutside(w2, before.w2, 4, count, i);
+        if constexpr (G > 3)
+            KeepOutside(w3, before.w3, 6, count, i);
+        if (i >= S - 1)
+            out[i - (S - 1)] = Last();
+    }
+
+    PROTOCODUSDSP_BIQUAD_FORCE_INLINE static void KeepOutside(WavefrontStage& w, const WavefrontStage& before,
+                                                              std::size_t first, std::size_t count,
+                                                              std::size_t i) noexcept
+    {
+        for (int lane = 0; lane < 2; ++lane)
+        {
+            const std::size_t s = first + static_cast<std::size_t>(lane);
+            if (s > i || i - s >= count)
+            {
+                w.z1.v[lane] = before.z1.v[lane];
+                w.z2.v[lane] = before.z2.v[lane];
+            }
+        }
+    }
+};
+
+template <std::size_t G, bool Odd>
+inline void CascadeWavefront(BiquadCascade2* st, const double* in, double* out, std::size_t count) noexcept
+{
+    using W = Wavefront<G, Odd>;
+    constexpr std::size_t S = W::S;
+    W w;
+    w.Load(st);
+    // Reading in[i] before writing out[i - S + 1] keeps in == out safe.
+    std::size_t i = 0;
+    for (; i < S - 1; ++i)
+        w.Edge(in, out, count, i);
+    while (i < count)
+    {
+        const std::size_t end = (i + 32 < count) ? (i + 32) : count;
+        for (; i < end; ++i)
+        {
+            w.Step(in[i]);
+            out[i - (S - 1)] = w.Last();
+        }
+        w.Flush();
+    }
+    for (; i < count + S - 1; ++i)
+        w.Edge(in, out, count, i);
+    w.Flush();
+    w.Store(st);
+}
+
+} // namespace detail
+
+// A serial cascade of any number of sections, two to a BiquadCascade2: the
+// same output as running Biquad::Process through each section in turn, bit
+// for bit (see detail::CascadeWavefront for the one exception, deep in a
+// denormal tail), at any block length and across blocks, because every
+// section's state stays in its stage between calls. Eight sections (four
+// stages) at a time run as one wavefront, then the rest as one of one to
+// seven. An odd count's last section is lane 0 of stages[sections / 2], whose
+// lane 1 is left untouched. in == out, or disjoint.
+//
+// The staggered wavefront over two stages is Remit's input filter chain
+// (Remit 0.5.2, DSP/Frame.cpp, Frame::filterInputBlock); the wider
+// wavefronts and the odd count are this library's. It needs nothing of the
+// target beyond Double2 and alignment 8. The bits are Biquad's where
+// multiply-adds are not fused, or fused only within one expression
+// (-ffp-contract=on, Clang's default); where the compiler
+// fuses across expressions (-ffp-contract=fast, GCC's default once FMA is
+// enabled) it may fuse the two differently, and they then agree to rounding.
+inline void ProcessCascade(BiquadCascade2* stages, std::size_t sections, const double* in, double* out,
+                           std::size_t count) noexcept
+{
+    if (count == 0)
+        return;
+    // Under three samples the wavefront's edges cost more than the plain
+    // chain, which this is.
+    if (count < 3)
+    {
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            double x = in[i];
+            for (std::size_t k = 0; k < sections / 2; ++k)
+                x = detail::StepCascadeLane(stages[k], 1, detail::StepCascadeLane(stages[k], 0, x));
+            if (sections % 2 != 0)
+                x = detail::StepCascadeLane(stages[sections / 2], 0, x);
+            out[i] = x;
+        }
+        return;
+    }
+    // A wavefront wider than the block spends most of its steps at its edges.
+    const std::size_t widest = count >= 8 ? 4 : (count >= 4 ? 2 : 1);
+    const double* from = in;
+    while (sections > 0)
+    {
+        const std::size_t fit = (sections + 1) / 2;
+        const std::size_t g = fit < widest ? fit : widest;
+        const bool odd = 2 * g > sections;
+        switch (g * 2 + (odd ? 1 : 0))
+        {
+        case 2: detail::CascadeWavefront<1, false>(stages, from, out, count); break;
+        case 3: detail::CascadeWavefront<1, true>(stages, from, out, count); break;
+        case 4: detail::CascadeWavefront<2, false>(stages, from, out, count); break;
+        case 5: detail::CascadeWavefront<2, true>(stages, from, out, count); break;
+        case 6: detail::CascadeWavefront<3, false>(stages, from, out, count); break;
+        case 7: detail::CascadeWavefront<3, true>(stages, from, out, count); break;
+        case 9: detail::CascadeWavefront<4, true>(stages, from, out, count); break;
+        default: detail::CascadeWavefront<4, false>(stages, from, out, count); break;
+        }
+        stages += g;
+        sections -= odd ? 2 * g - 1 : 2 * g;
+        from = out;
+    }
+}
 
 // Four serial single-precision transposed DF-II biquads processed together via
 // a 1-sample staggered diagonal wavefront across Float4 lanes (alignof 4,

@@ -439,6 +439,39 @@ int main()
             return static_cast<double>(fOut[kBlock - 1]);
         });
         std::printf("%-13s %7.2f ns   scalar4 %7.2f ns   %5.2fx\n", "Cascade4/smp", c4Ns, s4Ns, s4Ns / c4Ns);
+
+        // ProcessCascade: 4 and 8 double sections, bit for bit the Biquad chain.
+        const auto f4 = protocodus::dsp::filters::Design(protocodus::dsp::filters::Shape::LowPass, 12000.0, 0.9, 0.0, 48000.0);
+        const auto f5 = protocodus::dsp::filters::Design(protocodus::dsp::filters::Shape::Peak, 250.0, 1.1, 2.0, 48000.0);
+        const auto f6 = protocodus::dsp::filters::Design(protocodus::dsp::filters::Shape::LowShelf, 150.0, 0.707, -3.0, 48000.0);
+        const auto f7 = protocodus::dsp::filters::Design(protocodus::dsp::filters::Shape::Peak, 6000.0, 3.0, 1.5, 48000.0);
+        const protocodus::dsp::filters::Biquad designs[8] = { f0, f1, f2, f3, f4, f5, f6, f7 };
+        for (const std::size_t sections : { std::size_t(4), std::size_t(8) })
+        {
+            protocodus::dsp::filters::BiquadCascade2 stages[4];
+            protocodus::dsp::filters::Biquad chain[8];
+            for (std::size_t k = 0; k < sections; ++k)
+            {
+                stages[k / 2].Set(static_cast<int>(k % 2), designs[k]);
+                chain[k] = designs[k];
+            }
+            const double cascadeNs = benchBlock([&] {
+                protocodus::dsp::filters::ProcessCascade(stages, sections, dIn.data(), dOut.data(), kBlock);
+                return dOut[kBlock - 1];
+            });
+            const double chainNs = benchBlock([&] {
+                for (std::size_t i = 0; i < kBlock; ++i)
+                {
+                    double x = dIn[i];
+                    for (std::size_t k = 0; k < sections; ++k)
+                        x = chain[k].Process(x);
+                    dOut[i] = x;
+                }
+                return dOut[kBlock - 1];
+            });
+            std::printf("Cascade x%zu/smp %6.2f ns   chain%zu  %7.2f ns   %5.2fx\n", sections, cascadeNs, sections, chainNs,
+                        chainNs / cascadeNs);
+        }
     }
 
     // Barrier-free Float2Fast vs cross-target Float2 on a 24-step dependent FMA recurrence
