@@ -734,12 +734,16 @@ inline double Cbrt(double x) noexcept
         return x;
     double a = Abs(x);
     double scale = 1.0;
-    if (a < 1.1833164345101138e-271) // 2^-900
+    // The last step's y (a - y^3), about a^(4/3) 2^-52, overflows from
+    // a = 2^806 and loses bits to underflow below 2^-769, so both ends are
+    // scaled from 2^768. Scaling by 2^(3k) moves the first guess and every
+    // step by exactly 2^k, so the result is the same bits either way.
+    if (a < 0x1.0p-768)
     {
         a *= 0x1.0p900;
         scale = 0x1.0p-300;
     }
-    else if (a > 8.450824938605136e+270) // 2^900
+    else if (a > 0x1.0p768)
     {
         a *= 0x1.0p-900;
         scale = 0x1.0p300;

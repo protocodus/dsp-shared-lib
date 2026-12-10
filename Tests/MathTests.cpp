@@ -263,6 +263,20 @@ void EdgeCases()
     CHECK(std::fabs(m::Cbrt(27.0) - 3.0) < 1.0e-15 && std::fabs(m::Cbrt(-8.0) + 2.0) < 1.0e-15);
     CHECK(std::fabs(m::Cbrt(std::numeric_limits<double>::denorm_min()) / std::cbrt(std::numeric_limits<double>::denorm_min()) - 1.0) < 1.0e-15);
     CHECK(std::fabs(m::Cbrt(std::numeric_limits<double>::max()) / std::cbrt(std::numeric_limits<double>::max()) - 1.0) < 1.0e-15);
+    {
+        // Every binade, both signs: the last step once overflowed on [2^806, 2^900)
+        // and lost bits on [2^-900, 2^-769).
+        double worst = 0.0;
+        for (int e = -1074; e <= 1023; ++e)
+            for (double f : { 1.0, 1.2345678901234567, 1.7320508075688772, 1.9999999999999998 })
+            {
+                const double x = std::ldexp(f, e);
+                const double got = m::Cbrt(-x);
+                worst = std::max(worst, std::fabs(-got / LibCbrt(x) - 1.0));
+            }
+        std::printf("Cbrt every binade: worst %.3g (bound 4e-16)\n", worst);
+        CHECK(worst <= 4.0e-16);
+    }
     CHECK(m::Hypot(0.0, 0.0) == 0.0 && m::Hypot(-0.0, 0.0) == 0.0 && m::Hypot(3.0, -4.0) == 5.0);
     CHECK(m::Hypot(inf, nan) == inf && m::Hypot(nan, -inf) == inf && std::isnan(m::Hypot(1.0, nan)));
     CHECK(std::fabs(m::Hypot(1.0e300, 1.0e300) / std::hypot(1.0e300, 1.0e300) - 1.0) < 1.0e-15);
