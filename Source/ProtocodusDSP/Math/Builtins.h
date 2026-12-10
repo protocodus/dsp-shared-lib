@@ -104,7 +104,9 @@ inline int MemCmp(const void* a, const void* b, std::size_t bytes) noexcept
 }
 #endif
 
-// By the exponent's bits: a compare raises FE_INVALID on a signalling NaN.
+// By the exponent's bits, which is faster than the compare in GCC and in clang
+// up to 18 and raises nothing there. Clang 19 and later compile the bit test
+// back to a quiet compare, which raises FE_INVALID on a signalling NaN.
 inline bool IsFinite(float x) noexcept { return (BitsOf(x) & 0x7f800000u) != 0x7f800000u; }
 inline bool IsFinite(double x) noexcept
 {
