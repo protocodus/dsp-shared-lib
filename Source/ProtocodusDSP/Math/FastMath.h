@@ -756,10 +756,10 @@ inline double Cbrt(double x) noexcept
     double a = Abs(x);
     double scale = 1.0;
     // The last step's y (a - y^3), about a^(4/3) 2^-52, overflows from
-    // a = 2^806 and loses bits to underflow below 2^-769, so both ends are
-    // scaled from 2^768. Scaling by 2^(3k) moves the first guess and every
-    // step by exactly 2^k, so the result is the same bits either way.
-    if (a < 0x1.0p-768)
+    // a = 2^806 and loses bits to underflow below 2^-727, so the ends are
+    // scaled from 2^768 and 2^-700. Scaling by 2^(3k) moves the first guess
+    // and every step by exactly 2^k, so the result is the same bits either way.
+    if (a < 0x1.0p-700)
     {
         a *= 0x1.0p900;
         scale = 0x1.0p-300;

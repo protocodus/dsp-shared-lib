@@ -1729,6 +1729,16 @@ constexpr UlpReference kSinhWorst[] = {
     {709.076521910752, 4.435991622763615e+307, -5.341652013022804e+290},
     {709.0820364134174, 4.4605214832192415e+307, 6.399353353337843e+290},
 };
+constexpr UlpReference kCbrtWorst[] = {
+    {-6.676861386740479e-232, -8.740255333608299e-78, 4.798775795280133e-94},
+    {-8.559236200811528e-236, -4.4070198208353506e-79, 2.9463735437330673e-96},
+    {6.4360263016579924e-232, 8.633878579060353e-78, -3.214467364609883e-94},
+    {6.445046606485626e-232, 8.637910252092658e-78, -6.236001429454851e-94},
+    {4.005883914728322, 1.5881790150062374, -6.750758513958362e-18},
+    {4.366824373818476, 1.6345137382928867, 1.1381106778722624e-17},
+    {1.536557745058517e+219, 1.1539392934380098e+73, -7.39418533361348e+55},
+    {1.5518667089496479e+231, 1.157758928420248e+77, -4.29241246012006e+60},
+};
 
 // Error in ulp of the exact hi + lo: got - hi is exact (Sterbenz) within a
 // few ulp, so only the division rounds.
@@ -1813,6 +1823,7 @@ void UlpBounds()
     CheckWorstCases("Atanh", kAtanhWorst, [](double x) { return m::Atanh(x); }, bound(3.1));
     CheckWorstCases("Asin", kAsinWorst, [](double x) { return m::Asin(x); }, bound(3.5));
     CheckWorstCases("Acos", kAcosWorst, [](double x) { return m::Acos(x); }, bound(3.0));
+    CheckWorstCases("Cbrt", kCbrtWorst, [](double x) { return m::Cbrt(x); }, bound(1.0));
     {
         double worst = 0.0;
         for (const UlpReference2& c : kAtan2Worst)
