@@ -141,6 +141,10 @@ void Accuracy()
     CHECK(WorstError("Sin", m::Sin, LibSin, {-10.0, 10.0, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
     CHECK(WorstError("Sin", m::Sin, LibSin, {-1.0e6, 1.0e6, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
     CHECK(WorstError("Cos", m::Cos, LibCos, {-10.0, 10.0, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    // The whole documented domain, |x| < 1.6e6; beyond it the header promises nothing.
+    CHECK(WorstError("Sin", m::Sin, LibSin, {-1.6e6, 1.6e6, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    CHECK(WorstError("Cos", m::Cos, LibCos, {-1.6e6, 1.6e6, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    CHECK(WorstError("Tan", m::Tan, LibTan, {-1.6e6, 1.6e6, 400003}, 1.0e-300, 6.7e-16) <= 6.7e-16);
     CHECK(WorstError("SinCos.s", SinCosSine, LibSin, {-100.0, 100.0, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
     CHECK(WorstError("SinCos.c", SinCosCosine, LibCos, {-100.0, 100.0, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
     // Tan: 1.4 ulp of its own below pi/4, 2.5 beyond, and the C library's 0.5.
@@ -191,6 +195,19 @@ void EdgeCases()
     CHECK(std::fabs(m::Exp(709.7) / std::exp(709.7) - 1.0) < 2.5e-16);
     CHECK(std::fabs(m::Exp(-708.3) / std::exp(-708.3) - 1.0) < 2.5e-16);
     CHECK(std::isnan(m::Exp(nan)));
+    {
+        // Finite up to ln(DBL_MAX); 2^(k/128) once overflowed on its own from 709.78.
+        const double top = 709.782712893384;
+        CHECK(m::Exp(top) == std::exp(top) && m::Exp(std::nextafter(top, 800.0)) == inf);
+        double worst = 0.0;
+        for (int i = 0; i <= 10000; ++i)
+        {
+            const double x = 709.77 + (top - 709.77) * i / 10000;
+            worst = std::max(worst, std::fabs(m::Exp(x) / std::exp(x) - 1.0));
+        }
+        std::printf("Exp [709.77, ln max]: worst %.3g (bound 2.5e-16)\n", worst);
+        CHECK(worst < 2.5e-16);
+    }
     CHECK(m::Log(0.0) == -inf);
     CHECK(std::isnan(m::Log(-1.0)));
     CHECK(m::Log(inf) == inf);
@@ -203,6 +220,8 @@ void EdgeCases()
     CHECK(m::Log1p(0.0) == 0.0);
     CHECK(m::Log1p(1.0e-300) == 1.0e-300);
     CHECK(m::Pow(0.0, 2.0) == 0.0);
+    CHECK(m::Pow(inf, 0.0) == 1.0 && m::Pow(nan, 0.0) == 1.0 && m::Pow(0.0, 0.0) == 1.0 && m::Pow(3.0, -0.0) == 1.0);
+    CHECK(m::Pow(inf, 2.0) == inf && m::Pow(inf, -2.0) == 0.0);
     CHECK(m::Tanh(0.0) == 0.0);
     CHECK(m::TanhFast(19.0) == 1.0 && m::TanhFast(-1.0e300) == -1.0 && std::isnan(m::TanhFast(nan)));
     CHECK(m::Sin(0.0) == 0.0 && std::signbit(m::Sin(-0.0)) && m::Cos(0.0) == 1.0 && std::isnan(m::Sin(inf)));
@@ -1287,6 +1306,11 @@ void Builtins()
     CHECK(m::Sanitize(dDenorm, 1.0) == 0.0 && m::Sanitize(-dDenorm, 1.0) == 0.0);
     CHECK(m::Sanitize(2.5, 1.5) == 1.5 && m::Sanitize(-2.5, 1.5) == -1.5 && m::Sanitize(0.5, 1.5) == 0.5);
     CHECK(m::Sanitize(1.0, -1.0) == 0.0);
+    // -0 becomes +0 in the scalar forms, as in the vector ones; the smallest normals are kept.
+    CHECK(!std::signbit(m::Sanitize(-0.0, 1.0)) && !std::signbit(m::Sanitize(-0.0f, 1.0f)));
+    CHECK(!std::signbit(m::Sanitize(m::Double2::Splat(-0.0), 1.0)[0]) && !std::signbit(m::Sanitize(m::Float4::Splat(-0.0f), 1.0f)[0]));
+    CHECK(m::Sanitize(-std::numeric_limits<double>::min(), 1.0) == -std::numeric_limits<double>::min());
+    CHECK(m::Sanitize(std::numeric_limits<float>::min(), 1.0f) == std::numeric_limits<float>::min());
 }
 
 void FloatOverloads()
@@ -1364,6 +1388,23 @@ void BesselI0AndComplex()
     CHECK(std::fabs(m::BesselI0(5.0) - 27.239871823604442) < 1.0e-12);
     CHECK(std::fabs(m::BesselI0(8.6) - 750.46115956316612) < 1.0e-10);
     CHECK(std::fabs(m::BesselI0(-7.5) - m::BesselI0(7.5)) < 1.0e-12);
+    {
+        // Up to where I_0 overflows; 64 terms once cut the series short from 55.6
+        // (-4.6e-7 at 80, -0.97 at 150).
+        double worstLow = 0.0, worst = 0.0;
+        for (int i = 0; i <= 7130; ++i)
+        {
+            const double x = 0.1 * i;
+            const long double exact = std::cyl_bessel_il(0.0L, static_cast<long double>(x));
+            const double error = static_cast<double>(std::fabs((m::BesselI0(x) - exact) / exact));
+            worst = std::max(worst, error);
+            if (x <= 60.0)
+                worstLow = std::max(worstLow, error);
+        }
+        std::printf("BesselI0 [0, 60]: worst %.3g (bound 3e-15); [0, 713]: worst %.3g (bound 5e-14)\n", worstLow, worst);
+        CHECK(worstLow <= 3.0e-15 && worst <= 5.0e-14);
+        CHECK(m::BesselI0(714.0) == std::numeric_limits<double>::infinity());
+    }
 
     static_assert(alignof(m::Complex) <= 8, "Complex alignment > 8");
     constexpr m::Complex z1(3.0, -4.0);

@@ -285,17 +285,18 @@ inline float NarrowAbove(double value, float threshold) noexcept
 #endif
 }
 
-// Zero NaN, Inf, and subnormals; clamp finite normal values to [-limit, limit].
+// Zero NaN, Inf, subnormals and -0 (to +0, as the Double2 and Float4 forms
+// do); clamp finite normal values to [-limit, limit].
 inline float Sanitize(float x, float limit) noexcept
 {
-    if (!IsFinite(x) || IsSubnormal(x) || !(limit >= 0.0f))
+    if (!IsFinite(x) || !(Abs(x) >= 1.17549435e-38f) || !(limit >= 0.0f)) // the smallest normal
         return 0.0f;
     return Clamp(x, -limit, limit);
 }
 
 inline double Sanitize(double x, double limit) noexcept
 {
-    if (!IsFinite(x) || IsSubnormal(x) || !(limit >= 0.0))
+    if (!IsFinite(x) || !(Abs(x) >= 2.2250738585072014e-308) || !(limit >= 0.0)) // the smallest normal
         return 0.0;
     return Clamp(x, -limit, limit);
 }
