@@ -1027,6 +1027,11 @@ __attribute__((noinline))
 #endif
 float CallNarrowAbove(double x, float threshold) noexcept
 {
+// Clang takes a quiet compare for a signalling one unless the code that holds
+// it is compiled to keep the flags, as GCC compiles everything.
+#if defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#endif
     return m::NarrowAbove(x, threshold);
 }
 
@@ -1316,6 +1321,23 @@ void Builtins()
         CHECK(std::fetestexcept(FE_UNDERFLOW | FE_OVERFLOW | FE_INVALID) == 0);
         CHECK(CallNarrowAbove(1.0e-10, 1.0e-20f) == 1.0e-10f);
         CHECK(CallNarrowAbove(-0.25, 1.0e-20f) == -0.25f);
+    }
+
+    // IsFinite: the C library's answer for every class, and no flag on any NaN,
+    // a signalling one included.
+    {
+        const volatile float fs[] = { 0.0f, -0.0f, 1.0f, -fDenorm, std::numeric_limits<float>::max(), fInf, -fInf,
+                                      fNan, -fNan, std::numeric_limits<float>::signaling_NaN() };
+        const volatile double ds[] = { 0.0, -0.0, 1.0, -dDenorm, std::numeric_limits<double>::max(), dInf, -dInf,
+                                       dNan, -dNan, std::numeric_limits<double>::signaling_NaN() };
+        std::feclearexcept(FE_INVALID);
+        bool agree = true;
+        for (int i = 0; i < 10; ++i)
+            agree = agree && m::IsFinite(fs[i]) == (i < 5) && m::IsFinite(ds[i]) == (i < 5);
+        CHECK(agree);
+        CHECK(std::fetestexcept(FE_INVALID) == 0);
+        for (int i = 0; i < 9; ++i)
+            CHECK(m::IsFinite(fs[i]) == std::isfinite(fs[i]) && m::IsFinite(ds[i]) == std::isfinite(ds[i]));
     }
 
     // FlushTiny(double) compares as a double; it must give the bits of the integer
