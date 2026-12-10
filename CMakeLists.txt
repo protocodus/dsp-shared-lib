@@ -29,8 +29,10 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 if(PROTOCODUSDSP_ENABLE_SANITIZERS)
-    add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
-    add_link_options(-fsanitize=address,undefined)
+    # float-cast-overflow is not part of undefined: it catches a NaN or an
+    # out-of-range double cast to a table index.
+    add_compile_options(-fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined,float-cast-overflow)
 endif()
 
 file(GLOB_RECURSE PROTOCODUSDSP_HEADERS CONFIGURE_DEPENDS

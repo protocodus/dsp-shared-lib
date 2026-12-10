@@ -98,7 +98,9 @@ public:
             return 0.0;
         if (x <= lo_)
             return value_[0] + slopeLo_ * (x - lo_);
-        if (x >= hi_)
+        // Written so that a NaN takes this branch and comes out NaN: it fails
+        // both range tests, and cast to an index it would read out of bounds.
+        if (!(x < hi_))
             return value_[size_ - 1] + slopeHi_ * (x - hi_);
         const double p = (x - lo_) * scale_;
         const std::size_t i = static_cast<std::size_t>(p);
@@ -115,7 +117,7 @@ public:
             const double d = x - lo_;
             return integral_[0] + d * (value_[0] + 0.5 * slopeLo_ * d);
         }
-        if (x >= hi_)
+        if (!(x < hi_)) // a NaN too, as in Value
         {
             const double d = x - hi_;
             return integral_[size_ - 1] + d * (value_[size_ - 1] + 0.5 * slopeHi_ * d);
@@ -141,7 +143,7 @@ public:
                 integral2_[0] + d * (integral_[0] + d * (0.5 * value_[0] + (1.0 / 6.0) * slopeLo_ * d))
             };
         }
-        if (x >= hi_)
+        if (!(x < hi_)) // a NaN too, as in Value
         {
             const double d = x - hi_;
             return {
