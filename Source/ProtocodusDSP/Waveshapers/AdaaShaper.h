@@ -602,8 +602,7 @@ public:
         f1_ = init.f1;
         f2_ = init.f2;
         leftHalf_ = 0.5 * v;
-        y1_ = v;
-        y2_ = v;
+        droop_.Reset(v);
         tolerance_ = table.Range() * 1.0e-4;
     }
 
@@ -633,15 +632,12 @@ public:
         f2_ = cur.f2;
         if (!compensate)
             return averaged;
-        y1_ = averaged + kCompensation * (averaged - y1_);
-        y2_ = y1_ + kCompensation * (y1_ - y2_);
-        return y2_;
+        return droop_.Process(averaged);
     }
 
     void Flush() noexcept
     {
-        y1_ = math::FlushDenormal(y1_);
-        y2_ = math::FlushDenormal(y2_);
+        droop_.Flush();
         leftHalf_ = math::FlushDenormal(leftHalf_);
     }
 
@@ -650,8 +646,7 @@ private:
     double f1_ = 0.0;
     double f2_ = 0.0;
     double leftHalf_ = 0.0;
-    double y1_ = 0.0;
-    double y2_ = 0.0;
+    DroopCompensator<double> droop_;
     double tolerance_ = 1.0e-4;
 };
 
@@ -668,8 +663,7 @@ public:
         f1_ = math::Double2::Splat(init.f1);
         f2_ = math::Double2::Splat(init.f2);
         leftHalf_ = math::Double2::Splat(0.5 * v);
-        y1_ = math::Double2::Splat(v);
-        y2_ = math::Double2::Splat(v);
+        droop_.Reset(math::Double2::Splat(v));
         tolerance_ = table.Range() * 1.0e-4;
     }
 
@@ -722,15 +716,12 @@ public:
         f2_ = cur.f2;
         if (!compensate)
             return averaged;
-        y1_ = averaged + Adaa2::kCompensation * (averaged - y1_);
-        y2_ = y1_ + Adaa2::kCompensation * (y1_ - y2_);
-        return y2_;
+        return droop_.Process(averaged);
     }
 
     void Flush() noexcept
     {
-        y1_ = math::FlushDenormal(y1_);
-        y2_ = math::FlushDenormal(y2_);
+        droop_.Flush();
         leftHalf_ = math::FlushDenormal(leftHalf_);
     }
 
@@ -739,8 +730,7 @@ private:
     math::Double2 f1_ = math::Double2::Splat(0.0);
     math::Double2 f2_ = math::Double2::Splat(0.0);
     math::Double2 leftHalf_ = math::Double2::Splat(0.0);
-    math::Double2 y1_ = math::Double2::Splat(0.0);
-    math::Double2 y2_ = math::Double2::Splat(0.0);
+    DroopCompensator<math::Double2> droop_;
     double tolerance_ = 1.0e-4;
 };
 

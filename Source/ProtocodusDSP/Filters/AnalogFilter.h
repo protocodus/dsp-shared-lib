@@ -1,6 +1,6 @@
 #pragma once
 
-// Arbitrary-order continuous-time S-domain transfer function H(s) = b(s)/a(s)
+// Continuous-time S-domain transfer function H(s) = b(s)/a(s), up to order 3,
 // discretized via the prewarped bilinear transform in transposed DF-II.
 // Coefficients are passed in ascending powers of s:
 //   b(s) = b[0] + b[1]*s + ... + b[order]*s^order
@@ -20,6 +20,13 @@ template <std::size_t MaxOrder>
 class AnalogFilter
 {
     static_assert(MaxOrder >= 1, "AnalogFilter requires MaxOrder >= 1");
+    // The filter is one direct-form section, whose coefficients are sums that
+    // cancel as the poles gather near z = 1. Measured on Butterworth
+    // low-passes by the level the step response settles at: order 3 is within
+    // 1e-8 down to a corner at 1e-4 of the sample rate (20 Hz at 192 kHz) and
+    // 2.5e-4 out at 2.6e-5 of it (5 Hz at 192 kHz); order 4 is already 5.5e-3
+    // out at 1e-4 and unstable below it.
+    static_assert(MaxOrder <= 3, "AnalogFilter holds orders up to 3: cascade lower-order filters for more");
 
 public:
     using Coefficients = std::array<double, MaxOrder + 1>;

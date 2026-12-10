@@ -21,15 +21,6 @@ namespace detail {
 
 struct DefaultTptProducts {};
 
-template <typename T>
-inline T TptSplat(double x) noexcept
-{
-    if constexpr (std::is_same<T, math::Double2>::value)
-        return math::Double2::Splat(x);
-    else
-        return static_cast<T>(x);
-}
-
 } // namespace detail
 
 // Sample may be a scalar or a SIMD sample (e.g. Double2, Float4). Coefficients
@@ -114,7 +105,7 @@ struct TptSvfCoefficients
     // cutoff clamping, prewarping and control-rate coefficient updates.
     static TptSvfCoefficients FromPrewarped(T g, T damping) noexcept
     {
-        const T one = detail::TptSplat<T>(1.0);
+        const T one = math::detail::Splat<T>(1.0);
         const T a1 = one / (one + g * (g + damping));
         const T a2 = g * a1;
         return { damping, a1, a2, g * a2 };
@@ -157,15 +148,15 @@ enum class TptSvfMode
 template <typename T>
 struct TptSvfSection
 {
-    T a1 = detail::TptSplat<T>(0.0);
-    T a2 = detail::TptSplat<T>(0.0);
-    T a3 = detail::TptSplat<T>(0.0);
-    T m0 = detail::TptSplat<T>(1.0);
-    T m1 = detail::TptSplat<T>(0.0);
-    T m2 = detail::TptSplat<T>(0.0);
+    T a1 = math::detail::Splat<T>(0.0);
+    T a2 = math::detail::Splat<T>(0.0);
+    T a3 = math::detail::Splat<T>(0.0);
+    T m0 = math::detail::Splat<T>(1.0);
+    T m1 = math::detail::Splat<T>(0.0);
+    T m2 = math::detail::Splat<T>(0.0);
 
     static TptSvfSection FromPrewarped(TptSvfMode mode, T g, T q,
-                                       T amplitudeSqrt = detail::TptSplat<T>(1.0)) noexcept
+                                       T amplitudeSqrt = math::detail::Splat<T>(1.0)) noexcept
     {
         if constexpr (std::is_same<T, math::Double2>::value)
         {
@@ -240,8 +231,8 @@ private:
     static TptSvfSection Broadcast(const TptSvfSection<double>& s) noexcept
     {
         return {
-            detail::TptSplat<T>(s.a1), detail::TptSplat<T>(s.a2), detail::TptSplat<T>(s.a3),
-            detail::TptSplat<T>(s.m0), detail::TptSplat<T>(s.m1), detail::TptSplat<T>(s.m2)
+            math::detail::Splat<T>(s.a1), math::detail::Splat<T>(s.a2), math::detail::Splat<T>(s.a3),
+            math::detail::Splat<T>(s.m0), math::detail::Splat<T>(s.m1), math::detail::Splat<T>(s.m2)
         };
     }
 
@@ -375,8 +366,8 @@ template <typename T>
 struct TptSvf
 {
     TptSvfSection<T> coeffs {};
-    T ic1 = detail::TptSplat<T>(0.0);
-    T ic2 = detail::TptSplat<T>(0.0);
+    T ic1 = math::detail::Splat<T>(0.0);
+    T ic2 = math::detail::Splat<T>(0.0);
 
     void SetCoefficients(const TptSvfSection<T>& next) noexcept { coeffs = next; }
 
@@ -388,8 +379,8 @@ struct TptSvf
 
     void Clear() noexcept
     {
-        ic1 = detail::TptSplat<T>(0.0);
-        ic2 = detail::TptSplat<T>(0.0);
+        ic1 = math::detail::Splat<T>(0.0);
+        ic2 = math::detail::Splat<T>(0.0);
     }
 
     T Process(T input) noexcept { return coeffs.Process(input, ic1, ic2); }
@@ -402,15 +393,7 @@ struct TptSvf
 template <typename T>
 struct TptSvfFoldedSection
 {
-    static T Splat(double v) noexcept
-    {
-        if constexpr (std::is_same<T, math::Double2>::value)
-            return math::Double2::Splat(v);
-        else if constexpr (std::is_same<T, math::Float4>::value)
-            return math::Float4::Splat(static_cast<float>(v));
-        else
-            return static_cast<T>(v);
-    }
+    static T Splat(double v) noexcept { return math::detail::Splat<T>(v); }
 
     T a1 = Splat(0.0);
     T a2 = Splat(0.0);

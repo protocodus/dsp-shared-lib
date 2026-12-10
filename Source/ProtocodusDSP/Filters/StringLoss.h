@@ -68,24 +68,6 @@ inline LossComplex InsideUnitCircleRoot(double uRe, double uIm) noexcept
     return mag1Sq < mag2Sq ? first : second;
 }
 
-template <typename T>
-inline T LossZero() noexcept
-{
-    return T {};
-}
-
-template <>
-inline math::Double2 LossZero<math::Double2>() noexcept
-{
-    return math::Double2::Splat(0.0);
-}
-
-template <>
-inline math::Float2 LossZero<math::Float2>() noexcept
-{
-    return math::Float2::Splat(0.0f);
-}
-
 } // namespace detail
 
 // Inharmonic partial ratio n * sqrt((1 + B n^2) / (1 + B)).
@@ -432,14 +414,14 @@ inline LossSectionDesign DesignConstantLoss(double delta, double inharmonicity,
 template <typename T = double>
 struct UnitDcSection
 {
-    T c0 = detail::LossZero<T>();
-    T c1 = detail::LossZero<T>();
-    T a1 = detail::LossZero<T>();
-    T a2 = detail::LossZero<T>();
-    T previousInput = detail::LossZero<T>();
-    T previousDifference = detail::LossZero<T>();
-    T u1 = detail::LossZero<T>();
-    T u2 = detail::LossZero<T>();
+    T c0 = math::detail::Splat<T>(0.0);
+    T c1 = math::detail::Splat<T>(0.0);
+    T a1 = math::detail::Splat<T>(0.0);
+    T a2 = math::detail::Splat<T>(0.0);
+    T previousInput = math::detail::Splat<T>(0.0);
+    T previousDifference = math::detail::Splat<T>(0.0);
+    T u1 = math::detail::Splat<T>(0.0);
+    T u2 = math::detail::Splat<T>(0.0);
     bool active = false;
 
     void Design(const LossSectionDesign& s) noexcept
@@ -499,10 +481,10 @@ struct UnitDcSection
 
     void Reset() noexcept
     {
-        previousInput = detail::LossZero<T>();
-        previousDifference = detail::LossZero<T>();
-        u1 = detail::LossZero<T>();
-        u2 = detail::LossZero<T>();
+        previousInput = math::detail::Splat<T>(0.0);
+        previousDifference = math::detail::Splat<T>(0.0);
+        u1 = math::detail::Splat<T>(0.0);
+        u2 = math::detail::Splat<T>(0.0);
     }
 
     void Flush() noexcept

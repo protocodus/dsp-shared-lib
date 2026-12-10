@@ -118,7 +118,10 @@ public:
 
     void BitReverse(T* re, T* im) const noexcept
     {
-        for (std::size_t i = 0; i < Size; ++i)
+        // The first and the last index are their own reversals. Left in the
+        // loop, the last one's `i < r` reads to GCC 13 as an index past the
+        // buffer (-Warray-bounds) once the call is inlined on a fixed array.
+        for (std::size_t i = 1; i + 1 < Size; ++i)
         {
             const std::size_t r = bitRev_[i];
             if (i < r)

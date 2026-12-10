@@ -51,8 +51,6 @@ inline constexpr int Abs(int x) noexcept
 }
 inline float Copysign(float magnitude, float sign) noexcept { return __builtin_copysignf(magnitude, sign); }
 inline double Copysign(double magnitude, double sign) noexcept { return __builtin_copysign(magnitude, sign); }
-inline bool IsFinite(float x) noexcept { return __builtin_isfinite(x); }
-inline bool IsFinite(double x) noexcept { return __builtin_isfinite(x); }
 inline std::uint64_t BitsOf(double x) noexcept { return __builtin_bit_cast(std::uint64_t, x); }
 inline double DoubleFromBits(std::uint64_t bits) noexcept { return __builtin_bit_cast(double, bits); }
 inline std::uint32_t BitsOf(float x) noexcept { return __builtin_bit_cast(std::uint32_t, x); }
@@ -84,8 +82,6 @@ inline constexpr int Abs(int x) noexcept
 }
 inline float Copysign(float magnitude, float sign) noexcept { return ::copysignf(magnitude, sign); }
 inline double Copysign(double magnitude, double sign) noexcept { return ::copysign(magnitude, sign); }
-inline bool IsFinite(float x) noexcept { return isfinite(x) != 0; }
-inline bool IsFinite(double x) noexcept { return isfinite(x) != 0; }
 inline std::uint64_t BitsOf(double x) noexcept { std::uint64_t b; ::memcpy(&b, &x, sizeof b); return b; }
 inline double DoubleFromBits(std::uint64_t bits) noexcept { double x; ::memcpy(&x, &bits, sizeof x); return x; }
 inline std::uint32_t BitsOf(float x) noexcept { std::uint32_t b; ::memcpy(&b, &x, sizeof b); return b; }
@@ -107,6 +103,15 @@ inline int MemCmp(const void* a, const void* b, std::size_t bytes) noexcept
     return bytes == 0 ? 0 : ::memcmp(a, b, bytes);
 }
 #endif
+
+// By the exponent's bits, which is faster than the compare in GCC and in clang
+// up to 18 and raises nothing there. Clang 19 and later compile the bit test
+// back to a quiet compare, which raises FE_INVALID on a signalling NaN.
+inline bool IsFinite(float x) noexcept { return (BitsOf(x) & 0x7f800000u) != 0x7f800000u; }
+inline bool IsFinite(double x) noexcept
+{
+    return (BitsOf(x) & 0x7ff0000000000000ull) != 0x7ff0000000000000ull;
+}
 
 template <typename T> constexpr T Min(T a, T b) noexcept { return a < b ? a : b; }
 template <typename T> constexpr T Max(T a, T b) noexcept { return a > b ? a : b; }
@@ -273,7 +278,9 @@ inline double NextAfter(double from, double to) noexcept
 // float narrowing conversion so branchless `fcvt + fcsel` codegen on AArch64
 // never converts a float-subnormal double and raises FE_UNDERFLOW. The comparison
 // is the quiet one: `>` on a NaN raises FE_INVALID where the compiler emits a
-// signalling compare, as GCC does on x86-64.
+// signalling compare, as GCC does on x86-64. Clang on x86-64 emits one for the
+// quiet compare too, unless the caller is compiled with FENV_ACCESS: there a
+// NaN still gives 0 and sets a flag nothing reads.
 inline float NarrowAbove(double value, float threshold) noexcept
 {
     const bool keep = __builtin_isgreater(Abs(value), static_cast<double>(threshold));

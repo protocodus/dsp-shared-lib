@@ -30,6 +30,7 @@
 #include "ProtocodusDSP/Math/FastMath.h"
 
 #include <cstdint>
+#include <type_traits>
 
 // PROTOCODUSDSP_SCALAR_LANES selects the arrays here too, so this build
 // can compile and test what other compilers get.
@@ -742,6 +743,27 @@ static_assert(sizeof(Float2Fast) == 8 && alignof(Float2Fast) == 4, "two floats, 
 static_assert(sizeof(Float4) == 16 && alignof(Float4) == 4, "four floats, aligned as one");
 static_assert(sizeof(Int4) == 16 && alignof(Int4) == 4 && alignof(Int4) <= 8, "four ints, aligned as one");
 static_assert(sizeof(UInt4) == 16 && alignof(UInt4) == 4 && alignof(UInt4) <= 8, "four uints, aligned as one");
+
+namespace detail {
+
+// One value in every lane of T, or the value itself when T is a scalar, so a
+// template over double, float and the lane types names its constants once.
+template <typename T>
+inline T Splat(double x) noexcept
+{
+    if constexpr (std::is_same<T, Double2>::value)
+        return Double2::Splat(x);
+    else if constexpr (std::is_same<T, Float2>::value)
+        return Float2::Splat(static_cast<float>(x));
+    else if constexpr (std::is_same<T, Float2Fast>::value)
+        return Float2Fast::Splat(static_cast<float>(x));
+    else if constexpr (std::is_same<T, Float4>::value)
+        return Float4::Splat(static_cast<float>(x));
+    else
+        return static_cast<T>(x);
+}
+
+} // namespace detail
 
 // Scalar-broadcast arithmetic operators (zero ambiguity with vector-vector ops).
 inline Double2 operator+(Double2 a, double b) noexcept { return a + Double2::Splat(b); }

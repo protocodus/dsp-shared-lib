@@ -759,8 +759,13 @@ private:
                                                       double* outPull,
                                                       const float* strikeShape, double strikeForce) noexcept
     {
-        using Double4 = double __attribute__((vector_size(32), aligned(8), may_alias));
-        using Float4Vec = float __attribute__((vector_size(16), aligned(4), may_alias));
+        // typedefs, not alias-declarations: in `using X = T __attribute__((aligned))`
+        // clang drops `aligned` and loads the bank's 8-aligned members with
+        // vmovapd, which faults.
+        typedef double Double4 __attribute__((vector_size(32), aligned(8), may_alias));
+        typedef float Float4Vec __attribute__((vector_size(16), aligned(4), may_alias));
+        static_assert(alignof(Double4) <= alignof(double) && alignof(Float4Vec) <= alignof(float),
+                      "the bank's arrays are not aligned for whole vectors");
 
         constexpr std::size_t kD4 = Lanes / 4;
         constexpr std::size_t kF4 = Lanes / 4;

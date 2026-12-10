@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <tuple>
 #include <vector>
 
 using namespace protocodus::dsp;
@@ -950,6 +951,297 @@ void IndependentAmpAndCabinetModes()
     }
 }
 
+// The amp and cabinet mix. The amp's half-bands with the amp taken out peak
+// where OversamplingDelaySamples says, so the dry part delayed by it lines up
+// with the amp; each blend is a straight line between its two parts (the
+// cabinet and its microphones are linear); the dry polarity switch acts only
+// while its section is on; and a moving blend steps no more than playing does.
+void AmpAndCabinetMix()
+{
+    {
+        oversampling::KaiserHalfband2x<6> up, down;
+        oversampling::KaiserHalfband2x<4> up2, down2;
+        up.Design();
+        down.Design();
+        up2.Design();
+        down2.Design();
+        int peak2 = -1, peak4 = -1;
+        double best2 = 0.0, best4 = 0.0;
+        for (int n = 0; n < 64; ++n)
+        {
+            double a = 0.0, b = 0.0;
+            up.Upsample(n == 0 ? 1.0 : 0.0, a, b);
+            const double y = std::fabs(down.Decimate(a, b));
+            if (y > best2)
+            {
+                best2 = y;
+                peak2 = n;
+            }
+        }
+        up.Clear();
+        down.Clear();
+        // The order AmpStage decimates 4x in: two stage-2 outputs per base sample, the second held over.
+        double held = 0.0;
+        for (int n = 0; n < 64; ++n)
+        {
+            double m0 = 0.0, m1 = 0.0, q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;
+            up.Upsample(n == 0 ? 1.0 : 0.0, m0, m1);
+            up2.Upsample(m0, q0, q1);
+            up2.Upsample(m1, q2, q3);
+            const double s0 = down2.Decimate(q0, q1);
+            const double s1 = down2.Decimate(q2, q3);
+            const double y = std::fabs(down.Decimate(held, s0));
+            held = s1;
+            if (y > best4)
+            {
+                best4 = y;
+                peak4 = n;
+            }
+        }
+        CHECK(peak2 == rigs::AmpStage::OversamplingDelaySamples(2));
+        CHECK(peak4 == rigs::AmpStage::OversamplingDelaySamples(4));
+    }
+
+    constexpr double rate = 48000.0;
+    constexpr int n = 14400;
+    constexpr int settled = 7200; // past the 80 ms warm-up and the 10 ms fades
+    std::vector<float> in(n), inR(n);
+    for (int i = 0; i < n; ++i)
+    {
+        in[static_cast<std::size_t>(i)] = static_cast<float>(0.25 * std::sin(2.0 * kPi * 196.0 * i / rate)
+                                                             + 0.12 * std::sin(2.0 * kPi * 659.3 * i / rate));
+        inR[static_cast<std::size_t>(i)] = static_cast<float>(0.3 * std::sin(2.0 * kPi * 146.8 * i / rate));
+    }
+    // Electry's guitar stage, low-CPU mode (its California preamp runs at 2x
+    // even at 1x), with the second rig for Double.
+    const rigs::AmpStageConfig cfg {0.234, 0.0216, false, 0.08, 0.01, 0.01, 0.04, 40.0,
+                                    true, true, true, false, false, true, false, false};
+    struct Take
+    {
+        std::vector<float> l, r;
+        int delay = 0;
+    };
+    const auto render = [&](const rigs::AmpStageSettings& s, bool dual = false) {
+        auto stage = std::make_unique<rigs::AmpStage>();
+        stage->Prepare(rate, cfg);
+        stage->SetSettings(s);
+        stage->Reset();
+        Take t {std::vector<float>(n), std::vector<float>(n), stage->DelaySamples()};
+        if (dual)
+            stage->ProcessDual(in.data(), inR.data(), t.l.data(), t.r.data(), n);
+        else
+            stage->Process(in.data(), t.l.data(), t.r.data(), n);
+        return t;
+    };
+    const auto delayed = [](const std::vector<float>& x, int i, int d) {
+        return i >= d ? x[static_cast<std::size_t>(i - d)] : 0.0f;
+    };
+
+    // The amp at no share, the cabinet off: the instrument, delayed as the amp
+    // is, at the switch's polarity.
+    rigs::AmpStageSettings dryOnly;
+    dryOnly.on = true;
+    dryOnly.ampBlend = 0.0;
+    for (const auto& [oversampling, amp, expected] :
+         {std::tuple {2, rigs::Amp::HotRod, 11}, std::tuple {4, rigs::Amp::BritishCrunch, 15},
+          std::tuple {1, rigs::Amp::CaliforniaLead, 11}, std::tuple {1, rigs::Amp::HotRod, 0}})
+    {
+        for (const bool invert : {false, true})
+        {
+            rigs::AmpStageSettings s = dryOnly;
+            s.oversampling = oversampling;
+            s.amp = amp;
+            s.ampDryInvert = invert;
+            const Take t = render(s);
+            CHECK(t.delay == expected);
+            bool exact = true;
+            for (int i = 0; i < n; ++i)
+                exact = exact && t.l[static_cast<std::size_t>(i)] == (invert ? -1.0f : 1.0f) * delayed(in, i, expected)
+                        && t.r[static_cast<std::size_t>(i)] == t.l[static_cast<std::size_t>(i)];
+            CHECK(exact);
+        }
+    }
+    {
+        rigs::AmpStageSettings s = dryOnly;
+        s.oversampling = 2;
+        s.doubleMode = true;
+        const Take t = render(s, true);
+        bool exact = true;
+        for (int i = 0; i < n; ++i)
+            exact = exact && t.l[static_cast<std::size_t>(i)] == delayed(in, i, 11)
+                    && t.r[static_cast<std::size_t>(i)] == delayed(inR, i, 11);
+        CHECK(exact);
+    }
+
+    // Off, a section's polarity switch does nothing; the cabinet at no share
+    // passes what feeds it, at its switch's polarity.
+    {
+        rigs::AmpStageSettings off;
+        off.ampDryInvert = true;
+        off.cabDryInvert = true;
+        const Take t = render(off);
+        rigs::AmpStageSettings cabDry;
+        cabDry.cabinetOn = true;
+        cabDry.cabBlend = 0.0;
+        const Take c = render(cabDry);
+        cabDry.cabDryInvert = true;
+        const Take ci = render(cabDry);
+        bool exact = true;
+        for (int i = 0; i < n; ++i)
+        {
+            const float x = in[static_cast<std::size_t>(i)];
+            exact = exact && t.l[static_cast<std::size_t>(i)] == x && c.l[static_cast<std::size_t>(i)] == x
+                    && ci.l[static_cast<std::size_t>(i)] == -x;
+        }
+        CHECK(exact);
+    }
+
+    // A share between the ends is the straight line between them, through the
+    // cabinet as without it: within 1e-5 of the louder end's peak.
+    const auto lineError = [&](const Take& lo, const Take& hi, const Take& mid, double share) {
+        double peak = 0.0, worst = 0.0;
+        for (int i = settled; i < n; ++i)
+        {
+            const auto k = static_cast<std::size_t>(i);
+            peak = std::max({peak, std::fabs(static_cast<double>(lo.l[k])), std::fabs(static_cast<double>(hi.l[k]))});
+            const double line = (1.0 - share) * lo.l[k] + share * hi.l[k];
+            worst = std::max(worst, std::fabs(mid.l[k] - line));
+        }
+        return worst / peak;
+    };
+    rigs::AmpStageSettings rig;
+    rig.on = true;
+    rig.cabinetOn = true;
+    rig.oversampling = 2;
+    rig.controls.channel = 1;
+    rig.controls.gain = 0.6;
+    rig.room = 0.0;
+    for (const bool cabinet : {true, false})
+    {
+        rigs::AmpStageSettings s = rig;
+        s.cabinetOn = cabinet;
+        s.ampBlend = 0.0;
+        const Take lo = render(s);
+        s.ampBlend = 1.0;
+        const Take hi = render(s);
+        s.ampBlend = 0.3;
+        const Take mid = render(s);
+        const double e = lineError(lo, hi, mid, 0.3);
+        std::printf("Amp mix 0.3 (cabinet %s) off the line by %.2e of peak\n", cabinet ? "on" : "off", e);
+        CHECK(e < 1.0e-5);
+    }
+    {
+        rigs::AmpStageSettings s = rig;
+        s.cabBlend = 0.0;
+        const Take lo = render(s);
+        s.cabBlend = 1.0;
+        const Take hi = render(s);
+        s.cabBlend = 0.6;
+        const Take mid = render(s);
+        const double e = lineError(lo, hi, mid, 0.6);
+        std::printf("Cabinet mix 0.6 off the line by %.2e of peak\n", e);
+        CHECK(e < 1.0e-5);
+    }
+    // Under a dry blend the clean channel's Master gates the dry guitar with
+    // the amp: at 0 both are silent, and finite, on one rig and on two. (The
+    // dry guitar was divided by the gated scale: NaN at 0.)
+    for (const bool dual : {false, true})
+    {
+        rigs::AmpStageSettings s = rig;
+        s.amp = rigs::Amp::HotRod;
+        s.controls.channel = 0;
+        s.controls.master = 0.0;
+        s.doubleMode = dual;
+        s.ampBlend = 0.5;
+        const Take t = render(s, dual);
+        bool finite = true;
+        float settledPeak = 0.0f;
+        for (int i = 0; i < n; ++i)
+        {
+            const auto k = static_cast<std::size_t>(i);
+            finite = finite && std::isfinite(t.l[k]) && std::isfinite(t.r[k]);
+            if (i >= settled)
+                settledPeak = std::max({settledPeak, std::fabs(t.l[k]), std::fabs(t.r[k])});
+        }
+        std::printf("Master 0, amp mix 0.5 (%s): finite %d, settled peak %.2e\n", dual ? "Double" : "one rig",
+                    finite ? 1 : 0, static_cast<double>(settledPeak));
+        CHECK(finite && settledPeak == 0.0f);
+    }
+    // Master raised from 0 and from 0.01 to 0.5 under the blend: the dry
+    // guitar comes up with the amp, within 6 dB of the blend's settled peak
+    // (the two parts settle into their cancellation over the slew; Master
+    // 0.5 to 0.05 rises 8 dB over its start in 0.28.0 too). It rose 39 dB
+    // from 0.01 when the dry guitar was divided by the gated scale.
+    for (const double from : {0.0, 0.01})
+    {
+        rigs::AmpStageSettings s = rig;
+        s.amp = rigs::Amp::HotRod;
+        s.controls.channel = 0;
+        s.controls.master = from;
+        s.ampBlend = 0.5;
+        auto stage = std::make_unique<rigs::AmpStage>();
+        stage->Prepare(rate, cfg);
+        stage->SetSettings(s);
+        stage->Reset();
+        std::vector<float> l(n), r(n);
+        const int half = n / 2;
+        stage->Process(in.data(), l.data(), r.data(), half);
+        s.controls.master = 0.5;
+        stage->SetSettings(s);
+        stage->Process(in.data() + half, l.data() + half, r.data() + half, n - half);
+        float rising = 0.0f, after = 0.0f;
+        for (int i = half; i < n; ++i)
+        {
+            const float a = std::fabs(l[static_cast<std::size_t>(i)]);
+            (i < half + 2400 ? rising : after) = std::max(i < half + 2400 ? rising : after, a);
+        }
+        std::printf("Master %.2f -> 0.5 under amp mix 0.5: peak %.4f rising, %.4f settled\n", from,
+                    static_cast<double>(rising), static_cast<double>(after));
+        CHECK(std::isfinite(rising) && rising <= 2.0f * after);
+    }
+
+    // Each mix swept from end to end on a live tone, and each polarity
+    // switch flipped mid-blend: no step beyond 1.5 times playing's largest at
+    // either end (as the bypass switch above).
+    const auto largestStep = [](const std::vector<float>& x, int from, int to) {
+        float step = 0.0f;
+        for (int i = std::max(from, 1); i < to; ++i)
+            step = std::max(step, std::fabs(x[static_cast<std::size_t>(i)] - x[static_cast<std::size_t>(i - 1)]));
+        return step;
+    };
+    struct Move
+    {
+        const char* what;
+        rigs::AmpStageSettings from, to;
+    };
+    rigs::AmpStageSettings blend = rig;
+    blend.ampBlend = 0.5;
+    blend.cabBlend = 0.5;
+    rigs::AmpStageSettings ampOff = rig, cabOff = rig, ampInv = blend, cabInv = blend;
+    ampOff.ampBlend = 0.0;
+    cabOff.cabBlend = 0.0;
+    ampInv.ampDryInvert = true;
+    cabInv.cabDryInvert = true;
+    for (const Move& m : {Move {"amp mix 1 -> 0", rig, ampOff}, Move {"cabinet mix 1 -> 0", rig, cabOff},
+                          Move {"amp dry polarity", blend, ampInv}, Move {"cabinet dry polarity", blend, cabInv}})
+    {
+        auto stage = std::make_unique<rigs::AmpStage>();
+        stage->Prepare(rate, cfg);
+        stage->SetSettings(m.from);
+        stage->Reset();
+        std::vector<float> l(n), r(n);
+        const int half = n / 2;
+        stage->Process(in.data(), l.data(), r.data(), half);
+        stage->SetSettings(m.to);
+        stage->Process(in.data() + half, l.data() + half, r.data() + half, n - half);
+        const float before = largestStep(l, settled - 2400, half);
+        const float moving = largestStep(l, half, half + 960);
+        const float after = largestStep(l, n - 2400, n);
+        std::printf("%s: step %.4f moving, %.4f / %.4f playing\n", m.what, moving, before, after);
+        CHECK(moving <= 1.5f * std::max(before, after));
+    }
+}
+
 void SelectableOversamplingModes()
 {
     CHECK(rigs::AmpStage::ResolveOversampling(0, 48000.0) == 2);
@@ -1753,5 +2045,6 @@ int main()
     CleanHeadroomAndDriveDistinction();
     AmpStageCaptureRoomMode();
     CommercialReleaseFixesTests();
+    AmpAndCabinetMix();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Rigs");
 }
