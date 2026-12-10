@@ -18,19 +18,6 @@ namespace protocodus::dsp::filters {
 namespace detail {
 
 template <typename T>
-inline T DelaySplat(double x) noexcept
-{
-    if constexpr (std::is_same<T, math::Double2>::value)
-        return math::Double2::Splat(x);
-    else if constexpr (std::is_same<T, math::Float2>::value)
-        return math::Float2::Splat(static_cast<float>(x));
-    else if constexpr (std::is_same<T, math::Float4>::value)
-        return math::Float4::Splat(static_cast<float>(x));
-    else
-        return static_cast<T>(x);
-}
-
-template <typename T>
 struct DelayScalarTrait
 {
     using Type = T;
@@ -54,21 +41,21 @@ template <typename T>
 inline T InterpolateHermite3(T ym1, T y0, T y1, T y2, T t) noexcept
 {
     const T c0 = y0;
-    const T c1 = detail::DelaySplat<T>(0.5) * (y1 - ym1);
-    const T c2 = ym1 - detail::DelaySplat<T>(2.5) * y0 + detail::DelaySplat<T>(2.0) * y1
-               - detail::DelaySplat<T>(0.5) * y2;
-    const T c3 = detail::DelaySplat<T>(0.5) * (y2 - ym1) + detail::DelaySplat<T>(1.5) * (y0 - y1);
+    const T c1 = math::detail::Splat<T>(0.5) * (y1 - ym1);
+    const T c2 = ym1 - math::detail::Splat<T>(2.5) * y0 + math::detail::Splat<T>(2.0) * y1
+               - math::detail::Splat<T>(0.5) * y2;
+    const T c3 = math::detail::Splat<T>(0.5) * (y2 - ym1) + math::detail::Splat<T>(1.5) * (y0 - y1);
     return ((c3 * t + c2) * t + c1) * t + c0;
 }
 
 template <typename T>
 inline T InterpolateBSpline3(T ym1, T y0, T y1, T y2, T t) noexcept
 {
-    const T oneSixth = detail::DelaySplat<T>(1.0 / 6.0);
-    const T c0 = (ym1 + detail::DelaySplat<T>(4.0) * y0 + y1) * oneSixth;
-    const T c1 = detail::DelaySplat<T>(0.5) * (y1 - ym1);
-    const T c2 = detail::DelaySplat<T>(0.5) * (ym1 - detail::DelaySplat<T>(2.0) * y0 + y1);
-    const T c3 = (y2 - detail::DelaySplat<T>(3.0) * y1 + detail::DelaySplat<T>(3.0) * y0 - ym1) * oneSixth;
+    const T oneSixth = math::detail::Splat<T>(1.0 / 6.0);
+    const T c0 = (ym1 + math::detail::Splat<T>(4.0) * y0 + y1) * oneSixth;
+    const T c1 = math::detail::Splat<T>(0.5) * (y1 - ym1);
+    const T c2 = math::detail::Splat<T>(0.5) * (ym1 - math::detail::Splat<T>(2.0) * y0 + y1);
+    const T c3 = (y2 - math::detail::Splat<T>(3.0) * y1 + math::detail::Splat<T>(3.0) * y0 - ym1) * oneSixth;
     return ((c3 * t + c2) * t + c1) * t + c0;
 }
 
@@ -87,33 +74,33 @@ inline void Lagrange3Weights(double t, double (&w)[4]) noexcept
 template <typename T>
 inline T InterpolateLagrange3(T ym1, T y0, T y1, T y2, T t) noexcept
 {
-    const T dm1 = t + detail::DelaySplat<T>(1.0);
+    const T dm1 = t + math::detail::Splat<T>(1.0);
     const T d0 = t;
-    const T d1 = t - detail::DelaySplat<T>(1.0);
-    const T d2 = t - detail::DelaySplat<T>(2.0);
-    const T wm1 = detail::DelaySplat<T>(-1.0 / 6.0) * d0 * d1 * d2;
-    const T w0 = detail::DelaySplat<T>(0.5) * dm1 * d1 * d2;
-    const T w1 = detail::DelaySplat<T>(-0.5) * dm1 * d0 * d2;
-    const T w2 = detail::DelaySplat<T>(1.0 / 6.0) * dm1 * d0 * d1;
+    const T d1 = t - math::detail::Splat<T>(1.0);
+    const T d2 = t - math::detail::Splat<T>(2.0);
+    const T wm1 = math::detail::Splat<T>(-1.0 / 6.0) * d0 * d1 * d2;
+    const T w0 = math::detail::Splat<T>(0.5) * dm1 * d1 * d2;
+    const T w1 = math::detail::Splat<T>(-0.5) * dm1 * d0 * d2;
+    const T w2 = math::detail::Splat<T>(1.0 / 6.0) * dm1 * d0 * d1;
     return wm1 * ym1 + w0 * y0 + w1 * y1 + w2 * y2;
 }
 
 template <typename T>
 inline T InterpolateLagrange5(T ym2, T ym1, T y0, T y1, T y2, T y3, T t) noexcept
 {
-    const T dm2 = t + detail::DelaySplat<T>(2.0);
-    const T dm1 = t + detail::DelaySplat<T>(1.0);
+    const T dm2 = t + math::detail::Splat<T>(2.0);
+    const T dm1 = t + math::detail::Splat<T>(1.0);
     const T d0 = t;
-    const T d1 = t - detail::DelaySplat<T>(1.0);
-    const T d2 = t - detail::DelaySplat<T>(2.0);
-    const T d3 = t - detail::DelaySplat<T>(3.0);
+    const T d1 = t - math::detail::Splat<T>(1.0);
+    const T d2 = t - math::detail::Splat<T>(2.0);
+    const T d3 = t - math::detail::Splat<T>(3.0);
 
-    const T wm2 = detail::DelaySplat<T>(-1.0 / 120.0) * dm1 * d0 * d1 * d2 * d3;
-    const T wm1 = detail::DelaySplat<T>(1.0 / 24.0) * dm2 * d0 * d1 * d2 * d3;
-    const T w0 = detail::DelaySplat<T>(-1.0 / 12.0) * dm2 * dm1 * d1 * d2 * d3;
-    const T w1 = detail::DelaySplat<T>(1.0 / 12.0) * dm2 * dm1 * d0 * d2 * d3;
-    const T w2 = detail::DelaySplat<T>(-1.0 / 24.0) * dm2 * dm1 * d0 * d1 * d3;
-    const T w3 = detail::DelaySplat<T>(1.0 / 120.0) * dm2 * dm1 * d0 * d1 * d2;
+    const T wm2 = math::detail::Splat<T>(-1.0 / 120.0) * dm1 * d0 * d1 * d2 * d3;
+    const T wm1 = math::detail::Splat<T>(1.0 / 24.0) * dm2 * d0 * d1 * d2 * d3;
+    const T w0 = math::detail::Splat<T>(-1.0 / 12.0) * dm2 * dm1 * d1 * d2 * d3;
+    const T w1 = math::detail::Splat<T>(1.0 / 12.0) * dm2 * dm1 * d0 * d2 * d3;
+    const T w2 = math::detail::Splat<T>(-1.0 / 24.0) * dm2 * dm1 * d0 * d1 * d3;
+    const T w3 = math::detail::Splat<T>(1.0 / 120.0) * dm2 * dm1 * d0 * d1 * d2;
 
     return wm2 * ym2 + wm1 * ym1 + w0 * y0 + w1 * y1 + w2 * y2 + w3 * y3;
 }
@@ -146,23 +133,23 @@ inline T InterpolateLagrange7(T y0, T y1, T y2, T y3, T y4, T y5, T y6, T y7, T 
         -1.0 / 5040.0, 1.0 / 720.0, -1.0 / 240.0, 1.0 / 144.0,
         -1.0 / 144.0,  1.0 / 240.0, -1.0 / 720.0,  1.0 / 5040.0
     };
-    const T u = detail::DelaySplat<T>(3.0) + t;
+    const T u = math::detail::Splat<T>(3.0) + t;
     T left[8] {};
     T right[8] {};
-    left[0] = detail::DelaySplat<T>(1.0);
+    left[0] = math::detail::Splat<T>(1.0);
     for (int k = 1; k < 8; ++k)
-        left[k] = left[k - 1] * (u - detail::DelaySplat<T>(static_cast<double>(k - 1)));
-    right[7] = detail::DelaySplat<T>(1.0);
+        left[k] = left[k - 1] * (u - math::detail::Splat<T>(static_cast<double>(k - 1)));
+    right[7] = math::detail::Splat<T>(1.0);
     for (int k = 6; k >= 0; --k)
-        right[k] = right[k + 1] * (u - detail::DelaySplat<T>(static_cast<double>(k + 1)));
-    return (left[0] * right[0] * detail::DelaySplat<T>(kInvFact[0])) * y0
-         + (left[1] * right[1] * detail::DelaySplat<T>(kInvFact[1])) * y1
-         + (left[2] * right[2] * detail::DelaySplat<T>(kInvFact[2])) * y2
-         + (left[3] * right[3] * detail::DelaySplat<T>(kInvFact[3])) * y3
-         + (left[4] * right[4] * detail::DelaySplat<T>(kInvFact[4])) * y4
-         + (left[5] * right[5] * detail::DelaySplat<T>(kInvFact[5])) * y5
-         + (left[6] * right[6] * detail::DelaySplat<T>(kInvFact[6])) * y6
-         + (left[7] * right[7] * detail::DelaySplat<T>(kInvFact[7])) * y7;
+        right[k] = right[k + 1] * (u - math::detail::Splat<T>(static_cast<double>(k + 1)));
+    return (left[0] * right[0] * math::detail::Splat<T>(kInvFact[0])) * y0
+         + (left[1] * right[1] * math::detail::Splat<T>(kInvFact[1])) * y1
+         + (left[2] * right[2] * math::detail::Splat<T>(kInvFact[2])) * y2
+         + (left[3] * right[3] * math::detail::Splat<T>(kInvFact[3])) * y3
+         + (left[4] * right[4] * math::detail::Splat<T>(kInvFact[4])) * y4
+         + (left[5] * right[5] * math::detail::Splat<T>(kInvFact[5])) * y5
+         + (left[6] * right[6] * math::detail::Splat<T>(kInvFact[6])) * y6
+         + (left[7] * right[7] * math::detail::Splat<T>(kInvFact[7])) * y7;
 }
 
 enum class DelayInterpolation
@@ -323,7 +310,7 @@ public:
 
     void Clear() noexcept
     {
-        buffer_.fill(detail::DelaySplat<T>(0.0));
+        buffer_.fill(math::detail::Splat<T>(0.0));
         writeIndex_ = 0;
     }
 
@@ -346,7 +333,7 @@ public:
         const ScalarDelay safe = ClampDelay(delaySamples, ScalarDelay(0), static_cast<ScalarDelay>(maxBase));
         const std::size_t base = math::Min(static_cast<std::size_t>(safe), maxBase);
         const ScalarDelay frac = safe - static_cast<ScalarDelay>(base);
-        return InterpolateLinear(ReadTap(base), ReadTap(base + 1), detail::DelaySplat<T>(static_cast<double>(frac)));
+        return InterpolateLinear(ReadTap(base), ReadTap(base + 1), math::detail::Splat<T>(static_cast<double>(frac)));
     }
 
     T ReadHermite3(ScalarDelay delaySamples) const noexcept
@@ -356,7 +343,7 @@ public:
         const std::size_t base = math::Clamp(static_cast<std::size_t>(safe), std::size_t(1), maxBase);
         const ScalarDelay frac = safe - static_cast<ScalarDelay>(base);
         return InterpolateHermite3(ReadTap(base - 1), ReadTap(base), ReadTap(base + 1), ReadTap(base + 2),
-                                   detail::DelaySplat<T>(static_cast<double>(frac)));
+                                   math::detail::Splat<T>(static_cast<double>(frac)));
     }
 
     T ReadBSpline3(ScalarDelay delaySamples) const noexcept
@@ -366,7 +353,7 @@ public:
         const std::size_t base = math::Clamp(static_cast<std::size_t>(safe), std::size_t(1), maxBase);
         const ScalarDelay frac = safe - static_cast<ScalarDelay>(base);
         return InterpolateBSpline3(ReadTap(base - 1), ReadTap(base), ReadTap(base + 1), ReadTap(base + 2),
-                                   detail::DelaySplat<T>(static_cast<double>(frac)));
+                                   math::detail::Splat<T>(static_cast<double>(frac)));
     }
 
     T ReadLagrange3(ScalarDelay delaySamples) const noexcept
@@ -376,7 +363,7 @@ public:
         const std::size_t base = math::Clamp(static_cast<std::size_t>(safe), std::size_t(1), maxBase);
         const ScalarDelay frac = safe - static_cast<ScalarDelay>(base);
         return InterpolateLagrange3(ReadTap(base - 1), ReadTap(base), ReadTap(base + 1), ReadTap(base + 2),
-                                    detail::DelaySplat<T>(static_cast<double>(frac)));
+                                    math::detail::Splat<T>(static_cast<double>(frac)));
     }
 
     T ReadLagrange5(ScalarDelay delaySamples) const noexcept
@@ -387,7 +374,7 @@ public:
         const ScalarDelay frac = safe - static_cast<ScalarDelay>(base);
         return InterpolateLagrange5(ReadTap(base - 2), ReadTap(base - 1), ReadTap(base), ReadTap(base + 1),
                                     ReadTap(base + 2), ReadTap(base + 3),
-                                    detail::DelaySplat<T>(static_cast<double>(frac)));
+                                    math::detail::Splat<T>(static_cast<double>(frac)));
     }
 
     T ReadLagrange7(ScalarDelay delaySamples) const noexcept
@@ -398,7 +385,7 @@ public:
         const ScalarDelay frac = safe - static_cast<ScalarDelay>(base);
         return InterpolateLagrange7(ReadTap(base - 3), ReadTap(base - 2), ReadTap(base - 1), ReadTap(base),
                                     ReadTap(base + 1), ReadTap(base + 2), ReadTap(base + 3), ReadTap(base + 4),
-                                    detail::DelaySplat<T>(static_cast<double>(frac)));
+                                    math::detail::Splat<T>(static_cast<double>(frac)));
     }
 
     T Read(ScalarDelay delaySamples, DelayInterpolation mode = DelayInterpolation::Hermite3) const noexcept
@@ -649,7 +636,7 @@ struct CrossfadeTap
             return line.ReadTap(to);
         const T a = line.ReadTap(from);
         const double w = mix * mix * (3.0 - 2.0 * mix);
-        const T y = a + (line.ReadTap(to) - a) * detail::DelaySplat<T>(w);
+        const T y = a + (line.ReadTap(to) - a) * math::detail::Splat<T>(w);
         const double step = (fadeStep > 0.0 && math::IsFinite(fadeStep)) ? fadeStep : 1.0;
         mix = math::Min(1.0, mix + step);
         if (mix >= 1.0 && hasPending)

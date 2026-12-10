@@ -13,28 +13,6 @@
 
 namespace protocodus::dsp::filters {
 
-namespace detail {
-
-template <typename T>
-inline T AllpassZero() noexcept
-{
-    return T {};
-}
-
-template <>
-inline math::Double2 AllpassZero<math::Double2>() noexcept
-{
-    return math::Double2::Splat(0.0);
-}
-
-template <>
-inline math::Float2 AllpassZero<math::Float2>() noexcept
-{
-    return math::Float2::Splat(0.0f);
-}
-
-} // namespace detail
-
 // Complex-conjugate pole-pair allpass coefficients from normalized angular
 // frequency `omega` (rad/sample), `decayRatio`, and `poleRatio`.
 // A non-positive `decayRatio` yields a1 = a2 = 0 (a pure 2-sample delay).
@@ -74,17 +52,17 @@ inline double SecondOrderAllpassPhase(double a1, double a2, double omega) noexce
 template <typename T = float>
 struct SecondOrderAllpass
 {
-    T x1 = detail::AllpassZero<T>();
-    T x2 = detail::AllpassZero<T>();
-    T y1 = detail::AllpassZero<T>();
-    T y2 = detail::AllpassZero<T>();
+    T x1 = math::detail::Splat<T>(0.0);
+    T x2 = math::detail::Splat<T>(0.0);
+    T y1 = math::detail::Splat<T>(0.0);
+    T y2 = math::detail::Splat<T>(0.0);
 
     void Reset() noexcept
     {
-        x1 = detail::AllpassZero<T>();
-        x2 = detail::AllpassZero<T>();
-        y1 = detail::AllpassZero<T>();
-        y2 = detail::AllpassZero<T>();
+        x1 = math::detail::Splat<T>(0.0);
+        x2 = math::detail::Splat<T>(0.0);
+        y1 = math::detail::Splat<T>(0.0);
+        y2 = math::detail::Splat<T>(0.0);
     }
 
     void Flush() noexcept

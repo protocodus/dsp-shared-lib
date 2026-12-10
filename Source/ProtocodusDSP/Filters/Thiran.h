@@ -11,28 +11,6 @@
 
 namespace protocodus::dsp::filters {
 
-namespace detail {
-
-template <typename T>
-inline T ThiranZero() noexcept
-{
-    return T {};
-}
-
-template <>
-inline math::Double2 ThiranZero<math::Double2>() noexcept
-{
-    return math::Double2::Splat(0.0);
-}
-
-template <>
-inline math::Float2 ThiranZero<math::Float2>() noexcept
-{
-    return math::Float2::Splat(0.0f);
-}
-
-} // namespace detail
-
 // First-order Thiran allpass coefficient for fractional delay `d > 0`
 // (canonical stable operating band: [0.5, 1.5)).
 inline double Thiran1Coefficient(double fractionalDelay) noexcept
@@ -96,13 +74,13 @@ inline math::Double2 ThiranCoeffDouble2(const Coeff& c) noexcept
 template <typename T = double>
 struct Thiran1
 {
-    T x1 = detail::ThiranZero<T>();
-    T y1 = detail::ThiranZero<T>();
+    T x1 = math::detail::Splat<T>(0.0);
+    T y1 = math::detail::Splat<T>(0.0);
 
     void Reset() noexcept
     {
-        x1 = detail::ThiranZero<T>();
-        y1 = detail::ThiranZero<T>();
+        x1 = math::detail::Splat<T>(0.0);
+        y1 = math::detail::Splat<T>(0.0);
     }
 
     void Flush() noexcept
@@ -157,17 +135,17 @@ struct Thiran1
 template <typename T = float>
 struct Thiran2
 {
-    T x1 = detail::ThiranZero<T>();
-    T x2 = detail::ThiranZero<T>();
-    T y1 = detail::ThiranZero<T>();
-    T y2 = detail::ThiranZero<T>();
+    T x1 = math::detail::Splat<T>(0.0);
+    T x2 = math::detail::Splat<T>(0.0);
+    T y1 = math::detail::Splat<T>(0.0);
+    T y2 = math::detail::Splat<T>(0.0);
 
     void Reset() noexcept
     {
-        x1 = detail::ThiranZero<T>();
-        x2 = detail::ThiranZero<T>();
-        y1 = detail::ThiranZero<T>();
-        y2 = detail::ThiranZero<T>();
+        x1 = math::detail::Splat<T>(0.0);
+        x2 = math::detail::Splat<T>(0.0);
+        y1 = math::detail::Splat<T>(0.0);
+        y2 = math::detail::Splat<T>(0.0);
     }
 
     void Flush() noexcept
