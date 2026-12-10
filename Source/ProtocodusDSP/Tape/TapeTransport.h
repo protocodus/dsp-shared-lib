@@ -347,6 +347,12 @@ public:
     // an integer tap.
     bool Still() const noexcept { return still_; }
 
+    // Instantaneous signed fractional speed deviation (-d(delay)/dt).
+    double SpeedDeviation() const noexcept
+    {
+        return still_ ? 0.0 : -0.5 * (delayStep_[0] + delayStep_[1]);
+    }
+
     bool ScrapeLive() const noexcept { return scrapeLive_; }
 
     // The scrape's displacement for this sample, in samples, per lane.
@@ -717,6 +723,11 @@ public:
 
     // The morph weight of each slot now (age lane 0, age lane 1, chew), for meters and tests.
     double Weight(int slot) const noexcept { return events_[slot].left > 0 ? 0.5 * (1.0 - events_[slot].osc.c) : 0.0; }
+
+    double Activity() const noexcept
+    {
+        return events_[2].left > 0 ? 1.0 : ((events_[0].left > 0 || events_[1].left > 0) ? 0.65 : 0.0);
+    }
 
     void Process(math::Double2* io, int count) noexcept
     {

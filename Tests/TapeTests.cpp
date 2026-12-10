@@ -4922,6 +4922,52 @@ void CheckNoAllocationT07()
     CHECK(allocations == 0);
 }
 
+void CheckInternalTelemetryT87()
+{
+    auto tape = std::make_unique<TapeMachine>();
+    tape->Prepare(48000.0);
+
+    Parameters p;
+    p.machine = MachineModel::Swiss24;
+    p.path = SignalPath::Repro;
+    p.quality = QualityMode::Studio;
+    p.wowFlutterDepth = 0.6;
+    p.transformerDrive = 0.8;
+    p.flux = 0.65;
+    tape->SetParameters(p);
+
+    double l[256], r[256];
+    double maxIron = 0.0, maxDev = 0.0, maxH = 0.0, maxM = 0.0;
+    for (int block = 0; block < 20; ++block)
+    {
+        for (int i = 0; i < 256; ++i)
+        {
+            const double v = 0.25 * std::sin(2.0 * kPi * 120.0 * (block * 256 + i) / 48000.0);
+            l[i] = v;
+            r[i] = v;
+        }
+        tape->ProcessStereo(l, r, 256);
+        CHECK(std::isfinite(tape->IronFlux()) && tape->IronFlux() >= 0.0);
+        CHECK(std::isfinite(tape->SpeedDeviation()));
+        CHECK(std::isfinite(tape->DropoutActivity()) && tape->DropoutActivity() >= 0.0);
+        CHECK(std::isfinite(tape->HysteresisH()) && std::abs(tape->HysteresisH()) <= 1.0);
+        CHECK(std::isfinite(tape->HysteresisM()) && std::abs(tape->HysteresisM()) <= 1.0);
+        maxIron = std::fmax(maxIron, tape->IronFlux());
+        maxDev = std::fmax(maxDev, std::abs(tape->SpeedDeviation()));
+        maxH = std::fmax(maxH, std::abs(tape->HysteresisH()));
+        maxM = std::fmax(maxM, std::abs(tape->HysteresisM()));
+    }
+    CHECK(maxIron > 0.01);
+    CHECK(maxDev > 1.0e-5);
+    CHECK(maxH > 0.01 && maxM > 0.01);
+
+    p.path = SignalPath::Thru;
+    tape->SetParameters(p);
+    tape->ProcessStereo(l, r, 64);
+    CHECK(tape->IronFlux() == 0.0 && tape->SpeedDeviation() == 0.0
+          && tape->DropoutActivity() == 0.0 && tape->HysteresisH() == 0.0 && tape->HysteresisM() == 0.0);
+}
+
 } // namespace
 
 int main()
@@ -5009,5 +5055,6 @@ int main()
     CheckParameterStepsT83();
     CheckResetT84();
     CheckMonoT86();
+    CheckInternalTelemetryT87();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Tape");
 }

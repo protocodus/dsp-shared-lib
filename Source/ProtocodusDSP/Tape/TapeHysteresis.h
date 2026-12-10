@@ -380,6 +380,17 @@ struct HysteresisPair
         return m;
     }
 
+    double FieldNormalized() const noexcept
+    {
+        const double denom = math::Max(1.0, 2.5 * a[0]);
+        return math::Clamp(0.5 * (hPrev[0] + hPrev[1]) / denom, -1.0, 1.0);
+    }
+
+    double MagnetizationNormalized() const noexcept
+    {
+        return math::Clamp(0.5 * (m[0] + m[1]) / math::Max(1.0e-6, ms[0]), -1.0, 1.0);
+    }
+
 private:
     math::Double2 SlopeFrom(math::Double2 l, math::Double2 d1, math::Double2 mVal, math::Double2 delta) const noexcept
     {
@@ -489,6 +500,8 @@ struct SelfErasure
 
     // The corner at rest, in Hz, for lane 0.
     double IdleCornerHz() const noexcept { return CornerHz(0, 0.0); }
+
+    double EnvelopePeak() const noexcept { return math::Max(envelope.env[0], envelope.env[1]); }
 
     // drive is the record signal the envelope follows; y is filtered.
     inline math::Double2 Process(math::Double2 drive, math::Double2 y) noexcept
@@ -655,9 +668,14 @@ struct IronPair
         invLinear_ = 1.0 / (1.0 + h_ * wc_);
     }
 
-    void Reset() noexcept { s_ = math::Double2::Splat(0.0); }
+    void Reset() noexcept
+    {
+        s_ = math::Double2::Splat(0.0);
+        fluxNorm_ = 0.0;
+    }
 
     bool Present() const noexcept { return present_; }
+    double FluxMagnitude() const noexcept { return present_ ? fluxNorm_ : 0.0; }
 
     inline math::Double2 Process(math::Double2 x) noexcept
     {
@@ -683,6 +701,7 @@ struct IronPair
         }
         const math::Double2 y = math::MulSub(x, math::Double2::Splat(wc_ * phi_), Magnetising(u));
         s_ = math::FlushTiny(math::MulAdd(u, math::Double2::Splat(h_ * invPhi_), y), detail::kSignalFloor);
+        fluxNorm_ = math::Max(math::Abs(u[0]), math::Abs(u[1]));
         return y;
     }
 
@@ -699,6 +718,7 @@ private:
     double h_ = 0.5 / 48000.0;
     double wc_ = 0.0, beta_ = 0.0, u0_ = 0.0;
     double phi_ = 0.0, invPhi_ = 0.0, invLinear_ = 1.0;
+    double fluxNorm_ = 0.0;
     math::Double2 s_ = math::Double2::Splat(0.0);
 };
 

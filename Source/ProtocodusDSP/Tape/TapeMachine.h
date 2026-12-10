@@ -837,6 +837,19 @@ public:
     // 1 running, 0 stopped, the ramp between.
     double TransportSpeed() const noexcept { return brake_.Speed(); }
 
+    // Normalized transformer flux against the saturation knee (>= 0, peak held per Process call).
+    double IronFlux() const noexcept { return ironFluxHeld_; }
+
+    // Instantaneous signed fractional tape velocity deviation (delta v / v).
+    double SpeedDeviation() const noexcept { return speedDev_; }
+
+    // Dropout / chew spacing event activity in [0, 1] (peak held per Process call).
+    double DropoutActivity() const noexcept { return dropoutHeld_; }
+
+    // Last chunk magnetic field H and magnetisation M in [-1, 1] for live B-H scope telemetry.
+    double HysteresisH() const noexcept { return bhH_; }
+    double HysteresisM() const noexcept { return bhM_; }
+
     int OversamplingFactor() const noexcept { return plan_.factor; }
 
     // The plan in effect (a topology change replaces it once its fade-out ends).
@@ -848,6 +861,7 @@ public:
             return;
         if (thru_ || !prepared_)
         {
+            ClearLiveTelemetry();
             if (prepared_)
                 for (int i = 0; i < numSamples; ++i)
                     vu_.Push(math::Double2::Of(left[i], right[i]));
@@ -864,6 +878,7 @@ public:
             return;
         if (thru_ || !prepared_)
         {
+            ClearLiveTelemetry();
             if (prepared_)
                 for (int i = 0; i < numSamples; ++i)
                     vu_.Push(math::Double2::Of(static_cast<double>(left[i]), static_cast<double>(right[i])));
@@ -888,6 +903,7 @@ public:
             return;
         if (thru_ || !prepared_)
         {
+            ClearLiveTelemetry();
             if (prepared_)
                 for (int i = 0; i < numSamples; ++i)
                     vu_.Push(math::Double2::Of(static_cast<double>(samples[i]), 0.0));
@@ -1228,7 +1244,17 @@ private:
         vu_.Reset();
         controlPhase_ = 0;
         reductionHeld_ = 0.0;
+        ClearLiveTelemetry();
         mixWasLive_ = false;
+    }
+
+    void ClearLiveTelemetry() noexcept
+    {
+        ironFluxHeld_ = 0.0;
+        dropoutHeld_ = 0.0;
+        bhH_ = 0.0;
+        bhM_ = 0.0;
+        speedDev_ = 0.0;
     }
 
     bool MixLive() const noexcept { return mix_.target != 1.0 || mix_.current != 1.0; }
@@ -1278,6 +1304,8 @@ private:
     {
         pristine_ = false;
         reductionHeld_ = compressor_.Active() ? compressor_.GainReductionDb() : 0.0;
+        ironFluxHeld_ = 0.0;
+        dropoutHeld_ = 0.0;
         int done = 0;
         while (done < numSamples)
         {
@@ -1352,10 +1380,22 @@ private:
                 frames[i] *= recordGain_.Next();
         }
 
+        const math::Double2 tapeDriveSample = frames[count - 1];
         Oversampled(frames, count, tape);
 
         if (tape)
         {
+            if (plan_.engine == EngineMode::Physical)
+            {
+                bhH_ = hysteresis_.FieldNormalized();
+                bhM_ = hysteresis_.MagnetizationNormalized();
+            }
+            else
+            {
+                const math::Double2 tapeOutSample = frames[count - 1];
+                bhH_ = math::Tanh(0.5 * (tapeDriveSample[0] + tapeDriveSample[1]) * 1.5);
+                bhM_ = math::Tanh(0.5 * (tapeOutSample[0] + tapeOutSample[1]) * 1.5);
+            }
             loss_.Process(frames, count);
             for (int i = 0; i < count; ++i)
                 frames[i] = bump_.Process(frames[i]);
@@ -1367,10 +1407,19 @@ private:
                     frames[i] = calEq_.Process(frames[i], applied_.path);
             if (dropouts_.Active())
                 dropouts_.Process(frames, count);
+            dropoutHeld_ = math::Max(dropoutHeld_, dropouts_.Activity());
             if (brake_.Engaged())
                 brake_.Process(frames, count);
             Transport(frames, count);
+            speedDev_ = modulator_.SpeedDeviation();
             noise_.AddTapeNoise(frames, count, brake_.Speed(), lanes);
+        }
+        else
+        {
+            bhH_ = 0.0;
+            bhM_ = 0.0;
+            speedDev_ = 0.0;
+            dropoutHeld_ = 0.0;
         }
 
         // Hum enters at the repro and line amplifier, after the tape.
@@ -1400,6 +1449,7 @@ private:
             // Under 1e-20 the output is zero, as a float's would be.
             frames[i] = math::FlushTiny(y, 1.0e-20);
         }
+        ironFluxHeld_ = math::Max(ironFluxHeld_, math::Max(inputIron_.FluxMagnitude(), outputIron_.FluxMagnitude()));
     }
 
     // The oversampled block: record amplifier, record EQ, the saturation
@@ -1550,6 +1600,11 @@ private:
     int tiltTail_ = 0;
     TapeCompressor compressor_;
     double reductionHeld_ = 0.0;
+    double ironFluxHeld_ = 0.0;
+    double dropoutHeld_ = 0.0;
+    double bhH_ = 0.0;
+    double bhM_ = 0.0;
+    double speedDev_ = 0.0;
 
     // Nx.
     PairOversampler oversampler_;
