@@ -1318,6 +1318,41 @@ void Builtins()
         CHECK(CallNarrowAbove(-0.25, 1.0e-20f) == -0.25f);
     }
 
+    // FlushTiny(double) compares as a double; it must give the bits of the integer
+    // compare of magnitudes it replaced, for every class of x and of threshold, and
+    // raise nothing on a NaN.
+    {
+        const auto byBits = [](double x, double threshold) {
+            const std::uint64_t tBits = threshold > 0.0 ? m::BitsOf(threshold) : 0ull;
+            const std::uint64_t mag = m::BitsOf(x) & 0x7fffffffffffffffull;
+            return (mag >= tBits && mag <= 0x7ff0000000000000ull) ? x : 0.0;
+        };
+        const double dMin = std::numeric_limits<double>::min(), dMax = std::numeric_limits<double>::max();
+        const double xs[] = { 0.0, -0.0, 1.0, -1.0, 1.0e-100, -1.0e-100, std::nextafter(1.0e-100, 0.0),
+                              -std::nextafter(1.0e-100, 0.0), 1.0e-30, -1.0e-300, dDenorm, -dDenorm, dMin, -dMin,
+                              dMax, -dMax, dInf, -dInf, dNan, -dNan };
+        const double thresholds[] = { 1.0e-100, 1.0e-30, 0.0, -0.0, -1.0, dNan, dInf, dDenorm, dMin, 1.0 };
+        for (double x : xs)
+            for (double threshold : thresholds)
+                CHECK(m::BitsOf(m::FlushTiny(x, threshold)) == m::BitsOf(byBits(x, threshold)));
+        std::feclearexcept(FE_INVALID); // a NaN x (not a NaN threshold) raises nothing
+        for (double x : xs)
+        {
+            const volatile double atRunTime = x;
+            CHECK(m::BitsOf(m::FlushTiny(atRunTime)) == m::BitsOf(byBits(x, 1.0e-100)));
+        }
+        CHECK(std::fetestexcept(FE_INVALID) == 0);
+        m::Random bits(404);
+        int differ = 0;
+        for (int i = 0; i < 1000000; ++i)
+        {
+            const double x = m::DoubleFromBits(bits.Next());
+            const double threshold = (i & 1) ? 1.0e-100 : m::DoubleFromBits(bits.Next());
+            differ += m::BitsOf(m::FlushTiny(x, threshold)) != m::BitsOf(byBits(x, threshold));
+        }
+        CHECK(differ == 0);
+    }
+
     // Sanitize
     CHECK(m::Sanitize(fNan, 1.0f) == 0.0f && m::Sanitize(fInf, 1.0f) == 0.0f && m::Sanitize(-fInf, 1.0f) == 0.0f);
     CHECK(m::Sanitize(fDenorm, 1.0f) == 0.0f && m::Sanitize(-fDenorm, 1.0f) == 0.0f);
