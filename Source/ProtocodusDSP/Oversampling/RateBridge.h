@@ -189,9 +189,7 @@ public:
 
     // The host rate is clamped to [MinHostRate, 384000], the range the other
     // bridges here take; MinHostRate sizes the buffers, and a higher rate
-    // only asks for fewer engine frames per chunk. (It was once clamped to
-    // 192 kHz, Reason's highest rate, and a 384 kHz host then heard the
-    // engine an octave high.)
+    // only asks for fewer engine frames per chunk.
     void Prepare(double hostRate, double passbandMaxHz = 22000.0) noexcept
     {
         const double clamped = detail::ClampHostRate(

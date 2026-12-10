@@ -964,7 +964,7 @@ inline void SinCos(float x, float& s, float& c) noexcept
 // it overflows to infinity. Used by
 // Kaiser-windowed FIR/interpolation table design at setup time. The series
 // needs about x/1.5 terms for large x (480 at 713), so the cap is set where
-// it never binds; 64 once cut it short from x = 55.6 (-0.4% at 100).
+// it never binds: 64 terms would cut it short from x = 55.6 (-0.4% at 100).
 inline double BesselI0(double x) noexcept
 {
     const double halfSquare = 0.25 * x * x;

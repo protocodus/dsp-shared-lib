@@ -272,7 +272,7 @@ public:
     // Whole base-rate samples from an input in the first of a pair (where
     // KaiserHalfbandUpsampler2xN and zero stuffing put a base sample) to the
     // output centred on it: K - 1. With the upsampler's K, a round trip is
-    // 2K - 1. (It returned K, one more than its impulse response shows.)
+    // 2K - 1.
     static constexpr int LatencySamples() noexcept
     {
         return OddTaps - 1;

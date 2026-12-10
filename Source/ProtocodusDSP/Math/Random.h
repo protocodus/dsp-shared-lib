@@ -108,8 +108,8 @@ inline constexpr Ziggurat kZiggurat = MakeZiggurat();
 
 // The next 64-bit word from a generator of 64-bit words, or two draws of one
 // that returns 32 (an xorshift32), high word first. Cast alone, a 32-bit word
-// left the top bits, which set the abscissa, at 0, and every Gaussian came
-// out within 1e-9 of 0. A 32-bit generator must fill all 32 bits.
+// would leave the top bits, which set the abscissa, at 0, and every Gaussian
+// within 1e-9 of 0. A 32-bit generator must fill all 32 bits.
 template <typename NextWord>
 inline std::uint64_t NextWord64(NextWord& next) noexcept
 {

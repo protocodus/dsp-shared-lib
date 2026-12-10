@@ -356,8 +356,8 @@ struct QuinticGlide
         if (phase >= 1.0)
             return value;
         phase += step;
-        // n steps of 1/n add up to just under 1 for most n (7, 10, 30, 480),
-        // which once took an extra sample; the drift is far below half a step.
+        // n steps of 1/n add up to just under 1 for most n (7, 10, 30, 480);
+        // the drift is far below half a step.
         if (phase >= 1.0 - 0.5 * step)
         {
             phase = 1.0;
