@@ -1,4 +1,4 @@
-# Protocodus DSP Catalog (`v0.27.1`)
+# Protocodus DSP Catalog (`v0.28.0`)
 
 Reference guide for choosing, placing, and integrating the 59 headers across 18 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
@@ -93,7 +93,7 @@ Reference guide for choosing, placing, and integrating the 59 headers across 18 
 | Off-axis cone diffraction, breakup radiation, O(1) `Clear()`, and distance attenuation (`ConePath`) | `Speakers/Radiation.h` | `ConeParameters`, `Cone`, `ConePath`, `ConePower`, `PistonLevel`, `kATypeCone`, `kG12T75Cone`, `kVintage30Cone`, `kBass115Cone`, `kBass810Cone`, `kBass410Cone` |
 | Measured studio microphone capsule (polar pattern, proximity lift, off-axis tilt, bounded 2nd harmonic, >10 Pa high-SPL transformer saturation) | `Microphones/Microphone.h` | `MicrophoneParameters`, `Microphone`, `kDpa4006A`, `kSchoepsMk4`, `kSchoepsMk2S`, `kNeumannM150`, `kTelefunkenElaM251E`, `kShureSm57`, `kRoyerR121`, `kNeumannU87Ai`, `kLargeBassDynamic`, `kHighSplFetCondenser` |
 | Integrated amp + cabinet (open/closed/ported) + dual-mic + living-room processor | `Rigs/AmpRig.h` | `Amp` (`HotRod`, `BritishCrunch`, `CaliforniaLead`, `Bass*`), `Cabinet`, `AmpControls`, `kMicrophoneTypes` (`10`), `kMicrophoneList`, `MicPlacement`, `AmpRig` |
-| Turnkey stereo host-rate amp/cab stage with auto 2x Kaiser oversampling (`DelaySamples()`), 16-sample circuit slew, delay-aligned bypass | `Rigs/AmpStage.h` | `AmpStageConfig`, `AmpStageSettings`, `AmpStage` (`DelaySamples`) |
+| Turnkey stereo host-rate amp/cab stage with auto 2x Kaiser oversampling (`DelaySamples()`), 16-sample circuit slew, delay-aligned bypass, amp and cabinet dry/wet mix (`ampBlend`, `cabBlend`) with dry polarity switches | `Rigs/AmpStage.h` | `AmpStageConfig`, `AmpStageSettings`, `AmpStage` (`DelaySamples`) |
 
 ### Reverbs & Tape (`protocodus::dsp::reverbs`, `protocodus::dsp::tape`)
 
