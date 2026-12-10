@@ -217,6 +217,7 @@ public:
         ampMix = 0.0;
         cabMix = 0.0;
         cabScaleCurrent = TargetCabScale();
+        singleMicGain = TargetSingleMicGain();
         warm = current.on ? warmSamples : 0;
         ResetCaptureRoomState();
         ResetSpringState();
@@ -331,11 +332,12 @@ public:
                     velocity = ApplySpringToVelocity(*springReverb, velocity);
                 double l = 0.0, r = 0.0;
                 rig.Process(velocity, l, r);
-                const double scale = NextCabScale() * outScale;
+                const double micGain = NextSingleMicGain();
+                const double scale = NextCabScale() * outScale * micGain;
                 wetL = scale * l;
                 wetR = scale * r;
                 if (config.useCaptureRoom && captureRoom)
-                    ApplySingleCaptureRoom(wetL, wetR);
+                    ApplySingleCaptureRoom(wetL, wetR, micGain);
             }
 
             if (cabMix >= 1.0 && ampMix >= 1.0)
@@ -434,12 +436,18 @@ public:
                 rig.Process(velL, ll, lr);
                 dual->rig.Process(velR, rl, rr);
                 const double cabScale = NextCabScale();
-                const double scaleL = cabScale * outScaleL;
-                const double scaleR = cabScale * outScaleR;
+                const double micGain = NextSingleMicGain();
+                const double scaleL = cabScale * outScaleL * micGain;
+                const double scaleR = cabScale * outScaleR * micGain;
                 wetL = scaleL * ll + scaleR * rl;
                 wetR = scaleL * lr + scaleR * rr;
                 if (config.useCaptureRoom && captureRoom)
-                    ApplyDualCaptureRoom(scaleL * (ll + lr), scaleR * (rl + rr), wetL, wetR);
+                {
+                    const double roomSendScale = cabScale / micGain;
+                    ApplyDualCaptureRoom(roomSendScale * outScaleL * (ll + lr),
+                                         roomSendScale * outScaleR * (rl + rr),
+                                         wetL, wetR, micGain);
+                }
             }
 
             if (cabMix >= 1.0 && ampMix >= 1.0)
@@ -480,6 +488,9 @@ private:
     static constexpr double kSpringVelScale = 0.35;
     static constexpr double kSpringMixTrim = 0.95;
     static constexpr double kSpringDirectScale = 0.35;
+    // Exact sqrt(2) (+3.01 dB) compensation for AmpRig::PanGains(0.0) = 1/sqrt(2)
+    // when config.monoSingleMic centers a single enabled microphone to both channels.
+    static constexpr double kSingleMicMonoGain = 1.4142135623730950488;
 
     using KaiserHalfband2x = oversampling::KaiserHalfband2x<6>;
     using KaiserHalfband2xStage2 = oversampling::KaiserHalfband2x<4>;
@@ -699,6 +710,24 @@ private:
         return directSig + springMixGain * kSpringDirectScale * rev;
     }
 
+    double TargetSingleMicGain() const noexcept
+    {
+        return (config.monoSingleMic && (current.mics[0].on != current.mics[1].on)) ? kSingleMicMonoGain : 1.0;
+    }
+
+    double NextSingleMicGain() noexcept
+    {
+        const double target = TargetSingleMicGain();
+        if (singleMicGain != target)
+        {
+            const double step = (kSingleMicMonoGain - 1.0) * mixStep;
+            singleMicGain = target > singleMicGain
+                                ? math::Min(singleMicGain + step, target)
+                                : math::Max(singleMicGain - step, target);
+        }
+        return singleMicGain;
+    }
+
     double NextCabScale() noexcept
     {
         const double targetCabScale = TargetCabScale();
@@ -737,7 +766,7 @@ private:
         }
     }
 
-    void ApplySingleCaptureRoom(double& wetL, double& wetR) noexcept
+    void ApplySingleCaptureRoom(double& wetL, double& wetR, double micGain) noexcept
     {
         StepRoomEnvelope();
         if (roomAmount <= 0.0 && roomReturnMix <= 0.0)
@@ -746,7 +775,7 @@ private:
         const double send = roomSendHpf.High(roomSendGain * mono);
         double revL = 0.0, revR = 0.0;
         captureRoom->Process(send, send, revL, revR);
-        const double revScale = roomReturnMix * kCaptureRoomTrim;
+        const double revScale = roomReturnMix * kCaptureRoomTrim * micGain;
         double l0 = 0.0, r0 = 0.0, l1 = 0.0, r1 = 0.0;
         rig.MicRoutingGains(0, l0, r0);
         rig.MicRoutingGains(1, l1, r1);
@@ -754,7 +783,7 @@ private:
         wetR += revScale * (r0 * revL + r1 * revR);
     }
 
-    void ApplyDualCaptureRoom(double monoCabL, double monoCabR, double& wetL, double& wetR) noexcept
+    void ApplyDualCaptureRoom(double monoCabL, double monoCabR, double& wetL, double& wetR, double micGain) noexcept
     {
         StepRoomEnvelope();
         if (roomAmount <= 0.0 && roomReturnMix <= 0.0)
@@ -775,7 +804,7 @@ private:
         if (dual->crossWritten < kCrossRoomMaxDelay)
             ++dual->crossWritten;
 
-        const double bleedScale = kCrossRoomBleed * roomSendGain * roomReturnMix;
+        const double bleedScale = kCrossRoomBleed * roomSendGain * roomReturnMix * micGain;
         const double bleedToRightMic = bleedScale * dual->crossLpfL.Low(delayedL);
         const double bleedToLeftMic = bleedScale * dual->crossLpfR.Low(delayedR);
         wetL += l0 * bleedToLeftMic + l1 * bleedToRightMic;
@@ -785,7 +814,7 @@ private:
         const double sendR = dual->roomSendHpfR.High(roomSendGain * monoCabR);
         double revL = 0.0, revR = 0.0;
         captureRoom->Process(sendL, sendR, revL, revR);
-        const double revScale = roomReturnMix * kCaptureRoomTrim;
+        const double revScale = roomReturnMix * kCaptureRoomTrim * micGain;
         wetL += revScale * (l0 * revL + l1 * revR);
         wetR += revScale * (r0 * revL + r1 * revR);
     }
@@ -1016,6 +1045,7 @@ private:
             if (fresh || current.spring != applied.spring)
                 ResetSpringState();
             cabScaleCurrent = TargetCabScale();
+            singleMicGain = TargetSingleMicGain();
             applied = current;
             fresh = false;
             return;
@@ -1094,6 +1124,7 @@ private:
     double controlCoeff1 = 1.0, controlCoeff16 = 1.0;
     double ampMix = 0.0, cabMix = 0.0, mixStep = 0.0;
     double cabScaleCurrent = 1.0;
+    double singleMicGain = 1.0;
     int warm = 0, warmSamples = 0;
 };
 

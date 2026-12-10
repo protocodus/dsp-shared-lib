@@ -1462,6 +1462,111 @@ void AmpStageCaptureRoomMode()
     }
     std::printf("DoubleMode room bleed @room=0.7: rightBleedWithRoom=%.3e\n", rightBleedWithRoom);
     CHECK(rightBleedWithRoom > 1.0e-3 && rightBleedWithRoom > 10.0 * rightFromLeftOnly);
+
+    // Single-mic unity loudness compensation: disabling right mic with monoSingleMic = true
+    // must keep single-mic output RMS matching the Left channel of dual hard-panned identical mics,
+    // remain bit-identical mono (L == R), and preserve full +6 dB volume knob headroom.
+    {
+        auto measureRms = [&](const rigs::AmpStageSettings& s, double& rmsL, double& rmsR) {
+            stage->SetSettings(s);
+            stage->Reset();
+            double sumL = 0.0, sumR = 0.0;
+            for (int n = 0; n < 4800; ++n)
+            {
+                const float x = static_cast<float>(0.5 * std::sin(2.0 * kPi * 196.0 * n / 48000.0));
+                float l = 0.0f, r = 0.0f;
+                stage->Process(&x, &l, &r, 1);
+                if (s.mics[0].on != s.mics[1].on && n >= 2400)
+                    CHECK(l == r);
+                if (n >= 2400)
+                {
+                    sumL += static_cast<double>(l) * l;
+                    sumR += static_cast<double>(r) * r;
+                }
+            }
+            rmsL = std::sqrt(sumL / 2400.0);
+            rmsR = std::sqrt(sumR / 2400.0);
+        };
+
+        rigs::AmpStageSettings dualHard = inv;
+        dualHard.room = 0.0;
+        dualHard.spring = 0.0;
+        dualHard.mics[0] = {true, 5, 0.0, 0.05, 0.0, 1.0, -1.0, false};
+        dualHard.mics[1] = {true, 5, 0.0, 0.05, 0.0, 1.0, 1.0, false};
+        double dualL = 0.0, dualR = 0.0;
+        measureRms(dualHard, dualL, dualR);
+
+        rigs::AmpStageSettings singleUnity = dualHard;
+        singleUnity.mics[1].on = false;
+        double singleL = 0.0, singleR = 0.0;
+        measureRms(singleUnity, singleL, singleR);
+
+        rigs::AmpStageSettings singlePlus6 = singleUnity;
+        singlePlus6.mics[0].volume = 2.0; // +6.02 dB
+        double boostL = 0.0, boostR = 0.0;
+        measureRms(singlePlus6, boostL, boostR);
+
+        const double ratioUnity = singleL / std::max(1.0e-12, dualL);
+        const double ratioBoost = boostL / std::max(1.0e-12, singleL);
+        std::printf("SingleMic unity ratio=%.4f, +6dB boost ratio=%.4f\n", ratioUnity, ratioBoost);
+        CHECK(ratioUnity > 0.98 && ratioUnity < 1.02);
+        CHECK(ratioBoost > 1.95 && ratioBoost < 2.05);
+    }
+
+    // Spring reverb lives inside the combo/cabinet pre-speaker-cone:
+    // - Single mode with identical L/R mics & room=0 keeps the spring tail strictly anchored
+    //   to the single cab speaker (zero independent stereo spread).
+    // - Double mode with room=0 runs two independent spring tanks (one per cabinet):
+    //   exciting only Left guitar rings out ONLY on Left mic, leaving Right silent.
+    {
+        rigs::AmpStageSettings singleSpring = inv;
+        singleSpring.room = 0.0;
+        singleSpring.spring = 0.8;
+        singleSpring.doubleMode = false;
+        singleSpring.mics[0] = {true, 5, 0.0, 0.05, 0.0, 1.0, -1.0, false};
+        singleSpring.mics[1] = {true, 5, 0.0, 0.05, 0.0, 1.0, 1.0, false};
+        stage->SetSettings(singleSpring);
+        stage->Reset();
+        double singleTailL = 0.0, singleTailDiff = 0.0;
+        for (int n = 0; n < 24000; ++n)
+        {
+            const float x = (n < 4800) ? static_cast<float>(0.5 * std::sin(2.0 * kPi * 196.0 * n / 48000.0)) : 0.0f;
+            float l = 0.0f, r = 0.0f;
+            stage->Process(&x, &l, &r, 1);
+            if (n >= 12000)
+            {
+                singleTailL += static_cast<double>(l) * l;
+                singleTailDiff = std::max(singleTailDiff, static_cast<double>(std::fabs(l - r)));
+            }
+        }
+        CHECK(std::sqrt(singleTailL / 12000.0) > 1.0e-4);
+        CHECK(singleTailDiff < 1.0e-6);
+
+        rigs::AmpStageSettings dualSpring = singleSpring;
+        dualSpring.doubleMode = true;
+        stage->SetSettings(dualSpring);
+        stage->Reset();
+        double dualTailL = 0.0, dualTailR = 0.0, dualTailRMax = 0.0;
+        for (int n = 0; n < 24000; ++n)
+        {
+            const float xL = (n < 4800) ? static_cast<float>(0.5 * std::sin(2.0 * kPi * 196.0 * n / 48000.0)) : 0.0f;
+            const float xR = 0.0f;
+            float l = 0.0f, r = 0.0f;
+            stage->ProcessDual(&xL, &xR, &l, &r, 1);
+            if (n >= 12000)
+            {
+                dualTailL += static_cast<double>(l) * l;
+                dualTailR += static_cast<double>(r) * r;
+                dualTailRMax = std::max(dualTailRMax, static_cast<double>(std::fabs(r)));
+            }
+        }
+        const double dualRmsL = std::sqrt(dualTailL / 12000.0);
+        const double dualRmsR = std::sqrt(dualTailR / 12000.0);
+        std::printf("DualSpring isolation: tailRmsL=%.3e, tailRmsR=%.3e, tailMaxR=%.3e\n",
+                    dualRmsL, dualRmsR, dualTailRMax);
+        CHECK(dualRmsL > 1.0e-4);
+        CHECK(dualTailRMax < 1.0e-3 && dualRmsR < 0.01 * dualRmsL);
+    }
 }
 
 } // namespace
