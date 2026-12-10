@@ -285,6 +285,15 @@ inline Float4 Clamp(Float4 x, Float4 low, Float4 high) noexcept
     return {x.v < low.v ? low.v : (x.v > high.v ? high.v : x.v)};
 }
 
+// Each lane as the scalar a > b ? ifTrue : ifFalse: a NaN on either side
+// compares false and takes ifFalse, as Max above does. Swap a and b for a
+// less-than; swap the last two for the complement (which takes NaN the other
+// way).
+inline Double2 SelectGreater(Double2 a, Double2 b, Double2 ifTrue, Double2 ifFalse) noexcept
+{
+    return {a.v > b.v ? ifTrue.v : ifFalse.v};
+}
+
 inline Double2 Abs(Double2 x) noexcept
 {
     typedef std::uint64_t Bits __attribute__((vector_size(16)));
@@ -581,6 +590,10 @@ inline Float4 Clamp(Float4 x, Float4 low, Float4 high) noexcept
 {
     return {{Clamp(x.v[0], low.v[0], high.v[0]), Clamp(x.v[1], low.v[1], high.v[1]),
              Clamp(x.v[2], low.v[2], high.v[2]), Clamp(x.v[3], low.v[3], high.v[3])}};
+}
+inline Double2 SelectGreater(Double2 a, Double2 b, Double2 ifTrue, Double2 ifFalse) noexcept
+{
+    return {{a.v[0] > b.v[0] ? ifTrue.v[0] : ifFalse.v[0], a.v[1] > b.v[1] ? ifTrue.v[1] : ifFalse.v[1]}};
 }
 inline Double2 Abs(Double2 x) noexcept { return {{Abs(x.v[0]), Abs(x.v[1])}}; }
 inline Double2 Copysign(Double2 mag, Double2 sgn) noexcept

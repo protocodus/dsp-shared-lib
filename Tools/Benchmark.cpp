@@ -1,18 +1,21 @@
 // Nanoseconds per call of each Math/ function against the C library's, on
 // arguments in the range the function is used over, and of Random against
-// the forms the products carried. A development-machine figure for choosing
-// between implementations, never a pass or fail.
+// the forms the products carried; then TapeMachine's cost per stereo frame
+// by quality tier. A development-machine figure for choosing between
+// implementations, never a pass or fail.
 
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Tape/TapeMachine.h"
 #include "ProtocodusDSP/Waveshapers/AdaaShaper.h"
 
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <vector>
 
 namespace m = protocodus::dsp::math;
@@ -79,6 +82,98 @@ void Versus(const char* name, Ours ours, const char* theirName, Theirs theirs)
     const double a = NanosecondsPerCall([&](double) { return ours(); }, arguments);
     const double b = NanosecondsPerCall([&](double) { return theirs(); }, arguments);
     std::printf("%-13s %7.2f ns   %s %7.2f ns   %5.2fx\n", name, a, theirName, b, b / a);
+}
+
+// TapeMachine: nanoseconds per stereo frame of ProcessStereo(double*) and the
+// share of one core that is at the rate, for the rows of Docs/TAPE_MODEL.md,
+// section 8. 512-frame blocks of a two-tone input at 0 VU, default
+// parameters but for the row's own, best of five passes of one second of
+// audio after one to settle. The 0.27.1 figures beside them were measured
+// the same way on the same machine before the engine was replaced.
+void TapeSection()
+{
+    namespace tape = protocodus::dsp::tape;
+    struct Row
+    {
+        const char* name;
+        tape::SignalPath path;
+        tape::QualityMode quality;
+        tape::HysteresisSolver solver;
+        double was48; // 0.27.1 at 48 kHz, ns per frame; 0 where there was no such row
+    };
+    const Row rows[] = {
+        { "Thru", tape::SignalPath::Thru, tape::QualityMode::Studio, tape::HysteresisSolver::Auto, 0.0 },
+        { "Eco, Repro", tape::SignalPath::Repro, tape::QualityMode::Eco, tape::HysteresisSolver::Auto, 697.0 },
+        { "Studio, Repro (Nr4)", tape::SignalPath::Repro, tape::QualityMode::Studio, tape::HysteresisSolver::Nr4, 1321.0 },
+        { "Studio, Repro, Rk2", tape::SignalPath::Repro, tape::QualityMode::Studio, tape::HysteresisSolver::Rk2, 1321.0 },
+        { "Studio, Repro, Rk4", tape::SignalPath::Repro, tape::QualityMode::Studio, tape::HysteresisSolver::Rk4, 0.0 },
+        { "Master, Repro (Nr8)", tape::SignalPath::Repro, tape::QualityMode::Master, tape::HysteresisSolver::Auto, 0.0 },
+        { "Studio, Input path", tape::SignalPath::Input, tape::QualityMode::Studio, tape::HysteresisSolver::Auto, 0.0 },
+    };
+
+    // About 1.47 MB: on the heap, as every caller must hold it.
+    const auto machine = std::make_unique<tape::TapeMachine>();
+    std::printf("\nTapeMachine (%zu bytes), ns per stereo frame and %% of one core\n", sizeof(tape::TapeMachine));
+    std::printf("%-22s %10s %7s   %10s %7s   %s\n", "", "48 kHz", "", "96 kHz", "", "0.27.1 at 48 kHz");
+    for (const Row& row : rows)
+    {
+        double ns[2] = { 0.0, 0.0 };
+        int factor[2] = { 0, 0 };
+        const double rates[2] = { 48000.0, 96000.0 };
+        for (int r = 0; r < 2; ++r)
+        {
+            const double fs = rates[r];
+            constexpr int kBlock = 512;
+            const int blocks = static_cast<int>(fs) / kBlock;
+            std::vector<double> inLeft(kBlock * static_cast<std::size_t>(blocks)), inRight(inLeft.size());
+            for (std::size_t i = 0; i < inLeft.size(); ++i)
+            {
+                const double t = static_cast<double>(i) / fs;
+                inLeft[i] = 0.089 * (std::sin(m::kTwoPi * 220.0 * t) + std::sin(m::kTwoPi * 3100.0 * t));
+                inRight[i] = 0.089 * (std::sin(m::kTwoPi * 330.0 * t) + std::sin(m::kTwoPi * 4700.0 * t));
+            }
+            tape::Parameters p;
+            p.path = row.path;
+            p.quality = row.quality;
+            p.solver = row.solver;
+            machine->Prepare(fs);
+            machine->SetParameters(p);
+            factor[r] = machine->OversamplingFactor();
+            std::vector<double> left(kBlock), right(kBlock);
+            double best = 1.0e30;
+            for (int pass = 0; pass < 6; ++pass)
+            {
+                const auto start = std::chrono::steady_clock::now();
+                double acc = 0.0;
+                for (int b = 0; b < blocks; ++b)
+                {
+                    const std::size_t at = static_cast<std::size_t>(b) * kBlock;
+                    for (int i = 0; i < kBlock; ++i)
+                    {
+                        left[static_cast<std::size_t>(i)] = inLeft[at + static_cast<std::size_t>(i)];
+                        right[static_cast<std::size_t>(i)] = inRight[at + static_cast<std::size_t>(i)];
+                    }
+                    machine->ProcessStereo(left.data(), right.data(), kBlock);
+                    acc += left[kBlock - 1] + right[kBlock - 1];
+                }
+                const auto stop = std::chrono::steady_clock::now();
+                sink = sink + acc;
+                const double perFrame = std::chrono::duration<double, std::nano>(stop - start).count()
+                                      / (static_cast<double>(blocks) * kBlock);
+                if (pass > 0 && perFrame < best) // the first pass settles the machine
+                    best = perFrame;
+            }
+            ns[r] = best;
+        }
+        std::printf("%-22s %7.0f ns %6.2f %%   %7.0f ns %6.2f %%   ", row.name, ns[0], ns[0] * 48000.0 * 1.0e-7, ns[1],
+                    ns[1] * 96000.0 * 1.0e-7);
+        if (row.was48 > 0.0)
+            std::printf("%.0f ns (%.2fx)", row.was48, ns[0] / row.was48);
+        else
+            std::printf("-");
+        std::printf("   [%dx, %dx]\n", row.path == tape::SignalPath::Thru ? 1 : factor[0],
+                    row.path == tape::SignalPath::Thru ? 1 : factor[1]);
+    }
 }
 
 } // namespace
@@ -366,6 +461,8 @@ int main()
         });
         std::printf("%-13s %7.2f ns   Adaa1Tbl %6.2f ns   %5.2fx\n", "Adaa1Alg", algNs, tabNs, tabNs / algNs);
     }
+
+    TapeSection();
 
     return 0;
 }

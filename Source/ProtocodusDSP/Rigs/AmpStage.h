@@ -363,8 +363,11 @@ public:
                 double velocity = ampVelocity;
                 if (ampShare < 1.0 && (current.cabinetOn || !runAmp))
                 {
+                    // At the amp's scale, ungated, so Master's gate takes the
+                    // dry guitar to silence with the amp (AmpRig::DryBlendScale).
+                    const double dryScale = rig.DryBlendScale() * ampMix + (1.0 - ampMix);
                     const double directVel =
-                        rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * ampDry, !runAmp) / outScale;
+                        rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * ampDry, !runAmp) / dryScale;
                     velocity = directVel + ampShare * (ampVelocity - directVel);
                 }
                 if (config.useSpringReverb && springReverb)
@@ -476,10 +479,12 @@ public:
                 double velR = ampVelR;
                 if (ampShare < 1.0 && (current.cabinetOn || !runAmp))
                 {
+                    const double dryScaleL = rig.DryBlendScale() * ampMix + (1.0 - ampMix);
+                    const double dryScaleR = dual->rig.DryBlendScale() * ampMix + (1.0 - ampMix);
                     const double dirVelL =
-                        rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * ampDryL, !runAmp) / outScaleL;
+                        rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * ampDryL, !runAmp) / dryScaleL;
                     const double dirVelR =
-                        dual->rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * ampDryR, !runAmp) / outScaleR;
+                        dual->rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * ampDryR, !runAmp) / dryScaleR;
                     velL = dirVelL + ampShare * (ampVelL - dirVelL);
                     velR = dirVelR + ampShare * (ampVelR - dirVelR);
                 }

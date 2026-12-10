@@ -1188,6 +1188,22 @@ void SimdExtensions()
     const m::Double2 dTinyInf = m::FlushTiny(m::Double2::Of(inf, -inf), 1.0e-18);
     CHECK(dTinyInf[0] == inf && dTinyInf[1] == -inf);
 
+    // SelectGreater: each lane is the scalar a > b ? ifTrue : ifFalse, bit
+    // for bit, so an equal pair, a signed zero pair and a NaN on either side
+    // all take ifFalse.
+    {
+        const double edges[] = {-inf, -2.5, -0.0, 0.0, 1.0e-310, 1.0, 1.0 + 0x1.0p-52, inf, nan, -nan};
+        const double ifTrue = -0.0, ifFalse = nan;
+        for (double a : edges)
+            for (double b : edges)
+            {
+                const m::Double2 got = m::SelectGreater(m::Double2::Of(a, b), m::Double2::Of(b, a),
+                                                        m::Double2::Of(ifTrue, 3.0), m::Double2::Of(ifFalse, 4.0));
+                CHECK(m::BitsOf(got[0]) == m::BitsOf(a > b ? ifTrue : ifFalse));
+                CHECK(got[1] == (b > a ? 3.0 : 4.0));
+            }
+    }
+
     const m::Float4 fTiny = m::FlushTiny(m::Float4::Of(1.0e-19f, -1.0e-19f, 1.0e-17f, fNan));
     CHECK(fTiny[0] == 0.0f && fTiny[1] == 0.0f && fTiny[2] == 1.0e-17f && m::BitsOf(fTiny[3]) == 0u);
     const m::Float4 fTinyEdge = m::FlushTiny(

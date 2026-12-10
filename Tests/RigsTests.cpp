@@ -1142,6 +1142,63 @@ void AmpAndCabinetMix()
         std::printf("Cabinet mix 0.6 off the line by %.2e of peak\n", e);
         CHECK(e < 1.0e-5);
     }
+    // Under a dry blend the clean channel's Master gates the dry guitar with
+    // the amp: at 0 both are silent, and finite, on one rig and on two. (The
+    // dry guitar was divided by the gated scale: NaN at 0.)
+    for (const bool dual : {false, true})
+    {
+        rigs::AmpStageSettings s = rig;
+        s.amp = rigs::Amp::HotRod;
+        s.controls.channel = 0;
+        s.controls.master = 0.0;
+        s.doubleMode = dual;
+        s.ampBlend = 0.5;
+        const Take t = render(s, dual);
+        bool finite = true;
+        float settledPeak = 0.0f;
+        for (int i = 0; i < n; ++i)
+        {
+            const auto k = static_cast<std::size_t>(i);
+            finite = finite && std::isfinite(t.l[k]) && std::isfinite(t.r[k]);
+            if (i >= settled)
+                settledPeak = std::max({settledPeak, std::fabs(t.l[k]), std::fabs(t.r[k])});
+        }
+        std::printf("Master 0, amp mix 0.5 (%s): finite %d, settled peak %.2e\n", dual ? "Double" : "one rig",
+                    finite ? 1 : 0, static_cast<double>(settledPeak));
+        CHECK(finite && settledPeak == 0.0f);
+    }
+    // Master raised from 0 and from 0.01 to 0.5 under the blend: the dry
+    // guitar comes up with the amp, within 6 dB of the blend's settled peak
+    // (the two parts settle into their cancellation over the slew; Master
+    // 0.5 to 0.05 rises 8 dB over its start in 0.28.0 too). It rose 39 dB
+    // from 0.01 when the dry guitar was divided by the gated scale.
+    for (const double from : {0.0, 0.01})
+    {
+        rigs::AmpStageSettings s = rig;
+        s.amp = rigs::Amp::HotRod;
+        s.controls.channel = 0;
+        s.controls.master = from;
+        s.ampBlend = 0.5;
+        auto stage = std::make_unique<rigs::AmpStage>();
+        stage->Prepare(rate, cfg);
+        stage->SetSettings(s);
+        stage->Reset();
+        std::vector<float> l(n), r(n);
+        const int half = n / 2;
+        stage->Process(in.data(), l.data(), r.data(), half);
+        s.controls.master = 0.5;
+        stage->SetSettings(s);
+        stage->Process(in.data() + half, l.data() + half, r.data() + half, n - half);
+        float rising = 0.0f, after = 0.0f;
+        for (int i = half; i < n; ++i)
+        {
+            const float a = std::fabs(l[static_cast<std::size_t>(i)]);
+            (i < half + 2400 ? rising : after) = std::max(i < half + 2400 ? rising : after, a);
+        }
+        std::printf("Master %.2f -> 0.5 under amp mix 0.5: peak %.4f rising, %.4f settled\n", from,
+                    static_cast<double>(rising), static_cast<double>(after));
+        CHECK(std::isfinite(rising) && rising <= 2.0f * after);
+    }
 
     // Each mix swept from end to end on a live tone, and each polarity
     // switch flipped mid-blend: no step beyond 1.5 times playing's largest at

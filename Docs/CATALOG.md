@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.29.0`)
+# Protocodus DSP Catalog (`v0.29.1`)
 
-Reference guide for choosing, placing, and integrating the 59 headers across 18 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 64 headers across 18 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -106,7 +106,11 @@ Reference guide for choosing, placing, and integrating the 59 headers across 18 
 | Parameterized 16-line diffuse room + multi-anchor RT60 absorption (`DesignBoundFixed`, `DesignBoundCoeffs`, dual-bank crossfade, 2/4-pair block ops) + lossless Cayley scatter + LF ear coherence | `Reverbs/Room.h` | `DiffuseRoom`, `DiffuseRoomConfig`, `RoomReflection`, `AbsorptionFilter`, `AbsorptionPair<Anchors, Order>`, `CayleyScatter<Pairs>` |
 | Cruciform two-volume cathedral/church reverb with coupled 16+16 Hadamard FDN and M/S diffusers | `Reverbs/Church.h` | `ChurchNetwork<MaxStages>`, `Church` (up to 192 kHz), `Church48k` (`<= 48 kHz`) |
 | Golden-ratio / Fibonacci concert hall with 13 geometric reflections + 32-line modulated Hadamard FDN | `Reverbs/ConcertHall.h` | `ConcertHallSizing`, `ConcertHallGeometry`, `ConcertHallDesign`, `ConcertHallNetwork<...>`, `ConcertHall` (up to 192 kHz), `ConcertHall48k` (`<= 48 kHz`) |
-| Analog magnetic tape machine (Thru/Input/Sync/Repro, Jiles-Atherton hysteresis or p-norm, flutter, crosstalk, VU) | `Tape/TapeMachine.h` | `SignalPath`, `EngineMode`, `TapeSpeed`, `TapeFormulation`, `EmphasisStandard`, `Parameters`, `TapeMachine` |
+| Analog magnetic tape machine for mastering and for degrading (Thru/Input/Sync/Repro; five machine archetypes, 3.75 to 30 in/s, four formulations; Eco, Studio and Master tiers; TrueStereo, Linked, MidSide; transformers, tilt, glue compressor, mix; wow, flutter, scrape, azimuth, dropouts, tape stop; hiss, hum, VU). Heap-allocate: ~1.47 MB. Latency at 48 kHz Repro: 122 / 124 / 155 samples. Cost at 48 kHz: Eco 371, Studio 929, Master 1546 ns per stereo frame. Specification: `Docs/TAPE_MODEL.md` | `Tape/TapeMachine.h` | `TapeMachine`, `TapeCompressor`, `TapeNoiseAndHum`, `StereoCrosstalk`, `VuMeter`, `DryPath` |
+| Tape settings, tables and control curves with no state (include alone to store or show parameters) | `Tape/TapeSpecs.h` | `Parameters`, `SignalPath`, `EngineMode`, `TapeSpeed`, `TapeFormulation`, `EmphasisStandard`, `MachineModel`, `QualityMode`, `StereoMode`, `HysteresisSolver`, `MachineSpec`, `FormulationSpec`, `IronSpec`, `QualityPlan`, `ResolveQualityPlan`, `SanitizeParameters` |
+| Tape playback losses and equalisers (Wallace spacing, thickness and gap loss, azimuth aperture, alignment, head bump, emphasis, tilt) | `Tape/TapeLoss.h` | `WallaceLoss`, `LossGeometry`, `LossFir`, `HeadBump`, `EmphasisFilter`, `CalibrationEq`, `TiltPair` |
+| Magnetic nonlinearities on their own (Jiles-Atherton pair with four solvers, self-erasure, coupling transformer, the p-norm engine) | `Tape/TapeHysteresis.h` | `Langevin`, `HysteresisPair`, `SelfErasure`, `JilesAthertonCore`, `IronPair`, `BehavioralSaturator` |
+| Tape transport on its own (wow, flutter, scrape, weave, fractional delay, dropouts, brake) | `Tape/TapeTransport.h` | `TransportModulator`, `TransportDelay`, `OuProcess`, `AmFlutter`, `Dropouts`, `TapeBrake` |
 
 ### Spectral, Waveshapers, Oscillators & Modal (`spectral`, `waveshapers`, `oscillators`, `modal`)
 
@@ -137,7 +141,7 @@ Reference guide for choosing, placing, and integrating the 59 headers across 18 
 ## 3. Placement, Latency & Real-Time Contract
 
 - **Alignment**: Every member in every header aligns to at most `8` bytes (`Double2` is `alignof == 8`; `Float2`, `Float4`, `Int4`, and `UInt4` are `alignof == 4`), compatible with Reason's 8-byte Rack heap allocator.
-- **Heap vs. Stack**: Heap-allocate (`std::make_unique`) large stateful processors once in `Prepare()` / construction: `AmpRig`, `AmpStage` (~300 KB inside `AmpRig`), `BassAmplifier`, `PushPullAmp`, `HotRodPreamp`, `DiffuseRoom`, `ConcertHall` / `ConcertHall48k`, `Church` / `Church48k`, `TapeMachine`, `HouseholderRoom`, `AcousticCaptureRoom`, `LongCaptureRoom`, `RateBridge`, `WindowedSincResampler`, and large `DelayLine` / `ComplexFft` / `RealFft` instances. Small primitives (`OnePole`, `Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `TptSvf`, `Thiran1`/`2`, `HilbertTransformer`, `Random`, `Microphone`, `StereoPeakGuard`, `OutputStage`, `PendingCrossfader`) may live by value inside owning structs.
+- **Heap vs. Stack**: Heap-allocate (`std::make_unique`) large stateful processors once in `Prepare()` / construction: `AmpRig`, `AmpStage` (~300 KB inside `AmpRig`), `BassAmplifier`, `PushPullAmp`, `HotRodPreamp`, `DiffuseRoom`, `ConcertHall` / `ConcertHall48k`, `Church` / `Church48k`, `TapeMachine` (~1.47 MB, 1 MB of it the brake's ring: a stack instance overflows a thread's stack and ASan's at once), `HouseholderRoom`, `AcousticCaptureRoom`, `LongCaptureRoom`, `RateBridge`, `WindowedSincResampler`, and large `DelayLine` / `ComplexFft` / `RealFft` instances. Small primitives (`OnePole`, `Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `TptSvf`, `Thiran1`/`2`, `HilbertTransformer`, `Random`, `Microphone`, `StereoPeakGuard`, `OutputStage`, `PendingCrossfader`) may live by value inside owning structs.
 - **Latency**:
   - Zero-latency: `Math/*`, `Filters/*` (including `BiquadCascade2`, `BiquadCascade4`, `TptSvf`, `HilbertTransformer`), `Control/*`, `StereoPeakGuard`, `LinearCircuit`, `TubeCircuit`, `Microphone`, and direct `Reverbs/*` paths (except internal pre-delay where musical).
   - `Oversampling/LinearPhaseHalfband.h`: `StereoFirOversampler` adds exact `0 / 31 / 37 / 39` base-rate samples (`1x / 2x / 4x / 8x`).
