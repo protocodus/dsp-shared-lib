@@ -76,7 +76,9 @@ double LibAsinh(double x) { return std::asinh(x); }
 double LibAtanh(double x) { return std::atanh(x); }
 double LibAsin(double x) { return std::asin(x); }
 double LibAcos(double x) { return std::acos(x); }
-double LibCbrt(double x) { return std::cbrt(x); }
+// In long double: glibc 2.39's double cbrt is itself up to 3.2 ulp off (-380.5493097253451), more than
+// the bound it is the reference for. Where long double is 64-bit the C library's cbrt is the reference.
+double LibCbrt(double x) { return static_cast<double>(std::cbrt(static_cast<long double>(x))); }
 double LibErfc(double x) { return std::erfc(x); }
 // In long double, with exact quarter-turn reduction first so 2 pi p's rounding
 // stays below the bounds even on platforms where long double is 64-bit.
@@ -139,6 +141,10 @@ void Accuracy()
     CHECK(WorstError("Sin", m::Sin, LibSin, {-10.0, 10.0, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
     CHECK(WorstError("Sin", m::Sin, LibSin, {-1.0e6, 1.0e6, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
     CHECK(WorstError("Cos", m::Cos, LibCos, {-10.0, 10.0, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    // The whole documented domain, |x| < 1.6e6; beyond it the header promises nothing.
+    CHECK(WorstError("Sin", m::Sin, LibSin, {-1.6e6, 1.6e6, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    CHECK(WorstError("Cos", m::Cos, LibCos, {-1.6e6, 1.6e6, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
+    CHECK(WorstError("Tan", m::Tan, LibTan, {-1.6e6, 1.6e6, 400003}, 1.0e-300, 6.7e-16) <= 6.7e-16);
     CHECK(WorstError("SinCos.s", SinCosSine, LibSin, {-100.0, 100.0, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
     CHECK(WorstError("SinCos.c", SinCosCosine, LibCos, {-100.0, 100.0, 400003}, 1.0e-300, 3.0e-16) <= 3.0e-16);
     // Tan: 1.4 ulp of its own below pi/4, 2.5 beyond, and the C library's 0.5.
@@ -189,6 +195,19 @@ void EdgeCases()
     CHECK(std::fabs(m::Exp(709.7) / std::exp(709.7) - 1.0) < 2.5e-16);
     CHECK(std::fabs(m::Exp(-708.3) / std::exp(-708.3) - 1.0) < 2.5e-16);
     CHECK(std::isnan(m::Exp(nan)));
+    {
+        // Finite up to ln(DBL_MAX); 2^(k/128) once overflowed on its own from 709.78.
+        const double top = 709.782712893384;
+        CHECK(m::Exp(top) == std::exp(top) && m::Exp(std::nextafter(top, 800.0)) == inf);
+        double worst = 0.0;
+        for (int i = 0; i <= 10000; ++i)
+        {
+            const double x = 709.77 + (top - 709.77) * i / 10000;
+            worst = std::max(worst, std::fabs(m::Exp(x) / std::exp(x) - 1.0));
+        }
+        std::printf("Exp [709.77, ln max]: worst %.3g (bound 2.5e-16)\n", worst);
+        CHECK(worst < 2.5e-16);
+    }
     CHECK(m::Log(0.0) == -inf);
     CHECK(std::isnan(m::Log(-1.0)));
     CHECK(m::Log(inf) == inf);
@@ -201,6 +220,8 @@ void EdgeCases()
     CHECK(m::Log1p(0.0) == 0.0);
     CHECK(m::Log1p(1.0e-300) == 1.0e-300);
     CHECK(m::Pow(0.0, 2.0) == 0.0);
+    CHECK(m::Pow(inf, 0.0) == 1.0 && m::Pow(nan, 0.0) == 1.0 && m::Pow(0.0, 0.0) == 1.0 && m::Pow(3.0, -0.0) == 1.0);
+    CHECK(m::Pow(inf, 2.0) == inf && m::Pow(inf, -2.0) == 0.0);
     CHECK(m::Tanh(0.0) == 0.0);
     CHECK(m::TanhFast(19.0) == 1.0 && m::TanhFast(-1.0e300) == -1.0 && std::isnan(m::TanhFast(nan)));
     CHECK(m::Sin(0.0) == 0.0 && std::signbit(m::Sin(-0.0)) && m::Cos(0.0) == 1.0 && std::isnan(m::Sin(inf)));
@@ -261,6 +282,20 @@ void EdgeCases()
     CHECK(std::fabs(m::Cbrt(27.0) - 3.0) < 1.0e-15 && std::fabs(m::Cbrt(-8.0) + 2.0) < 1.0e-15);
     CHECK(std::fabs(m::Cbrt(std::numeric_limits<double>::denorm_min()) / std::cbrt(std::numeric_limits<double>::denorm_min()) - 1.0) < 1.0e-15);
     CHECK(std::fabs(m::Cbrt(std::numeric_limits<double>::max()) / std::cbrt(std::numeric_limits<double>::max()) - 1.0) < 1.0e-15);
+    {
+        // Every binade, both signs: the last step once overflowed on [2^806, 2^900)
+        // and lost bits on [2^-900, 2^-769).
+        double worst = 0.0;
+        for (int e = -1074; e <= 1023; ++e)
+            for (double f : { 1.0, 1.2345678901234567, 1.7320508075688772, 1.9999999999999998 })
+            {
+                const double x = std::ldexp(f, e);
+                const double got = m::Cbrt(-x);
+                worst = std::max(worst, std::fabs(-got / LibCbrt(x) - 1.0));
+            }
+        std::printf("Cbrt every binade: worst %.3g (bound 4e-16)\n", worst);
+        CHECK(worst <= 4.0e-16);
+    }
     CHECK(m::Hypot(0.0, 0.0) == 0.0 && m::Hypot(-0.0, 0.0) == 0.0 && m::Hypot(3.0, -4.0) == 5.0);
     CHECK(m::Hypot(inf, nan) == inf && m::Hypot(nan, -inf) == inf && std::isnan(m::Hypot(1.0, nan)));
     CHECK(std::fabs(m::Hypot(1.0e300, 1.0e300) / std::hypot(1.0e300, 1.0e300) - 1.0) < 1.0e-15);
@@ -525,6 +560,27 @@ void Randomness()
     CHECK(zigChiSquare < 170.0);
     CHECK(std::fabs(zigMoments[0] / kGaussians) < 5.0 / std::sqrt(static_cast<double>(kGaussians)));
     CHECK(std::fabs(zigMoments[1] / kGaussians - 1.0) < 5.0 * std::sqrt(2.0 / kGaussians));
+
+    // A 32-bit generator (xorshift32) takes two draws a word; cast to 64 bits
+    // alone, its words once gave variance 8e-20, silence.
+    std::uint32_t x32 = 2463534242u;
+    const auto xorshift32 = [&x32]() noexcept {
+        x32 ^= x32 << 13;
+        x32 ^= x32 >> 17;
+        x32 ^= x32 << 5;
+        return x32;
+    };
+    double narrowMoments[2] = {};
+    for (int i = 0; i < kGaussians; ++i)
+    {
+        const double x = m::Ziggurat::Gaussian(xorshift32);
+        narrowMoments[0] += x;
+        narrowMoments[1] += x * x;
+    }
+    std::printf("Gaussian from xorshift32: mean %.2e, variance %.5f\n", narrowMoments[0] / kGaussians,
+                narrowMoments[1] / kGaussians);
+    CHECK(std::fabs(narrowMoments[0] / kGaussians) < 5.0 / std::sqrt(static_cast<double>(kGaussians)));
+    CHECK(std::fabs(narrowMoments[1] / kGaussians - 1.0) < 5.0 * std::sqrt(2.0 / kGaussians));
 
     // Random::Gaussian deterministic reproduction.
     m::Random g1(12345), g2(12345);
@@ -1262,6 +1318,41 @@ void Builtins()
         CHECK(CallNarrowAbove(-0.25, 1.0e-20f) == -0.25f);
     }
 
+    // FlushTiny(double) compares as a double; it must give the bits of the integer
+    // compare of magnitudes it replaced, for every class of x and of threshold, and
+    // raise nothing on a NaN.
+    {
+        const auto byBits = [](double x, double threshold) {
+            const std::uint64_t tBits = threshold > 0.0 ? m::BitsOf(threshold) : 0ull;
+            const std::uint64_t mag = m::BitsOf(x) & 0x7fffffffffffffffull;
+            return (mag >= tBits && mag <= 0x7ff0000000000000ull) ? x : 0.0;
+        };
+        const double dMin = std::numeric_limits<double>::min(), dMax = std::numeric_limits<double>::max();
+        const double xs[] = { 0.0, -0.0, 1.0, -1.0, 1.0e-100, -1.0e-100, std::nextafter(1.0e-100, 0.0),
+                              -std::nextafter(1.0e-100, 0.0), 1.0e-30, -1.0e-300, dDenorm, -dDenorm, dMin, -dMin,
+                              dMax, -dMax, dInf, -dInf, dNan, -dNan };
+        const double thresholds[] = { 1.0e-100, 1.0e-30, 0.0, -0.0, -1.0, dNan, dInf, dDenorm, dMin, 1.0 };
+        for (double x : xs)
+            for (double threshold : thresholds)
+                CHECK(m::BitsOf(m::FlushTiny(x, threshold)) == m::BitsOf(byBits(x, threshold)));
+        std::feclearexcept(FE_INVALID); // a NaN x (not a NaN threshold) raises nothing
+        for (double x : xs)
+        {
+            const volatile double atRunTime = x;
+            CHECK(m::BitsOf(m::FlushTiny(atRunTime)) == m::BitsOf(byBits(x, 1.0e-100)));
+        }
+        CHECK(std::fetestexcept(FE_INVALID) == 0);
+        m::Random bits(404);
+        int differ = 0;
+        for (int i = 0; i < 1000000; ++i)
+        {
+            const double x = m::DoubleFromBits(bits.Next());
+            const double threshold = (i & 1) ? 1.0e-100 : m::DoubleFromBits(bits.Next());
+            differ += m::BitsOf(m::FlushTiny(x, threshold)) != m::BitsOf(byBits(x, threshold));
+        }
+        CHECK(differ == 0);
+    }
+
     // Sanitize
     CHECK(m::Sanitize(fNan, 1.0f) == 0.0f && m::Sanitize(fInf, 1.0f) == 0.0f && m::Sanitize(-fInf, 1.0f) == 0.0f);
     CHECK(m::Sanitize(fDenorm, 1.0f) == 0.0f && m::Sanitize(-fDenorm, 1.0f) == 0.0f);
@@ -1271,6 +1362,11 @@ void Builtins()
     CHECK(m::Sanitize(dDenorm, 1.0) == 0.0 && m::Sanitize(-dDenorm, 1.0) == 0.0);
     CHECK(m::Sanitize(2.5, 1.5) == 1.5 && m::Sanitize(-2.5, 1.5) == -1.5 && m::Sanitize(0.5, 1.5) == 0.5);
     CHECK(m::Sanitize(1.0, -1.0) == 0.0);
+    // -0 becomes +0 in the scalar forms, as in the vector ones; the smallest normals are kept.
+    CHECK(!std::signbit(m::Sanitize(-0.0, 1.0)) && !std::signbit(m::Sanitize(-0.0f, 1.0f)));
+    CHECK(!std::signbit(m::Sanitize(m::Double2::Splat(-0.0), 1.0)[0]) && !std::signbit(m::Sanitize(m::Float4::Splat(-0.0f), 1.0f)[0]));
+    CHECK(m::Sanitize(-std::numeric_limits<double>::min(), 1.0) == -std::numeric_limits<double>::min());
+    CHECK(m::Sanitize(std::numeric_limits<float>::min(), 1.0f) == std::numeric_limits<float>::min());
 }
 
 void FloatOverloads()
@@ -1348,6 +1444,100 @@ void BesselI0AndComplex()
     CHECK(std::fabs(m::BesselI0(5.0) - 27.239871823604442) < 1.0e-12);
     CHECK(std::fabs(m::BesselI0(8.6) - 750.46115956316612) < 1.0e-10);
     CHECK(std::fabs(m::BesselI0(-7.5) - m::BesselI0(7.5)) < 1.0e-12);
+    {
+        // Up to where I_0 overflows: 64 terms would cut the series short from
+        // 55.6 (-4.6e-7 at 80, -0.97 at 150). The reference is tabulated (mpmath,
+        // 40 digits, rounded to 17) because libc++ has no std::cyl_bessel_i and
+        // a long double is a double on arm64.
+        struct Reference { double x, i0; };
+        static constexpr Reference kReference[] = {
+        { 0.0, 1.0 },
+        { 10.0, 2.8157166284662545e+3 },
+        { 20.0, 4.3558282559553533e+7 },
+        { 30.0, 7.8167229782397749e+11 },
+        { 40.0, 1.48947747934199e+16 },
+        { 50.0, 2.9325537838493363e+20 },
+        { 55.6, 7.5184998437236852e+22 },
+        { 60.0, 5.8940770556098012e+24 },
+        { 70.0, 1.2015889579125464e+29 },
+        { 80.0, 2.4751784043341705e+33 },
+        { 90.0, 5.1392383455086638e+37 },
+        { 100.0, 1.0737517071310738e+42 },
+        { 110.0, 2.2547713811192935e+46 },
+        { 120.0, 4.7545734710170909e+50 },
+        { 130.0, 1.0060979105941709e+55 },
+        { 140.0, 2.1353185488401204e+59 },
+        { 150.0, 4.543597466270579e+63 },
+        { 160.0, 9.6896376989571936e+67 },
+        { 170.0, 2.0704645923040491e+72 },
+        { 180.0, 4.4318289683236449e+76 },
+        { 190.0, 9.5010434251434839e+80 },
+        { 200.0, 2.0396871734097246e+85 },
+        { 210.0, 4.3843048640179733e+89 },
+        { 220.0, 9.4347862586369825e+93 },
+        { 230.0, 2.0324203308140248e+98 },
+        { 240.0, 4.3823470756005236e+102 },
+        { 250.0, 9.4575385598495502e+106 },
+        { 260.0, 2.0426684697126789e+111 },
+        { 270.0, 4.4150917559277729e+115 },
+        { 280.0, 9.5494907423935246e+119 },
+        { 290.0, 2.0667994563118791e+124 },
+        { 300.0, 4.4758473679350521e+128 },
+        { 310.0, 9.6982642016123103e+132 },
+        { 320.0, 2.1025154601542671e+137 },
+        { 330.0, 4.5603363921998744e+141 },
+        { 340.0, 9.8958785584556909e+145 },
+        { 350.0, 2.148325271319876e+150 },
+        { 360.0, 4.6657697958063608e+154 },
+        { 370.0, 1.0137116273911049e+159 },
+        { 380.0, 2.2032533506904055e+163 },
+        { 390.0, 4.790326117373096e+167 },
+        { 400.0, 1.0418584503521463e+172 },
+        { 410.0, 2.2666699471696267e+176 },
+        { 420.0, 4.9328422659735852e+180 },
+        { 430.0, 1.0738149646493065e+185 },
+        { 440.0, 2.3381872320146424e+189 },
+        { 450.0, 5.0926219443271458e+193 },
+        { 460.0, 1.1094582625183163e+198 },
+        { 470.0, 2.4175933833258651e+202 },
+        { 480.0, 5.2693127527179762e+206 },
+        { 490.0, 1.1487329041031912e+211 },
+        { 500.0, 2.5048094765700781e+215 },
+        { 510.0, 5.4628251193325961e+219 },
+        { 520.0, 1.1916356349771795e+224 },
+        { 530.0, 2.5998606121378921e+228 },
+        { 540.0, 5.6732776450249664e+232 },
+        { 550.0, 1.2382050218045621e+237 },
+        { 560.0, 2.7028562313274827e+241 },
+        { 570.0, 5.9009596711094447e+245 },
+        { 580.0, 1.2885143266148851e+250 },
+        { 590.0, 2.8139765410077208e+254 },
+        { 600.0, 6.1463054039368448e+258 },
+        { 610.0, 1.3426665738553438e+263 },
+        { 620.0, 2.9334631107358377e+267 },
+        { 630.0, 6.4098760011172757e+271 },
+        { 640.0, 1.4007911408213892e+276 },
+        { 650.0, 3.0616123926081447e+280 },
+        { 660.0, 6.6923472803005392e+284 },
+        { 670.0, 1.4630414325945381e+289 },
+        { 680.0, 3.1987713384983701e+293 },
+        { 690.0, 6.9945014949180024e+297 },
+        { 700.0, 1.5295933476718737e+302 },
+        { 710.0, 3.345334558619656e+306 },
+        { 713.0, 6.7051282636709967e+307 },
+        };
+        double worstLow = 0.0, worst = 0.0;
+        for (const Reference& r : kReference)
+        {
+            const double error = std::fabs((m::BesselI0(r.x) - r.i0) / r.i0);
+            worst = std::max(worst, error);
+            if (r.x <= 60.0)
+                worstLow = std::max(worstLow, error);
+        }
+        std::printf("BesselI0 [0, 60]: worst %.3g (bound 3e-15); [0, 713]: worst %.3g (bound 5e-14)\n", worstLow, worst);
+        CHECK(worstLow <= 3.0e-15 && worst <= 5.0e-14);
+        CHECK(m::BesselI0(714.0) == std::numeric_limits<double>::infinity());
+    }
 
     static_assert(alignof(m::Complex) <= 8, "Complex alignment > 8");
     constexpr m::Complex z1(3.0, -4.0);

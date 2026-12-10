@@ -19,6 +19,22 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
+// A mode's float excitation, shape . force. The AVX2/FMA3 kernel fuses each product into the running
+// sum (one rounding), the portable kernel rounds the product first, so on a host that runs the fused
+// kernel the excitation, and with it the output, moves by a float ulp (about 1e-9 of the output here).
+// Each kernel is held to the reference that rounds as it does.
+template <std::size_t N>
+float Excitation(const std::array<float, N>& shape, const double* force, bool fused)
+{
+    float sum = 0.0f;
+    for (std::size_t c = 0; c < N; ++c)
+    {
+        const float f = static_cast<float>(force[c]);
+        sum = fused ? std::fma(shape[c], f, sum) : sum + shape[c] * f;
+    }
+    return sum;
+}
+
 template <std::size_t Lanes>
 void ModalBankMatchesScalarReference()
 {
@@ -74,6 +90,7 @@ void ModalBankMatchesScalarReference()
     CHECK(bank->GetGroupKind(1) == GroupKind::Unheard);
 
     // Check fast Process() against exact scalar DF-II recurrence.
+    const bool fused = Lanes == 8 && bank->UsingAvx2Fma(); // only the 8-lane bank has the fused kernel
     for (int n = 0; n < 256; ++n)
     {
         const double force[kCoords] {
@@ -91,10 +108,7 @@ void ModalBankMatchesScalarReference()
         {
             if (!ref[m].heard)
                 continue;
-            float sumF = 0.0f;
-            for (std::size_t c = 0; c < kCoords; ++c)
-                sumF += ref[m].shape[c] * static_cast<float>(force[c]);
-            const double sum = static_cast<double>(sumF);
+            const double sum = static_cast<double>(Excitation(ref[m].shape, force, fused));
             const double y = sum + ref[m].s1;
             const double next = ref[m].s2 - ref[m].a1 * y;
             ref[m].s2 = -sum - ref[m].a2 * y;
@@ -247,7 +261,7 @@ void QuadratureAndAvx2DispatchParity()
 
     struct QuadRef
     {
-        double a1 = 0.0, a2 = 0.0, s1 = 0.0, s2 = 0.0;
+        double a1 = 0.0, a2 = 0.0, s1[2] {}, s2[2] {};
         double l = 0.0, r = 0.0, lq = 0.0, rq = 0.0;
         std::array<float, kCoords> shape {};
     };
@@ -289,6 +303,7 @@ void QuadratureAndAvx2DispatchParity()
     bankB->FinalizeGroups();
     bankA->SetUseAvx2Fma(false);
     bankB->SetUseAvx2Fma(true); // active on x86_64 AVX2+FMA hosts, portable fallback elsewhere
+    const bool fusedB = bankB->UsingAvx2Fma();
 
     for (int n = 0; n < 128; ++n)
     {
@@ -302,26 +317,32 @@ void QuadratureAndAvx2DispatchParity()
         bankA->Process4(force, aL, aR, aLQ, aRQ, aPull);
         bankB->Process4(force, bL, bR, bLQ, bRQ, bPull);
 
-        double wantL = 0.0, wantR = 0.0, wantLQ = 0.0, wantRQ = 0.0;
+        // want[0] rounds as the portable kernel does, want[1] as the kernel bankB runs.
+        double want[2][4] {};
         for (std::size_t m = 0; m < kModes; ++m)
         {
-            float sumF = 0.0f;
-            for (std::size_t c = 0; c < kCoords; ++c)
-                sumF += ref[m].shape[c] * static_cast<float>(force[c]);
-            const double sum = static_cast<double>(sumF);
-            const double y = sum + ref[m].s1;
-            const double next = ref[m].s2 - ref[m].a1 * y;
-            ref[m].s2 = -sum - ref[m].a2 * y;
-            ref[m].s1 = next;
-            wantL += ref[m].l * y;
-            wantR += ref[m].r * y;
-            wantLQ += ref[m].lq * y;
-            wantRQ += ref[m].rq * y;
+            for (int k = 0; k < 2; ++k)
+            {
+                const double sum = static_cast<double>(Excitation(ref[m].shape, force, k == 1 && fusedB));
+                const double y = sum + ref[m].s1[k];
+                const double next = ref[m].s2[k] - ref[m].a1 * y;
+                ref[m].s2[k] = -sum - ref[m].a2 * y;
+                ref[m].s1[k] = next;
+                want[k][0] += ref[m].l * y;
+                want[k][1] += ref[m].r * y;
+                want[k][2] += ref[m].lq * y;
+                want[k][3] += ref[m].rq * y;
+            }
         }
-        CHECK(std::fabs(aL - wantL) < 1.0e-13 && std::fabs(aR - wantR) < 1.0e-13);
-        CHECK(std::fabs(aLQ - wantLQ) < 1.0e-13 && std::fabs(aRQ - wantRQ) < 1.0e-13);
-        CHECK(std::fabs(bL - aL) < 1.0e-13 && std::fabs(bR - aR) < 1.0e-13);
-        CHECK(std::fabs(bLQ - aLQ) < 1.0e-13 && std::fabs(bRQ - aRQ) < 1.0e-13);
+        const double a[4] { aL, aR, aLQ, aRQ };
+        const double b[4] { bL, bR, bLQ, bRQ };
+        for (int o = 0; o < 4; ++o)
+        {
+            CHECK(std::fabs(a[o] - want[0][o]) < 1.0e-13);
+            CHECK(std::fabs(b[o] - want[1][o]) < 1.0e-13);
+            // The kernels differ by what the two roundings of the excitation make them differ, and no more.
+            CHECK(std::fabs((b[o] - a[o]) - (want[1][o] - want[0][o])) < 1.0e-13);
+        }
         for (std::size_t c = 0; c < kCoords; ++c)
             CHECK(std::fabs(bPull[c] - aPull[c]) < 1.0e-7);
     }

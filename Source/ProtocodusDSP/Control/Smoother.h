@@ -179,15 +179,24 @@ struct BatchGlide
         else if (lineFrames > 0)
             line += step;
 
+        // A stage stops moving once coefficient * (input - state) is below half
+        // its ulp: about 6e-11 short of 1000 for a 48-sample time constant,
+        // outside an absolute tolerance. When the line is done and no stage
+        // moved, none ever will again, so the glide lands there too. That stall
+        // is final, so a glide that meets the tolerance meets it no later, and
+        // its path is unchanged.
         bool settled = (lineFrames == 0);
+        bool stalled = settled;
         double input = line;
         for (double& state : stages)
         {
+            const double previous = state;
             state += coefficient * (input - state);
             input = state;
             settled = settled && (math::Abs(state - target) <= settleTolerance);
+            stalled = stalled && state == previous;
         }
-        if (settled)
+        if (settled || stalled)
             Snap();
         else
             value = stages[2];
@@ -310,7 +319,8 @@ inline double QuinticDerivative(double u) noexcept
     return 30.0 * t * t * om * om;
 }
 
-// Stateful quintic transition between endpoints over an integer sample count.
+// Stateful quintic transition between endpoints over an integer sample count:
+// after Retarget(target, n), the n-th Next() returns target exactly.
 struct QuinticGlide
 {
     double from = 0.0;
@@ -346,7 +356,9 @@ struct QuinticGlide
         if (phase >= 1.0)
             return value;
         phase += step;
-        if (phase >= 1.0)
+        // n steps of 1/n add up to just under 1 for most n (7, 10, 30, 480);
+        // the drift is far below half a step.
+        if (phase >= 1.0 - 0.5 * step)
         {
             phase = 1.0;
             value = to;

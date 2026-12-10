@@ -262,14 +262,20 @@ public:
                                : ((4 * OddTaps <= 64) ? 64
                                : ((4 * OddTaps <= 128) ? 128 : 256));
 
+    // The group delay in base-rate samples: the centre tap is 2K - 1
+    // high-rate samples back, K - 0.5 base samples.
     static constexpr double BaseRateDelaySamples() noexcept
     {
         return 0.5 * static_cast<double>(kCentre);
     }
 
+    // Whole base-rate samples from an input in the first of a pair (where
+    // KaiserHalfbandUpsampler2xN and zero stuffing put a base sample) to the
+    // output centred on it: K - 1. With the upsampler's K, a round trip is
+    // 2K - 1.
     static constexpr int LatencySamples() noexcept
     {
-        return OddTaps;
+        return OddTaps - 1;
     }
 
     void Design(double beta = 7.5) noexcept

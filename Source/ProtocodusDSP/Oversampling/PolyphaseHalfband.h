@@ -378,6 +378,12 @@ struct AdaptivePolyphaseOversampler
         return hostFs * static_cast<double>(factor);
     }
 
+    // Host samples: the low-frequency group delay, rounded (with the default
+    // Elliptic12 stages, 5.50 at 2x and 8.25 at 4x, flat to 1 kHz). An IIR
+    // half-band's delay rises toward the band edge: at 44.1 kHz 7.1 / 10.0 at
+    // 10 kHz, 16.0 / 19.4 at 18 kHz and 25.8 / 29.4 at 20 kHz (2x / 4x), so
+    // a host compensating this figure aligns the low and middle bands only.
+    // With another Stage, measure it.
     int LatencySamples() const noexcept
     {
         if (factor == 4) return 8;

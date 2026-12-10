@@ -23,6 +23,7 @@
 #include <complex>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <vector>
 
 using namespace protocodus::dsp;

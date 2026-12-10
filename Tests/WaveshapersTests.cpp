@@ -50,6 +50,14 @@ void TableIntegralsMatchClosedFormTanh()
         const double numDeriv = (table->GetIntegrals(x + h).f2 - table->GetIntegrals(x - h).f2) / (2.0 * h);
         CHECK(std::fabs(numDeriv - table->Integral(x)) < 1.0e-6);
     }
+
+    // A NaN position comes out NaN. It once failed both range tests and was cast
+    // to an index (undefined; on x86-64 2^63, read far out of bounds).
+    const volatile double nanInput = std::numeric_limits<double>::quiet_NaN();
+    CHECK(std::isnan(table->Value(nanInput)) && std::isnan(table->Integral(nanInput)));
+    CHECK(std::isnan(table->GetIntegrals(nanInput).f1) && std::isnan(table->GetIntegrals(nanInput).f2));
+    const math::Double2 mixed = table->Value(math::Double2::Of(0.5, nanInput));
+    CHECK(mixed[0] == table->Value(0.5) && std::isnan(mixed[1]));
 }
 
 void Adaa2LinearAllpassCompensatorIsFlatToNyquist()

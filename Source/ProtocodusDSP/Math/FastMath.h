@@ -274,12 +274,12 @@ inline double Exp2(double x) noexcept
 
 // e^x, within 0.52 ulp: reduced by ln 2 / 128 in two parts (Cody and Waite), so
 // unlike 2^(x log2 e) its error does not grow with |x|. 0 below e^-708.39
-// (2^-1022) and infinity from 709.78, as Exp2.
+// (2^-1022), and infinity only above ln of the largest double.
 inline double Exp(double x) noexcept
 {
     if (!(x > -708.39))
         return x == x ? 0.0 : x;
-    if (!(x < 709.78))
+    if (!(x <= 709.782712893384)) // ln(DBL_MAX) rounded down: e^x is still finite
         return detail::kInfinity;
     double kf = 0.0;
     const std::int64_t k = detail::RoundScaled<0>(x * (128.0 * kLog2e), kf);
@@ -288,6 +288,8 @@ inline double Exp(double x) noexcept
     // e^r - 1 by its series to r^5: the first term left out is below 5.4e-19.
     const double r2 = r * r;
     const double p = r + r2 * ((0.5 + r * (1.0 / 6.0)) + r2 * (1.0 / 24.0 + r * (1.0 / 120.0)));
+    if (k >= 131072) // x from 709.78: 2^(k/128) alone overflows, e^x does not
+        return 2.0 * detail::FromExp2Table(k - 128, p);
     return detail::FromExp2Table(k, p);
 }
 
@@ -330,9 +332,12 @@ inline double Log1p(double u) noexcept
 }
 
 // x^y for x >= 0, as 2^(y log2 x): the exponent's rounding, scaled by
-// |y log2 x|, sets the error (4e-15 for x^1.5 up to x = 1000).
+// |y log2 x|, sets the error (4e-15 for x^1.5 up to x = 1000). x^0 is 1 for
+// every x, infinity and NaN included, as in C.
 inline double Pow(double x, double y) noexcept
 {
+    if (y == 0.0)
+        return 1.0;
     if (x == 0.0)
         return y > 0.0 ? 0.0 : (y == 0.0 ? 1.0 : detail::kInfinity);
     return Exp2(y * Log2(x));
@@ -491,6 +496,9 @@ inline double Atan2(double y, double x) noexcept
 
 // Sine and cosine in radians, within 0.8 ulp for |x| < 1.6e6 (see
 // ReduceHalfPi); NaN at infinity. SinCos gives both for one reduction.
+// Outside that domain the error grows (6.6e-10 from 2^23, 0.125 at 2^50),
+// and from 2^52 the result is meaningless and can leave [-1, 1]
+// (Sin(1e20) = 2.7e27): reduce a growing phase first, or use SinTurns.
 inline void SinCos(double x, double& s, double& c) noexcept
 {
     std::int64_t n = 0;
@@ -563,7 +571,8 @@ inline double CosTurnsFast(double p) noexcept { return SinTurnsFast(p + 0.25); }
 
 // Tangent in radians, within 1.4 ulp below pi/4, where a filter's prewarp
 // tan(pi fc / fs) mostly falls and there is no reduction, and 2.5 ulp beyond
-// for |x| < 1.6e6.
+// for |x| < 1.6e6. Beyond that it degrades as Sin does, and from 2^52 the
+// result is meaningless.
 inline double Tan(double x) noexcept
 {
     if (Abs(x) <= 0.78539816339744830962) // pi/4
@@ -734,12 +743,16 @@ inline double Cbrt(double x) noexcept
         return x;
     double a = Abs(x);
     double scale = 1.0;
-    if (a < 1.1833164345101138e-271) // 2^-900
+    // The last step's y (a - y^3), about a^(4/3) 2^-52, overflows from
+    // a = 2^806 and loses bits to underflow below 2^-769, so both ends are
+    // scaled from 2^768. Scaling by 2^(3k) moves the first guess and every
+    // step by exactly 2^k, so the result is the same bits either way.
+    if (a < 0x1.0p-768)
     {
         a *= 0x1.0p900;
         scale = 0x1.0p-300;
     }
-    else if (a > 8.450824938605136e+270) // 2^900
+    else if (a > 0x1.0p768)
     {
         a *= 0x1.0p-900;
         scale = 0x1.0p300;
@@ -946,14 +959,18 @@ inline void SinCos(float x, float& s, float& c) noexcept
     c = ((n + 1) & 2) ? -b : b;
 }
 
-// Modified Bessel function of the first kind, order zero: I_0(x).
-// Used by Kaiser-windowed FIR/interpolation table design at setup time.
+// Modified Bessel function of the first kind, order zero: I_0(x), within
+// 3e-15 up to 60 and 5e-14 (the terms' rounding adding up) to 713.98, where
+// it overflows to infinity. Used by
+// Kaiser-windowed FIR/interpolation table design at setup time. The series
+// needs about x/1.5 terms for large x (480 at 713), so the cap is set where
+// it never binds: 64 terms would cut it short from x = 55.6 (-0.4% at 100).
 inline double BesselI0(double x) noexcept
 {
     const double halfSquare = 0.25 * x * x;
     double term = 1.0;
     double sum = 1.0;
-    for (int k = 1; k < 64 && term >= 1.0e-18 * sum; ++k)
+    for (int k = 1; k < 512 && term >= 1.0e-18 * sum; ++k)
     {
         term *= halfSquare / (static_cast<double>(k) * static_cast<double>(k));
         sum += term;

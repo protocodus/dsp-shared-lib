@@ -120,6 +120,22 @@ void CheckBatchGlide()
     glide.Retarget(0.25, 32);
     const double after = glide.Advance(coeff);
     CHECK(std::fabs(after - before) < 0.02);
+
+    // Large targets land exactly. The stages once stalled about 6e-11 short of
+    // 1000 (more than the 1e-12 tolerance) and the glide kept moving forever.
+    for (double target : { 100.0, 1000.0, 4500.0, 1.0e6, -2.0e4 })
+    {
+        control::BatchGlide big;
+        big.Snap(0.0);
+        big.Retarget(target, 64);
+        const double c48 = control::BatchGlide::CoefficientForSamples(48.0);
+        int n = 0;
+        for (; n < 48000 && !big.Settled(); ++n)
+            (void)big.Advance(c48);
+        CHECK(big.Settled() && big.value == target);
+        CHECK(big.stages[0] == target && big.stages[1] == target && big.stages[2] == target);
+        CHECK(big.Advance(c48) == target);
+    }
 }
 
 void CheckTriangularSmoother()
@@ -180,6 +196,20 @@ void CheckQuinticGlide()
         prev = v;
     }
     CHECK(qg.Settled() && qg.Next() == 3.0);
+
+    // The n-th sample lands, for every n: n steps of 1/n once fell just short
+    // of 1 (n = 7, 10, 30, 480) and took n + 1.
+    for (int n = 2; n <= 4096; ++n)
+    {
+        qg.Snap(0.0);
+        qg.Retarget(1.0, n);
+        for (int i = 1; i < n; ++i)
+        {
+            const double v = qg.Next();
+            CHECK(!qg.Settled() && v < 1.0);
+        }
+        CHECK(qg.Next() == 1.0 && qg.Settled());
+    }
 }
 
 void CheckPendingCrossfader()

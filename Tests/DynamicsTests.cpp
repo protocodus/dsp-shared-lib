@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 #include <type_traits>
 
@@ -66,6 +67,39 @@ void CheckExactCeiling() {
     const float lower = std::nextafter(Stage::kCeiling, 0.0f);
     CHECK(frame[0] >= lower && frame[0] <= Stage::kCeiling);
     CHECK(frame[1] >= -0.5f * Stage::kCeiling && frame[1] <= -0.5f * lower);
+}
+
+// A NaN in one channel must not hide a finite over in another of its group.
+// Max(a, b) is a > b ? a : b, so a NaN once replaced the group's peak in the
+// scan and the over in channel 0 went through. Channel 0 must come out bit for
+// bit as it does with channel 1's NaNs replaced by 0 (channel 1 is too quiet
+// ever to set the gain), and under the ceiling.
+void CheckNanHidesNoOver() {
+    const double rate = 48000.0;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    Frames withNan = Tone(rate, 0.3, 0.5), withZero;
+    for (std::size_t i = 0; i < withNan.size(); ++i) {
+        const float v = withNan[i][0];
+        withNan[i] = { (i > 4800 && i < 9600) ? 3.0f * v : v, 0.1f * v };
+        if (i % 7 == 3)
+            withNan[i][1] = nan;
+    }
+    withZero = withNan;
+    for (auto& frame : withZero)
+        if (frame[1] != frame[1])
+            frame[1] = 0.0f;
+    for (const bool truePeak : { false, true }) {
+        Stage a, b;
+        a.Prepare(rate, {}, truePeak ? protocodus::kTruePeakLimiter : protocodus::LimiterSettings {});
+        b.Prepare(rate, {}, truePeak ? protocodus::kTruePeakLimiter : protocodus::LimiterSettings {});
+        const Frames outA = Run(a, withNan), outB = Run(b, withZero);
+        bool same = true, under = true;
+        for (std::size_t i = 0; i < outA.size(); ++i) {
+            same = same && std::memcmp(&outA[i][0], &outB[i][0], sizeof(float)) == 0;
+            under = under && std::abs(outA[i][0]) <= Stage::kCeiling;
+        }
+        Expect(same && under, truePeak ? "true-peak: a NaN hides no over" : "sample-peak: a NaN hides no over", rate);
+    }
 }
 
 void CheckCustomCeilingAndMultiBus() {
@@ -297,6 +331,7 @@ int main() {
     CheckStereoGuard<PeakRecovery::Decay>(0.75);
     CheckStereoGuard<PeakRecovery::Increment>(0.25);
     CheckExactCeiling();
+    CheckNanHidesNoOver();
     CheckCustomCeilingAndMultiBus();
     for (const double rate : { 44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0 }) {
         const int delay = Stage::DelayFor(rate);
