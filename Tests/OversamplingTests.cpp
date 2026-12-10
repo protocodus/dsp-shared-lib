@@ -252,6 +252,22 @@ void CheckPolyphaseHalfband()
         os.Prepare(48000.0, false);
         CHECK(os.factor == 2);
 
+        // LatencySamples() is the low-frequency group delay, rounded: the
+        // impulse response's centroid (the group delay at DC) is 5.50 at 2x
+        // and 8.25 at 4x.
+        for (const double fs : { 44100.0, 48000.0, 88200.0 })
+        {
+            os.Prepare(fs, true);
+            double moment = 0.0, area = 0.0;
+            for (int n = 0; n < 8192; ++n)
+            {
+                const double h = os.ProcessSample(n == 0 ? 1.0 : 0.0, [](double v) { return v; });
+                moment += n * h;
+                area += h;
+            }
+            CHECK(std::fabs(moment / area - os.LatencySamples()) < 0.51); // 5.498 rounds up to 6
+        }
+
         os.Prepare(44100.0, true);
         const double gainDb = MeasureSineGainDb(0.10, 256, 512, [&](double x) {
             return os.ProcessSample(x, [](double s) { return s; });
@@ -601,6 +617,32 @@ void CheckRateBridgeAndResampler()
             CHECK(std::fabs(gainDb) < 0.05);
         }
 
+        // LatencySamples() is in engine samples: an engine impulse's centroid in
+        // the host output, against the impulse's own host time, is within one
+        // engine sample of it at every ratio, and ExactLatencySamples turns it
+        // into host samples within about one host sample.
+        for (const auto rates : { std::array<double, 2> { 48000.0, 44100.0 }, std::array<double, 2> { 48000.0, 96000.0 },
+                                  std::array<double, 2> { 88200.0, 44100.0 }, std::array<double, 2> { 48000.0, 47123.4 } })
+        {
+            const double engine = rates[0], host = rates[1];
+            resampler->Prepare(engine, host);
+            constexpr long kImpulse = 1000;
+            long tick = 0;
+            double moment = 0.0, area = 0.0;
+            for (int frame = 0; frame < static_cast<int>(2000.0 * host / engine); ++frame)
+            {
+                float l = 0.0f, r = 0.0f;
+                resampler->Process([&tick](double& a, double& b) { a = b = (tick++ == kImpulse) ? 1.0 : 0.0; }, l, r);
+                moment += frame * static_cast<double>(l);
+                area += l;
+            }
+            const double hostDelay = moment / area - kImpulse * host / engine;
+            CHECK(std::fabs(hostDelay * engine / host - resampler->LatencySamples()) <= 1.0);
+            const int hostLatency = oversampling::ExactLatencySamples(host, static_cast<std::uint64_t>(engine),
+                                                                      resampler->LatencySamples());
+            CHECK(std::fabs(hostDelay - hostLatency) <= 1.01); // 65.0 against 64 at 48 -> 96 kHz
+        }
+
         // Silence skip returns exact zeros once Taps zero samples have passed.
         resampler->Prepare(88200.0, 48000.0);
         resampler->Reset();
@@ -632,7 +674,10 @@ void CheckGeneralKaiserDecimators()
     {
         auto dec3 = std::make_unique<oversampling::KaiserHalfband2xN<32, float, 3>>();
         dec3->LoadOuterToInnerTaps(oversampling::kKaiser127Taps, 0.5000013751398048);
-        CHECK(dec3->LatencySamples() == 32);
+        // The centre tap is 63 high-rate samples back: base frame 31 for an
+        // impulse in the first of a pair. (This once also expected 32, the
+        // old LatencySamples(), beside the peak at 31 checked below.)
+        CHECK(dec3->LatencySamples() == 31);
 
         std::array<float, 3 * 128> hi {};
         std::array<float, 3 * 64> lo {};
@@ -767,6 +812,32 @@ void CheckGeneralKaiserDecimators()
             oversampling::KaiserHalfbandUpsampler2xN<16, math::Double2, 1>::HighRateDelaySamples();
         CHECK(peakHiIdx == expectedUpHiDelay);
         CHECK(std::fabs(peakAmp - 1.0) < 1.0e-12);
+
+        // A round trip through the pair takes the sum of their LatencySamples(),
+        // 2K - 1 base samples: the decimator's impulse response is symmetric
+        // about that frame. (The decimator once said K, a sum of 2K.)
+        {
+            oversampling::KaiserHalfbandUpsampler2xN<16, double, 1> up;
+            oversampling::KaiserHalfband2xN<16, double, 1> down;
+            up.Design(8.0);
+            down.Design(8.0);
+            const int expected = up.LatencySamples() + down.LatencySamples();
+            CHECK(expected == 31);
+            std::array<double, 96> trip {};
+            for (int i = 0; i < 96; ++i)
+            {
+                double first = 0.0, second = 0.0;
+                up.Upsample(i == 0 ? 1.0 : 0.0, first, second);
+                trip[static_cast<std::size_t>(i)] = down.Decimate(first, second);
+            }
+            int peak = 0;
+            for (int i = 1; i < 96; ++i)
+                if (trip[static_cast<std::size_t>(i)] > trip[static_cast<std::size_t>(peak)])
+                    peak = i;
+            CHECK(peak == expected);
+            for (int d = 1; d <= expected; ++d)
+                CHECK(std::fabs(trip[static_cast<std::size_t>(expected + d)] - trip[static_cast<std::size_t>(expected - d)]) < 1.0e-12);
+        }
 
         // DC gain == 1.0 and stereo parity against two scalar channels.
         upD2->Reset();
