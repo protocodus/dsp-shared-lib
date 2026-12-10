@@ -396,7 +396,15 @@ private:
         constexpr double kBeta = 8.0;
         const double half = 0.5 * kTaps;
         const double engineF = static_cast<double>(kEngineRate);
-        const double corner = math::Min(passbandMaxHz, 0.5 * static_cast<double>(rate_) - 1900.0) / engineF;
+        // The stopband (1900 Hz above the corner: half the Kaiser transition,
+        // (A - 7.95) / (14.36 N) fs with A = 8 / 0.1102 + 8.7 = 81 dB, N = 64)
+        // starts where an image of either rate would fold into the audio band:
+        // the lower rate less 20 kHz [reported: the upper limit of hearing].
+        // Below 40 kHz every fold lands in the audio band, so there it starts
+        // at that rate's Nyquist.
+        const double lower = math::Min(static_cast<double>(rate_), engineF);
+        const double stop = math::Max(lower - 20000.0, 0.5 * lower);
+        const double corner = math::Min(passbandMaxHz, stop - 1900.0) / engineF;
         const double denom = math::BesselI0(kBeta);
         for (int row = 0; row <= kPhases; ++row)
         {
