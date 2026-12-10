@@ -187,10 +187,15 @@ public:
     static constexpr std::uint32_t kEngineRate = EngineRate;
     static constexpr int kTaps = Taps;
 
+    // The host rate is clamped to [MinHostRate, 384000], the range the other
+    // bridges here take; MinHostRate sizes the buffers, and a higher rate
+    // only asks for fewer engine frames per chunk. (It was once clamped to
+    // 192 kHz, Reason's highest rate, and a 384 kHz host then heard the
+    // engine an octave high.)
     void Prepare(double hostRate, double passbandMaxHz = 22000.0) noexcept
     {
         const double clamped = detail::ClampHostRate(
-            hostRate, static_cast<double>(MinHostRate), 192000.0, static_cast<double>(kEngineRate));
+            hostRate, static_cast<double>(MinHostRate), 384000.0, static_cast<double>(kEngineRate));
         rate_ = static_cast<std::uint32_t>(clamped + 0.5);
         direct_ = (rate_ == kEngineRate);
         if (!direct_)

@@ -10,6 +10,7 @@
 #include "ProtocodusDSP/Oversampling/PolyphaseHalfband.h"
 #include "ProtocodusDSP/Oversampling/RateBridge.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -490,10 +491,11 @@ void CheckRateBridgeAndResampler()
         bridge->Prepare(48000.0);
         CHECK(bridge->Direct() && bridge->LatencySamples() == 0);
 
-        for (double hostRate : { 44100.0, 96000.0, 192000.0 })
+        for (double hostRate : { 44100.0, 96000.0, 192000.0, 384000.0 })
         {
             bridge->Prepare(hostRate);
             CHECK(!bridge->Direct() && bridge->LatencySamples() > 0);
+            CHECK(bridge->Rate() == static_cast<std::uint32_t>(hostRate));
             constexpr int kFrames = 2048;
             std::vector<float> inL(kFrames), inR(kFrames), outL(kFrames), outR(kFrames);
             const double fHz = 1000.0;
@@ -525,6 +527,26 @@ void CheckRateBridgeAndResampler()
             const double rmsDbR = 20.0 * std::log10(std::sqrt(sumR / (kFrames - start)) * std::sqrt(2.0));
             CHECK(std::fabs(rmsDbL) < 0.05);
             CHECK(std::fabs(rmsDbR) < 0.05);
+        }
+
+        // The engine runs at 48 kHz in real time at every host rate: 1 s of host
+        // frames asks for 48000 engine frames. The rate was once clamped to
+        // 192 kHz, so at 384 kHz the engine ran twice as fast (a 1 kHz tone
+        // came out at 2 kHz).
+        for (double hostRate : { 44100.0, 192000.0, 384000.0 })
+        {
+            bridge->Prepare(hostRate);
+            std::vector<float> outL(64), outR(64);
+            float* outPtrs[2] = { outL.data(), outR.data() };
+            long engineFrames = 0;
+            for (int done = 0; done < static_cast<int>(hostRate); done += 64)
+                bridge->Render(nullptr, outPtrs, 2, std::min(64, static_cast<int>(hostRate) - done),
+                    [&engineFrames](const float* const*, float* const* engOut, int n) {
+                        for (int k = 0; k < n; ++k)
+                            engOut[0][k] = engOut[1][k] = 0.0f;
+                        engineFrames += n;
+                    });
+            CHECK(engineFrames == 48000);
         }
 
         // Clamped outputs > Outputs and outputs <= 0 must never overrun.
