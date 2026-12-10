@@ -309,26 +309,33 @@ public:
         outR = panR[side] * g;
     }
 
-    double OutputScale() const noexcept
-    {
-        if (activeChannel != 0
-            || (amp != Amp::HotRod && amp != Amp::BritishCrunch && amp != Amp::CaliforniaLead))
-            return 1.0;
-        const double masterGate = controls.master < 0.02 ? math::Max(0.0, controls.master * 50.0) : 1.0;
-        const double cleanMaster = masterGate * (0.45 + 1.15 * amps::AudioTaper(controls.master, 0.25));
-        if (amp == Amp::HotRod)
-            return 18.0 * cleanMaster;
-        if (amp == Amp::BritishCrunch)
-            return 12.5 * cleanMaster;
-        return 12.5 * cleanMaster;
-    }
+    // A guitar amp's clean Master, as a gain after the cabinet (1 on every
+    // other channel and amp); its last 2% gates it to silence.
+    double OutputScale() const noexcept { return CleanMasterScale(true); }
+    // The same without that gate: AmpStage divides a dry blend's speaker
+    // velocity by it, so the scale after the cabinet brings the dry guitar
+    // back at its own level, gated with the amp. Divided by the gated scale
+    // (0.28.0), it was 0/0 at Master 0 and grew without bound near it, and
+    // the speaker's back-EMF carried that into the amp.
+    double DryBlendScale() const noexcept { return CleanMasterScale(false); }
 
-    // Per-cabinet calibration multiplier to align bass cabinet output levels
-    // to nominal DI (-11 VU); 1.0 for guitar rigs.
+    // Per-cabinet calibration multiplier: bass cabinets to nominal DI
+    // (-11 VU), guitar cabinets to the open combo. Through the same guitar
+    // amp the closed 4x12s read 4.54 dB (Classic) and 3.88 dB (Modern) under
+    // the open 1x12, the median over the three guitar amps' three channels of
+    // typical playing at Electry's default microphones (measured,
+    // ElectryStratLevels, 2026-12-10; the spread is 0.7 dB).
     static constexpr double NominalCabinetScale(Amp a, Cabinet c) noexcept
     {
         if (a == Amp::HotRod || a == Amp::BritishCrunch || a == Amp::CaliforniaLead)
-            return 1.0;
+        {
+            switch (c)
+            {
+                case Cabinet::Classic412: return 1.6866; // +4.54 dB
+                case Cabinet::Modern412: return 1.5631;  // +3.88 dB
+                default: return 1.0;
+            }
+        }
         switch (c)
         {
             case Cabinet::Bass115: return 3.15;
@@ -554,6 +561,21 @@ public:
     }
 
 private:
+    double CleanMasterScale(bool gated) const noexcept
+    {
+        if (activeChannel != 0
+            || (amp != Amp::HotRod && amp != Amp::BritishCrunch && amp != Amp::CaliforniaLead))
+            return 1.0;
+        const double masterGate =
+            gated && controls.master < 0.02 ? math::Max(0.0, controls.master * 50.0) : 1.0;
+        const double cleanMaster = masterGate * (0.45 + 1.15 * amps::AudioTaper(controls.master, 0.25));
+        if (amp == Amp::HotRod)
+            return 18.0 * cleanMaster;
+        if (amp == Amp::BritishCrunch)
+            return 12.5 * cleanMaster;
+        return 12.5 * cleanMaster;
+    }
+
     static constexpr double kFadeSeconds = 0.01;
     // After a switch, the amp runs this long muted before it fades back:
     // the speaker's and the transformer's transients die away in it.
