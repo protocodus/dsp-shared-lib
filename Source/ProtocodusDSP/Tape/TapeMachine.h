@@ -86,6 +86,11 @@ struct ParallelHarmonicExciterT
         subShelf.Reset(); lowShelf.Reset(); hfShelf.Reset(); dcBlock.Reset();
     }
 
+    void Flush() noexcept
+    {
+        subShelf.Flush(); lowShelf.Flush(); hfShelf.Flush(); dcBlock.Flush();
+    }
+
     // The shaped signal's gain is wPos / (1 + pos)^2 + wNeg / (1 + neg)^2
     // with pos and neg its two half-waves over the threshold. Only one of
     // them is ever non-zero, so gain - 1 is w (1 / (1 + u)^2 - 1) =
@@ -111,17 +116,25 @@ using ParallelHarmonicExciter = ParallelHarmonicExciterT<double>;
 // eliminates the |s| zero-crossing cusp so high harmonics decay smoothly
 // without aliasing at extreme oversampling factors.
 template <typename T>
-inline T ProcessAnalyticExciter(ParallelHarmonicExciterT<T>& ex, T x) noexcept
+inline T ProcessAnalyticExciterNoFlush(ParallelHarmonicExciterT<T>& ex, T x) noexcept
 {
-    const T s = detail::Gate(ex.hfShelf.Process(ex.lowShelf.Process(ex.subShelf.Process(x))));
+    const T s = detail::Gate(ex.hfShelf.ProcessNoFlush(ex.lowShelf.ProcessNoFlush(ex.subShelf.ProcessNoFlush(x))));
     const T ax = math::Abs(s);
     const T gate = detail::Splat<T>(1.0e-12);
     const T u = detail::SelectGreater(gate, ax, detail::Splat<T>(0.0),
                                       s * detail::Splat<T>(1.0 / math::Max(1.0e-4, ex.threshold)));
     const T u2 = u * u;
     const T gainLessOne = -(u * (detail::Splat<T>(ex.asymmetry * 1.4) + u)) / (detail::Splat<T>(1.0) + u2);
-    const T residual = ex.dcBlock.Process(s * gainLessOne);
+    const T residual = ex.dcBlock.ProcessNoFlush(s * gainLessOne);
     return detail::MulAdd(x, detail::Splat<T>(ex.wetGain), residual);
+}
+
+template <typename T>
+inline T ProcessAnalyticExciter(ParallelHarmonicExciterT<T>& ex, T x) noexcept
+{
+    const T y = ProcessAnalyticExciterNoFlush(ex, x);
+    ex.Flush();
+    return y;
 }
 
 // The record amplifier: subsonic high-pass, circuit-topology nonlinearity
@@ -166,13 +179,22 @@ struct InputCircuitStageT
         exciter.Reset();
     }
 
-    inline T Process(T x) noexcept
+    void Flush() noexcept
     {
-        T y = subsonicHpf.Process(x);
+        subsonicHpf.Flush();
+        ultrasonicLpf.Flush();
+        tubeDcBlock.Flush();
+        exciter.Flush();
+    }
+
+    inline T ProcessNoFlush(T x) noexcept
+    {
+        const double invClip = 1.0 / math::Max(1.0e-5, clipThreshold);
+        T y = subsonicHpf.ProcessNoFlush(x);
         if (topology == AmpTopology::DiscreteTransformer)
         {
-            y = ProcessAnalyticExciter(exciter, y);
-            y = SoftClipP4(y, clipThreshold, 0.0);
+            y = ProcessAnalyticExciterNoFlush(exciter, y);
+            y = SoftClipP4Sym(y, invClip);
         }
         else if (topology == AmpTopology::VintageTubeClassA)
         {
@@ -186,13 +208,63 @@ struct InputCircuitStageT
             const T one = detail::Splat<T>(1.0);
             const T quad = -detail::Splat<T>(0.18 * tubeAsym) * y * (u / math::Sqrt(one + u2))
                            - detail::Splat<T>(0.08) * y * (u2 / (one + u2));
-            y = SoftClipP4(y + tubeDcBlock.Process(quad), clipThreshold, 0.0);
+            y = SoftClipP4Sym(y + tubeDcBlock.ProcessNoFlush(quad), invClip);
         }
         else // CleanOpAmp: transparent below rails, strictly symmetrical clipping
         {
-            y = SoftClipP4(y, clipThreshold, 0.0);
+            y = SoftClipP4Sym(y, invClip);
         }
-        return ultrasonicLpf.Process(y);
+        return ultrasonicLpf.ProcessNoFlush(y);
+    }
+
+    void ProcessBlockNoFlush(T* work, int count) noexcept
+    {
+        const double invClip = 1.0 / math::Max(1.0e-5, clipThreshold);
+        if (topology == AmpTopology::DiscreteTransformer)
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                T y = subsonicHpf.ProcessNoFlush(work[i]);
+                y = ProcessAnalyticExciterNoFlush(exciter, y);
+                y = SoftClipP4Sym(y, invClip);
+                work[i] = ultrasonicLpf.ProcessNoFlush(y);
+            }
+        }
+        else if (topology == AmpTopology::VintageTubeClassA)
+        {
+            const T gate = detail::Splat<T>(1.0e-12);
+            const T zero = detail::Splat<T>(0.0);
+            const T invT = detail::Splat<T>(1.0 / math::Max(1.0e-4, tubeDrive));
+            const T one = detail::Splat<T>(1.0);
+            const T g1 = detail::Splat<T>(-0.18 * tubeAsym);
+            const T g2 = detail::Splat<T>(-0.08);
+            for (int i = 0; i < count; ++i)
+            {
+                T y = subsonicHpf.ProcessNoFlush(work[i]);
+                const T ax = math::Abs(y);
+                const T u = detail::SelectGreater(gate, ax, zero, y * invT);
+                const T u2 = u * u;
+                const T quad = g1 * y * (u / math::Sqrt(one + u2))
+                             + g2 * y * (u2 / (one + u2));
+                y = SoftClipP4Sym(y + tubeDcBlock.ProcessNoFlush(quad), invClip);
+                work[i] = ultrasonicLpf.ProcessNoFlush(y);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                const T y = SoftClipP4Sym(subsonicHpf.ProcessNoFlush(work[i]), invClip);
+                work[i] = ultrasonicLpf.ProcessNoFlush(y);
+            }
+        }
+    }
+
+    inline T Process(T x) noexcept
+    {
+        const T y = ProcessNoFlush(x);
+        Flush();
+        return y;
     }
 };
 
@@ -220,11 +292,18 @@ struct ReproCircuitStageT
         tubeDcBlock.Reset();
     }
 
-    inline T Process(T x) noexcept
+    void Flush() noexcept
     {
+        exciter.Flush();
+        tubeDcBlock.Flush();
+    }
+
+    inline T ProcessNoFlush(T x) noexcept
+    {
+        const double invClip = 1.0 / math::Max(1.0e-5, clipThreshold);
         if (topology == AmpTopology::DiscreteTransformer)
         {
-            return SoftClipP4(ProcessAnalyticExciter(exciter, x), clipThreshold, 0.0);
+            return SoftClipP4Sym(ProcessAnalyticExciterNoFlush(exciter, x), invClip);
         }
         if (topology == AmpTopology::VintageTubeClassA)
         {
@@ -236,9 +315,50 @@ struct ReproCircuitStageT
             const T one = detail::Splat<T>(1.0);
             const T quad = detail::Splat<T>(0.12 * math::Abs(tubeAsym)) * x * (u / math::Sqrt(one + u2))
                          - detail::Splat<T>(0.05) * x * (u2 / (one + u2));
-            return SoftClipP4(x + tubeDcBlock.Process(quad), clipThreshold, 0.0);
+            return SoftClipP4Sym(x + tubeDcBlock.ProcessNoFlush(quad), invClip);
         }
-        return SoftClipP4(x, clipThreshold, 0.0);
+        return SoftClipP4Sym(x, invClip);
+    }
+
+    void ProcessBlockNoFlush(T* work, int count) noexcept
+    {
+        const double invClip = 1.0 / math::Max(1.0e-5, clipThreshold);
+        if (topology == AmpTopology::DiscreteTransformer)
+        {
+            for (int i = 0; i < count; ++i)
+                work[i] = SoftClipP4Sym(ProcessAnalyticExciterNoFlush(exciter, work[i]), invClip);
+        }
+        else if (topology == AmpTopology::VintageTubeClassA)
+        {
+            const T gate = detail::Splat<T>(1.0e-12);
+            const T zero = detail::Splat<T>(0.0);
+            const T invT = detail::Splat<T>(1.0 / math::Max(1.0e-4, tubeDrive));
+            const T one = detail::Splat<T>(1.0);
+            const T g1 = detail::Splat<T>(0.12 * math::Abs(tubeAsym));
+            const T g2 = detail::Splat<T>(-0.05);
+            for (int i = 0; i < count; ++i)
+            {
+                const T x = work[i];
+                const T ax = math::Abs(x);
+                const T u = detail::SelectGreater(gate, ax, zero, x * invT);
+                const T u2 = u * u;
+                const T quad = g1 * x * (u / math::Sqrt(one + u2))
+                             + g2 * x * (u2 / (one + u2));
+                work[i] = SoftClipP4Sym(x + tubeDcBlock.ProcessNoFlush(quad), invClip);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < count; ++i)
+                work[i] = SoftClipP4Sym(work[i], invClip);
+        }
+    }
+
+    inline T Process(T x) noexcept
+    {
+        const T y = ProcessNoFlush(x);
+        Flush();
+        return y;
     }
 };
 
@@ -856,7 +976,10 @@ public:
     // and a NaN is replaced by its default.
     void SetParameters(const Parameters& p) noexcept
     {
-        params_ = SanitizeParameters(p);
+        const Parameters clean = SanitizeParameters(p);
+        if (prepared_ && !pristine_ && !hasPending_ && ParametersEqual(clean, params_))
+            return;
+        params_ = clean;
         if (!prepared_)
             return;
 
@@ -1526,11 +1649,12 @@ private:
         }
 
         if (inputIron_.Present())
-            for (int i = 0; i < count; ++i)
-            {
-                math::Double2 y = inputIron_.Process(frames[i]);
-                frames[i] = hasInputSilk_ ? inputSilk_.Process(y) : y;
-            }
+        {
+            inputIron_.ProcessBlock(frames, count, ironFluxHeld_);
+            if (hasInputSilk_)
+                for (int i = 0; i < count; ++i)
+                    frames[i] = inputSilk_.Process(frames[i]);
+        }
 
         if (tape)
         {
@@ -1597,26 +1721,45 @@ private:
         // Output gain, output transformer, stereo decode, meters, mix.
         const bool iron = outputIron_.Present();
         const bool fading = fadeState_ != Fade::Steady;
-        for (int i = 0; i < count; ++i)
+        if (iron)
         {
-            math::Double2 y = frames[i] * outputGain_.Next();
-            if (iron)
+            for (int i = 0; i < count; ++i)
+                frames[i] *= outputGain_.Next();
+            outputIron_.ProcessBlock(frames, count, ironFluxHeld_);
+            if (hasOutputSilk_)
+                for (int i = 0; i < count; ++i)
+                    frames[i] = outputSilk_.Process(frames[i]);
+            for (int i = 0; i < count; ++i)
             {
-                y = outputIron_.Process(y);
-                if (hasOutputSilk_)
-                    y = outputSilk_.Process(y);
+                math::Double2 y = frames[i];
+                if (matrix)
+                    y = math::Double2::Of(y[0] + y[1], y[0] - y[1]);
+                vu_.Push(y);
+                if (mixing)
+                    y = math::MulAdd(dry[i], math::Double2::Splat(mix_.Next()), y - dry[i]);
+                if (fading)
+                    y *= fadeGain_.Next();
+                // Under 1e-20 the output is zero, as a float's would be.
+                frames[i] = math::FlushTiny(y, 1.0e-20);
             }
-            if (matrix)
-                y = math::Double2::Of(y[0] + y[1], y[0] - y[1]);
-            vu_.Push(y);
-            if (mixing)
-                y = math::MulAdd(dry[i], math::Double2::Splat(mix_.Next()), y - dry[i]);
-            if (fading)
-                y *= fadeGain_.Next();
-            // Under 1e-20 the output is zero, as a float's would be.
-            frames[i] = math::FlushTiny(y, 1.0e-20);
         }
-        ironFluxHeld_ = math::Max(ironFluxHeld_, math::Max(inputIron_.FluxMagnitude(), outputIron_.FluxMagnitude()));
+        else
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                math::Double2 y = frames[i] * outputGain_.Next();
+                if (matrix)
+                    y = math::Double2::Of(y[0] + y[1], y[0] - y[1]);
+                vu_.Push(y);
+                if (mixing)
+                    y = math::MulAdd(dry[i], math::Double2::Splat(mix_.Next()), y - dry[i]);
+                if (fading)
+                    y *= fadeGain_.Next();
+                // Under 1e-20 the output is zero, as a float's would be.
+                frames[i] = math::FlushTiny(y, 1.0e-20);
+            }
+        }
+        ironFluxHeld_ = math::Max(ironFluxHeld_, outputIron_.FluxMagnitude());
     }
 
     // The oversampled block: record amplifier, record EQ, the saturation
@@ -1636,62 +1779,95 @@ private:
             }
             else if (factor == 2)
             {
-                for (int i = 0; i < count; ++i)
-                    oversampler_.stage1.Upsample(frames[i], high[2 * i], high[2 * i + 1]);
+                oversampler_.stage1.UpsampleBlock(frames, high, count);
             }
             else
             {
-                for (int i = 0; i < count; ++i)
-                {
-                    math::Double2 u0, u1;
-                    oversampler_.stage1.Upsample(frames[i], u0, u1);
-                    oversampler_.stage2.Upsample(u0, high[4 * i], high[4 * i + 1]);
-                    oversampler_.stage2.Upsample(u1, high[4 * i + 2], high[4 * i + 3]);
-                }
+                math::Double2 mid[kControlInterval * 2];
+                oversampler_.stage1.UpsampleBlock(frames, mid, count);
+                oversampler_.stage2.UpsampleBlock(mid, high, 2 * count);
             }
         }
 
         if (!tape)
         {
-            for (int i = 0; i < total; ++i)
-                work[i] = reproAmp_.Process(recordAmp_.Process(work[i]));
+            recordAmp_.ProcessBlockNoFlush(work, total);
+            reproAmp_.ProcessBlockNoFlush(work, total);
+            recordAmp_.Flush();
+            reproAmp_.Flush();
         }
         else
         {
-            const bool lf = emphasis_.hasLf, trim = emphasis_.hasTrim;
+            const bool lf = emphasis_.hasLf;
+            const bool trim = emphasis_.hasTrim;
             const bool grain = noise_.OxideLive();
             const bool physical = plan_.engine == EngineMode::Physical;
             const math::Double2 midGain = math::Double2::Splat(emphMidGain_);
             const math::Double2 midInv  = math::Double2::Splat(emphMidInv_);
-            for (int i = 0; i < total; ++i)
+
+            recordAmp_.ProcessBlockNoFlush(work, total);
+            recordAmp_.Flush();
+
+            if (physical)
             {
-                math::Double2 y = recordAmp_.Process(work[i]);
-                if (lf)
-                    y = emphasis_.preLF.Process(y) * midGain;
-                y = emphasis_.preHF.Process(y);
-                if (trim)
-                    y = emphasis_.hfRecordTrim.Process(y);
-                if (grain)
-                    y += noise_.NextPreTapeOxideNoise();
-                y = detail::Gate(y);
-
-                math::Double2 z;
-                if (physical)
+                for (int i = 0; i < total; ++i)
                 {
-                    z = hysteresisDc_.Process(hysteresis_.Process(y)) * hysteresis_.outScale;
+                    math::Double2 y = work[i];
+                    if (lf)
+                        y = emphasis_.preLF.ProcessNoFlush(y) * midGain;
+                    y = emphasis_.preHF.ProcessNoFlush(y);
+                    if (trim)
+                        y = emphasis_.hfRecordTrim.ProcessNoFlush(y);
+                    if (grain)
+                        y += noise_.NextPreTapeOxideNoise();
+                    y = detail::Gate(y);
+
+                    math::Double2 z = hysteresisDc_.ProcessNoFlush(hysteresis_.Process(y)) * hysteresis_.outScale;
                     z = erasure_.Process(y, z);
-                    z = overbias_.Process(z);
-                }
-                else
-                {
-                    z = behavioral_.Process(y);
-                }
+                    z = overbias_.ProcessNoFlush(z);
 
-                z = emphasis_.deHF.Process(z);
-                if (lf)
-                    z = emphasis_.deLF.Process(z * midInv);
-                work[i] = reproAmp_.Process(z);
+                    z = emphasis_.deHF.ProcessNoFlush(z);
+                    if (lf)
+                        z = emphasis_.deLF.ProcessNoFlush(z * midInv);
+                    work[i] = z;
+                }
+                hysteresisDc_.Flush();
+                overbias_.Flush();
             }
+            else
+            {
+                for (int i = 0; i < total; ++i)
+                {
+                    math::Double2 y = work[i];
+                    if (lf)
+                        y = emphasis_.preLF.ProcessNoFlush(y) * midGain;
+                    y = emphasis_.preHF.ProcessNoFlush(y);
+                    if (trim)
+                        y = emphasis_.hfRecordTrim.ProcessNoFlush(y);
+                    if (grain)
+                        y += noise_.NextPreTapeOxideNoise();
+                    y = detail::Gate(y);
+
+                    math::Double2 z = behavioral_.Process(y);
+
+                    z = emphasis_.deHF.ProcessNoFlush(z);
+                    if (lf)
+                        z = emphasis_.deLF.ProcessNoFlush(z * midInv);
+                    work[i] = z;
+                }
+            }
+            emphasis_.preHF.Flush();
+            emphasis_.deHF.Flush();
+            if (lf)
+            {
+                emphasis_.preLF.Flush();
+                emphasis_.deLF.Flush();
+            }
+            if (trim)
+                emphasis_.hfRecordTrim.Flush();
+
+            reproAmp_.ProcessBlockNoFlush(work, total);
+            reproAmp_.Flush();
         }
 
         if (factor > 1)
@@ -1702,17 +1878,13 @@ private:
             }
             else if (factor == 2)
             {
-                for (int i = 0; i < count; ++i)
-                    frames[i] = oversampler_.stage1.Downsample(high[2 * i], high[2 * i + 1]);
+                oversampler_.stage1.DownsampleBlock(high, frames, count);
             }
             else
             {
-                for (int i = 0; i < count; ++i)
-                {
-                    const math::Double2 d0 = oversampler_.stage2.Downsample(high[4 * i], high[4 * i + 1]);
-                    const math::Double2 d1 = oversampler_.stage2.Downsample(high[4 * i + 2], high[4 * i + 3]);
-                    frames[i] = oversampler_.stage1.Downsample(d0, d1);
-                }
+                math::Double2 mid[kControlInterval * 2];
+                oversampler_.stage2.DownsampleBlock(high, mid, 2 * count);
+                oversampler_.stage1.DownsampleBlock(mid, frames, count);
             }
         }
     }

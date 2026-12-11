@@ -186,6 +186,60 @@ struct Parameters
     std::uint64_t    seed               = 0;     // 0 = the fixed seeds of 0.27.1
 };
 
+inline bool ParametersEqual(const Parameters& a, const Parameters& b) noexcept
+{
+    return a.path == b.path
+        && a.engine == b.engine
+        && a.speed == b.speed
+        && a.formulation == b.formulation
+        && a.emphasis == b.emphasis
+        && a.calibrationLevelDb == b.calibrationLevelDb
+        && a.inputDb == b.inputDb
+        && a.outputDb == b.outputDb
+        && a.linkIo == b.linkIo
+        && a.flux == b.flux
+        && a.bias == b.bias
+        && a.autoCal == b.autoCal
+        && a.hfRecordTrim == b.hfRecordTrim
+        && a.syncLfTrim == b.syncLfTrim
+        && a.syncHfTrim == b.syncHfTrim
+        && a.reproLfTrim == b.reproLfTrim
+        && a.reproHfTrim == b.reproHfTrim
+        && a.noiseEnabled == b.noiseEnabled
+        && a.hissDb == b.hissDb
+        && a.modulationNoiseDb == b.modulationNoiseDb
+        && a.humDb == b.humDb
+        && a.mainsHz == b.mainsHz
+        && a.wowFlutterDepth == b.wowFlutterDepth
+        && a.amFlutterDepth == b.amFlutterDepth
+        && a.stereoDeviation == b.stereoDeviation
+        && a.crosstalkDb == b.crosstalkDb
+        && a.machine == b.machine
+        && a.quality == b.quality
+        && a.solver == b.solver
+        && a.stereo == b.stereo
+        && a.mix == b.mix
+        && a.transformerDrive == b.transformerDrive
+        && a.tiltDb == b.tiltDb
+        && a.tiltPivotHz == b.tiltPivotHz
+        && a.compression == b.compression
+        && a.compressionAttackMs == b.compressionAttackMs
+        && a.compressionReleaseMs == b.compressionReleaseMs
+        && a.wowFlutterBalance == b.wowFlutterBalance
+        && a.scrapeDepth == b.scrapeDepth
+        && a.azimuthDegrees == b.azimuthDegrees
+        && a.headSpacingMicrons == b.headSpacingMicrons
+        && a.headGapMicrons == b.headGapMicrons
+        && a.coatingMicrons == b.coatingMicrons
+        && a.age == b.age
+        && a.chew == b.chew
+        && a.transportRun == b.transportRun
+        && a.stopSeconds == b.stopSeconds
+        && a.startSeconds == b.startSeconds
+        && a.varispeed == b.varispeed
+        && a.seed == b.seed;
+}
+
 // Aligns 0 VU (-18 dBFS) into the linear-to-warm knee of TapeMachine's oxide core
 // [calibrated against published 1 kHz 3% THD MOL specs]. Standalone JilesAthertonCore
 // keeps 2.8 for backwards compatibility with earlier unit tests.

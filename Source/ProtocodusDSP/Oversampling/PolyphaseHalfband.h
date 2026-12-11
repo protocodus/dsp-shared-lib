@@ -235,7 +235,101 @@ public:
         Upsample(x, even, odd);
     }
 
+    // Block upsample/decimate: interleaves both branches cleanly and defers
+    // denormal flushing to once per block for lower per-sample cost.
+    void UpsampleBlock(const Sample* src, Sample* dst, int count) noexcept
+    {
+        constexpr std::size_t kCommon = OrderA < OrderB ? OrderA : OrderB;
+        for (int n = 0; n < count; ++n)
+        {
+            Sample a = src[n];
+            Sample b = a;
+#if defined(__clang__)
+#pragma unroll
+#endif
+            for (std::size_t i = 0; i < kCommon; ++i)
+            {
+                a = ProcessNoFlush(upA_[i], a);
+                b = ProcessNoFlush(upB_[i], b);
+            }
+#if defined(__clang__)
+#pragma unroll
+#endif
+            for (std::size_t i = kCommon; i < OrderA; ++i)
+                a = ProcessNoFlush(upA_[i], a);
+#if defined(__clang__)
+#pragma unroll
+#endif
+            for (std::size_t i = kCommon; i < OrderB; ++i)
+                b = ProcessNoFlush(upB_[i], b);
+            dst[2 * n] = a;
+            dst[2 * n + 1] = b;
+        }
+        FlushBranch(upA_);
+        FlushBranch(upB_);
+    }
+
+    void DownsampleBlock(const Sample* src, Sample* dst, int count) noexcept
+    {
+        constexpr std::size_t kCommon = OrderA < OrderB ? OrderA : OrderB;
+        for (int n = 0; n < count; ++n)
+        {
+            Sample a = src[2 * n];
+            Sample b = dnDelay_;
+            dnDelay_ = src[2 * n + 1];
+#if defined(__clang__)
+#pragma unroll
+#endif
+            for (std::size_t i = 0; i < kCommon; ++i)
+            {
+                a = ProcessNoFlush(dnA_[i], a);
+                b = ProcessNoFlush(dnB_[i], b);
+            }
+#if defined(__clang__)
+#pragma unroll
+#endif
+            for (std::size_t i = kCommon; i < OrderA; ++i)
+                a = ProcessNoFlush(dnA_[i], a);
+#if defined(__clang__)
+#pragma unroll
+#endif
+            for (std::size_t i = kCommon; i < OrderB; ++i)
+                b = ProcessNoFlush(dnB_[i], b);
+            if constexpr (std::is_same_v<Sample, float> || std::is_same_v<Sample, math::Float2>)
+                dst[n] = 0.5f * (a + b);
+            else
+                dst[n] = 0.5 * (a + b);
+        }
+        FlushBranch(dnA_);
+        FlushBranch(dnB_);
+        dnDelay_ = detail::FlushDenorm(dnDelay_);
+    }
+
 private:
+    static inline Sample ProcessNoFlush(PolyphaseAllpass1<Sample>& ap, Sample x) noexcept
+    {
+        Sample y {};
+        if constexpr (std::is_same_v<Sample, float> || std::is_same_v<Sample, math::Float2>)
+            y = static_cast<float>(ap.a) * (x - ap.y1) + ap.x1;
+        else if constexpr (std::is_same_v<Sample, math::Double2>)
+            y = math::MulAdd(ap.x1, Sample::Splat(ap.a), x - ap.y1);
+        else
+            y = ap.a * (x - ap.y1) + ap.x1;
+        ap.x1 = x;
+        ap.y1 = y;
+        return y;
+    }
+
+    template <std::size_t N>
+    static inline void FlushBranch(std::array<PolyphaseAllpass1<Sample>, N>& branch) noexcept
+    {
+        for (auto& ap : branch)
+        {
+            ap.x1 = detail::FlushDenorm(ap.x1);
+            ap.y1 = detail::FlushDenorm(ap.y1);
+        }
+    }
+
     std::array<PolyphaseAllpass1<Sample>, OrderA> upA_ {};
     std::array<PolyphaseAllpass1<Sample>, OrderB> upB_ {};
     std::array<PolyphaseAllpass1<Sample>, OrderA> dnA_ {};

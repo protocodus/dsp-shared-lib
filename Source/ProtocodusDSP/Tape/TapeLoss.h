@@ -131,6 +131,18 @@ struct Section
         z1 = math::FlushDenormal(MulSub(Splat<T>(c.b1) * x, Splat<T>(c.a1), y));
         return y;
     }
+
+    inline T ProcessNoFlush(T x) noexcept
+    {
+        const T y = MulAdd(z1, Splat<T>(c.b0), x);
+        z1 = MulSub(Splat<T>(c.b1) * x, Splat<T>(c.a1), y);
+        return y;
+    }
+
+    void Flush() noexcept
+    {
+        z1 = math::FlushDenormal(z1);
+    }
 };
 
 // tape::Biquad's coefficients and designs (c), with its state as a T.
@@ -153,6 +165,20 @@ struct BiquadState
         z1 = math::FlushDenormal(MulSub(MulAdd(z2, Splat<T>(c.b1), x), Splat<T>(c.a1), y));
         z2 = math::FlushDenormal(MulSub(Splat<T>(c.b2) * x, Splat<T>(c.a2), y));
         return y;
+    }
+
+    inline T ProcessNoFlush(T x) noexcept
+    {
+        const T y = MulAdd(z1, Splat<T>(c.b0), x);
+        z1 = MulSub(MulAdd(z2, Splat<T>(c.b1), x), Splat<T>(c.a1), y);
+        z2 = MulSub(Splat<T>(c.b2) * x, Splat<T>(c.a2), y);
+        return y;
+    }
+
+    void Flush() noexcept
+    {
+        z1 = math::FlushDenormal(z1);
+        z2 = math::FlushDenormal(z2);
     }
 };
 
