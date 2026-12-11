@@ -1218,6 +1218,8 @@ struct BehavioralSaturator
     double saturationMs = 1.0;
     double polyC3 = 0.12;
     double polyC5 = 0.0;
+    double driveScale = 1.0;
+    double outScale = 1.0;
 
     // [estimate] The HF band's corner and ceiling against speed: 0.27.1's
     // 0.72, 1 and 1.35 at 7.5, 15 and 30 in/s, continued at the same ratio
@@ -1245,6 +1247,12 @@ struct BehavioralSaturator
         saturationMs = spec.saturationMs;
         polyC3 = spec.polyC3;
         polyC5 = spec.polyC5;
+        // [fit to the Jiles-Atherton engine, 0.31.0] The level into the
+        // shapers that puts 3 % THD at 1 kHz where that engine has it on
+        // each formulation (T88: within 0.4 dB on all six), undone at the
+        // output. Without it Eco reached 3 % about 10 dB early.
+        driveScale = 0.3126 * math::Pow(spec.saturationMs, 0.367);
+        outScale = 1.0 / driveScale;
     }
 
     void Reset() noexcept
@@ -1257,8 +1265,10 @@ struct BehavioralSaturator
     inline math::Double2 Process(math::Double2 x) noexcept
     {
         math::Double2 lf, hf;
-        hfSplit.Process(x, lf, hf);
-        math::Double2 y = lf + SoftClipP4(hf, hfClipThreshold * 0.75, 0.10);
+        hfSplit.Process(x * driveScale, lf, hf);
+        // [fit, as driveScale] 1.10 puts a 10 kHz tone's squash at +3 and
+        // +9 VU within 1.3 dB of the self-erasure pole's at 7.5 to 30 in/s.
+        math::Double2 y = lf + SoftClipP4(hf, hfClipThreshold * 1.10, 0.10);
 
         math::Double2 bp1, n1;
         bpSplit1.Process(y, bp1, n1);
@@ -1268,7 +1278,7 @@ struct BehavioralSaturator
         bpSplit2.Process(y, bp2, n2);
         y = n2 + SoftClipP4(bp2, saturationMs * 0.85, 0.08);
 
-        return PolyAtanClip(y, saturationMs * 1.15, polyC3, polyC5);
+        return PolyAtanClip(y, saturationMs * 1.15, polyC3, polyC5) * outScale;
     }
 };
 

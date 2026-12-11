@@ -112,7 +112,9 @@ void CheckEmphasisCurvesAndCancellation()
         return 20.0 * std::log10(std::abs(h));
     };
 
-    // NAB 15 IPS: 3180 us (18..50.05 Hz) + 50 us (3183.1 Hz)
+    // NAB 15 IPS: 3180 us (a record boost: zero 50.05 Hz, pole 18 Hz) + 50 us (3183.1 Hz).
+    // The LF section was read the other way round until 0.31.0 (zero 18 Hz,
+    // pole 50.05 Hz): a bass cut into the tape, where NAB's is a boost.
     {
         EmphasisFilter emph;
         emph.Configure(fs, TapeSpeed::Ips15, EmphasisStandard::Nab, 5.0);
@@ -121,7 +123,7 @@ void CheckEmphasisCurvesAndCancellation()
             emph.Reset();
             const double gotPre = MeasureSineGainDb(fs, f, 96000, 16000,
                                                     [&](double x) { return emph.ProcessPre(x); });
-            const double expected = analogMagDb(f, 18.0, 50.05) + analogMagDb(f, 3183.1, fPole);
+            const double expected = analogMagDb(f, 50.05, 18.0) + analogMagDb(f, 3183.1, fPole);
             CHECK(std::fabs(gotPre - expected) < 0.25);
 
             emph.Reset();
@@ -131,11 +133,16 @@ void CheckEmphasisCurvesAndCancellation()
         }
     }
 
-    // IEC1 15 IPS (35 us = 4547.28 Hz), IEC1 7.5 IPS (70 us = 2273.64 Hz), AES 30 IPS (17.5 us = 9094.57 Hz)
+    // The record current's zero sits at f_ref^2 / f_std (RecordZeroHz), the
+    // reference being NAB's 50 us at these speeds: IEC1 15 IPS (35 us)
+    // 3183.10^2 / 4547.28 = 2228.17 Hz, IEC1 7.5 IPS (70 us) 3183.10^2 /
+    // 2273.64 = 4456.34 Hz, AES 30 IPS its own 17.5 us = 9094.57 Hz. Until
+    // 0.31.0 the zero sat at the standard's own turnover, which gave IEC1 at
+    // 15 IPS less HF on the tape than NAB where its flux curve asks for more.
     struct Case { TapeSpeed spd; EmphasisStandard std; double fz; };
     const Case cases[] = {
-        { TapeSpeed::Ips15,  EmphasisStandard::Iec1, 4547.28 },
-        { TapeSpeed::Ips7_5, EmphasisStandard::Iec1, 2273.64 },
+        { TapeSpeed::Ips15,  EmphasisStandard::Iec1, 2228.17 },
+        { TapeSpeed::Ips7_5, EmphasisStandard::Iec1, 4456.34 },
         { TapeSpeed::Ips30,  EmphasisStandard::Nab,  9094.57 },
     };
     for (const auto& c : cases)
@@ -864,7 +871,10 @@ void CheckQualityPlanT03()
                   "the plan is constexpr");
 }
 
-// T04: speeds from 1 in = 25.4 mm, turnovers from 1 / (2 pi tau).
+// T04: speeds from 1 in = 25.4 mm, turnovers from 1 / (2 pi tau). The
+// record current's HF zero is the reference turnover scaled by tau / tau_ref
+// (the asymptote of the two flux curves' ratio), and the 3180 us constant is
+// a record boost: zero at its turnover, pole at the 18 Hz bound.
 void CheckSpeedsAndTurnoversT04()
 {
     const auto near = [](double got, double want) { return std::fabs(got / want - 1.0) < 1.0e-12; };
@@ -874,23 +884,23 @@ void CheckSpeedsAndTurnoversT04()
     CHECK(near(SpeedMetresPerSecond(TapeSpeed::Ips30), 30.0 * 0.0254));
 
     const auto turnover = [](double microseconds) { return 1.0 / (2.0 * kPi * microseconds * 1.0e-6); };
-    // { standard, speed, HF time constant in us, has the 3180 us constant }
-    struct Row { EmphasisStandard standard; TapeSpeed speed; double hfMicroseconds; bool lf; };
+    // { standard, speed, HF time constant in us, the speed's reference constant, has the 3180 us constant }
+    struct Row { EmphasisStandard standard; TapeSpeed speed; double hfMicroseconds; double referenceMicroseconds; bool lf; };
     const Row rows[] = {
-        { EmphasisStandard::Nab,  TapeSpeed::Ips3_75, 90.0,  true  }, { EmphasisStandard::Nab,  TapeSpeed::Ips7_5, 50.0, true  },
-        { EmphasisStandard::Nab,  TapeSpeed::Ips15,   50.0,  true  }, { EmphasisStandard::Nab,  TapeSpeed::Ips30,  17.5, false },
-        { EmphasisStandard::Iec1, TapeSpeed::Ips3_75, 90.0,  true  }, { EmphasisStandard::Iec1, TapeSpeed::Ips7_5, 70.0, false },
-        { EmphasisStandard::Iec1, TapeSpeed::Ips15,   35.0,  false }, { EmphasisStandard::Iec1, TapeSpeed::Ips30,  17.5, false },
-        { EmphasisStandard::Iec2, TapeSpeed::Ips3_75, 120.0, true  }, { EmphasisStandard::Iec2, TapeSpeed::Ips7_5, 50.0, true  },
-        { EmphasisStandard::Iec2, TapeSpeed::Ips15,   50.0,  true  }, { EmphasisStandard::Iec2, TapeSpeed::Ips30,  17.5, false },
+        { EmphasisStandard::Nab,  TapeSpeed::Ips3_75, 90.0,  90.0, true  }, { EmphasisStandard::Nab,  TapeSpeed::Ips7_5, 50.0, 50.0, true  },
+        { EmphasisStandard::Nab,  TapeSpeed::Ips15,   50.0,  50.0, true  }, { EmphasisStandard::Nab,  TapeSpeed::Ips30,  17.5, 17.5, false },
+        { EmphasisStandard::Iec1, TapeSpeed::Ips3_75, 90.0,  90.0, true  }, { EmphasisStandard::Iec1, TapeSpeed::Ips7_5, 70.0, 50.0, false },
+        { EmphasisStandard::Iec1, TapeSpeed::Ips15,   35.0,  50.0, false }, { EmphasisStandard::Iec1, TapeSpeed::Ips30,  17.5, 17.5, false },
+        { EmphasisStandard::Iec2, TapeSpeed::Ips3_75, 120.0, 90.0, true  }, { EmphasisStandard::Iec2, TapeSpeed::Ips7_5, 50.0, 50.0, true  },
+        { EmphasisStandard::Iec2, TapeSpeed::Ips15,   50.0,  50.0, true  }, { EmphasisStandard::Iec2, TapeSpeed::Ips30,  17.5, 17.5, false },
     };
     for (const Row& row : rows)
     {
         const EmphasisSpec spec = GetEmphasisSpec(row.standard, row.speed);
-        CHECK(near(spec.hfZeroHz, turnover(row.hfMicroseconds)));
+        CHECK(near(spec.hfZeroHz, turnover(row.referenceMicroseconds) * row.hfMicroseconds / row.referenceMicroseconds));
         CHECK(spec.hasLf == row.lf);
         if (row.lf)
-            CHECK(near(spec.lfPoleHz, turnover(3180.0)) && spec.lfZeroHz == 18.0);
+            CHECK(near(spec.lfZeroHz, turnover(3180.0)) && spec.lfPoleHz == 18.0);
     }
 }
 
@@ -4288,11 +4298,19 @@ void CheckGlueT72()
 // above -120. Above 10 kHz every tier sits between -45 and -85 dBFS, and at
 // full scale none is clean: both are bounded as measured, so a regression
 // shows, and reported.
+//
+// Eco's full-scale bound was -25 dBFS while its engine ran 10 dB hotter than
+// the Jiles-Atherton tiers and came out 10 dB lower (measured -34.5). Since
+// 0.31.0 it is aligned to their 3 % point, so the same square wave leaves at
+// their level and its aliases, behind a 2x oversampler, with it: -22.3 dBFS
+// measured, bounded at -20. At -12 VU the same alignment took Eco's products
+// above 4 kHz from -48.5 to -86.6 dBFS.
 void CheckAliasingT73()
 {
     const double fs = 48000.0;
     const QualityMode tiers[] = { QualityMode::Eco, QualityMode::Studio, QualityMode::Master };
     const double lowBound[] = { -100.0, -100.0, -120.0 };
+    const double fullBound[] = { -20.0, -25.0, -25.0 };
     for (int t = 0; t < 3; ++t)
     {
         Parameters p = QuietParameters();
@@ -4314,7 +4332,7 @@ void CheckAliasingT73()
                     t, low, high, full);
         CHECK(low < lowBound[t]);
         CHECK(high < -40.0);
-        CHECK(full < -25.0);
+        CHECK(full < fullBound[t]);
     }
 }
 
@@ -5039,14 +5057,28 @@ void CheckCalibrationBenchmarksT88()
     std::printf("T88 15 in/s 0 VU 1 kHz THD: NAB %.3f %%, IEC1 %.3f %%\n", 100.0 * thdNab, 100.0 * thdIec);
     CHECK(std::fabs(thdNab - thdIec) < 0.25 * thdNab);
 
-    // 4. End-to-end 3% THD MOL ordering: Flux185 < Flux250 < Flux355 < Flux510.
+    // 3b. The standards differ where their flux curves do. NAB's 3180 us
+    // boosts the bass into the tape, so at 40 Hz it distorts more than IEC1;
+    // IEC1's 35 us leaves more HF on the tape than NAB's 50, so a hot 10 kHz
+    // tone is squashed more. (Until 0.31.0 both ran the other way.)
+    const double lfNab = MachineHarmonics(*MakeMachine(fs, pn), fs, 40.0, 2.0 * kZeroVu).Thd();
+    const double lfIec = MachineHarmonics(*MakeMachine(fs, pi), fs, 40.0, 2.0 * kZeroVu).Thd();
+    const double squashNab = MachineToneDb(*MakeMachine(fs, pn), fs, 10000.0, 0.01 * kZeroVu, 0.1)
+                           - MachineToneDb(*MakeMachine(fs, pn), fs, 10000.0, 2.0 * kZeroVu, 0.1);
+    const double squashIec = MachineToneDb(*MakeMachine(fs, pi), fs, 10000.0, 0.01 * kZeroVu, 0.1)
+                           - MachineToneDb(*MakeMachine(fs, pi), fs, 10000.0, 2.0 * kZeroVu, 0.1);
+    std::printf("T88 15 in/s +6 VU: 40 Hz THD NAB %.2f %%, IEC1 %.2f %%; 10 kHz squash NAB %.2f dB, IEC1 %.2f dB\n",
+                100.0 * lfNab, 100.0 * lfIec, squashNab, squashIec);
+    CHECK(lfNab > 1.3 * lfIec);
+    CHECK(squashIec > squashNab + 0.5);
+
+    // 4. End-to-end 3% THD MOL ordering: Flux185 < Flux250 < Flux355 < Flux510,
+    // and the Behavioral engine (Eco) reaches 3 % within 0.75 dB of the level
+    // the Jiles-Atherton engine does, on every formulation.
     const TapeFormulation forms[] = { TapeFormulation::Flux185, TapeFormulation::Flux250,
-                                      TapeFormulation::Flux355, TapeFormulation::Flux510 };
-    double molVu[4] {};
-    for (int k = 0; k < 4; ++k)
-    {
-        Parameters p = QuietParameters();
-        p.formulation = forms[k];
+                                      TapeFormulation::Flux355, TapeFormulation::Flux510,
+                                      TapeFormulation::Flux400, TapeFormulation::Flux468 };
+    const auto mol = [&](Parameters p) {
         double lo = 0.0, hi = 20.0;
         for (int it = 0; it < 16; ++it)
         {
@@ -5055,11 +5087,22 @@ void CheckCalibrationBenchmarksT88()
                                                 kZeroVu * std::pow(10.0, mid / 20.0)).Thd();
             (thd < 0.03 ? lo : hi) = mid;
         }
-        molVu[k] = 0.5 * (lo + hi);
+        return 0.5 * (lo + hi);
+    };
+    double molVu[6] {}, ecoOff = 0.0;
+    for (int k = 0; k < 6; ++k)
+    {
+        Parameters p = QuietParameters();
+        p.formulation = forms[k];
+        molVu[k] = mol(p);
+        p.engine = EngineMode::Behavioral;
+        p.quality = QualityMode::Eco;
+        ecoOff = std::fmax(ecoOff, std::fabs(mol(p) - molVu[k]));
     }
-    std::printf("T88 calibrated 15 in/s MOL (3%% THD): %.2f, %.2f, %.2f, %.2f VU\n",
-                molVu[0], molVu[1], molVu[2], molVu[3]);
+    std::printf("T88 calibrated 15 in/s MOL (3%% THD): %.2f, %.2f, %.2f, %.2f VU; Eco within %.2f dB of it on all six\n",
+                molVu[0], molVu[1], molVu[2], molVu[3], ecoOff);
     CHECK(molVu[0] > 5.0 && molVu[0] < molVu[1] - 1.5 && molVu[1] < molVu[2] - 1.0 && molVu[2] < molVu[3] - 1.0);
+    CHECK(ecoOff < 0.75);
 }
 
 // T89: expanded codename archetypes (SwissMaster, Tube351) and classic reels (Flux400, Flux468).

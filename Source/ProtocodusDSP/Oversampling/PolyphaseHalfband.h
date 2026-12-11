@@ -491,11 +491,16 @@ struct AdaptivePolyphaseOversampler
         if (factor <= 1)
             return fn(x);
 
+        // fn may hold state, and C++ leaves the order of a call's arguments
+        // to the compiler (GCC runs them right to left): each sample goes
+        // through fn in its own statement, in time order.
         if (factor == 2)
         {
             Sample u0 {}, u1 {};
             stage1.Upsample(x, u0, u1);
-            return stage1.Downsample(fn(u0), fn(u1));
+            u0 = fn(u0);
+            u1 = fn(u1);
+            return stage1.Downsample(u0, u1);
         }
 
         Sample u0 {}, u1 {};
@@ -503,8 +508,12 @@ struct AdaptivePolyphaseOversampler
         Sample q0 {}, q1 {}, q2 {}, q3 {};
         stage2.Upsample(u0, q0, q1);
         stage2.Upsample(u1, q2, q3);
-        const Sample d0 = stage2.Downsample(fn(q0), fn(q1));
-        const Sample d1 = stage2.Downsample(fn(q2), fn(q3));
+        q0 = fn(q0);
+        q1 = fn(q1);
+        q2 = fn(q2);
+        q3 = fn(q3);
+        const Sample d0 = stage2.Downsample(q0, q1);
+        const Sample d1 = stage2.Downsample(q2, q3);
         return stage1.Downsample(d0, d1);
     }
 };

@@ -721,10 +721,11 @@ struct VuMeterT
     void Prepare(double fs1x, double zeroVuDbfs = detail::kZeroVuDbfs) noexcept
     {
         ballistics.Reset();
-        // [estimate] A 2nd-order low-pass at 1.85 Hz, Q 0.78 (0.27.1's): it
-        // reaches 99 % of a step in 0.25 s and overshoots by 7 %, where the
-        // VU standard asks for 99 % in 0.3 s and 1 to 1.5 %.
-        ballistics.c.SetLowPass(fs1x, 1.85, 0.78);
+        // [spec] The VU standard (ANSI C16.5, IEC 60268-17): 99 % of a step
+        // in 0.3 s, overshooting by 1 to 1.5 %. A 2nd-order low-pass at
+        // 2.15 Hz, Q 0.615 gives 0.300 s and 1.24 % (until 0.31.0: 1.85 Hz,
+        // Q 0.78, which reached it in 0.25 s and overshot by 7 %).
+        ballistics.c.SetLowPass(fs1x, 2.15, 0.615);
         calOffsetDb = -zeroVuDbfs;
         level = T {};
     }
@@ -1404,7 +1405,11 @@ private:
         const double hissDb = -74.0 + p.hissDb + form.hissOffsetDb + AgeHissDb(p.age)
                             - 10.0 * math::Log10(mc.trackWidthM / 1.09e-3) + mc.electronicsNoiseDb
                             + 1.5 * math::Log2(0.381 / speed);
-        noise_.oxideGain = on * emphMidGain_ * math::DecibelsToGain(-58.0 + form.hissOffsetDb);
+        // [estimate] -66.9 dB is the grain's level in 0.30's NAB alignment
+        // (-58 dB times the 18 / 50.05 its inverted LF section scaled it by).
+        // The grain is the oxide's own and no longer follows the standard;
+        // the playback equaliser shapes it, as it does a tape's noise.
+        noise_.oxideGain = on * math::DecibelsToGain(-66.9 + form.hissOffsetDb);
         noise_.hissGain  = on * math::DecibelsToGain(hissDb);
         noise_.mod1Gain  = on * math::DecibelsToGain(-34.0 + p.modulationNoiseDb);
         noise_.mod2Gain  = on * math::DecibelsToGain(-30.0 + p.modulationNoiseDb);

@@ -530,8 +530,10 @@ constexpr MachineSpec GetMachineSpec(MachineModel model) noexcept
     return m;
 }
 
-// The record pre-emphasis as EmphasisFilter realises it: an optional LF
-// section (zero lfZeroHz, pole lfPoleHz) and an HF zero at hfZeroHz.
+// The record equaliser as EmphasisFilter realises it: what the record
+// current carries over a flat one. An optional LF boost (zero lfZeroHz,
+// bounded by a pole at lfPoleHz below it) and an HF zero at hfZeroHz. The
+// playback equaliser is its exact reciprocal.
 struct EmphasisSpec
 {
     double lfZeroHz;
@@ -547,14 +549,31 @@ constexpr double TurnoverHz(double tauSeconds) noexcept { return 1.0 / (math::kT
 // [estimate, as 0.27.1] The 3180 us shelf is bounded at 18 Hz.
 constexpr double kEmphasisLfBoundHz = 18.0;
 
-constexpr EmphasisSpec EmphasisWithLf(double hfTauSeconds) noexcept
+// The HF zero of the record current. A standard's time constant gives the
+// flux the tape must carry for a flat input: flat to 1 / (2 pi tau) and
+// falling above it. The current that leaves that flux is the flux curve
+// over the record loss, and the loss belongs to the speed, not to the
+// standard. The speed's reference constant (NAB's, where the machines are
+// calibrated: T88, T89) takes a zero at its own turnover; another constant
+// at the same speed asks for the reference current times the ratio of the
+// two flux curves, whose asymptote is a zero at f_ref^2 / f_std. So a
+// shorter constant (IEC1's 35 us against NAB's 50 at 38 cm/s) puts more HF
+// on the tape, saturates it sooner there and plays back with less hiss.
+constexpr double RecordZeroHz(double tauSeconds, double referenceTauSeconds) noexcept
 {
-    return { kEmphasisLfBoundHz, TurnoverHz(3180.0e-6), TurnoverHz(hfTauSeconds), true };
+    return TurnoverHz(referenceTauSeconds) * tauSeconds / referenceTauSeconds;
 }
 
-constexpr EmphasisSpec EmphasisHfOnly(double hfTauSeconds) noexcept
+// [spec] NAB's 3180 us is a bass boost in the record chain (+3 dB at 50 Hz)
+// and the matching cut on playback, which is what it was for: playback hum.
+constexpr EmphasisSpec EmphasisWithLf(double hfZeroHz) noexcept
 {
-    return { 0.0, 0.0, TurnoverHz(hfTauSeconds), false };
+    return { TurnoverHz(3180.0e-6), kEmphasisLfBoundHz, hfZeroHz, true };
+}
+
+constexpr EmphasisSpec EmphasisHfOnly(double hfZeroHz) noexcept
+{
+    return { 0.0, 0.0, hfZeroHz, false };
 }
 
 } // namespace detail
@@ -567,13 +586,15 @@ constexpr EmphasisSpec EmphasisHfOnly(double hfTauSeconds) noexcept
 //   Nab      3180 + 90      3180 + 50     3180 + 50     17.5
 //   Iec1     3180 + 90      70            35            17.5
 //   Iec2     3180 + 120     3180 + 50     3180 + 50     17.5
+//
+// The reference constants are 90, 50, 50 and 17.5 us (RecordZeroHz).
 constexpr EmphasisSpec GetEmphasisSpec(EmphasisStandard standard, TapeSpeed speed) noexcept
 {
     // [spec] AES / IEC2 at 76 cm/s: 17.5 us, no LF constant. Every standard
     // takes it here, which is 0.27.1's contract; the IEC1 (CCIR) curve at
     // 30 in/s was 35 us.
     if (speed == TapeSpeed::Ips30)
-        return detail::EmphasisHfOnly(17.5e-6);
+        return detail::EmphasisHfOnly(detail::RecordZeroHz(17.5e-6, 17.5e-6));
 
     if (speed == TapeSpeed::Ips3_75)
     {
@@ -581,18 +602,18 @@ constexpr EmphasisSpec GetEmphasisSpec(EmphasisStandard standard, TapeSpeed spee
         // 9.5 cm/s, used here for the darker slow-speed alignment; IEC
         // 60094-1 and NAB at 3.75 in/s are 3180 + 90 us.
         if (standard == EmphasisStandard::Iec2)
-            return detail::EmphasisWithLf(120.0e-6);
+            return detail::EmphasisWithLf(detail::RecordZeroHz(120.0e-6, 90.0e-6));
         // [spec] IEC 60094-1 and NAB at 9.5 cm/s: 3180 + 90 us.
-        return detail::EmphasisWithLf(90.0e-6);
+        return detail::EmphasisWithLf(detail::RecordZeroHz(90.0e-6, 90.0e-6));
     }
 
     // [spec] IEC1 (CCIR): 70 us at 19 cm/s, 35 us at 38 cm/s, no LF constant.
     if (standard == EmphasisStandard::Iec1)
-        return detail::EmphasisHfOnly(speed == TapeSpeed::Ips7_5 ? 70.0e-6 : 35.0e-6);
+        return detail::EmphasisHfOnly(detail::RecordZeroHz(speed == TapeSpeed::Ips7_5 ? 70.0e-6 : 35.0e-6, 50.0e-6));
 
     // [spec] NAB (1965), which IEC 60094-1 names IEC2: 3180 + 50 us at 19
     // and 38 cm/s.
-    return detail::EmphasisWithLf(50.0e-6);
+    return detail::EmphasisWithLf(detail::RecordZeroHz(50.0e-6, 50.0e-6));
 }
 
 // What a quality setting resolves to. ResolveQualityPlan is the single place

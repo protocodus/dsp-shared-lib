@@ -626,9 +626,28 @@ curve for 9.5 cm/s; confirm the edition before typing it in]. `Iec2` at 7.5 and
 shelf is bounded at 18 Hz and the HF zero's pole sits at `min(38 kHz, 0.42 fsN)`
 [estimate, both as today].
 
-Why emphasis before the hysteresis is the right abstraction: the standard's
-time constant grows as speed falls, so the slower the tape, the more HF the
-record side must push into the oxide, and the earlier HF saturates. HF headroom
+What the table gives is the flux the tape must carry for a flat input, and the
+filter is the record current that leaves it (0.31.0; until then both sections
+ran the other way between standards):
+
+- **3180 us** is a bass boost in the record chain, bounded at 18 Hz: zero at
+  50.05 Hz, pole at 18 Hz, unity above (+2.5 dB at 50 Hz, +8.9 dB at DC).
+  Playback takes it off again. So a NAB machine drives the oxide harder in the
+  bass than an IEC1 machine and plays back with less low-frequency noise.
+- **The HF zero** is the record current's. The flux curve is flat to
+  `1 / (2 pi tau)` and falls above it; the current is that curve over the
+  record loss, and the loss belongs to the speed. Each speed has a reference
+  constant, NAB's (90, 50, 50, 17.5 us), whose zero sits at its own turnover:
+  the alignment T88 and T89 hold. Another constant at that speed asks for the
+  reference current times the ratio of the two flux curves, whose asymptote is
+  a zero at `f_ref^2 / f_std` (`RecordZeroHz`): IEC1 at 15 in/s 2228.17 Hz,
+  IEC1 at 7.5 in/s 4456.34 Hz, the 120 us curve at 3.75 in/s 2357.85 Hz. A
+  shorter constant so puts more HF on the tape: it saturates sooner there and
+  its playback boosts the oxide's noise less.
+
+Why emphasis before the hysteresis is the right abstraction: the reference
+constant grows as speed falls, so the slower the tape, the more HF the record
+side must push into the oxide, and the earlier HF saturates. HF headroom
 against speed comes from this table and needs no extra stage.
 
 ### 5.4 Hysteresis (`HysteresisPair`, Nx, `Double2`)
@@ -763,6 +782,14 @@ Unchanged equations: `ComplementarySplit3` HF band through `SoftClipP4`, two
 `BandPassSplit2` bands through `SoftClipP4`, `PolyAtanClip`, then
 `DualContourMorph` at host rate. Packed as `Double2`. Its head response uses
 the same S11 and S12 as the Physical engine.
+
+Since 0.31.0 its level follows the Physical engine's: the signal enters the
+shapers scaled by `driveScale = 0.3126 * saturationMs^0.367` and leaves
+divided by it [fit to the Jiles-Atherton engine], which puts 3 % THD at 1 kHz
+within 0.4 dB of that engine's on all six formulations (T88), and the HF
+band's ceiling is 1.10 times `hfClipThreshold` (10 kHz squash within 1.3 dB
+of the self-erasure pole's from 7.5 to 30 in/s). Until then Eco reached 3 %
+about 10 dB early, so one patch sounded far more driven at Eco.
 
 ### 5.7 Loss FIR (`WallaceLoss`, `LossFir`, 1x)
 
@@ -1093,7 +1120,7 @@ Equations as today, in `Double2`, with independent `math::Random` streams per
 lane (seeds as today when `Parameters::seed == 0`, else mixed from it).
 
 ```
-oxide grain (Nx, before the hysteresis)   -58 dB + hissOffset,  cubed uniform, as today
+oxide grain (Nx, before the hysteresis)   -66.9 dB + hissOffset,  cubed uniform (0.30's level under NAB; the same for every standard since 0.31.0)
 hiss (1x)   -74 dB + hissDb + hissOffset(formulation) + 3 age - 10 log10(trackWidth / 1.09 mm) + electronicsNoiseDb
             + 1.5 * log2(0.381 / v) dB,  through a 9 kHz low-pass, scaled by TransportSpeed
 modulation noise (1x)   audio x band-limited noise, two bands (180 Hz, 2.4 kHz), -34 / -30 dB + modulationNoiseDb, as today
@@ -1124,7 +1151,8 @@ at -119 dB and below.
 
 ### 5.18 Meters
 
-`VuMeter` as today (2nd-order 1.85 Hz, Q 0.78 [spec, as tagged today]), fed
+`VuMeter`: a 2nd-order low-pass at 2.15 Hz, Q 0.615, the VU standard's 99 %
+in 0.3 s with 1.24 % overshoot [spec: ANSI C16.5, IEC 60268-17], fed
 from the decoded wet output after `g_out`. `GainReductionDb()` and
 `TransportSpeed()` are plain member reads.
 
