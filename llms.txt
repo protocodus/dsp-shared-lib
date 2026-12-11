@@ -1,4 +1,4 @@
-# Protocodus DSP (`v0.29.0`)
+# Protocodus DSP (`v0.30.0`)
 
 > Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 61 headers across 18 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 

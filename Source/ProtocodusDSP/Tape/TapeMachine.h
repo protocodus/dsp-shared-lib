@@ -107,42 +107,138 @@ struct ParallelHarmonicExciterT
 
 using ParallelHarmonicExciter = ParallelHarmonicExciterT<double>;
 
-// The record amplifier: subsonic high-pass, harmonic exciter, soft clip,
-// ultrasonic low-pass. Its voicing constants are 0.27.1's (Swiss24);
-// TapeMachine sets each machine's own from MachineSpec.
+// Analytic C^infinity asymmetric stage reusing an exciter's shelf filters:
+// eliminates the |s| zero-crossing cusp so high harmonics decay smoothly
+// without aliasing at extreme oversampling factors.
+template <typename T>
+inline T ProcessAnalyticExciter(ParallelHarmonicExciterT<T>& ex, T x) noexcept
+{
+    const T s = detail::Gate(ex.hfShelf.Process(ex.lowShelf.Process(ex.subShelf.Process(x))));
+    const T ax = math::Abs(s);
+    const T gate = detail::Splat<T>(1.0e-12);
+    const T u = detail::SelectGreater(gate, ax, detail::Splat<T>(0.0),
+                                      s * detail::Splat<T>(1.0 / math::Max(1.0e-4, ex.threshold)));
+    const T u2 = u * u;
+    const T gainLessOne = -(u * (detail::Splat<T>(ex.asymmetry * 1.4) + u)) / (detail::Splat<T>(1.0) + u2);
+    const T residual = ex.dcBlock.Process(s * gainLessOne);
+    return detail::MulAdd(x, detail::Splat<T>(ex.wetGain), residual);
+}
+
+// The record amplifier: subsonic high-pass, circuit-topology nonlinearity
+// (DiscreteTransformer exciter, VintageTubeClassA triode asymmetry, or
+// CleanOpAmp transparent headroom), soft clip, and ultrasonic low-pass.
 template <typename T>
 struct InputCircuitStageT
 {
     detail::Section<T> subsonicHpf;
     detail::Section<T> ultrasonicLpf;
+    detail::Section<T> tubeDcBlock;
     ParallelHarmonicExciterT<T> exciter;
+    AmpTopology topology = AmpTopology::DiscreteTransformer;
     double clipThreshold = 1.35; // [estimate] soft headroom above +18 VU
+    double tubeDrive = 0.55;
+    double tubeAsym = 0.35;
 
-    void Prepare(double fsOs) noexcept
+    void Prepare(double fsOs, double bwHz = 42000.0) noexcept
     {
         subsonicHpf.Reset();
         ultrasonicLpf.Reset();
+        tubeDcBlock.Reset();
         subsonicHpf.c.SetHighPass(fsOs, 12.0);
-        ultrasonicLpf.c.SetLowPass(fsOs, math::Min(42000.0, fsOs * 0.44));
+        ultrasonicLpf.c.SetLowPass(fsOs, math::Min(bwHz, fsOs * 0.44));
+        tubeDcBlock.c.SetDcBlocker(fsOs, 5.0);
         exciter.Prepare(fsOs, 85.0, 2.0, 250.0, 1.0, 7500.0, 3.0);
         exciter.threshold = 0.65;
         exciter.asymmetry = 0.22;
         exciter.wetGain   = 0.06;
     }
 
+    void SetBandwidth(double fsOs, double bwHz) noexcept
+    {
+        ultrasonicLpf.c.SetLowPass(fsOs, math::Min(bwHz, fsOs * 0.44));
+    }
+
     void Reset() noexcept
     {
         subsonicHpf.Reset();
         ultrasonicLpf.Reset();
+        tubeDcBlock.Reset();
         exciter.Reset();
     }
 
     inline T Process(T x) noexcept
     {
         T y = subsonicHpf.Process(x);
-        y = exciter.Process(y);
-        y = SoftClipP4(y, clipThreshold, 0.06);
+        if (topology == AmpTopology::DiscreteTransformer)
+        {
+            y = ProcessAnalyticExciter(exciter, y);
+            y = SoftClipP4(y, clipThreshold, 0.0);
+        }
+        else if (topology == AmpTopology::VintageTubeClassA)
+        {
+            // Smooth analytic C^infinity triode curve: u / sqrt(1 + u^2) stays
+            // infinitely differentiable at 0 while producing strong H2 + H3 warmth.
+            const T ax = math::Abs(y);
+            const T gate = detail::Splat<T>(1.0e-12);
+            const T invT = detail::Splat<T>(1.0 / math::Max(1.0e-4, tubeDrive));
+            const T u = detail::SelectGreater(gate, ax, detail::Splat<T>(0.0), y * invT);
+            const T u2 = u * u;
+            const T one = detail::Splat<T>(1.0);
+            const T quad = -detail::Splat<T>(0.18 * tubeAsym) * y * (u / math::Sqrt(one + u2))
+                           - detail::Splat<T>(0.08) * y * (u2 / (one + u2));
+            y = SoftClipP4(y + tubeDcBlock.Process(quad), clipThreshold, 0.0);
+        }
+        else // CleanOpAmp: transparent below rails, strictly symmetrical clipping
+        {
+            y = SoftClipP4(y, clipThreshold, 0.0);
+        }
         return ultrasonicLpf.Process(y);
+    }
+};
+
+// Repro electronics stage matching the machine's AmpTopology.
+template <typename T>
+struct ReproCircuitStageT
+{
+    ParallelHarmonicExciterT<T> exciter;
+    detail::Section<T> tubeDcBlock;
+    AmpTopology topology = AmpTopology::DiscreteTransformer;
+    double clipThreshold = 1.45;
+    double tubeDrive = 0.75;
+    double tubeAsym = -0.28;
+
+    void Prepare(double fsOs) noexcept
+    {
+        exciter.Prepare(fsOs, 110.0, 2.5, 240.0, 1.2, 6500.0, -1.5);
+        tubeDcBlock.Reset();
+        tubeDcBlock.c.SetDcBlocker(fsOs, 5.0);
+    }
+
+    void Reset() noexcept
+    {
+        exciter.Reset();
+        tubeDcBlock.Reset();
+    }
+
+    inline T Process(T x) noexcept
+    {
+        if (topology == AmpTopology::DiscreteTransformer)
+        {
+            return SoftClipP4(ProcessAnalyticExciter(exciter, x), clipThreshold, 0.0);
+        }
+        if (topology == AmpTopology::VintageTubeClassA)
+        {
+            const T ax = math::Abs(x);
+            const T gate = detail::Splat<T>(1.0e-12);
+            const T invT = detail::Splat<T>(1.0 / math::Max(1.0e-4, tubeDrive));
+            const T u = detail::SelectGreater(gate, ax, detail::Splat<T>(0.0), x * invT);
+            const T u2 = u * u;
+            const T one = detail::Splat<T>(1.0);
+            const T quad = detail::Splat<T>(0.12 * math::Abs(tubeAsym)) * x * (u / math::Sqrt(one + u2))
+                         - detail::Splat<T>(0.05) * x * (u2 / (one + u2));
+            return SoftClipP4(x + tubeDcBlock.Process(quad), clipThreshold, 0.0);
+        }
+        return SoftClipP4(x, clipThreshold, 0.0);
     }
 };
 
@@ -974,8 +1070,8 @@ private:
 
         const double fsOs = fs_ * static_cast<double>(plan_.factor);
         oversampler_.factor = plan_.linearPhase ? 1 : plan_.factor;
-        recordAmp_.Prepare(fsOs);
-        reproAmp_.Prepare(fsOs, 110.0, 2.5, 240.0, 1.2, 6500.0, -1.5);
+        recordAmp_.Prepare(fsOs, machine_.ampBandwidthHz);
+        reproAmp_.Prepare(fsOs);
         transport_.SetInterpolatorTaps(plan_.transportTaps);
         modulator_.SetInterpolatorTaps(plan_.transportTaps);
 
@@ -985,7 +1081,9 @@ private:
         else
             dry_.Configure(tapeDelay, plan_.factor);
 
-        calDials_[0] = calDials_[1] = calDials_[2] = calDials_[3] = -1.0;
+        calDials_[0] = calDials_[1] = calDials_[2] = calDials_[3] = 5.0;
+        for (int i = 0; i < 4; ++i)
+            calRamps_[i].Snap(5.0);
         bump_.bumpHz[0] = bump_.bumpHz[1] = 0.0;
         // Configure, then clear, then land the glides: the order Reset()
         // leaves the machine in, so both give the same first render.
@@ -1055,18 +1153,33 @@ private:
         compressor_.Configure(p.compression, p.compressionAttackMs, p.compressionReleaseMs,
                               p.stereo != StereoMode::TrueStereo);
 
-        // Electronics.
-        recordAmp_.exciter.threshold = mc.recThreshold;
+        // Electronics. Record & repro amp thresholds track calGain when tape
+        // is in circuit so calibrating for hotter flux (+3..+9 dB) preserves
+        // amplifier headroom and lets the oxide itself set the MOL ceiling.
+        const double ampHeadroomScale = tape ? calGain : 1.0;
+        recordAmp_.topology          = mc.ampTopology;
+        recordAmp_.exciter.threshold = mc.recThreshold * ampHeadroomScale;
         recordAmp_.exciter.asymmetry = mc.recAsymmetry;
         recordAmp_.exciter.wetGain   = mc.recWet;
-        recordAmp_.clipThreshold     = mc.recClip;
-        reproAmp_.threshold = mc.reproThreshold;
-        reproAmp_.asymmetry = mc.reproAsymmetry;
-        reproAmp_.wetGain   = mc.reproWetBase + mc.reproWetPerFlux * p.flux;
+        recordAmp_.tubeDrive         = mc.recThreshold * ampHeadroomScale;
+        recordAmp_.tubeAsym          = mc.recAsymmetry;
+        recordAmp_.clipThreshold     = mc.recClip * ampHeadroomScale;
+        recordAmp_.SetBandwidth(fsOs, mc.ampBandwidthHz);
+
+        reproAmp_.topology           = mc.ampTopology;
+        reproAmp_.exciter.threshold  = mc.reproThreshold * ampHeadroomScale;
+        reproAmp_.exciter.asymmetry  = mc.reproAsymmetry;
+        reproAmp_.exciter.wetGain    = mc.reproWetBase + mc.reproWetPerFlux * p.flux;
+        reproAmp_.tubeDrive          = mc.reproThreshold * ampHeadroomScale;
+        reproAmp_.tubeAsym           = mc.reproAsymmetry;
+        reproAmp_.clipThreshold      = (mc.ampTopology == AmpTopology::CleanOpAmp ? 1.80 : kReproClip) * ampHeadroomScale;
 
         // Record EQ. An aligned machine has its trims at 0 dB.
         const bool hadLf = emphasis_.hasLf, hadTrim = emphasis_.hasTrim;
         emphasis_.Configure(fsOs, p.speed, p.emphasis, p.autoCal ? 5.0 : p.hfRecordTrim);
+        const EmphasisSpec emphSpec = GetEmphasisSpec(p.emphasis, p.speed);
+        emphMidGain_ = emphSpec.hasLf ? (emphSpec.lfZeroHz / emphSpec.lfPoleHz) : 1.0;
+        emphMidInv_  = 1.0 / emphMidGain_;
         if (emphasis_.hasLf && !hadLf)
         {
             // Sections coming into circuit start clean.
@@ -1079,10 +1192,12 @@ private:
         // Oxide.
         const double bias0 = math::Clamp(p.bias + offsets_[0].biasDelta, -1.0, 1.0);
         const double bias1 = math::Clamp(p.bias + offsets_[1].biasDelta, -1.0, 1.0);
+        hysteresis_.driveScale = kCalibratedOxideDriveScale;
         hysteresis_.solver = plan_.solver;
         hysteresis_.Configure(form, bias0, bias1);
         hysteresisDc_.c.SetDcBlocker(fsOs, 3.0);
-        erasure_.Configure(fsOs, bias0, bias1, speed);
+        erasure_.Configure(fsOs, bias0, bias1, speed, form.solCorner15IpsHz, form.solSensitivity, 0.85);
+        overbias_.Configure(fsOs, p.bias, form.overbiasDrop15IpsDb, p.speed);
         behavioral_.Configure(fsOs, form, p.bias, p.speed);
         // The Behavioral engine's HF split recombines to a first-order
         // allpass; the dry path takes the same one, so `mix` does not notch
@@ -1124,17 +1239,16 @@ private:
         const double bumpHz = speed / mc.bumpWavelengthM * (isSync ? HeadBump::kSyncRatio : 1.0);
         bump_.Configure(fs_, bumpHz * offsets_[0].headBumpScale, bumpHz * offsets_[1].headBumpScale, mc);
 
-        // Calibration trims. The path now in circuit starts clean.
+        // Calibration trims. The path now in circuit starts clean; targets glide
+        // smoothly at control rate so engaging trims never clicks at any phase.
         if (pathChanged)
             calEq_.Reset();
         const double dials[4] = { p.autoCal ? 5.0 : p.syncLfTrim, p.autoCal ? 5.0 : p.syncHfTrim,
                                   p.autoCal ? 5.0 : p.reproLfTrim, p.autoCal ? 5.0 : p.reproHfTrim };
-        if (dials[0] != calDials_[0] || dials[1] != calDials_[1] || dials[2] != calDials_[2]
-            || dials[3] != calDials_[3])
+        for (int i = 0; i < 4; ++i)
         {
-            calEq_.Configure(fs_, dials[0], dials[1], dials[2], dials[3]);
-            for (int i = 0; i < 4; ++i)
-                calDials_[i] = dials[i];
+            if (dials[i] != calRamps_[i].target)
+                calRamps_[i].Aim(dials[i], rampTicks_);
         }
         calNeutral_ = isSync ? (dials[0] == 5.0 && dials[1] == 5.0) : (dials[2] == 5.0 && dials[3] == 5.0);
         if (!calNeutral_)
@@ -1166,7 +1280,7 @@ private:
         const double hissDb = -74.0 + p.hissDb + form.hissOffsetDb + AgeHissDb(p.age)
                             - 10.0 * math::Log10(mc.trackWidthM / 1.09e-3) + mc.electronicsNoiseDb
                             + 1.5 * math::Log2(0.381 / speed);
-        noise_.oxideGain = on * math::DecibelsToGain(-58.0 + form.hissOffsetDb);
+        noise_.oxideGain = on * emphMidGain_ * math::DecibelsToGain(-58.0 + form.hissOffsetDb);
         noise_.hissGain  = on * math::DecibelsToGain(hissDb);
         noise_.mod1Gain  = on * math::DecibelsToGain(-34.0 + p.modulationNoiseDb);
         noise_.mod2Gain  = on * math::DecibelsToGain(-30.0 + p.modulationNoiseDb);
@@ -1188,6 +1302,28 @@ private:
     {
         inputIron_.Configure(machine_.inputIron, fs_, ironRamp_.value, plan_.ironIterations);
         outputIron_.Configure(machine_.outputIron, fs_, ironRamp_.value, plan_.ironIterations);
+
+        if (machine_.inputIron.present && machine_.inputIron.hfSilkHz > 0.0 && machine_.inputIron.hfSilkDb != 0.0)
+        {
+            inputSilk_.c.SetHighShelf(fs_, machine_.inputIron.hfSilkHz, machine_.inputIron.hfSilkDb, 0.707);
+            hasInputSilk_ = true;
+        }
+        else
+        {
+            hasInputSilk_ = false;
+            inputSilk_.Reset();
+        }
+
+        if (machine_.outputIron.present && machine_.outputIron.hfSilkHz > 0.0 && machine_.outputIron.hfSilkDb != 0.0)
+        {
+            outputSilk_.c.SetHighShelf(fs_, machine_.outputIron.hfSilkHz, machine_.outputIron.hfSilkDb, 0.707);
+            hasOutputSilk_ = true;
+        }
+        else
+        {
+            hasOutputSilk_ = false;
+            outputSilk_.Reset();
+        }
     }
 
     void SnapGlides() noexcept
@@ -1203,6 +1339,12 @@ private:
         tiltLive_ = tiltRamp_.value != 0.0;
         tiltTail_ = 0;
         calLive_ = !calNeutral_;
+        for (int i = 0; i < 4; ++i)
+        {
+            calRamps_[i].Snap(calRamps_[i].target);
+            calDials_[i] = calRamps_[i].value;
+        }
+        calEq_.Configure(fs_, calDials_[0], calDials_[1], calDials_[2], calDials_[3]);
         modulator_.Snap();
         noise_.Snap();
         crosstalk_.bleedGain = crosstalkTarget_;
@@ -1223,10 +1365,13 @@ private:
         hysteresis_.Reset();
         hysteresisDc_.Reset();
         erasure_.Reset();
+        overbias_.Reset();
         behavioral_.Reset();
         reproAmp_.Reset();
         inputIron_.Reset();
         outputIron_.Reset();
+        inputSilk_.Reset();
+        outputSilk_.Reset();
         tilt_.Reset();
         compressor_.Reset();
         loss_.Reset();
@@ -1292,7 +1437,21 @@ private:
             tiltLive_ = false;
             tilt_.Reset();
         }
-        if (calLive_ && calNeutral_ && calEq_.Quiet(applied_.path))
+        bool calMoved = false;
+        for (int i = 0; i < 4; ++i)
+        {
+            if (!calRamps_[i].Settled())
+            {
+                calDials_[i] = calRamps_[i].Next();
+                calMoved = true;
+            }
+        }
+        if (calMoved)
+        {
+            calEq_.Configure(fs_, calDials_[0], calDials_[1], calDials_[2], calDials_[3]);
+            calLive_ = true;
+        }
+        if (calLive_ && calNeutral_ && !calMoved && calEq_.Quiet(applied_.path))
         {
             calLive_ = false;
             calEq_.Reset();
@@ -1367,7 +1526,10 @@ private:
 
         if (inputIron_.Present())
             for (int i = 0; i < count; ++i)
-                frames[i] = inputIron_.Process(frames[i]);
+            {
+                math::Double2 y = inputIron_.Process(frames[i]);
+                frames[i] = hasInputSilk_ ? inputSilk_.Process(y) : y;
+            }
 
         if (tape)
         {
@@ -1438,7 +1600,11 @@ private:
         {
             math::Double2 y = frames[i] * outputGain_.Next();
             if (iron)
+            {
                 y = outputIron_.Process(y);
+                if (hasOutputSilk_)
+                    y = outputSilk_.Process(y);
+            }
             if (matrix)
                 y = math::Double2::Of(y[0] + y[1], y[0] - y[1]);
             vu_.Push(y);
@@ -1487,18 +1653,20 @@ private:
         if (!tape)
         {
             for (int i = 0; i < total; ++i)
-                work[i] = SoftClipP4(reproAmp_.Process(recordAmp_.Process(work[i])), kReproClip, 0.05);
+                work[i] = reproAmp_.Process(recordAmp_.Process(work[i]));
         }
         else
         {
             const bool lf = emphasis_.hasLf, trim = emphasis_.hasTrim;
             const bool grain = noise_.OxideLive();
             const bool physical = plan_.engine == EngineMode::Physical;
+            const math::Double2 midGain = math::Double2::Splat(emphMidGain_);
+            const math::Double2 midInv  = math::Double2::Splat(emphMidInv_);
             for (int i = 0; i < total; ++i)
             {
                 math::Double2 y = recordAmp_.Process(work[i]);
                 if (lf)
-                    y = emphasis_.preLF.Process(y);
+                    y = emphasis_.preLF.Process(y) * midGain;
                 y = emphasis_.preHF.Process(y);
                 if (trim)
                     y = emphasis_.hfRecordTrim.Process(y);
@@ -1511,6 +1679,7 @@ private:
                 {
                     z = hysteresisDc_.Process(hysteresis_.Process(y)) * hysteresis_.outScale;
                     z = erasure_.Process(y, z);
+                    z = overbias_.Process(z);
                 }
                 else
                 {
@@ -1519,8 +1688,8 @@ private:
 
                 z = emphasis_.deHF.Process(z);
                 if (lf)
-                    z = emphasis_.deLF.Process(z);
-                work[i] = SoftClipP4(reproAmp_.Process(z), kReproClip, 0.05);
+                    z = emphasis_.deLF.Process(z * midInv);
+                work[i] = reproAmp_.Process(z);
             }
         }
 
@@ -1592,6 +1761,8 @@ private:
     detail::GainGlide lineGain_, recordGain_, outputGain_;
     detail::ValueGlide mix_;
     IronPair inputIron_, outputIron_;
+    detail::BiquadState<math::Double2> inputSilk_, outputSilk_;
+    bool hasInputSilk_ = false, hasOutputSilk_ = false;
     control::LinearRamp ironRamp_;
     TiltPair tilt_;
     control::LinearRamp tiltRamp_;
@@ -1611,18 +1782,21 @@ private:
     oversampling::StereoFirOversampler firOversampler_;
     InputCircuitStageT<math::Double2> recordAmp_;
     EmphasisFilterT<math::Double2> emphasis_;
+    double emphMidGain_ = 1.0, emphMidInv_ = 1.0;
     HysteresisPair hysteresis_;
     detail::Section<math::Double2> hysteresisDc_;
     SelfErasure erasure_;
+    OverbiasShelf overbias_;
     BehavioralSaturator behavioral_;
-    ParallelHarmonicExciterT<math::Double2> reproAmp_;
+    ReproCircuitStageT<math::Double2> reproAmp_;
 
     // 1x, after the tape.
     LossFir loss_;
     HeadBump bump_;
     DualContourMorphT<math::Double2> contour_;
     CalibrationEqT<math::Double2> calEq_;
-    double calDials_[4] = { -1.0, -1.0, -1.0, -1.0 };
+    control::LinearRamp calRamps_[4];
+    double calDials_[4] = { 5.0, 5.0, 5.0, 5.0 };
     bool calNeutral_ = true;
     bool calLive_ = false;
     Dropouts dropouts_;

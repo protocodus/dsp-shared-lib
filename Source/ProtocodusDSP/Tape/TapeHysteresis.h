@@ -459,34 +459,39 @@ private:
 };
 
 // Self-erasure: at short wavelengths and high level the recording erases
-// itself. A one-pole low-pass whose corner falls with the record envelope:
+// itself. A one-pole low-pass whose corner falls with an HF-weighted
+// record envelope (high-passed at ~2.5 kHz scaled by speed so low-end
+// kicks do not unduly duck high frequencies):
 //
-//   env = follower(|x|), attack 2.5 ms, release 45 ms
-//   f_0 = Clamp(16500 - 4500 bias, 7500, 26000) * (v / 0.381)
-//   f_c = Min(0.45 fsN, Max(f_0 * 4500 / 16500, f_0 / (1 + 1.2 env)))
+//   det = |HP_hf(drive)| * hfWeight + |drive| * (1 - hfWeight)
+//   env = follower(det), attack 2.5 ms, release 45 ms
+//   f_0 = Clamp(solCorner15IpsHz - 4500 bias, 7500, 28000) * (v / 0.381)
+//   f_c = Min(0.45 fsN, Max(f_0 * 4500 / 16500, f_0 / (1 + sensitivity env)))
 //
-// Constants [estimate, as 0.27.1]; the speed scaling [estimate:
-// self-demagnetisation depends on wavelength, so its corner frequency is
-// proportional to speed]. The filter is trapezoidal (its state is the
-// integrator's own, so moving the corner does not click), and its
-// coefficient is refreshed every 16 samples with an exact prewarp and ramped
-// between: the envelope's 2.5 ms attack is far slower than a 16-sample hold.
+// The filter is trapezoidal (its state is the integrator's own, so moving
+// the corner does not click), and its coefficient is refreshed every 16
+// samples with an exact prewarp and ramped between.
 struct SelfErasure
 {
     static constexpr int kControlInterval = 16;
 
     EnvelopeFollowerT<math::Double2> envelope;
+    filters::OnePolePair hfDetect;
     filters::OnePolePair lowpass;
 
-    void Configure(double sampleRateOs, double biasLane0, double biasLane1, double speedMetresPerSecond) noexcept
+    void Configure(double sampleRateOs, double biasLane0, double biasLane1, double speedMetresPerSecond,
+                   double solCorner15IpsHz = 16500.0, double solSensitivity = 1.2, double hfWeight = 0.0) noexcept
     {
         fsOs_ = math::Max(1.0, sampleRateOs);
         const math::Double2 env = envelope.env;
         envelope.Prepare(fsOs_, 2.5, 45.0);
         envelope.env = env;
         const double speedScale = speedMetresPerSecond / 0.381;
-        baseHz_[0] = math::Clamp(16500.0 - 4500.0 * biasLane0, 7500.0, 26000.0) * speedScale;
-        baseHz_[1] = math::Clamp(16500.0 - 4500.0 * biasLane1, 7500.0, 26000.0) * speedScale;
+        hfDetect.Set(math::Min(2500.0 * speedScale, 0.42 * fsOs_), fsOs_);
+        solSensitivity_ = math::Max(0.05, solSensitivity);
+        hfWeight_ = math::Clamp(hfWeight, 0.0, 1.0);
+        baseHz_[0] = math::Clamp(solCorner15IpsHz - 4500.0 * biasLane0, 7500.0, 28000.0) * speedScale;
+        baseHz_[1] = math::Clamp(solCorner15IpsHz - 4500.0 * biasLane1, 7500.0, 28000.0) * speedScale;
         if (!running_)
             Snap();
     }
@@ -494,6 +499,7 @@ struct SelfErasure
     void Reset() noexcept
     {
         envelope.Reset();
+        hfDetect.Reset();
         lowpass.Reset();
         Snap();
     }
@@ -507,7 +513,13 @@ struct SelfErasure
     inline math::Double2 Process(math::Double2 drive, math::Double2 y) noexcept
     {
         running_ = true;
-        const math::Double2 env = envelope.Process(drive);
+        math::Double2 det = math::Abs(drive);
+        if (hfWeight_ > 0.0)
+        {
+            const math::Double2 hf = math::Abs(hfDetect.High(drive));
+            det = hf * hfWeight_ + det * (1.0 - hfWeight_);
+        }
+        const math::Double2 env = envelope.Process(det);
         if (--countdown_ <= 0)
         {
             countdown_ = kControlInterval;
@@ -523,7 +535,7 @@ private:
     double CornerHz(int lane, double env) const noexcept
     {
         const double f0 = baseHz_[lane];
-        return math::Min(0.45 * fsOs_, math::Max(f0 * (4500.0 / 16500.0), f0 / (1.0 + 1.2 * env)));
+        return math::Min(0.45 * fsOs_, math::Max(f0 * (4500.0 / 16500.0), f0 / (1.0 + solSensitivity_ * env)));
     }
 
     math::Double2 StepFor(double env0, double env1) const noexcept
@@ -543,10 +555,65 @@ private:
 
     double fsOs_ = 192000.0;
     double baseHz_[2] = { 16500.0, 16500.0 };
+    double solSensitivity_ = 1.2;
+    double hfWeight_ = 0.0;
     math::Double2 gain_ = math::Double2::Splat(0.5);
     math::Double2 step_ = math::Double2::Splat(0.0);
     int countdown_ = 0;
     bool running_ = false;
+};
+
+// Overbias high-frequency contour: models the published 10 kHz small-signal
+// drop when bias is set above peak sensitivity ("overbias", typically 2 to
+// 4 dB at 15 in/s, 1.25 to 1.5 dB at 30 in/s). Bypassed bit-for-bit at
+// nominal bias = 0, with click-free transient preservation when stepped.
+struct OverbiasShelf
+{
+    filters::OnePoleSection coeff;
+    math::Double2 z1 = math::Double2::Splat(0.0);
+    math::Double2 lastX = math::Double2::Splat(0.0);
+    bool active = false;
+
+    void Configure(double fsOs, double bias, double overbiasDrop15IpsDb, TapeSpeed speed) noexcept
+    {
+        double speedScale = 1.0;
+        switch (speed)
+        {
+            case TapeSpeed::Ips3_75: speedScale = 1.60; break;
+            case TapeSpeed::Ips7_5:  speedScale = 1.35; break;
+            case TapeSpeed::Ips15:   speedScale = 1.00; break;
+            case TapeSpeed::Ips30:   speedScale = 0.45; break;
+        }
+        const double gainDb = math::Clamp(-bias * overbiasDrop15IpsDb * speedScale * 1.24, -12.0, 12.0);
+        const double oldB0 = active ? coeff.b0 : 1.0;
+        active = gainDb != 0.0;
+        if (!active)
+        {
+            coeff.SetUnity();
+            z1 = math::Double2::Splat(0.0);
+            return;
+        }
+        coeff.SetHighShelf(fsOs, math::Min(4800.0, fsOs * 0.40), gainDb);
+        // Carry low-frequency step across b0 change: y = b0 * x + z1.
+        z1 = math::FlushTiny(z1 + (oldB0 - coeff.b0) * lastX, detail::kDenormalFloor);
+    }
+
+    void Reset() noexcept
+    {
+        z1 = math::Double2::Splat(0.0);
+        lastX = math::Double2::Splat(0.0);
+    }
+
+    inline math::Double2 Process(math::Double2 x) noexcept
+    {
+        lastX = x;
+        if (!active)
+            return x;
+        const math::Double2 y = math::MulAdd(z1, math::Double2::Splat(coeff.b0), x);
+        z1 = math::FlushTiny(math::MulSub(math::Double2::Splat(coeff.b1) * x, math::Double2::Splat(coeff.a1), y),
+                             detail::kDenormalFloor);
+        return y;
+    }
 };
 
 // AC-biased Jiles-Atherton hysteresis with its 3 Hz DC blocker and dynamic HF
@@ -653,7 +720,8 @@ struct IronPair
     {
         present_ = spec.present;
         iterations_ = math::Clamp(newtonIterations, 1, 4);
-        h_ = 0.5 / math::Max(1.0, fs);
+        // 2x internal sub-stepping halves dt: h = 0.25 / fs (one substep = 0.5 / fs).
+        h_ = 0.25 / math::Max(1.0, fs);
         wc_ = math::kTwoPi * spec.cornerHz;
         beta_ = spec.cubic;
         u0_ = spec.offset;
@@ -671,6 +739,7 @@ struct IronPair
     void Reset() noexcept
     {
         s_ = math::Double2::Splat(0.0);
+        xPrev_ = math::Double2::Splat(0.0);
         fluxNorm_ = 0.0;
     }
 
@@ -678,6 +747,15 @@ struct IronPair
     double FluxMagnitude() const noexcept { return present_ ? fluxNorm_ : 0.0; }
 
     inline math::Double2 Process(math::Double2 x) noexcept
+    {
+        const math::Double2 xMid = (xPrev_ + x) * 0.5;
+        xPrev_ = x;
+        (void)Step(xMid);
+        return Step(x);
+    }
+
+private:
+    inline math::Double2 Step(math::Double2 x) noexcept
     {
         const math::Double2 xn = x * invPhi_;
         const math::Double2 drive = math::MulAdd(s_, math::Double2::Splat(h_), xn);
@@ -688,11 +766,6 @@ struct IronPair
         {
             const math::Double2 v = u + u0_;
             const math::Double2 f = math::MulAdd(u - drive, math::Double2::Splat(hw), Magnetising(u));
-            // F' = 1 + e with e = h w_c (1 + 3 beta v^2), a few 1e-4 until
-            // the core is tens of times past its knee. There 1 / F' is its
-            // series 1 - e + e^2 - e^3, short of 1 / F' by e^4 (under 1e-4
-            // of a step that is itself a correction); a lane with e >= 0.1
-            // takes the division.
             const math::Double2 e = math::MulAdd(math::Double2::Splat(hw), v * v, math::Double2::Splat(hw * threeBeta));
             math::Double2 inverse = math::MulSub(one, e, math::MulSub(one, e, one - e));
             if (!(e[0] < 0.1 && e[1] < 0.1))
@@ -705,7 +778,6 @@ struct IronPair
         return y;
     }
 
-private:
     // G(u) = g(u + u_0) - g(u_0), expanded.
     math::Double2 Magnetising(math::Double2 u) const noexcept
     {
@@ -715,11 +787,12 @@ private:
 
     bool present_ = false;
     int iterations_ = 2;
-    double h_ = 0.5 / 48000.0;
+    double h_ = 0.25 / 48000.0;
     double wc_ = 0.0, beta_ = 0.0, u0_ = 0.0;
     double phi_ = 0.0, invPhi_ = 0.0, invLinear_ = 1.0;
     double fluxNorm_ = 0.0;
     math::Double2 s_ = math::Double2::Splat(0.0);
+    math::Double2 xPrev_ = math::Double2::Splat(0.0);
 };
 
 template <typename T>

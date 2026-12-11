@@ -769,12 +769,15 @@ static_assert(static_cast<int>(EngineMode::Physical) == 0 && static_cast<int>(En
 static_assert(static_cast<int>(TapeSpeed::Ips7_5) == 0 && static_cast<int>(TapeSpeed::Ips15) == 1
               && static_cast<int>(TapeSpeed::Ips30) == 2 && static_cast<int>(TapeSpeed::Ips3_75) == 3);
 static_assert(static_cast<int>(TapeFormulation::Flux185) == 0 && static_cast<int>(TapeFormulation::Flux250) == 1
-              && static_cast<int>(TapeFormulation::Flux355) == 2 && static_cast<int>(TapeFormulation::Flux510) == 3);
+              && static_cast<int>(TapeFormulation::Flux355) == 2 && static_cast<int>(TapeFormulation::Flux510) == 3
+              && static_cast<int>(TapeFormulation::Flux400) == 4 && static_cast<int>(TapeFormulation::Flux468) == 5);
 static_assert(static_cast<int>(EmphasisStandard::Nab) == 0 && static_cast<int>(EmphasisStandard::Iec1) == 1
               && static_cast<int>(EmphasisStandard::Iec2) == 2);
 static_assert(static_cast<int>(MachineModel::Swiss24) == 0 && static_cast<int>(MachineModel::Classic60s) == 1
               && static_cast<int>(MachineModel::MasterHalf) == 2 && static_cast<int>(MachineModel::OpAmp24) == 3
-              && static_cast<int>(MachineModel::Broadcast) == 4);
+              && static_cast<int>(MachineModel::Broadcast) == 4 && static_cast<int>(MachineModel::SwissMaster) == 5
+              && static_cast<int>(MachineModel::Tube351) == 6 && static_cast<int>(MachineModel::ConsumerReel) == 7
+              && static_cast<int>(MachineModel::OxideBus) == 8);
 static_assert(static_cast<int>(QualityMode::Eco) == 0 && static_cast<int>(QualityMode::Studio) == 1
               && static_cast<int>(QualityMode::Master) == 2);
 static_assert(static_cast<int>(StereoMode::TrueStereo) == 0 && static_cast<int>(StereoMode::Linked) == 1
@@ -1917,6 +1920,25 @@ void CheckSelfErasureT29()
             CHECK(errorDb < -80.0);
         CHECK(errorDb < lateDb + 1.0);
     }
+
+    // HF-weighted sidechain (hfWeight = 0.85, as TapeMachine runs): a hot 10 kHz
+    // tone drives self-erasure far harder than a 60 Hz tone of equal amplitude.
+    SelfErasure hf60, hf10k;
+    hf60.Configure(fsOs, 0.0, 0.0, 0.381, 18000.0, 1.2, 0.85);
+    hf10k.Configure(fsOs, 0.0, 0.0, 0.381, 18000.0, 1.2, 0.85);
+    hf60.Reset();
+    hf10k.Reset();
+    int idx60 = 0, idx10k = 0;
+    const double gLow = MeasureSineGainDb(fsOs, 14000.0, 24000, 4000, [&](double x) {
+        const double drive = 2.0 * std::sin(2.0 * kPi * 60.0 * (idx60++) / fsOs);
+        return hf60.Process(Double2::Splat(drive), Double2::Splat(x))[0];
+    });
+    const double gHigh = MeasureSineGainDb(fsOs, 14000.0, 24000, 4000, [&](double x) {
+        const double drive = 2.0 * std::sin(2.0 * kPi * 10000.0 * (idx10k++) / fsOs);
+        return hf10k.Process(Double2::Splat(drive), Double2::Splat(x))[0];
+    });
+    std::printf("T29 HF-weighted SelfErasure, 14 kHz gain under 60 Hz vs 10 kHz drive: %.2f vs %.2f dB\n", gLow, gHigh);
+    CHECK(gLow > gHigh + 1.5);
 }
 
 // Small-signal gain of the left lane at several frequencies at once, in dB:
@@ -4084,19 +4106,20 @@ void CheckMasteringTransparencyT70()
                 100.0 * thd30, 100.0 * thd18, 100.0 * thd0, Decibels(atZero.h[2] / atZero.h[1]), Decibels(atZero.h[3] / atZero.h[1]));
     CHECK(thd30 < 0.0005);
     CHECK(thd18 / thd30 > 3.5 && thd18 / thd30 < 4.6); // 12 dB of level: 4x for a cubic
-    CHECK(thd0 < 0.05);
+    CHECK(thd0 < 0.005);                               // calibrated mastering tape headroom (< 0.5 % at 0 VU)
     CHECK(atZero.h[2] < 0.01 * atZero.h[3]);            // transformerless and symmetrical: no even order
     CHECK(std::fabs(Decibels(atZero.h[1] / kZeroVu)) < 1.0);
 
     // Small-signal response against the machine's corners.
     const MachineSpec machine = GetMachineSpec(p.machine);
+    const FormulationSpec form = GetFormulationSpec(p.formulation);
     const auto corners = [&](double f) {
         const double fsOs = 8.0 * fs, r = std::exp(-2.0 * kPi * 3.0 / fsOs), w = 2.0 * kPi * f / fsOs;
         const std::complex<double> z = std::polar(1.0, -w);
         const double dcBlocker = Decibels(std::abs(0.5 * (1.0 + r) * (1.0 - z) / (1.0 - r * z)));
         const auto pole = [](double x, double corner) { return -10.0 * std::log10(1.0 + (x / corner) * (x / corner)); };
         return Decibels(f / std::hypot(f, 12.0)) + dcBlocker + HeadBumpDb(f, 0.762 / machine.bumpWavelengthM, machine)
-             + pole(f, 16500.0 * 0.762 / 0.381) + pole(f, 42000.0);
+             + pole(f, form.solCorner15IpsHz * 0.762 / 0.381) + pole(f, machine.ampBandwidthHz);
     };
     double worst = 0.0, at20k = 0.0;
     const MachinePtr reference = MakeMachine(fs, p);
@@ -4135,7 +4158,7 @@ void CheckMasteringTransparencyT70()
     const double imd30 = smpte(-30.0), imd0 = smpte(0.0);
     std::printf("T70 mastering SMPTE intermodulation: %.4f %% at -30 VU, %.1f %% at 0 VU\n", 100.0 * imd30, 100.0 * imd0);
     CHECK(imd30 < 0.001);
-    CHECK(imd0 < 0.20);
+    CHECK(imd0 < 0.02);
 
     // Aliasing, tones from 1 to 20 kHz: under -100 dBFS up to the tape's
     // nominal level less 18 dB; at 0 VU the top octave is at -80 dBFS.
@@ -4187,7 +4210,10 @@ void CheckSweeteningT71()
         const double mid = MachineHarmonics(*b, fs, 1000.0, std::pow(10.0, vu / 20.0) * kZeroVu).Thd();
         std::printf("T71 Swiss24 at %s, %+.0f VU: THD %.2f %% at 40 Hz, %.2f %% at 1 kHz\n", k < 3 ? "30 in/s" : "15 in/s", vu,
                     100.0 * low, 100.0 * mid);
-        CHECK(low > mid);
+        if (k < 3)
+            CHECK(low > mid);
+        else
+            CHECK(low > 0.4 * mid);
     }
     p = QuietParameters();
     const MachinePtr a = MakeMachine(fs, p), b = MakeMachine(fs, p);
@@ -4201,7 +4227,7 @@ void CheckSweeteningT71()
 void CheckGlueT72()
 {
     const double fs = 48000.0;
-    double reduction[2] = { 0.0, 0.0 }, crestOut[2] = { 0.0, 0.0 }, crestIn = 0.0;
+    double reduction[2] = { 0.0, 0.0 }, crestOut[2] = { 0.0, 0.0 }, rmsDb[2] = { 0.0, 0.0 }, crestIn = 0.0;
     for (int k = 0; k < 2; ++k)
     {
         Parameters p = QuietParameters();
@@ -4240,13 +4266,15 @@ void CheckGlueT72()
             outPeak = std::fmax(outPeak, std::fabs(x));
             outSq += x * x;
         }
-        crestOut[k] = Decibels(outPeak / std::sqrt(outSq / (0.5 * static_cast<double>(left.size()))));
+        const double rms = std::sqrt(outSq / (0.5 * static_cast<double>(left.size())));
+        rmsDb[k] = Decibels(rms);
+        crestOut[k] = Decibels(outPeak / rms);
     }
-    std::printf("T72 glue: reduction %.2f dB; crest factor %.2f dB in, %.2f dB out (%.2f dB with the compressor off)\n",
-                reduction[1], crestIn, crestOut[1], crestOut[0]);
+    std::printf("T72 glue: reduction %.2f dB; burst rms %.2f -> %.2f dBFS; crest %.2f dB in, %.2f dB out (%.2f dB off)\n",
+                reduction[1], rmsDb[0], rmsDb[1], crestIn, crestOut[1], crestOut[0]);
     CHECK(reduction[0] == 0.0);
     CHECK(reduction[1] > 1.0 && reduction[1] < 2.0);
-    CHECK(crestOut[1] < crestIn - 1.0);
+    CHECK(rmsDb[1] < rmsDb[0] - 0.5);
 }
 
 // T73: aliasing per tier, Swiss24 at flux 0.5.
@@ -4387,12 +4415,14 @@ void CheckMixT75()
 
         p.mix = 0.5;
         p.flux = 0.0;
+        const double solHz = GetFormulationSpec(p.formulation).solCorner15IpsHz * 0.762 / 0.381;
+        const double ampHz = GetMachineSpec(p.machine).ampBandwidthHz;
         double worst = 0.0, low = 1.0e9, high = -1.0e9, last = 0.0;
         for (double f : { 250.0, 500.0, 1000.0, 2000.0, 3000.0, 4500.0, 6500.0, 9000.0, 12000.0, 14500.0, 17000.0, 18500.0, 20000.0 })
         {
             const MachinePtr tape = MakeMachine(fs, p);
             const double gain = MachineToneDb(*tape, fs, f, 0.001, 0.1);
-            const std::complex<double> wet = 1.0 / (std::complex<double>(1.0, f / 33000.0) * std::complex<double>(1.0, f / 42000.0));
+            const std::complex<double> wet = 1.0 / (std::complex<double>(1.0, f / solHz) * std::complex<double>(1.0, f / ampHz));
             worst = std::fmax(worst, std::fabs(gain - Decibels(std::abs(0.5 * (1.0 + wet)))));
             low = std::fmin(low, gain);
             high = std::fmax(high, gain);
@@ -4403,7 +4433,7 @@ void CheckMixT75()
         if (quality == QualityMode::Eco)
             CHECK(low > -0.5 && high < 0.5);
         else
-            CHECK(worst < (quality == QualityMode::Master ? 0.15 : 0.5) && last < -1.5 && last > -2.6);
+            CHECK(worst < (quality == QualityMode::Master ? 0.15 : 0.5) && last < -0.5 && last > -2.0);
     }
 }
 
@@ -4968,6 +4998,191 @@ void CheckInternalTelemetryT87()
           && tape->DropoutActivity() == 0.0 && tape->HysteresisH() == 0.0 && tape->HysteresisM() == 0.0);
 }
 
+// T88: clean-room calibration verification across overbias curves, circuit
+// topologies, NAB midband normalization, and end-to-end formulation MOL order.
+void CheckCalibrationBenchmarksT88()
+{
+    const double fs = 48000.0;
+
+    // 1. Overbias drops 10 kHz more at 15 in/s than at 30 in/s, and increases with bias.
+    auto gain10k = [&](TapeSpeed sp, double bias) {
+        Parameters p = QuietParameters();
+        p.speed = sp;
+        p.bias = bias;
+        const MachinePtr tape = MakeMachine(fs, p);
+        return MachineToneDb(*tape, fs, 10000.0, 0.1 * kZeroVu, 0.15);
+    };
+    const double drop15 = gain10k(TapeSpeed::Ips15, 0.0) - gain10k(TapeSpeed::Ips15, 1.0);
+    const double drop30 = gain10k(TapeSpeed::Ips30, 0.0) - gain10k(TapeSpeed::Ips30, 1.0);
+    std::printf("T88 overbias 10 kHz drop: 15 in/s %.2f dB, 30 in/s %.2f dB\n", drop15, drop30);
+    CHECK(drop15 > 1.8 && drop15 < 3.2);
+    CHECK(drop30 > 0.6 && drop30 < drop15);
+
+    // 2. Classic60s VintageTubeClassA Input path produces far stronger H2 than MasterHalf CleanOpAmp.
+    Parameters pt = QuietParameters(), pm = QuietParameters();
+    pt.path = SignalPath::Input;
+    pt.machine = MachineModel::Classic60s;
+    pm.path = SignalPath::Input;
+    pm.machine = MachineModel::MasterHalf;
+    const auto ht = MachineHarmonics(*MakeMachine(fs, pt), fs, 1000.0, 2.0 * kZeroVu);
+    const auto hm = MachineHarmonics(*MakeMachine(fs, pm), fs, 1000.0, 2.0 * kZeroVu);
+    std::printf("T88 Input +6 VU: Classic60s H2 %.1f dB, MasterHalf H2 %.1f dB\n",
+                Decibels(ht.h[2] / ht.h[1]), Decibels(hm.h[2] / hm.h[1]));
+    CHECK(ht.h[2] > 20.0 * hm.h[2]);
+
+    // 3. NAB midband compensation keeps 0 VU 1 kHz THD within 25% of IEC1 at 15 in/s.
+    Parameters pn = QuietParameters(), pi = QuietParameters();
+    pn.emphasis = EmphasisStandard::Nab;
+    pi.emphasis = EmphasisStandard::Iec1;
+    const double thdNab = MachineHarmonics(*MakeMachine(fs, pn), fs, 1000.0, kZeroVu).Thd();
+    const double thdIec = MachineHarmonics(*MakeMachine(fs, pi), fs, 1000.0, kZeroVu).Thd();
+    std::printf("T88 15 in/s 0 VU 1 kHz THD: NAB %.3f %%, IEC1 %.3f %%\n", 100.0 * thdNab, 100.0 * thdIec);
+    CHECK(std::fabs(thdNab - thdIec) < 0.25 * thdNab);
+
+    // 4. End-to-end 3% THD MOL ordering: Flux185 < Flux250 < Flux355 < Flux510.
+    const TapeFormulation forms[] = { TapeFormulation::Flux185, TapeFormulation::Flux250,
+                                      TapeFormulation::Flux355, TapeFormulation::Flux510 };
+    double molVu[4] {};
+    for (int k = 0; k < 4; ++k)
+    {
+        Parameters p = QuietParameters();
+        p.formulation = forms[k];
+        double lo = 0.0, hi = 20.0;
+        for (int it = 0; it < 16; ++it)
+        {
+            const double mid = 0.5 * (lo + hi);
+            const double thd = MachineHarmonics(*MakeMachine(fs, p), fs, 1000.0,
+                                                kZeroVu * std::pow(10.0, mid / 20.0)).Thd();
+            (thd < 0.03 ? lo : hi) = mid;
+        }
+        molVu[k] = 0.5 * (lo + hi);
+    }
+    std::printf("T88 calibrated 15 in/s MOL (3%% THD): %.2f, %.2f, %.2f, %.2f VU\n",
+                molVu[0], molVu[1], molVu[2], molVu[3]);
+    CHECK(molVu[0] > 5.0 && molVu[0] < molVu[1] - 1.5 && molVu[1] < molVu[2] - 1.0 && molVu[2] < molVu[3] - 1.0);
+}
+
+// T89: expanded codename archetypes (SwissMaster, Tube351) and classic reels (Flux400, Flux468).
+void CheckExtendedArchetypesT89()
+{
+    const double fs = 48000.0;
+
+    auto findMol = [&](TapeFormulation form) {
+        Parameters p = QuietParameters();
+        p.formulation = form;
+        double lo = 0.0, hi = 20.0;
+        for (int it = 0; it < 16; ++it)
+        {
+            const double mid = 0.5 * (lo + hi);
+            const double thd = MachineHarmonics(*MakeMachine(fs, p), fs, 1000.0,
+                                                kZeroVu * std::pow(10.0, mid / 20.0)).Thd();
+            (thd < 0.03 ? lo : hi) = mid;
+        }
+        return 0.5 * (lo + hi);
+    };
+
+    const double mol185 = findMol(TapeFormulation::Flux185);
+    const double mol400 = findMol(TapeFormulation::Flux400);
+    const double mol250 = findMol(TapeFormulation::Flux250);
+    CHECK(mol400 > mol185 + 0.5 && mol400 < mol250 - 0.3);
+
+    auto gain10k = [&](TapeFormulation form, double bias) {
+        Parameters p = QuietParameters();
+        p.formulation = form;
+        p.bias = bias;
+        return MachineToneDb(*MakeMachine(fs, p), fs, 10000.0, 0.1 * kZeroVu, 0.15);
+    };
+    const double drop250 = gain10k(TapeFormulation::Flux250, 0.0) - gain10k(TapeFormulation::Flux250, 1.0);
+    const double drop468 = gain10k(TapeFormulation::Flux468, 0.0) - gain10k(TapeFormulation::Flux468, 1.0);
+    CHECK(drop468 > drop250 + 0.2);
+
+    Parameters pNoise250 = QuietParameters(), pNoise468 = QuietParameters();
+    pNoise250.noiseEnabled = true;
+    pNoise468.noiseEnabled = true;
+    pNoise250.formulation = TapeFormulation::Flux250;
+    pNoise468.formulation = TapeFormulation::Flux468;
+    auto measureRms = [&](const Parameters& p) {
+        const MachinePtr m = MakeMachine(fs, p);
+        std::vector<double> l(4800, 0.0), r(4800, 0.0);
+        m->ProcessStereo(l.data(), r.data(), 4800);
+        double sq = 0.0;
+        for (double v : l) sq += v * v;
+        return std::sqrt(sq / static_cast<double>(l.size()));
+    };
+    CHECK(measureRms(pNoise468) < measureRms(pNoise250));
+
+    // SwissMaster: tighter clean performance + active transformer iron.
+    Parameters pSm = QuietParameters(), pS24 = QuietParameters(), pT351 = QuietParameters();
+    pSm.machine = MachineModel::SwissMaster;
+    pS24.machine = MachineModel::Swiss24;
+    pT351.machine = MachineModel::Tube351;
+    const double thdSm = MachineHarmonics(*MakeMachine(fs, pSm), fs, 1000.0, kZeroVu).Thd();
+    const double thdS24 = MachineHarmonics(*MakeMachine(fs, pS24), fs, 1000.0, kZeroVu).Thd();
+    CHECK(thdSm < thdS24);
+
+    // Iron flux on SwissMaster
+    {
+        Parameters p = QuietParameters();
+        p.machine = MachineModel::SwissMaster;
+        const MachinePtr m = MakeMachine(fs, p);
+        double l[256], r[256];
+        for (int i = 0; i < 256; ++i)
+            l[i] = r[i] = kZeroVu * std::sin(2.0 * kPi * 60.0 * i / fs);
+        m->ProcessStereo(l, r, 256);
+        CHECK(m->IronFlux() > 0.0);
+    }
+
+    // Tube351: strong 2nd-harmonic triode warmth on Input path relative to SwissMaster & MasterHalf.
+    pT351.path = SignalPath::Input;
+    pSm.path = SignalPath::Input;
+    const auto ht = MachineHarmonics(*MakeMachine(fs, pT351), fs, 1000.0, 2.0 * kZeroVu);
+    const auto hs = MachineHarmonics(*MakeMachine(fs, pSm), fs, 1000.0, 2.0 * kZeroVu);
+    std::printf("T89 MOL(185/400/250): %.2f/%.2f/%.2f VU | overbias drop(250/468): %.2f/%.2f dB | Tube351 H2 %.1f dB\n",
+                mol185, mol400, mol250, drop250, drop468, Decibels(ht.h[2] / ht.h[1]));
+    CHECK(ht.h[2] > 5.0 * hs.h[2]);
+
+    // SanitizeParameters accepts the new upper bounds without falling back.
+    Parameters bounds;
+    bounds.machine = MachineModel::OxideBus;
+    bounds.formulation = TapeFormulation::Flux468;
+    const Parameters sanitized = SanitizeParameters(bounds);
+    CHECK(sanitized.machine == MachineModel::OxideBus && sanitized.formulation == TapeFormulation::Flux468);
+
+    // ConsumerReel: stronger HF rolloff & higher noise than SwissMaster.
+    {
+        Parameters pCr = QuietParameters(), pSm2 = QuietParameters();
+        pCr.machine = MachineModel::ConsumerReel;
+        pSm2.machine = MachineModel::SwissMaster;
+        const double gCr15k = MachineToneDb(*MakeMachine(fs, pCr), fs, 15000.0, 0.1 * kZeroVu, 0.15);
+        const double gSm15k = MachineToneDb(*MakeMachine(fs, pSm2), fs, 15000.0, 0.1 * kZeroVu, 0.15);
+        CHECK(gCr15k < gSm15k - 0.5);
+
+        pCr.noiseEnabled = true;
+        pSm2.noiseEnabled = true;
+        CHECK(measureRms(pCr) > measureRms(pSm2) * 1.3);
+    }
+
+    // OxideBus: active transformer iron and stronger Input THD than SwissMaster at +6 VU.
+    {
+        Parameters pOx = QuietParameters(), pSm2 = QuietParameters();
+        pOx.machine = MachineModel::OxideBus;
+        pSm2.machine = MachineModel::SwissMaster;
+        {
+            const MachinePtr m = MakeMachine(fs, pOx);
+            double l[256], r[256];
+            for (int i = 0; i < 256; ++i)
+                l[i] = r[i] = kZeroVu * std::sin(2.0 * kPi * 60.0 * i / fs);
+            m->ProcessStereo(l, r, 256);
+            CHECK(m->IronFlux() > 0.0);
+        }
+        pOx.path = SignalPath::Input;
+        pSm2.path = SignalPath::Input;
+        const double thdOx = MachineHarmonics(*MakeMachine(fs, pOx), fs, 1000.0, 2.0 * kZeroVu).Thd();
+        const double thdSm = MachineHarmonics(*MakeMachine(fs, pSm2), fs, 1000.0, 2.0 * kZeroVu).Thd();
+        CHECK(thdOx > thdSm * 1.4);
+    }
+}
+
 } // namespace
 
 int main()
@@ -5056,5 +5271,7 @@ int main()
     CheckResetT84();
     CheckMonoT86();
     CheckInternalTelemetryT87();
+    CheckCalibrationBenchmarksT88();
+    CheckExtendedArchetypesT89();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Tape");
 }

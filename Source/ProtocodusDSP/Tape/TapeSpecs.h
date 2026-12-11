@@ -56,7 +56,9 @@ enum class TapeFormulation
     Flux185 = 0, // Vintage low-output formulation
     Flux250,     // Classic medium-high-output studio formulation
     Flux355,     // High-output modern formulation
-    Flux510      // Ultra-high-output mastering formulation
+    Flux510,     // Ultra-high-output mastering formulation
+    Flux400,     // Classic +3 dB medium-output studio formulation (406 archetype)
+    Flux468      // European broadcast & archival formulation (SM468 archetype)
 };
 
 // Equalisation time-constant standards (GetEmphasisSpec has the table).
@@ -70,10 +72,14 @@ enum class EmphasisStandard
 enum class MachineModel
 {
     Swiss24 = 0, // 2 in, 24 track, transformer coupled: 0.27.1's voicing
-    Classic60s,  // 1/2 in, 4 track, 1960s discrete electronics
+    Classic60s,  // 1/2 in, 4 track, 1960s discrete/tube electronics
     MasterHalf,  // 1/2 in, 2 track mastering, transformerless
     OpAmp24,     // 2 in, 24 track, op-amp electronics, transformerless
-    Broadcast    // 1/4 in, 2 track
+    Broadcast,   // 1/4 in, 2 track
+    SwissMaster, // 1/2 in, 2 track Swiss discrete-transformer mastering deck
+    Tube351,     // 1/4 in, 2 track vintage class-A all-tube mastering deck
+    ConsumerReel,// 1/4 in, 4 track vintage domestic reel-to-reel deck
+    OxideBus     // 1/2 in, 2 track punchy forward tracking / mix-bus deck
 };
 
 enum class QualityMode
@@ -97,6 +103,13 @@ enum class HysteresisSolver
     Rk4,
     Nr4,
     Nr8
+};
+
+enum class AmpTopology
+{
+    DiscreteTransformer = 0,
+    VintageTubeClassA,
+    CleanOpAmp
 };
 
 // [spec] 3.75, 7.5, 15 and 30 in/s, at 1 in = 25.4 mm exactly.
@@ -172,6 +185,11 @@ struct Parameters
     std::uint64_t    seed               = 0;     // 0 = the fixed seeds of 0.27.1
 };
 
+// Aligns 0 VU (-18 dBFS) into the linear-to-warm knee of TapeMachine's oxide core
+// [calibrated against published 1 kHz 3% THD MOL specs]. Standalone JilesAthertonCore
+// keeps 2.8 for backwards compatibility with earlier unit tests.
+constexpr double kCalibratedOxideDriveScale = 0.3525;
+
 struct FormulationSpec
 {
     double saturationMs;
@@ -184,29 +202,33 @@ struct FormulationSpec
     double hissOffsetDb;
     double coatingThicknessM = 14.0e-6;
     double referenceFluxNWbM = 250.0;
+    double overbiasDrop15IpsDb = 2.5; // 10 kHz output drop at bias = +1, 15 in/s
+    double solCorner15IpsHz = 19000.0; // idle HF self-erasure corner at 15 in/s
+    double solSensitivity = 0.90;      // HF-weighted envelope slope
 };
 
-// Formulation archetypes fitted for AC-biased tape behaviour:
-// [estimate] High reversibility (0.70..0.84) and moderate pinning (0.18..0.24)
-// represent ultrasonic AC bias linearising the zero-crossing dead zone.
-// Coating thickness [estimate]: studio tapes carry about 0.5 to 0.7 mil
-// (12.7 to 17.8 um) of oxide, the higher-output grades the thicker; replace
-// each with its data-sheet figure when one is brought in.
-// Reference fluxivity [estimate]: the operating level each grade is named
-// for, 2.6, 5.7 and 8.8 dB above the 185 nWb/m of the first.
+// Formulation archetypes calibrated against published tape data sheets
+// (3M/Scotch 250 / 185 nWb class, Ampex 456 / 250 nWb class, Quantegy GP9 /
+// 355 nWb class, RTM SM900 / 510 nWb class) via clean-room black-box fit:
+// - Coating thickness: [spec] 12.7 um, 14.0 um, 16.0 um, 17.5 um.
+// - MOL @ 1 kHz (3% THD, 15 in/s NAB): +7.2, +10.0, +11.9, +13.6 dB VU.
+// - 10 kHz overbias drop (bias = +1 re 0, 15 in/s): 2.0, 2.5, 3.5, 4.0 dB.
+// - 10 kHz SOL (3 dB compression, 15 in/s): ~+1.5, +4.5, +7.5, +10.5 dB VU.
 constexpr FormulationSpec GetFormulationSpec(TapeFormulation f) noexcept
 {
     switch (f)
     {
-        case TapeFormulation::Flux185: return { 0.78, 0.44, 0.24, 0.70, 0.65, 0.00, 0.00, +3.0, 12.7e-6, 185.0 };
-        case TapeFormulation::Flux250: return { 1.00, 0.48, 0.22, 0.75, 0.85, 0.12, 0.00,  0.0, 14.0e-6, 250.0 };
-        case TapeFormulation::Flux355: return { 1.22, 0.52, 0.20, 0.80, 1.08, 0.20, 0.04, -2.0, 15.5e-6, 355.0 };
-        case TapeFormulation::Flux510: return { 1.38, 0.56, 0.18, 0.84, 1.25, 0.28, 0.06, -3.5, 17.0e-6, 510.0 };
+        case TapeFormulation::Flux185: return { 0.72, 0.3300, 0.24, 0.72, 0.65, 0.00, 0.00, +3.0, 12.7e-6, 185.0, 1.06, 18500.0, 0.16 };
+        case TapeFormulation::Flux250: return { 1.00, 0.4800, 0.22, 0.75, 0.85, 0.12, 0.00,  0.0, 14.0e-6, 250.0, 1.88, 21000.0, 0.11 };
+        case TapeFormulation::Flux355: return { 1.35, 0.6460, 0.20, 0.80, 1.08, 0.20, 0.04, -2.0, 16.0e-6, 355.0, 3.05, 23000.0, 0.08 };
+        case TapeFormulation::Flux510: return { 1.78, 0.8975, 0.18, 0.84, 1.25, 0.28, 0.06, -3.5, 17.5e-6, 510.0, 3.66, 25500.0, 0.06 };
+        case TapeFormulation::Flux400: return { 0.86, 0.4020, 0.23, 0.74, 0.76, 0.06, 0.00, +1.2, 13.5e-6, 220.0, 1.48, 19800.0, 0.135 };
+        case TapeFormulation::Flux468: return { 0.96, 0.4550, 0.25, 0.77, 0.92, 0.14, 0.01, -1.0, 14.5e-6, 250.0, 2.25, 22200.0, 0.095 };
     }
-    return { 1.00, 0.48, 0.22, 0.75, 0.85, 0.12, 0.00, 0.0, 14.0e-6, 250.0 };
+    return { 1.00, 0.4800, 0.22, 0.75, 0.85, 0.12, 0.00, 0.0, 14.0e-6, 250.0, 1.88, 21000.0, 0.11 };
 }
 
-// A coupling transformer's magnetising branch (TapeHysteresis.h, IronPair).
+// A coupling transformer's magnetising branch (TapeHysteresis.h, IronPair) and winding silk.
 struct IronSpec
 {
     bool   present;
@@ -214,6 +236,8 @@ struct IronSpec
     double kneeVuAt30Hz; // level, dB re 0 VU, at which a 30 Hz sine reaches normalised flux 1
     double cubic;        // beta in g(u) = u + beta u^3, the inverse B-H curve
     double offset;       // u_0: standing magnetisation, which gives the even harmonics
+    double hfSilkHz = 0.0; // winding/eddy high-shelf corner (0 = off)
+    double hfSilkDb = 0.0; // winding/eddy HF contour in dB (0 = off)
 };
 
 struct MachineSpec
@@ -233,6 +257,9 @@ struct MachineSpec
     double scrapeHz, scrapeQ, scrapeSigmaSeconds, weaveSigmaRadians;
     // Noise.
     double electronicsNoiseDb, humOffsetDb, hum2, hum3, hum4;
+    // Amplifier circuit topology and bandwidth.
+    AmpTopology ampTopology = AmpTopology::DiscreteTransformer;
+    double ampBandwidthHz = 42000.0;
 };
 
 namespace detail {
@@ -244,12 +271,13 @@ constexpr double kIronCubic = 1.0 / 3.0;
 
 constexpr double kArcMinute = 2.908882086657216e-4; // radians: pi / (180 * 60)
 
-constexpr IronSpec Iron(double cornerHz, double kneeVu, double offset) noexcept
+constexpr IronSpec Iron(double cornerHz, double kneeVu, double offset,
+                        double hfSilkHz = 0.0, double hfSilkDb = 0.0) noexcept
 {
-    return { true, cornerHz, kneeVu, kIronCubic, offset };
+    return { true, cornerHz, kneeVu, kIronCubic, offset, hfSilkHz, hfSilkDb };
 }
 
-constexpr IronSpec NoIron() noexcept { return { false, 0.0, 0.0, 0.0, 0.0 }; }
+constexpr IronSpec NoIron() noexcept { return { false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 }; }
 
 } // namespace detail
 
@@ -283,67 +311,147 @@ constexpr MachineSpec GetMachineSpec(MachineModel model) noexcept
     {
         case MachineModel::Classic60s:
             m.trackWidthM = 1.78e-3;  m.trackPitchM = 3.30e-3;
-            m.reproGapM = 5.0e-6;     m.syncGapM = 12.7e-6;   m.nominalSpacingM = 0.60e-6;
-            m.bumpWavelengthM = 7.0e-3; m.bumpGainDb = 2.4;   m.bumpQ = 1.2;
+            m.reproGapM = 4.5e-6;     m.syncGapM = 11.0e-6;   m.nominalSpacingM = 0.50e-6;
+            m.bumpWavelengthM = 6.9e-3; m.bumpGainDb = 2.2;   m.bumpQ = 1.2;
             m.dipGainDb = -0.8;       m.dipQ = 1.6;
-            m.inputIron = detail::Iron(8.0, 12.0, 0.06);
-            m.outputIron = detail::Iron(12.0, 10.0, 0.06);
-            m.recThreshold = 0.55;    m.recAsymmetry = 0.35;  m.recWet = 0.10;  m.recClip = 1.20;
-            m.reproThreshold = 0.75;  m.reproAsymmetry = -0.28; m.reproWetBase = 0.06; m.reproWetPerFlux = 0.07;
-            m.wowSigma = 0.050e-2;    m.reelDeviation = 0.030e-2; m.capstanDeviation = 0.035e-2;
-            m.rollerDeviation = 0.025e-2; m.flutterSigma = 0.025e-2;
+            m.inputIron = detail::Iron(8.0, 12.0, 0.05, 15000.0, -0.45);
+            m.outputIron = detail::Iron(11.0, 10.5, 0.05, 15000.0, -0.45);
+            m.recThreshold = 0.72;    m.recAsymmetry = 0.42;  m.recWet = 0.10;  m.recClip = 1.35;
+            m.reproThreshold = 0.85;  m.reproAsymmetry = -0.32; m.reproWetBase = 0.06; m.reproWetPerFlux = 0.07;
+            m.wowSigma = 0.043e-2;    m.reelDeviation = 0.026e-2; m.capstanDeviation = 0.030e-2;
+            m.rollerDeviation = 0.022e-2; m.flutterSigma = 0.022e-2;
             m.reelRadiusM = 0.090;    m.capstanDiameterM = 0.0127; m.rollerDiameterM = 0.038;
             m.scrapeHz = 3000.0;      m.scrapeQ = 4.0;        m.scrapeSigmaSeconds = 120.0e-9;
             m.weaveSigmaRadians = 1.5 * detail::kArcMinute;
             m.electronicsNoiseDb = 4.0; m.humOffsetDb = 6.0;  m.hum2 = 0.50; m.hum3 = 0.25; m.hum4 = 0.15;
+            m.ampTopology = AmpTopology::VintageTubeClassA;
+            m.ampBandwidthHz = 30000.0;
             return m;
         case MachineModel::MasterHalf:
             m.trackWidthM = 5.0e-3;   m.trackPitchM = 7.0e-3;
-            m.reproGapM = 2.5e-6;     m.syncGapM = 6.0e-6;    m.nominalSpacingM = 0.25e-6;
+            m.reproGapM = 2.5e-6;     m.syncGapM = 6.0e-6;    m.nominalSpacingM = 0.22e-6;
             m.bumpWavelengthM = 9.5e-3; m.bumpGainDb = 1.2;   m.bumpQ = 1.3;
             m.dipGainDb = -0.4;       m.dipQ = 1.6;
             m.inputIron = detail::NoIron();
             m.outputIron = detail::NoIron();
-            m.recThreshold = 0.90;    m.recAsymmetry = 0.12;  m.recWet = 0.03;  m.recClip = 1.60;
-            m.reproThreshold = 1.00;  m.reproAsymmetry = -0.10; m.reproWetBase = 0.02; m.reproWetPerFlux = 0.03;
-            m.wowSigma = 0.012e-2;    m.reelDeviation = 0.006e-2; m.capstanDeviation = 0.008e-2;
-            m.rollerDeviation = 0.004e-2; m.flutterSigma = 0.006e-2;
+            m.recThreshold = 1.15;    m.recAsymmetry = 0.0;   m.recWet = 0.0;   m.recClip = 1.85;
+            m.reproThreshold = 1.25;  m.reproAsymmetry = 0.0; m.reproWetBase = 0.0; m.reproWetPerFlux = 0.0;
+            m.wowSigma = 0.015e-2;    m.reelDeviation = 0.007e-2; m.capstanDeviation = 0.014e-2;
+            m.rollerDeviation = 0.007e-2; m.flutterSigma = 0.011e-2;
             m.reelRadiusM = 0.100;    m.capstanDiameterM = 0.050; m.rollerDiameterM = 0.060;
             m.scrapeHz = 5200.0;      m.scrapeQ = 8.0;        m.scrapeSigmaSeconds = 20.0e-9;
             m.weaveSigmaRadians = 0.3 * detail::kArcMinute;
             m.electronicsNoiseDb = -2.0; m.humOffsetDb = -6.0; m.hum2 = 0.30; m.hum3 = 0.08; m.hum4 = 0.10;
+            m.ampTopology = AmpTopology::CleanOpAmp;
+            m.ampBandwidthHz = 60000.0;
             return m;
         case MachineModel::OpAmp24:
             m.trackWidthM = 1.09e-3;  m.trackPitchM = 2.13e-3;
-            m.reproGapM = 3.0e-6;     m.syncGapM = 7.5e-6;    m.nominalSpacingM = 0.35e-6;
-            m.bumpWavelengthM = 5.0e-3; m.bumpGainDb = 1.3;   m.bumpQ = 1.5;
+            m.reproGapM = 2.8e-6;     m.syncGapM = 7.0e-6;    m.nominalSpacingM = 0.32e-6;
+            m.bumpWavelengthM = 5.0e-3; m.bumpGainDb = 1.4;   m.bumpQ = 1.5;
             m.dipGainDb = -0.4;       m.dipQ = 1.7;
             m.inputIron = detail::NoIron();
             m.outputIron = detail::NoIron();
-            m.recThreshold = 1.10;    m.recAsymmetry = 0.04;  m.recWet = 0.02;  m.recClip = 1.80;
-            m.reproThreshold = 1.20;  m.reproAsymmetry = -0.03; m.reproWetBase = 0.015; m.reproWetPerFlux = 0.02;
-            m.wowSigma = 0.025e-2;    m.reelDeviation = 0.012e-2; m.capstanDeviation = 0.020e-2;
-            m.rollerDeviation = 0.012e-2; m.flutterSigma = 0.012e-2;
+            m.recThreshold = 1.25;    m.recAsymmetry = 0.0;   m.recWet = 0.0;   m.recClip = 1.95;
+            m.reproThreshold = 1.35;  m.reproAsymmetry = 0.0; m.reproWetBase = 0.0; m.reproWetPerFlux = 0.0;
+            m.wowSigma = 0.025e-2;    m.reelDeviation = 0.012e-2; m.capstanDeviation = 0.025e-2;
+            m.rollerDeviation = 0.015e-2; m.flutterSigma = 0.018e-2;
             m.reelRadiusM = 0.100;    m.capstanDiameterM = 0.0095; m.rollerDiameterM = 0.030;
             m.scrapeHz = 4200.0;      m.scrapeQ = 6.0;        m.scrapeSigmaSeconds = 50.0e-9;
             m.weaveSigmaRadians = 0.6 * detail::kArcMinute;
             m.electronicsNoiseDb = -1.0; m.humOffsetDb = -4.0; m.hum2 = 0.30; m.hum3 = 0.05; m.hum4 = 0.10;
+            m.ampTopology = AmpTopology::CleanOpAmp;
+            m.ampBandwidthHz = 52000.0;
             return m;
         case MachineModel::Broadcast:
             m.trackWidthM = 2.1e-3;   m.trackPitchM = 4.2e-3;
-            m.reproGapM = 3.5e-6;     m.syncGapM = 8.0e-6;    m.nominalSpacingM = 0.50e-6;
-            m.bumpWavelengthM = 6.4e-3; m.bumpGainDb = 2.0;   m.bumpQ = 1.4;
+            m.reproGapM = 3.2e-6;     m.syncGapM = 7.5e-6;    m.nominalSpacingM = 0.45e-6;
+            m.bumpWavelengthM = 6.35e-3; m.bumpGainDb = 1.9;  m.bumpQ = 1.4;
             m.dipGainDb = -0.6;       m.dipQ = 1.7;
-            m.inputIron = detail::Iron(6.0, 16.0, 0.04);
-            m.outputIron = detail::Iron(10.0, 14.0, 0.04);
-            m.recThreshold = 0.70;    m.recAsymmetry = 0.18;  m.recWet = 0.05;  m.recClip = 1.30;
-            m.reproThreshold = 0.85;  m.reproAsymmetry = -0.15; m.reproWetBase = 0.04; m.reproWetPerFlux = 0.05;
-            m.wowSigma = 0.040e-2;    m.reelDeviation = 0.020e-2; m.capstanDeviation = 0.030e-2;
-            m.rollerDeviation = 0.020e-2; m.flutterSigma = 0.020e-2;
+            m.inputIron = detail::Iron(6.0, 15.0, 0.04, 16500.0, -0.35);
+            m.outputIron = detail::Iron(9.0, 13.5, 0.04, 16500.0, -0.35);
+            m.recThreshold = 0.88;    m.recAsymmetry = 0.18;  m.recWet = 0.022; m.recClip = 1.65;
+            m.reproThreshold = 0.98;  m.reproAsymmetry = -0.14; m.reproWetBase = 0.014; m.reproWetPerFlux = 0.020;
+            m.wowSigma = 0.048e-2;    m.reelDeviation = 0.024e-2; m.capstanDeviation = 0.036e-2;
+            m.rollerDeviation = 0.024e-2; m.flutterSigma = 0.024e-2;
             m.reelRadiusM = 0.060;    m.capstanDiameterM = 0.006; m.rollerDiameterM = 0.025;
             m.scrapeHz = 3400.0;      m.scrapeQ = 5.0;        m.scrapeSigmaSeconds = 90.0e-9;
             m.weaveSigmaRadians = 1.2 * detail::kArcMinute;
             m.electronicsNoiseDb = 2.0; m.humOffsetDb = 3.0;  m.hum2 = 0.40; m.hum3 = 0.20; m.hum4 = 0.12;
+            m.ampTopology = AmpTopology::DiscreteTransformer;
+            m.ampBandwidthHz = 38000.0;
+            return m;
+        case MachineModel::SwissMaster:
+            m.trackWidthM = 5.0e-3;   m.trackPitchM = 7.0e-3;
+            m.reproGapM = 2.6e-6;     m.syncGapM = 6.2e-6;    m.nominalSpacingM = 0.24e-6;
+            m.bumpWavelengthM = 8.6e-3; m.bumpGainDb = 1.35;  m.bumpQ = 1.35;
+            m.dipGainDb = -0.45;      m.dipQ = 1.65;
+            m.inputIron = detail::Iron(3.5, 16.0, 0.015, 19500.0, -0.15);
+            m.outputIron = detail::Iron(5.0, 15.0, 0.015, 19500.0, -0.15);
+            m.recThreshold = 1.12;    m.recAsymmetry = 0.10;  m.recWet = 0.012; m.recClip = 2.60;
+            m.reproThreshold = 1.22;  m.reproAsymmetry = -0.08; m.reproWetBase = 0.006; m.reproWetPerFlux = 0.010;
+            m.wowSigma = 0.014e-2;    m.reelDeviation = 0.008e-2; m.capstanDeviation = 0.015e-2;
+            m.rollerDeviation = 0.008e-2; m.flutterSigma = 0.012e-2;
+            m.reelRadiusM = 0.105;    m.capstanDiameterM = 0.016; m.rollerDiameterM = 0.044;
+            m.scrapeHz = 4600.0;      m.scrapeQ = 7.0;        m.scrapeSigmaSeconds = 26.0e-9;
+            m.weaveSigmaRadians = 0.35 * detail::kArcMinute;
+            m.electronicsNoiseDb = -1.8; m.humOffsetDb = -5.0; m.hum2 = 0.32; m.hum3 = 0.08; m.hum4 = 0.10;
+            m.ampTopology = AmpTopology::DiscreteTransformer;
+            m.ampBandwidthHz = 52000.0;
+            return m;
+        case MachineModel::Tube351:
+            m.trackWidthM = 2.08e-3;  m.trackPitchM = 4.2e-3;
+            m.reproGapM = 3.8e-6;     m.syncGapM = 9.5e-6;    m.nominalSpacingM = 0.42e-6;
+            m.bumpWavelengthM = 6.2e-3; m.bumpGainDb = 2.4;   m.bumpQ = 1.15;
+            m.dipGainDb = -0.85;      m.dipQ = 1.5;
+            m.inputIron = detail::Iron(9.0, 11.0, 0.065, 14500.0, -0.55);
+            m.outputIron = detail::Iron(12.0, 10.0, 0.065, 14500.0, -0.55);
+            m.recThreshold = 0.68;    m.recAsymmetry = 0.48;  m.recWet = 0.11;  m.recClip = 1.28;
+            m.reproThreshold = 0.78;  m.reproAsymmetry = -0.38; m.reproWetBase = 0.07; m.reproWetPerFlux = 0.08;
+            m.wowSigma = 0.045e-2;    m.reelDeviation = 0.028e-2; m.capstanDeviation = 0.032e-2;
+            m.rollerDeviation = 0.024e-2; m.flutterSigma = 0.023e-2;
+            m.reelRadiusM = 0.090;    m.capstanDiameterM = 0.0127; m.rollerDiameterM = 0.036;
+            m.scrapeHz = 2900.0;      m.scrapeQ = 3.8;        m.scrapeSigmaSeconds = 130.0e-9;
+            m.weaveSigmaRadians = 1.6 * detail::kArcMinute;
+            m.electronicsNoiseDb = 3.5; m.humOffsetDb = 5.5;  m.hum2 = 0.55; m.hum3 = 0.22; m.hum4 = 0.14;
+            m.ampTopology = AmpTopology::VintageTubeClassA;
+            m.ampBandwidthHz = 28000.0;
+            return m;
+        case MachineModel::ConsumerReel:
+            m.trackWidthM = 1.09e-3;  m.trackPitchM = 2.13e-3;
+            m.reproGapM = 5.2e-6;     m.syncGapM = 12.0e-6;   m.nominalSpacingM = 0.65e-6;
+            m.bumpWavelengthM = 5.8e-3; m.bumpGainDb = 2.1;   m.bumpQ = 1.25;
+            m.dipGainDb = -0.9;       m.dipQ = 1.5;
+            m.inputIron = detail::Iron(14.0, 9.5, 0.04, 13000.0, -0.75);
+            m.outputIron = detail::Iron(16.0, 9.0, 0.04, 13000.0, -0.75);
+            m.recThreshold = 0.76;    m.recAsymmetry = 0.22;  m.recWet = 0.055; m.recClip = 1.40;
+            m.reproThreshold = 0.84;  m.reproAsymmetry = -0.18; m.reproWetBase = 0.035; m.reproWetPerFlux = 0.045;
+            m.wowSigma = 0.062e-2;    m.reelDeviation = 0.036e-2; m.capstanDeviation = 0.044e-2;
+            m.rollerDeviation = 0.032e-2; m.flutterSigma = 0.030e-2;
+            m.reelRadiusM = 0.064;    m.capstanDiameterM = 0.005; m.rollerDiameterM = 0.022;
+            m.scrapeHz = 2600.0;      m.scrapeQ = 3.5;        m.scrapeSigmaSeconds = 160.0e-9;
+            m.weaveSigmaRadians = 2.1 * detail::kArcMinute;
+            m.electronicsNoiseDb = 5.0; m.humOffsetDb = 6.5;  m.hum2 = 0.45; m.hum3 = 0.28; m.hum4 = 0.18;
+            m.ampTopology = AmpTopology::DiscreteTransformer;
+            m.ampBandwidthHz = 22000.0;
+            return m;
+        case MachineModel::OxideBus:
+            m.trackWidthM = 4.2e-3;   m.trackPitchM = 6.4e-3;
+            m.reproGapM = 3.0e-6;     m.syncGapM = 7.2e-6;    m.nominalSpacingM = 0.32e-6;
+            m.bumpWavelengthM = 5.4e-3; m.bumpGainDb = 2.0;   m.bumpQ = 1.3;
+            m.dipGainDb = -0.65;      m.dipQ = 1.6;
+            m.inputIron = detail::Iron(5.0, 12.5, 0.03, 16500.0, -0.25);
+            m.outputIron = detail::Iron(7.5, 11.8, 0.03, 16500.0, -0.25);
+            m.recThreshold = 0.86;    m.recAsymmetry = 0.18;  m.recWet = 0.030; m.recClip = 1.80;
+            m.reproThreshold = 0.96;  m.reproAsymmetry = -0.14; m.reproWetBase = 0.016; m.reproWetPerFlux = 0.025;
+            m.wowSigma = 0.024e-2;    m.reelDeviation = 0.012e-2; m.capstanDeviation = 0.026e-2;
+            m.rollerDeviation = 0.015e-2; m.flutterSigma = 0.018e-2;
+            m.reelRadiusM = 0.100;    m.capstanDiameterM = 0.012; m.rollerDiameterM = 0.034;
+            m.scrapeHz = 3600.0;      m.scrapeQ = 5.5;        m.scrapeSigmaSeconds = 52.0e-9;
+            m.weaveSigmaRadians = 0.65 * detail::kArcMinute;
+            m.electronicsNoiseDb = 0.5; m.humOffsetDb = -1.0; m.hum2 = 0.38; m.hum3 = 0.14; m.hum4 = 0.12;
+            m.ampTopology = AmpTopology::DiscreteTransformer;
+            m.ampBandwidthHz = 40000.0;
             return m;
         case MachineModel::Swiss24:
             break;
@@ -352,16 +460,18 @@ constexpr MachineSpec GetMachineSpec(MachineModel model) noexcept
     m.reproGapM = 3.0e-6;     m.syncGapM = 7.0e-6;    m.nominalSpacingM = 0.30e-6;
     m.bumpWavelengthM = 5.6e-3; m.bumpGainDb = 1.6;   m.bumpQ = 1.4;
     m.dipGainDb = -0.5;       m.dipQ = 1.7;
-    m.inputIron = detail::Iron(4.0, 20.0, 0.02);
-    m.outputIron = detail::Iron(6.0, 18.0, 0.02);
-    m.recThreshold = 0.65;    m.recAsymmetry = 0.22;  m.recWet = 0.06;  m.recClip = 1.35;
-    m.reproThreshold = 0.85;  m.reproAsymmetry = -0.18; m.reproWetBase = 0.04; m.reproWetPerFlux = 0.05;
-    m.wowSigma = 0.020e-2;    m.reelDeviation = 0.010e-2; m.capstanDeviation = 0.015e-2;
-    m.rollerDeviation = 0.010e-2; m.flutterSigma = 0.010e-2;
+    m.inputIron = detail::Iron(4.0, 14.5, 0.02, 18000.0, -0.20);
+    m.outputIron = detail::Iron(6.0, 13.0, 0.02, 18000.0, -0.20);
+    m.recThreshold = 1.05;    m.recAsymmetry = 0.14;  m.recWet = 0.015; m.recClip = 2.40;
+    m.reproThreshold = 1.15;  m.reproAsymmetry = -0.10; m.reproWetBase = 0.008; m.reproWetPerFlux = 0.014;
+    m.wowSigma = 0.020e-2;    m.reelDeviation = 0.010e-2; m.capstanDeviation = 0.024e-2;
+    m.rollerDeviation = 0.014e-2; m.flutterSigma = 0.016e-2;
     m.reelRadiusM = 0.100;    m.capstanDiameterM = 0.010; m.rollerDiameterM = 0.032;
     m.scrapeHz = 3800.0;      m.scrapeQ = 6.0;        m.scrapeSigmaSeconds = 40.0e-9;
     m.weaveSigmaRadians = 0.5 * detail::kArcMinute;
     m.electronicsNoiseDb = 0.0; m.humOffsetDb = 0.0;  m.hum2 = 0.35; m.hum3 = 0.10; m.hum4 = 0.12;
+    m.ampTopology = AmpTopology::DiscreteTransformer;
+    m.ampBandwidthHz = 44000.0;
     return m;
 }
 
@@ -588,9 +698,9 @@ inline Parameters SanitizeParameters(const Parameters& in) noexcept
     p.path        = detail::CleanEnum(in.path, SignalPath::Repro, d.path);
     p.engine      = detail::CleanEnum(in.engine, EngineMode::Behavioral, d.engine);
     p.speed       = detail::CleanEnum(in.speed, TapeSpeed::Ips3_75, d.speed);
-    p.formulation = detail::CleanEnum(in.formulation, TapeFormulation::Flux510, d.formulation);
+    p.formulation = detail::CleanEnum(in.formulation, TapeFormulation::Flux468, d.formulation);
     p.emphasis    = detail::CleanEnum(in.emphasis, EmphasisStandard::Iec2, d.emphasis);
-    p.machine     = detail::CleanEnum(in.machine, MachineModel::Broadcast, d.machine);
+    p.machine     = detail::CleanEnum(in.machine, MachineModel::OxideBus, d.machine);
     p.quality     = detail::CleanEnum(in.quality, QualityMode::Master, d.quality);
     p.solver      = detail::CleanEnum(in.solver, HysteresisSolver::Nr8, d.solver);
     p.stereo      = detail::CleanEnum(in.stereo, StereoMode::MidSide, d.stereo);
