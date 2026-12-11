@@ -5183,6 +5183,70 @@ void CheckExtendedArchetypesT89()
     }
 }
 
+void CheckVarispeedT90()
+{
+    constexpr double fs = 48000.0;
+    Parameters pDef = QuietParameters();
+    Parameters pOne = pDef;
+    pOne.varispeed = 1.0;
+
+    // 1.0 varispeed matches default output bit-for-bit.
+    {
+        const MachinePtr mDef = MakeMachine(fs, pDef);
+        const MachinePtr mOne = MakeMachine(fs, pOne);
+        double l0[256], r0[256], l1[256], r1[256];
+        for (int i = 0; i < 256; ++i)
+        {
+            l0[i] = r0[i] = l1[i] = r1[i] = 0.25 * std::sin(2.0 * kPi * 1000.0 * i / fs);
+        }
+        mDef->ProcessStereo(l0, r0, 256);
+        mOne->ProcessStereo(l1, r1, 256);
+        for (int i = 0; i < 256; ++i)
+        {
+            CHECK(l0[i] == l1[i] && r0[i] == r1[i]);
+        }
+    }
+
+    // 0.5x attenuates 12 kHz significantly more than 1.5x, even with autoCal = true.
+    {
+        Parameters pSlow = pDef, pFast = pDef;
+        pSlow.varispeed = 0.5;
+        pFast.varispeed = 1.5;
+        const double gSlow = MachineToneDb(*MakeMachine(fs, pSlow), fs, 12000.0, 0.1 * kZeroVu, 0.15);
+        const double gFast = MachineToneDb(*MakeMachine(fs, pFast), fs, 12000.0, 0.1 * kZeroVu, 0.15);
+        CHECK(gSlow < gFast - 1.5);
+    }
+
+    // Smooth continuous sweep across [0.5, 1.5] stays finite and click-free.
+    {
+        Parameters pSweep = pDef;
+        pSweep.wowFlutterDepth = 0.25;
+        const MachinePtr m = MakeMachine(fs, pSweep);
+        double prevL = 0.0;
+        double maxJump = 0.0;
+        for (int step = 0; step < 100; ++step)
+        {
+            pSweep.varispeed = 0.5 + 1.0 * (static_cast<double>(step) / 99.0);
+            m->SetParameters(pSweep);
+            double l[64], r[64];
+            for (int i = 0; i < 64; ++i)
+            {
+                const int idx = step * 64 + i;
+                l[i] = r[i] = 0.15 * std::sin(2.0 * kPi * 440.0 * idx / fs);
+            }
+            m->ProcessStereo(l, r, 64);
+            for (int i = 0; i < 64; ++i)
+            {
+                CHECK(std::isfinite(l[i]) && std::isfinite(r[i]));
+                if (step > 5)
+                    maxJump = std::max(maxJump, std::abs(l[i] - prevL));
+                prevL = l[i];
+            }
+        }
+        CHECK(maxJump < 0.08);
+    }
+}
+
 } // namespace
 
 int main()
@@ -5273,5 +5337,6 @@ int main()
     CheckInternalTelemetryT87();
     CheckCalibrationBenchmarksT88();
     CheckExtendedArchetypesT89();
+    CheckVarispeedT90();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Tape");
 }

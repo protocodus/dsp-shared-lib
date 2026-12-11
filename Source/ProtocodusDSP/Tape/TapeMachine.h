@@ -1103,7 +1103,8 @@ private:
         const MachineSpec& mc = machine_;
         const FormulationSpec form = GetFormulationSpec(p.formulation);
         const double fsOs = fs_ * static_cast<double>(plan_.factor);
-        const double speed = SpeedMetresPerSecond(p.speed);
+        const double nominalSpeed = SpeedMetresPerSecond(p.speed);
+        const double speed = nominalSpeed * p.varispeed;
         const bool tape = tapeInPath_;
         const bool isSync = p.path == SignalPath::Sync;
         // Component spread: TrueStereo between left and right, MidSide
@@ -1223,7 +1224,7 @@ private:
         {
             g.refCoatingM = form.coatingThicknessM;
             g.refGapM = pathGap;
-            g.refSpeed = speed;
+            g.refSpeed = nominalSpeed;
         }
         else
         {

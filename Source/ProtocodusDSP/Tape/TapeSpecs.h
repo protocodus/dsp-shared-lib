@@ -182,6 +182,7 @@ struct Parameters
     bool             transportRun       = true;  // false engages the brake
     double           stopSeconds        = 0.6;   // [0.05, 4], capped by the brake buffer
     double           startSeconds       = 0.35;  // [0.05, 4]
+    double           varispeed          = 1.0;   // [0.5, 1.5] continuous capstan speed multiplier
     std::uint64_t    seed               = 0;     // 0 = the fixed seeds of 0.27.1
 };
 
@@ -741,6 +742,7 @@ inline Parameters SanitizeParameters(const Parameters& in) noexcept
     p.chew                 = detail::CleanParameter(in.chew, 0.0, 1.0, d.chew);
     p.stopSeconds          = detail::CleanParameter(in.stopSeconds, 0.05, 4.0, d.stopSeconds);
     p.startSeconds         = detail::CleanParameter(in.startSeconds, 0.05, 4.0, d.startSeconds);
+    p.varispeed            = detail::CleanParameter(in.varispeed, 0.5, 1.5, d.varispeed);
     return p;
 }
 
