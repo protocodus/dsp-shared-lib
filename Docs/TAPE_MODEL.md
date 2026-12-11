@@ -791,6 +791,13 @@ band's ceiling is 1.10 times `hfClipThreshold` (10 kHz squash within 1.3 dB
 of the self-erasure pole's from 7.5 to 30 in/s). Until then Eco reached 3 %
 about 10 dB early, so one patch sounded far more driven at Eco.
 
+Since 0.31.1 its small-signal treble follows the Physical engine's too: the
+shapers' output passes a one-pole low-pass at `SelfErasure`'s resting corner
+(matched to the analogue pole at 10 kHz, since at 30 in/s the corner is near
+Eco's Nyquist) and then `OverbiasShelf`. Eco minus Physical at -40 VU is
+within 0.5 dB from 5 to 16 kHz at every speed and bias (T88); it was 2.6 dB
+bright at 16 kHz at 15 in/s, 6 dB at 7.5 and 11 dB at 3.75.
+
 ### 5.7 Loss FIR (`WallaceLoss`, `LossFir`, 1x)
 
 **Wallace's three factors**, zero-phase and real:

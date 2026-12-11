@@ -1006,6 +1006,7 @@ void CheckLatencyT06()
                 const int transport = static_cast<int>(std::ceil(0.002 * rates[r])) + 4;
                 const int expected = oversampler[t][r] + (k == 0 ? 0 : loss[r] + transport);
                 CHECK(tape->LatencySamples() == expected);
+                CHECK(TapeMachine::LatencySamples(p, rates[r]) == expected);
                 CHECK(tape->LatencySamples() <= TapeMachine::kMaxLatencySamples);
                 CHECK(tape->OversamplingFactor() == tape->Plan().factor);
                 excess[r][t][k] = MachineGroupDelay(*tape, rates[r], 1000.0, expected) - expected;
@@ -4448,10 +4449,9 @@ void CheckMixT75()
         }
         std::printf("T75 mix 0.5, tier %d: %.2f dB at 20 kHz, between %.2f and %.2f dB from 250 Hz; off 0.5 |1 + H| by %.3f dB\n",
                     static_cast<int>(quality), last, low, high, worst);
-        if (quality == QualityMode::Eco)
-            CHECK(low > -0.5 && high < 0.5);
-        else
-            CHECK(worst < (quality == QualityMode::Master ? 0.15 : 0.5) && last < -0.5 && last > -2.0);
+        // Eco carries the self-erasure pole's resting corner since 0.31.1
+        // and is held to the same sum as Studio (it was flat to 0.5 dB).
+        CHECK(worst < (quality == QualityMode::Master ? 0.15 : 0.5) && last < -0.5 && last > -2.0);
     }
 }
 
@@ -5103,6 +5103,27 @@ void CheckCalibrationBenchmarksT88()
                 molVu[0], molVu[1], molVu[2], molVu[3], ecoOff);
     CHECK(molVu[0] > 5.0 && molVu[0] < molVu[1] - 1.5 && molVu[1] < molVu[2] - 1.0 && molVu[2] < molVu[3] - 1.0);
     CHECK(ecoOff < 0.75);
+
+    // 5. A tier is a matter of accuracy, not of tone: Eco's small-signal
+    // treble follows the Jiles-Atherton engine's at every speed and bias,
+    // through the self-erasure pole's resting corner and the overbias shelf.
+    // (Until 0.31.1 Eco had neither: 2.6 dB brighter at 16 kHz at 15 in/s,
+    // 6 dB at 7.5 and 11 dB at 3.75.)
+    double trebleOff = 0.0;
+    for (const TapeSpeed speed : { TapeSpeed::Ips3_75, TapeSpeed::Ips7_5, TapeSpeed::Ips15, TapeSpeed::Ips30 })
+        for (const double bias : { -0.6, 0.0, 0.6 })
+            for (const double f : { 5000.0, 10000.0, 16000.0 })
+            {
+                Parameters p = QuietParameters();
+                p.speed = speed;
+                p.bias = bias;
+                const double physical = MachineToneDb(*MakeMachine(fs, p), fs, f, 0.01 * kZeroVu, 0.1);
+                p.engine = EngineMode::Behavioral;
+                p.quality = QualityMode::Eco;
+                trebleOff = std::fmax(trebleOff, std::fabs(MachineToneDb(*MakeMachine(fs, p), fs, f, 0.01 * kZeroVu, 0.1) - physical));
+            }
+    std::printf("T88 Eco's level at 5, 10 and 16 kHz, -40 VU, every speed, bias -0.6 to +0.6: within %.2f dB of the Jiles-Atherton engine's\n", trebleOff);
+    CHECK(trebleOff < 0.75);
 }
 
 // T89: expanded codename archetypes (SwissMaster, Tube351) and classic reels (Flux400, Flux468).

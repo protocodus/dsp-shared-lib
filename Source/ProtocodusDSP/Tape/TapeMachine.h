@@ -1036,15 +1036,20 @@ public:
     // the self-erasure pole, and in the Behavioral engine the HF split's
     // allpass, which holds the band below the split back by 1 / (pi f_split)
     // (84 us at 15 in/s).
-    int LatencySamples() const noexcept
+    int LatencySamples() const noexcept { return LatencySamples(params_, fs_); }
+
+    // The same figure for settings no machine holds yet: what a host is told
+    // before the change is made, and what a bypass delays its dry signal by.
+    static int LatencySamples(const Parameters& p, double fs) noexcept
     {
-        if (params_.path == SignalPath::Thru)
+        if (p.path == SignalPath::Thru)
             return 0;
-        const QualityPlan plan = ResolveQualityPlan(params_.engine, params_.quality, params_.solver, fs_);
+        fs = math::Max(8000.0, fs); // as Prepare holds it
+        const QualityPlan plan = ResolveQualityPlan(p.engine, p.quality, p.solver, fs);
         const int oversampler = OversamplerLatency(plan);
-        if (params_.path == SignalPath::Input)
+        if (p.path == SignalPath::Input)
             return oversampler;
-        return oversampler + (plan.lossTaps - 1) / 2 + TransportLatency(fs_);
+        return oversampler + (plan.lossTaps - 1) / 2 + TransportLatency(fs);
     }
 
     double VuDecibelsLeft() const noexcept { return vu_.Decibels(0); }
@@ -1854,12 +1859,14 @@ private:
                     y = detail::Gate(y);
 
                     math::Double2 z = behavioral_.Process(y);
+                    z = overbias_.ProcessNoFlush(z);
 
                     z = emphasis_.deHF.ProcessNoFlush(z);
                     if (lf)
                         z = emphasis_.deLF.ProcessNoFlush(z * midInv);
                     work[i] = z;
                 }
+                overbias_.Flush();
             }
             emphasis_.preHF.Flush();
             emphasis_.deHF.Flush();

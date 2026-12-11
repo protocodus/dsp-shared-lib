@@ -1214,6 +1214,7 @@ struct BehavioralSaturator
     ComplementarySplit3T<math::Double2> hfSplit;
     BandPassSplit2T<math::Double2>      bpSplit1;
     BandPassSplit2T<math::Double2>      bpSplit2;
+    filters::OnePolePair                restPole;
     double hfClipThreshold = 0.85;
     double saturationMs = 1.0;
     double polyC3 = 0.12;
@@ -1253,6 +1254,16 @@ struct BehavioralSaturator
         // output. Without it Eco reached 3 % about 10 dB early.
         driveScale = 0.3126 * math::Pow(spec.saturationMs, 0.367);
         outScale = 1.0 / driveScale;
+        // SelfErasure's pole where it rests (its f_0): the Jiles-Atherton
+        // engine plays every signal through it, so without it Eco was the
+        // brighter tier (1.0 dB at 10 kHz and 2.5 dB at 16 kHz at 15 in/s).
+        // Its coefficient matches the analogue pole at 10 kHz and not at
+        // the corner: at 30 in/s the corner is near Eco's Nyquist, where
+        // matching it there would leave the audio band untouched.
+        const double cornerHz = math::Clamp(spec.solCorner15IpsHz - 4500.0 * bias, 7500.0, 28000.0)
+                              * SpeedMetresPerSecond(speed) / 0.381;
+        const double g = math::Tan(math::kPi * math::Min(10000.0, 0.45 * fsOs) / fsOs) * cornerHz / 10000.0;
+        restPole.SetPrewarped(math::Double2::Splat(g));
     }
 
     void Reset() noexcept
@@ -1260,6 +1271,7 @@ struct BehavioralSaturator
         hfSplit.Reset();
         bpSplit1.Reset();
         bpSplit2.Reset();
+        restPole.Reset();
     }
 
     inline math::Double2 Process(math::Double2 x) noexcept
@@ -1278,7 +1290,7 @@ struct BehavioralSaturator
         bpSplit2.Process(y, bp2, n2);
         y = n2 + SoftClipP4(bp2, saturationMs * 0.85, 0.08);
 
-        return PolyAtanClip(y, saturationMs * 1.15, polyC3, polyC5) * outScale;
+        return restPole.Low(PolyAtanClip(y, saturationMs * 1.15, polyC3, polyC5) * outScale);
     }
 };
 
