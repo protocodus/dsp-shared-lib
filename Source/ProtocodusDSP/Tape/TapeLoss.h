@@ -218,48 +218,111 @@ struct EnvelopeFollowerT
 
 using EnvelopeFollower = EnvelopeFollowerT<double>;
 
-// Record pre-emphasis and its exact reciprocal, from GetEmphasisSpec's time
-// constants: NAB, IEC1 and IEC2 at four speeds.
+// The three corners of the record equaliser's HF sections: the coating's
+// thickness loss, the standard's turnover and the self-erasure pole at rest.
+struct EmphasisHfCorners
+{
+    double thicknessHz = 0.0, turnoverHz = 0.0, erasureRestHz = 0.0;
+
+    bool operator==(const EmphasisHfCorners& o) const noexcept
+    {
+        return thicknessHz == o.thicknessHz && turnoverHz == o.turnoverHz && erasureRestHz == o.erasureRestHz;
+    }
+    bool operator!=(const EmphasisHfCorners& o) const noexcept { return !(*this == o); }
+};
+
+// The record equaliser and the playback equaliser, from GetEmphasisSpec's
+// time constants: NAB, IEC1 and IEC2 at four speeds.
+//
+// A standard fixes the flux on the tape for a flat input: flat to its
+// turnover f_std and falling above it. The flux a coating leaves is its
+// magnetisation less the thickness loss, which Wallace's (1 - e^-kd) / kd is
+// within 1 dB of a pole at f_T = v / (2 pi d). So the magnetisation an
+// aligned machine asks of the oxide, and the drive it gives it, is
+//
+//   E(f) = (1 + j f / f_T) / (1 + j f / f_std)        preHF
+//
+// and what plays back from that magnetisation is 1 / E, deHF: the two
+// cancel, and between them the oxide works at the level the standard and
+// the coating put it at. At 15 in/s on a 14 um coating f_T is 4.3 kHz and
+// NAB's f_std 3.2 kHz, so the oxide is driven 2.2 dB less at 10 kHz than at
+// 1 kHz; at 7.5 in/s f_T halves and it is driven 2.7 dB more, which is why
+// the slow speeds run out of treble first. Until 0.32.0 the zero sat at the
+// standard's own turnover with a pole at 38 kHz, 10.4 dB more at 10 kHz at
+// 15 in/s, and the treble saturated about 4 dB early against the tape
+// makers' sheets (T91).
+//
+// eraseMakeUp is the rest of the record equaliser: it makes up what the
+// oxide's self-erasure takes at rest (SelfErasure's pole at f_se), so an
+// aligned machine plays back flat. [estimate] It makes up 6 dB at most, a
+// pole one octave above f_se (or 0.42 of the oversampled rate where that is
+// lower): that leaves 7.5 in/s 2.1 dB down at 16 kHz and 15 in/s 0.7 dB,
+// about where studio machines' specifications put them. Nothing on playback
+// undoes it; the oxide does.
 template <typename T>
 struct EmphasisFilterT
 {
-    detail::Section<T>     preLF, preHF, deLF, deHF;
+    detail::Section<T>     preLF, preHF, eraseMakeUp, deLF, deHF;
     detail::BiquadState<T> hfRecordTrim;
     bool                   hasLf   = false; // the 3180 us section is in circuit
     bool                   hasTrim = false; // the HF record trim is off 0 dB
 
+    static EmphasisHfCorners CornersFor(TapeSpeed speed, EmphasisStandard std, double coatingThicknessM,
+                                double erasureRestHz) noexcept
+    {
+        return { ThicknessCornerHz(speed, coatingThicknessM), GetEmphasisSpec(std, speed).hfTurnoverHz, erasureRestHz };
+    }
+
     // Coefficients only: the filters keep their state, so a change while
     // playing does not click. Reset() clears it.
-    void Configure(double fsOs, TapeSpeed speed, EmphasisStandard std, double hfRecordDial) noexcept
+    void Configure(double fsOs, TapeSpeed speed, EmphasisStandard std, double hfRecordDial,
+                   double coatingThicknessM, double erasureRestHz) noexcept
+    {
+        ConfigureLf(fsOs, speed, std, hfRecordDial);
+        ConfigureHf(fsOs, CornersFor(speed, std, coatingThicknessM, erasureRestHz));
+    }
+
+    // The 3180 us section and the HF record trim.
+    void ConfigureLf(double fsOs, TapeSpeed speed, EmphasisStandard std, double hfRecordDial) noexcept
     {
         // [estimate] +/-4 dB HF record EQ calibration trim around 6.5 kHz
         const double recGainDb = (hfRecordDial - 5.0) * 0.8;
         hfRecordTrim.c.SetHighShelf(fsOs, 6500.0, recGainDb, 0.707);
         hasTrim = recGainDb != 0.0;
 
-        // [estimate, as 0.27.1] The HF zero is closed by a pole at 38 kHz,
-        // or 0.42 of the rate if that is lower.
-        const double fPole = math::Min(38000.0, fsOs * 0.42);
         const EmphasisSpec spec = GetEmphasisSpec(std, speed);
         hasLf = spec.hasLf;
         if (spec.hasLf)
             preLF.c.SetPreEmphasisPoleZero(fsOs, spec.lfZeroHz, spec.lfPoleHz);
         else
             preLF.c.SetUnity();
-        preHF.c.SetPreEmphasisPoleZero(fsOs, spec.hfZeroHz, fPole);
-
         deLF.c.SetReciprocalOf(preLF.c);
+    }
+
+    // preHF, its reciprocal and the make-up. A step of these corners under
+    // signal is heard: the sections between preHF and deHF delay the tape,
+    // so for that long the two do not cancel. The machine glides them.
+    void ConfigureHf(double fsOs, const EmphasisHfCorners& hf) noexcept
+    {
+        preHF.c.SetPreEmphasisPoleZero(fsOs, hf.thicknessHz, hf.turnoverHz);
+        eraseMakeUp.c.SetPreEmphasisPoleZero(fsOs, hf.erasureRestHz, math::Min(2.0 * hf.erasureRestHz, 0.42 * fsOs));
         deHF.c.SetReciprocalOf(preHF.c);
     }
 
     void Reset() noexcept
     {
-        preLF.Reset(); preHF.Reset(); deLF.Reset(); deHF.Reset(); hfRecordTrim.Reset();
+        preLF.Reset(); preHF.Reset(); eraseMakeUp.Reset(); deLF.Reset(); deHF.Reset(); hfRecordTrim.Reset();
+    }
+
+    // The pole that stands for the thickness loss of a coating d thick.
+    static double ThicknessCornerHz(TapeSpeed speed, double coatingThicknessM) noexcept
+    {
+        return SpeedMetresPerSecond(speed) / (math::kTwoPi * coatingThicknessM);
     }
 
     inline T ProcessPre(T x) noexcept
     {
-        return hfRecordTrim.Process(preHF.Process(preLF.Process(x)));
+        return hfRecordTrim.Process(eraseMakeUp.Process(preHF.Process(preLF.Process(x))));
     }
 
     inline T ProcessDe(T x) noexcept

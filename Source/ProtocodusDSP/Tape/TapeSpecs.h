@@ -240,10 +240,34 @@ inline bool ParametersEqual(const Parameters& a, const Parameters& b) noexcept
         && a.seed == b.seed;
 }
 
-// Aligns 0 VU (-18 dBFS) into the linear-to-warm knee of TapeMachine's oxide core
-// [calibrated against published 1 kHz 3% THD MOL specs]. Standalone JilesAthertonCore
-// keeps 2.8 for backwards compatibility with earlier unit tests.
-constexpr double kCalibratedOxideDriveScale = 0.3525;
+// The record signal's level in the oxide's field units: it puts the 3 % MOL
+// at 1 kHz, 15 in/s, where the formulations' sheets have it over 0 VU
+// (-18 dBFS), given their M_s and a below. [fit] Re-pinned in 0.32.0 for the
+// sheared curve (kOxideDemagnetising) so each MOL stays where 0.31.1 had it
+// (T88). Standalone JilesAthertonCore keeps 2.8, as its unit tests expect.
+constexpr double kCalibratedOxideDriveScale = 3.402;
+
+// The coating's demagnetising field, N M_s / a in the Langevin curve's
+// units: TapeMachine's oxide sees H - N M, a negative mean-field alpha.
+// With AC bias the recording follows the anhysteretic curve, and the
+// coating's own field shears that curve: nearly straight to most of the way
+// up, then a short knee, which is the shape a tape's distortion against
+// level has. [fit to spec] 20, with FormulationSpec::coercivityK four times
+// 0.31.1's, is the least-squares fit to RMG SM 468's sheet at 38 cm/s
+// (third harmonic 0.12 % at the reference level, 0.28 % 4 dB above it, 1 %
+// 3.5 dB under the 3 % MOL, about 10 % 2.6 dB over it): 1.7 dB rms over the
+// sheet's ten points, where 0.31.1's weak positive coupling was 5.2 dB off
+// (twice the distortion at the reference level and 4.4 dB from 1 % to 3 %).
+constexpr double kOxideDemagnetising = 20.0;
+
+// The 3 % MOL at 1 kHz against speed, dB re 15 in/s. [spec] RMG SM 468:
+// 12.0, 12.0 and 7.5 dB over 320 nWb/m at 76, 38 and 19 cm/s, each at its
+// own recommended bias. [estimate] 9.5 cm/s takes the same step again; no
+// studio tape's sheet gives it.
+constexpr double SpeedMolDb(TapeSpeed speed) noexcept
+{
+    return speed == TapeSpeed::Ips7_5 ? -4.5 : (speed == TapeSpeed::Ips3_75 ? -9.0 : 0.0);
+}
 
 struct FormulationSpec
 {
@@ -262,25 +286,40 @@ struct FormulationSpec
     double solSensitivity = 0.90;      // HF-weighted envelope slope
 };
 
-// Formulation archetypes calibrated against published tape data sheets
-// (3M/Scotch 250 / 185 nWb class, Ampex 456 / 250 nWb class, Quantegy GP9 /
-// 355 nWb class, RTM SM900 / 510 nWb class) via clean-room black-box fit:
-// - Coating thickness: [spec] 12.7 um, 14.0 um, 16.0 um, 17.5 um.
-// - MOL @ 1 kHz (3% THD, 15 in/s NAB): +7.2, +10.0, +11.9, +13.6 dB VU.
+// Formulation archetypes after published tape data sheets (3M/Scotch 250 /
+// 185 nWb class, Ampex 456 / 250 nWb class, Quantegy GP9 / 355 nWb class,
+// RTM SM900 / 510 nWb class, Ampex 406 and RMG SM 468), by clean-room
+// black-box fit:
+// - Coating thickness: [spec] 12.7 um, 14.0 um, 16.0 um, 17.5 um, 13.5 um
+//   and 14.5 um.
+// - MOL @ 1 kHz (3% THD, 15 in/s NAB): +7.3, +10.0, +11.9, +13.8, +8.6 and
+//   +11.5 dB VU (T88, T89). [spec] The 468's is 1.5 dB over the 456's: their
+//   sheets give 12.0 dB over 320 nWb/m and 12.3 dB over 250 nWb/m (260 as
+//   the 468's sheet measures flux).
+// - saturationMs and anhystereticA: [fit, 0.32.0] re-pinned for the sheared
+//   curve (kOxideDemagnetising) to hold those MOLs. coercivityK: [fit to
+//   spec] four times 0.31.1's on every formulation, from the SM 468 sheet's
+//   knee (see kOxideDemagnetising); no other sheet here gives a knee, so the
+//   others take the 468's shape [sibling].
 // - 10 kHz overbias drop (bias = +1 re 0, 15 in/s): 2.0, 2.5, 3.5, 4.0 dB.
-// - 10 kHz SOL (3 dB compression, 15 in/s): ~+1.5, +4.5, +7.5, +10.5 dB VU.
+// - solSensitivity: [fit to spec] on the 468, the SM 468 sheet's treble
+//   ceilings at 7.5, 15 and 30 in/s (T91: each within 1 dB); the others keep
+//   0.31.1's ratios to it [sibling], which puts every formulation's 10 kHz
+//   ceiling within 0.5 dB of its own MOL3 at 15 in/s.
+// - hfClipThreshold (the Behavioral engine's HF ceiling): [fit] to the
+//   Jiles-Atherton engine's treble ceilings (BehavioralSaturator::HfCeiling).
 constexpr FormulationSpec GetFormulationSpec(TapeFormulation f) noexcept
 {
     switch (f)
     {
-        case TapeFormulation::Flux185: return { 0.72, 0.3300, 0.24, 0.72, 0.65, 0.00, 0.00, +3.0, 12.7e-6, 185.0, 1.06, 18500.0, 0.16 };
-        case TapeFormulation::Flux250: return { 1.00, 0.4800, 0.22, 0.75, 0.85, 0.12, 0.00,  0.0, 14.0e-6, 250.0, 1.88, 21000.0, 0.11 };
-        case TapeFormulation::Flux355: return { 1.35, 0.6460, 0.20, 0.80, 1.08, 0.20, 0.04, -2.0, 16.0e-6, 355.0, 3.05, 23000.0, 0.08 };
-        case TapeFormulation::Flux510: return { 1.78, 0.8975, 0.18, 0.84, 1.25, 0.28, 0.06, -3.5, 17.5e-6, 510.0, 3.66, 25500.0, 0.06 };
-        case TapeFormulation::Flux400: return { 0.86, 0.4020, 0.23, 0.74, 0.76, 0.06, 0.00, +1.2, 13.5e-6, 220.0, 1.48, 19800.0, 0.135 };
-        case TapeFormulation::Flux468: return { 0.96, 0.4550, 0.25, 0.77, 0.92, 0.14, 0.01, -1.0, 14.5e-6, 250.0, 2.25, 22200.0, 0.095 };
+        case TapeFormulation::Flux185: return { 0.790, 0.3623, 0.96, 0.72, 0.569, 0.00, 0.00, +3.0, 12.7e-6, 185.0, 1.06, 18500.0, 1.29 };
+        case TapeFormulation::Flux250: return { 1.00, 0.4800, 0.88, 0.75, 0.860, 0.12, 0.00,  0.0, 14.0e-6, 250.0, 1.88, 21000.0, 0.89 };
+        case TapeFormulation::Flux355: return { 1.224, 0.5858, 0.80, 0.80, 1.221, 0.20, 0.04, -2.0, 16.0e-6, 355.0, 3.05, 23000.0, 0.65 };
+        case TapeFormulation::Flux510: return { 1.508, 0.7604, 0.72, 0.84, 1.780, 0.28, 0.06, -3.5, 17.5e-6, 510.0, 3.66, 25500.0, 0.48 };
+        case TapeFormulation::Flux400: return { 0.883, 0.4128, 0.92, 0.74, 0.689, 0.06, 0.00, +1.2, 13.5e-6, 220.0, 1.48, 19800.0, 1.09 };
+        case TapeFormulation::Flux468: return { 1.200, 0.5689, 1.00, 0.77, 1.072, 0.14, 0.01, -1.0, 14.5e-6, 250.0, 2.25, 22200.0, 0.77 };
     }
-    return { 1.00, 0.4800, 0.22, 0.75, 0.85, 0.12, 0.00, 0.0, 14.0e-6, 250.0, 1.88, 21000.0, 0.11 };
+    return GetFormulationSpec(TapeFormulation::Flux250);
 }
 
 // A coupling transformer's magnetising branch (TapeHysteresis.h, IronPair) and winding silk.
@@ -530,15 +569,15 @@ constexpr MachineSpec GetMachineSpec(MachineModel model) noexcept
     return m;
 }
 
-// The record equaliser as EmphasisFilter realises it: what the record
-// current carries over a flat one. An optional LF boost (zero lfZeroHz,
-// bounded by a pole at lfPoleHz below it) and an HF zero at hfZeroHz. The
-// playback equaliser is its exact reciprocal.
+// An equalisation standard as EmphasisFilter realises it. An optional LF
+// boost in the record chain (zero lfZeroHz, bounded by a pole at lfPoleHz
+// below it) and the turnover of the flux the tape must carry for a flat
+// input: flat to hfTurnoverHz and falling above it.
 struct EmphasisSpec
 {
     double lfZeroHz;
     double lfPoleHz;
-    double hfZeroHz;
+    double hfTurnoverHz;
     bool   hasLf;
 };
 
@@ -549,31 +588,16 @@ constexpr double TurnoverHz(double tauSeconds) noexcept { return 1.0 / (math::kT
 // [estimate, as 0.27.1] The 3180 us shelf is bounded at 18 Hz.
 constexpr double kEmphasisLfBoundHz = 18.0;
 
-// The HF zero of the record current. A standard's time constant gives the
-// flux the tape must carry for a flat input: flat to 1 / (2 pi tau) and
-// falling above it. The current that leaves that flux is the flux curve
-// over the record loss, and the loss belongs to the speed, not to the
-// standard. The speed's reference constant (NAB's, where the machines are
-// calibrated: T88, T89) takes a zero at its own turnover; another constant
-// at the same speed asks for the reference current times the ratio of the
-// two flux curves, whose asymptote is a zero at f_ref^2 / f_std. So a
-// shorter constant (IEC1's 35 us against NAB's 50 at 38 cm/s) puts more HF
-// on the tape, saturates it sooner there and plays back with less hiss.
-constexpr double RecordZeroHz(double tauSeconds, double referenceTauSeconds) noexcept
-{
-    return TurnoverHz(referenceTauSeconds) * tauSeconds / referenceTauSeconds;
-}
-
 // [spec] NAB's 3180 us is a bass boost in the record chain (+3 dB at 50 Hz)
 // and the matching cut on playback, which is what it was for: playback hum.
-constexpr EmphasisSpec EmphasisWithLf(double hfZeroHz) noexcept
+constexpr EmphasisSpec EmphasisWithLf(double hfTauSeconds) noexcept
 {
-    return { TurnoverHz(3180.0e-6), kEmphasisLfBoundHz, hfZeroHz, true };
+    return { TurnoverHz(3180.0e-6), kEmphasisLfBoundHz, TurnoverHz(hfTauSeconds), true };
 }
 
-constexpr EmphasisSpec EmphasisHfOnly(double hfZeroHz) noexcept
+constexpr EmphasisSpec EmphasisHfOnly(double hfTauSeconds) noexcept
 {
-    return { 0.0, 0.0, hfZeroHz, false };
+    return { 0.0, 0.0, TurnoverHz(hfTauSeconds), false };
 }
 
 } // namespace detail
@@ -586,15 +610,13 @@ constexpr EmphasisSpec EmphasisHfOnly(double hfZeroHz) noexcept
 //   Nab      3180 + 90      3180 + 50     3180 + 50     17.5
 //   Iec1     3180 + 90      70            35            17.5
 //   Iec2     3180 + 120     3180 + 50     3180 + 50     17.5
-//
-// The reference constants are 90, 50, 50 and 17.5 us (RecordZeroHz).
 constexpr EmphasisSpec GetEmphasisSpec(EmphasisStandard standard, TapeSpeed speed) noexcept
 {
     // [spec] AES / IEC2 at 76 cm/s: 17.5 us, no LF constant. Every standard
     // takes it here, which is 0.27.1's contract; the IEC1 (CCIR) curve at
     // 30 in/s was 35 us.
     if (speed == TapeSpeed::Ips30)
-        return detail::EmphasisHfOnly(detail::RecordZeroHz(17.5e-6, 17.5e-6));
+        return detail::EmphasisHfOnly(17.5e-6);
 
     if (speed == TapeSpeed::Ips3_75)
     {
@@ -602,18 +624,18 @@ constexpr EmphasisSpec GetEmphasisSpec(EmphasisStandard standard, TapeSpeed spee
         // 9.5 cm/s, used here for the darker slow-speed alignment; IEC
         // 60094-1 and NAB at 3.75 in/s are 3180 + 90 us.
         if (standard == EmphasisStandard::Iec2)
-            return detail::EmphasisWithLf(detail::RecordZeroHz(120.0e-6, 90.0e-6));
+            return detail::EmphasisWithLf(120.0e-6);
         // [spec] IEC 60094-1 and NAB at 9.5 cm/s: 3180 + 90 us.
-        return detail::EmphasisWithLf(detail::RecordZeroHz(90.0e-6, 90.0e-6));
+        return detail::EmphasisWithLf(90.0e-6);
     }
 
     // [spec] IEC1 (CCIR): 70 us at 19 cm/s, 35 us at 38 cm/s, no LF constant.
     if (standard == EmphasisStandard::Iec1)
-        return detail::EmphasisHfOnly(detail::RecordZeroHz(speed == TapeSpeed::Ips7_5 ? 70.0e-6 : 35.0e-6, 50.0e-6));
+        return detail::EmphasisHfOnly(speed == TapeSpeed::Ips7_5 ? 70.0e-6 : 35.0e-6);
 
     // [spec] NAB (1965), which IEC 60094-1 names IEC2: 3180 + 50 us at 19
     // and 38 cm/s.
-    return detail::EmphasisWithLf(detail::RecordZeroHz(50.0e-6, 50.0e-6));
+    return detail::EmphasisWithLf(50.0e-6);
 }
 
 // What a quality setting resolves to. ResolveQualityPlan is the single place

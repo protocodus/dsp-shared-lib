@@ -898,8 +898,10 @@ struct ValueGlide
 // How a parameter change takes effect:
 // - Levels, mix, the modulation depths, tilt, transformer drive, azimuth and
 //   the noise trims glide.
-// - Bias, formulation, emphasis, head bump, calibration trims, crosstalk and
-//   mains retune in place and keep their state.
+// - Bias, formulation, head bump, calibration trims, crosstalk and mains
+//   retune in place and keep their state.
+// - The record equaliser's HF corners (speed, emphasis, coating) glide over
+//   20 ms, the playback equaliser with them.
 // - Everything that shapes the playback losses (speed, alignment, spacing,
 //   gap, coating, azimuth aperture, age, Sync or Repro) fades in over 20 ms.
 // - A change of topology (quality, engine, solver, machine, stereo mode,
@@ -1306,7 +1308,19 @@ private:
 
         // Record EQ. An aligned machine has its trims at 0 dB.
         const bool hadLf = emphasis_.hasLf, hadTrim = emphasis_.hasTrim;
-        emphasis_.Configure(fsOs, p.speed, p.emphasis, p.autoCal ? 5.0 : p.hfRecordTrim);
+        emphasis_.ConfigureLf(fsOs, p.speed, p.emphasis, p.autoCal ? 5.0 : p.hfRecordTrim);
+        // The HF sections glide to their corners at the control rate
+        // (ControlTick), from wherever they are.
+        const EmphasisHfCorners hf = EmphasisFilter::CornersFor(
+            p.speed, p.emphasis, form.coatingThicknessM,
+            SelfErasure::RestCornerHz(form.solCorner15IpsHz, 0.0, SpeedMetresPerSecond(p.speed)));
+        if (hf != emphHfTo_)
+        {
+            emphHfFrom_ = EmphasisHfNow();
+            emphHfTo_ = hf;
+            emphHfRamp_.Snap(0.0);
+            emphHfRamp_.Aim(1.0, rampTicks_);
+        }
         const EmphasisSpec emphSpec = GetEmphasisSpec(p.emphasis, p.speed);
         emphMidGain_ = emphSpec.hasLf ? (emphSpec.lfZeroHz / emphSpec.lfPoleHz) : 1.0;
         emphMidInv_  = 1.0 / emphMidGain_;
@@ -1322,7 +1336,8 @@ private:
         // Oxide.
         const double bias0 = math::Clamp(p.bias + offsets_[0].biasDelta, -1.0, 1.0);
         const double bias1 = math::Clamp(p.bias + offsets_[1].biasDelta, -1.0, 1.0);
-        hysteresis_.driveScale = kCalibratedOxideDriveScale;
+        hysteresis_.alpha = -kOxideDemagnetising * form.anhystereticA / form.saturationMs;
+        hysteresis_.driveScale = kCalibratedOxideDriveScale * math::DecibelsToGain(-SpeedMolDb(p.speed));
         hysteresis_.solver = plan_.solver;
         hysteresis_.Configure(form, bias0, bias1);
         hysteresisDc_.c.SetDcBlocker(fsOs, 3.0);
@@ -1410,11 +1425,13 @@ private:
         const double hissDb = -74.0 + p.hissDb + form.hissOffsetDb + AgeHissDb(p.age)
                             - 10.0 * math::Log10(mc.trackWidthM / 1.09e-3) + mc.electronicsNoiseDb
                             + 1.5 * math::Log2(0.381 / speed);
-        // [estimate] -66.9 dB is the grain's level in 0.30's NAB alignment
-        // (-58 dB times the 18 / 50.05 its inverted LF section scaled it by).
-        // The grain is the oxide's own and no longer follows the standard;
-        // the playback equaliser shapes it, as it does a tape's noise.
-        noise_.oxideGain = on * math::DecibelsToGain(-66.9 + form.hissOffsetDb);
+        // [estimate] The grain is the oxide's own and does not follow the
+        // standard; the playback equaliser shapes it, as it does a tape's
+        // noise. -73.0 dB keeps its A-weighted level after playback where
+        // 0.31 had it on the default machine (456 at 15 in/s, NAB): that
+        // was -66.9 dB under a playback equaliser that cut 10 dB at 10 kHz
+        // and now lifts 2 dB there (EmphasisFilterT).
+        noise_.oxideGain = on * math::DecibelsToGain(-73.0 + form.hissOffsetDb);
         noise_.hissGain  = on * math::DecibelsToGain(hissDb);
         noise_.mod1Gain  = on * math::DecibelsToGain(-34.0 + p.modulationNoiseDb);
         noise_.mod2Gain  = on * math::DecibelsToGain(-30.0 + p.modulationNoiseDb);
@@ -1472,6 +1489,8 @@ private:
         tilt_.Configure(fs_, tiltRamp_.value, tiltPivot_);
         tiltLive_ = tiltRamp_.value != 0.0;
         tiltTail_ = 0;
+        emphHfRamp_.Snap(1.0);
+        emphasis_.ConfigureHf(fs_ * static_cast<double>(plan_.factor), emphHfTo_);
         calLive_ = !calNeutral_;
         for (int i = 0; i < 4; ++i)
         {
@@ -1538,6 +1557,18 @@ private:
 
     bool MixLive() const noexcept { return mix_.target != 1.0 || mix_.current != 1.0; }
 
+    // The record equaliser's HF corners where their glide is now: each moves
+    // by equal ratios, and lands on its target exactly.
+    EmphasisHfCorners EmphasisHfNow() const noexcept
+    {
+        const double t = emphHfRamp_.value;
+        if (t >= 1.0)
+            return emphHfTo_;
+        const auto at = [t](double from, double to) { return from * math::Pow(to / from, t); };
+        return { at(emphHfFrom_.thicknessHz, emphHfTo_.thicknessHz), at(emphHfFrom_.turnoverHz, emphHfTo_.turnoverHz),
+                 at(emphHfFrom_.erasureRestHz, emphHfTo_.erasureRestHz) };
+    }
+
     // The control step, every 16 samples.
     void ControlTick(bool mono) noexcept
     {
@@ -1570,6 +1601,11 @@ private:
             // states still hold is far below anything.
             tiltLive_ = false;
             tilt_.Reset();
+        }
+        if (!emphHfRamp_.Settled())
+        {
+            emphHfRamp_.Next();
+            emphasis_.ConfigureHf(fs_ * static_cast<double>(plan_.factor), EmphasisHfNow());
         }
         bool calMoved = false;
         for (int i = 0; i < 4; ++i)
@@ -1825,7 +1861,7 @@ private:
                     math::Double2 y = work[i];
                     if (lf)
                         y = emphasis_.preLF.ProcessNoFlush(y) * midGain;
-                    y = emphasis_.preHF.ProcessNoFlush(y);
+                    y = emphasis_.eraseMakeUp.ProcessNoFlush(emphasis_.preHF.ProcessNoFlush(y));
                     if (trim)
                         y = emphasis_.hfRecordTrim.ProcessNoFlush(y);
                     if (grain)
@@ -1851,7 +1887,7 @@ private:
                     math::Double2 y = work[i];
                     if (lf)
                         y = emphasis_.preLF.ProcessNoFlush(y) * midGain;
-                    y = emphasis_.preHF.ProcessNoFlush(y);
+                    y = emphasis_.eraseMakeUp.ProcessNoFlush(emphasis_.preHF.ProcessNoFlush(y));
                     if (trim)
                         y = emphasis_.hfRecordTrim.ProcessNoFlush(y);
                     if (grain)
@@ -1869,6 +1905,7 @@ private:
                 overbias_.Flush();
             }
             emphasis_.preHF.Flush();
+            emphasis_.eraseMakeUp.Flush();
             emphasis_.deHF.Flush();
             if (lf)
             {
@@ -1951,6 +1988,8 @@ private:
     control::LinearRamp ironRamp_;
     TiltPair tilt_;
     control::LinearRamp tiltRamp_;
+    control::LinearRamp emphHfRamp_ { 1.0, 1.0, 0.0, 0 };
+    EmphasisHfCorners emphHfFrom_ {}, emphHfTo_ {};
     double tiltPivot_ = 800.0;
     bool tiltLive_ = false;
     int tiltTail_ = 0;

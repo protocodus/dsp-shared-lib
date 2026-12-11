@@ -276,10 +276,11 @@ struct Langevin
 // clamp acts; M is held to +/-1.25 M_s and flushed below 1e-18.
 struct HysteresisPair
 {
-    // [estimate] Weak mean-field coupling in these normalised units (M_s
-    // about 1, a about 0.5), 0.27.1's value: alpha M_s / a is 0.03, the
-    // order of published fits for tape oxides, and 1 - alpha phi2 stays
-    // above 0.95.
+    // The mean-field coupling in these normalised units (M_s about 1, a
+    // about 0.5). [estimate] This default is 0.27.1's weak positive value,
+    // alpha M_s / a of 0.03, which JilesAthertonCore keeps. TapeMachine
+    // sets the coating's demagnetising field instead, a negative alpha
+    // (kOxideDemagnetising, TapeSpecs.h).
     double alpha = 0.015;
     // [estimate] aligns 0 VU (-18 dBFS) into the linear-to-warm knee
     double driveScale = 2.8;
@@ -380,10 +381,63 @@ struct HysteresisPair
 
     // x is the record signal; returns the magnetisation M. The caller blocks
     // its DC and scales by outScale.
+    //
+    // With the demagnetising field the slope falls by the coating's whole
+    // shear inside a few a of field, and a sample whose field crosses that
+    // knee in one step leaves Newton's method no root it reaches in its
+    // count (T23: 20 kHz 4 dB over the 1 kHz MOL at 4x left 0.02 M_s). A
+    // lane whose field moves more than kMaxFieldStep is taken in equal
+    // parts, by itself: the other lane arrives when it would have alone and
+    // keeps exactly what it then had.
     inline math::Double2 Process(math::Double2 x) noexcept
     {
-        const math::Double2 zero = math::Double2::Splat(0.0);
         const math::Double2 h = x * driveScale;
+        const math::Double2 span = math::Abs(h - hPrev) * invA_;
+        if (span[0] <= kMaxFieldStep && span[1] <= kMaxFieldStep)
+            return Advance(h);
+
+        const int parts0 = PartsFor(span[0]), parts1 = PartsFor(span[1]);
+        const math::Double2 start = hPrev, whole = h - hPrev;
+        const math::Double2 zero = math::Double2::Splat(0.0);
+        for (int i = 1, most = parts0 > parts1 ? parts0 : parts1; i <= most; ++i)
+        {
+            // 1 on a lane that had arrived before this part.
+            const math::Double2 arrived = math::Double2::Of(i > parts0 ? 1.0 : 0.0, i > parts1 ? 1.0 : 0.0);
+            const math::Double2 along = math::Double2::Of(static_cast<double>(i) / parts0, static_cast<double>(i) / parts1);
+            const math::Double2 last = math::Double2::Of(i >= parts0 ? 1.0 : 0.0, i >= parts1 ? 1.0 : 0.0);
+            const math::Double2 target = math::SelectGreater(last, zero, h, math::MulAdd(start, whole, along));
+            const math::Double2 keep[8] = { m, hPrev, l0_, d0_, gLast_, trend_, deltaPrev_, reseat_ };
+            Advance(target);
+            m = math::SelectGreater(arrived, zero, keep[0], m);
+            hPrev = math::SelectGreater(arrived, zero, keep[1], hPrev);
+            l0_ = math::SelectGreater(arrived, zero, keep[2], l0_);
+            d0_ = math::SelectGreater(arrived, zero, keep[3], d0_);
+            gLast_ = math::SelectGreater(arrived, zero, keep[4], gLast_);
+            trend_ = math::SelectGreater(arrived, zero, keep[5], trend_);
+            deltaPrev_ = math::SelectGreater(arrived, zero, keep[6], deltaPrev_);
+            reseat_ = math::SelectGreater(arrived, zero, keep[7], reseat_);
+        }
+        return m;
+    }
+
+    // [measured, T23] Nr4 holds its 1e-6 M_s residual to field steps of 9 a
+    // (20 kHz at 4x, 6 dB over the alignment level); 6 a leaves a margin.
+    // Eight parts carry 20 kHz to 18 dB over it, beyond which the result is
+    // bounded and not exact.
+    static constexpr double kMaxFieldStep = 6.0;
+    static constexpr int kMaxParts = 8;
+
+private:
+    static int PartsFor(double span) noexcept
+    {
+        const int parts = static_cast<int>(span / kMaxFieldStep) + 1;
+        return parts < kMaxParts ? parts : kMaxParts;
+    }
+
+    // One step of the field to h.
+    inline math::Double2 Advance(math::Double2 h) noexcept
+    {
+        const math::Double2 zero = math::Double2::Splat(0.0);
         const math::Double2 dh = h - hPrev;
         const math::Double2 delta = math::SelectGreater(zero, dh, math::Double2::Splat(-1.0), math::Double2::Splat(1.0));
         math::Double2 next;
@@ -532,6 +586,7 @@ struct HysteresisPair
         return m;
     }
 
+public:
     double FieldNormalized() const noexcept
     {
         const double denom = math::Max(1.0, 2.5 * a[0]);
@@ -626,7 +681,14 @@ private:
 //   det = |HP_hf(drive)| * hfWeight + |drive| * (1 - hfWeight)
 //   env = follower(det), attack 2.5 ms, release 45 ms
 //   f_0 = Clamp(solCorner15IpsHz - 4500 bias, 7500, 28000) * (v / 0.381)
-//   f_c = Min(0.45 fsN, Max(f_0 * 4500 / 16500, f_0 / (1 + sensitivity env)))
+//   f_c = Min(0.45 fsN, Max(f_0 * 4500 / 16500, f_0 / sqrt(1 + (sensitivity env)^2)))
+//
+// The corner leaves f_0 as the square of the level and then falls in
+// proportion to it. Until 0.32.0 it was f_0 / (1 + sensitivity env), which
+// reaches the same slope but starts falling at once: with the sensitivity
+// the tape makers' treble ceilings ask (FormulationSpec::solSensitivity) it
+// took 0.9 dB at 16 kHz from a tone 12 dB under the alignment level, where
+// a tape is still linear.
 //
 // The filter is trapezoidal (its state is the integrator's own, so moving
 // the corner does not click), and its coefficient is refreshed every 16
@@ -650,8 +712,8 @@ struct SelfErasure
         hfDetect.Set(math::Min(2500.0 * speedScale, 0.42 * fsOs_), fsOs_);
         solSensitivity_ = math::Max(0.05, solSensitivity);
         hfWeight_ = math::Clamp(hfWeight, 0.0, 1.0);
-        baseHz_[0] = math::Clamp(solCorner15IpsHz - 4500.0 * biasLane0, 7500.0, 28000.0) * speedScale;
-        baseHz_[1] = math::Clamp(solCorner15IpsHz - 4500.0 * biasLane1, 7500.0, 28000.0) * speedScale;
+        baseHz_[0] = RestCornerHz(solCorner15IpsHz, biasLane0, speedMetresPerSecond);
+        baseHz_[1] = RestCornerHz(solCorner15IpsHz, biasLane1, speedMetresPerSecond);
         if (!running_)
             Snap();
     }
@@ -666,6 +728,12 @@ struct SelfErasure
 
     // The corner at rest, in Hz, for lane 0.
     double IdleCornerHz() const noexcept { return CornerHz(0, 0.0); }
+
+    // f_0: the corner at rest for a formulation, a bias and a speed.
+    static double RestCornerHz(double solCorner15IpsHz, double bias, double speedMetresPerSecond) noexcept
+    {
+        return math::Clamp(solCorner15IpsHz - 4500.0 * bias, 7500.0, 28000.0) * (speedMetresPerSecond / 0.381);
+    }
 
     double EnvelopePeak() const noexcept { return math::Max(envelope.env[0], envelope.env[1]); }
 
@@ -695,7 +763,8 @@ private:
     double CornerHz(int lane, double env) const noexcept
     {
         const double f0 = baseHz_[lane];
-        return math::Min(0.45 * fsOs_, math::Max(f0 * (4500.0 / 16500.0), f0 / (1.0 + solSensitivity_ * env)));
+        const double drive = solSensitivity_ * env;
+        return math::Min(0.45 * fsOs_, math::Max(f0 * (4500.0 / 16500.0), f0 / math::Sqrt(1.0 + drive * drive)));
     }
 
     math::Double2 StepFor(double env0, double env1) const noexcept
@@ -1237,6 +1306,27 @@ struct BehavioralSaturator
         return 1.0;
     }
 
+    // [fit to the Jiles-Atherton engine, 0.32.0] The HF band's ceiling
+    // against speed, over the drive's own speed term (SpeedMolDb). It
+    // centres the most a treble tone plays back at, for inputs to +18 VU,
+    // on that engine's: 10 kHz and the next tone the sheets give (16 kHz,
+    // 12.5 kHz at 7.5 in/s; 5 and 8 kHz at 3.75) come within 1.5 dB on the
+    // four higher-output formulations and 1.8 dB on all six. The spread
+    // between the two tones is the engine's: its ceiling is one level for
+    // the whole band, where the self-erasure pole takes more the higher
+    // the tone.
+    static constexpr double HfCeiling(TapeSpeed speed) noexcept
+    {
+        switch (speed)
+        {
+            case TapeSpeed::Ips3_75: return 0.358;
+            case TapeSpeed::Ips7_5:  return 0.365;
+            case TapeSpeed::Ips15:   return 0.346;
+            case TapeSpeed::Ips30:   return 0.500;
+        }
+        return 0.346;
+    }
+
     // Coefficients only; Reset() clears the state.
     void Configure(double fsOs, const FormulationSpec& spec, double bias, TapeSpeed speed) noexcept
     {
@@ -1244,15 +1334,15 @@ struct BehavioralSaturator
         hfSplit.Prepare(fsOs, math::Clamp(3800.0 * speedFactor * (1.0 - 0.18 * bias), 1800.0, 8500.0));
         bpSplit1.Configure(fsOs, 950.0, 1.1);
         bpSplit2.Configure(fsOs, 2800.0, 1.2);
-        hfClipThreshold = spec.hfClipThreshold * (1.0 - 0.22 * bias) * speedFactor;
+        hfClipThreshold = spec.hfClipThreshold * (1.0 - 0.22 * bias) * HfCeiling(speed);
         saturationMs = spec.saturationMs;
         polyC3 = spec.polyC3;
         polyC5 = spec.polyC5;
-        // [fit to the Jiles-Atherton engine, 0.31.0] The level into the
+        // [fit to the Jiles-Atherton engine, 0.32.0] The level into the
         // shapers that puts 3 % THD at 1 kHz where that engine has it on
-        // each formulation (T88: within 0.4 dB on all six), undone at the
-        // output. Without it Eco reached 3 % about 10 dB early.
-        driveScale = 0.3126 * math::Pow(spec.saturationMs, 0.367);
+        // each formulation and at each speed (T88 and T91: within 0.4 dB),
+        // undone at the output.
+        driveScale = 0.2825 * math::Pow(spec.saturationMs, 0.112) * math::DecibelsToGain(-SpeedMolDb(speed));
         outScale = 1.0 / driveScale;
         // SelfErasure's pole where it rests (its f_0): the Jiles-Atherton
         // engine plays every signal through it, so without it Eco was the

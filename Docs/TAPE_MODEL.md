@@ -447,7 +447,7 @@ struct MachineSpec
     double electronicsNoiseDb, humOffsetDb, hum2, hum3, hum4;
 };
 
-struct EmphasisSpec { double lfZeroHz, lfPoleHz, hfZeroHz; bool hasLf; };
+struct EmphasisSpec { double lfZeroHz, lfPoleHz, hfTurnoverHz; bool hasLf; };
 
 struct QualityPlan
 {
@@ -650,10 +650,58 @@ constant grows as speed falls, so the slower the tape, the more HF the record
 side must push into the oxide, and the earlier HF saturates. HF headroom
 against speed comes from this table and needs no extra stage.
 
+**Since 0.32.0** the HF section is the standard's flux curve over the
+coating's thickness loss, and the two paragraphs above on the HF zero and
+its 38 kHz pole no longer describe it. A standard fixes the flux for a flat
+input: flat to its turnover `f_std = 1 / (2 pi tau)` and falling above. The
+flux a coating `d` thick leaves is its magnetisation less the thickness loss,
+which Wallace's `(1 - e^-kd) / kd` is within 1 dB of a pole at
+`f_T = v / (2 pi d)`. So the drive an aligned machine gives the oxide is
+
+```
+E(f) = (1 + j f / f_T) / (1 + j f / f_std)          preHF; deHF is its exact reciprocal
+```
+
+At 15 in/s on 14 um, `f_T` is 4331 Hz against NAB's 3183 Hz: the oxide is
+driven 2.2 dB less at 10 kHz than at 1 kHz. At 7.5 in/s `f_T` halves and it
+is driven 2.7 dB more. The earlier zero at the turnover with a 38 kHz pole
+drove it 10.4 dB more at 10 kHz at 15 in/s, and the treble saturated about
+4 dB under the tape makers' sheets (T91).
+
+`eraseMakeUp`, record side only, makes up what the self-erasure pole takes at
+rest (5.5): a zero at that pole's resting corner `f_se` (bias 0, nominal
+speed) and a pole at `min(2 f_se, 0.42 fsN)` [estimate: 6 dB of make-up at
+most], so an aligned machine plays back flat to within the closing pole:
+0.7 dB down at 16 kHz at 15 in/s and 2.1 dB at 7.5 in/s. The three corners
+(`EmphasisHfCorners`) glide over 20 ms when speed, standard or coating
+changes (5.19).
+
 ### 5.4 Hysteresis (`HysteresisPair`, Nx, `Double2`)
 
 State per lane: magnetisation `M`, previous field `H_prev`. Field
 `H = driveScale * x` with `driveScale = 2.8` [estimate, as today].
+
+**Since 0.32.0** `TapeMachine` sets the coating's demagnetising field in
+place of the weak positive coupling: `alpha = -kOxideDemagnetising a / M_s`
+with `kOxideDemagnetising = 20`, and `coercivityK` four times 0.31.1's (the
+recording is nearly anhysteretic, as AC bias leaves it). The sheared curve is
+straight most of the way up and then turns over a short knee, the shape a
+tape's distortion against level has. Both are the least-squares fit to RMG
+SM 468's sheet at 15 in/s [fit to spec]: 1.7 dB rms over its ten points of
+third harmonic against level, where the earlier curve was 5.2 dB off (twice
+the sheet's distortion at reference level, and 4.4 dB from 1 % to 3 % where
+the sheet has 3.5). `driveScale` is `kCalibratedOxideDriveScale = 3.402`
+times `SpeedMolDb` undone ([spec] the sheet's 3 % MOL is 4.5 dB lower at
+7.5 in/s; [estimate] 9 dB at 3.75), and `M_s` and `a` are re-pinned so every
+formulation's MOL at 15 in/s stays where it was, except the 468's, which its
+sheet puts 1.5 dB over the 456's. `JilesAthertonCore` keeps 0.015 and 2.8.
+
+With the knee this short, a hot treble tone can move the field by many `a`
+in one sample, where Newton's four steps no longer converge (0.022 M_s left
+at 20 kHz, 12 dB over the alignment level, 4x). `Process` takes any lane's
+step larger than `kMaxFieldStep = 6 a` in up to `kMaxParts = 8` equal parts
+(T23: within 0.02 M_s of a 64 times finer path to 18 dB over, Nr4 and Nr8
+alike). Ordinary programme never takes the branch.
 
 **Equations** (Jiles-Atherton 1986, in the arrangement of Chowdhury 2019):
 
@@ -776,6 +824,16 @@ one `Tan` per lane per sample to one per lane per 16. Constants [estimate, as
 today], the speed scaling [estimate: self-demagnetisation depends on
 wavelength, so its corner frequency is proportional to speed].
 
+**Since 0.32.0** the corner is `f_0 / sqrt(1 + (sensitivity env)^2)`: it
+leaves `f_0` as the square of the level and then falls in proportion to it,
+where `f_0 / (1 + sensitivity env)` starts falling at once. The
+sensitivities are 8 times 0.31.1's [fit to spec]: on the 468 they put the
+most a 10 and a 16 kHz tone play back at within 1 dB of RMG SM 468's sheet at
+7.5, 15 and 30 in/s (T91), and the other formulations keep their ratios to it
+[sibling]. With the first-order law that sensitivity took 0.9 dB at 16 kHz
+from a tone 12 dB under the alignment level, where a tape is still linear.
+The record equaliser makes up the pole at rest (5.3).
+
 ### 5.6 Behavioral engine (Eco)
 
 Unchanged equations: `ComplementarySplit3` HF band through `SoftClipP4`, two
@@ -797,6 +855,16 @@ shapers' output passes a one-pole low-pass at `SelfErasure`'s resting corner
 Eco's Nyquist) and then `OverbiasShelf`. Eco minus Physical at -40 VU is
 within 0.5 dB from 5 to 16 kHz at every speed and bias (T88); it was 2.6 dB
 bright at 16 kHz at 15 in/s, 6 dB at 7.5 and 11 dB at 3.75.
+
+Since 0.32.0 it follows the refitted Physical engine [fit]: `driveScale =
+0.2825 * saturationMs^0.112` with `SpeedMolDb` undone (3 % THD at 1 kHz
+within 0.4 dB of that engine's on every formulation and at every speed, T88
+and T91), and the HF band's ceiling is `hfClipThreshold * HfCeiling(speed)`,
+which centres the most a treble tone plays back at on that engine's: within
+1.5 dB at 10 kHz and at the next tone the sheets give, on the four
+higher-output formulations (1.8 dB on all six). Its ceiling is one level for
+the whole band, so it sits about 1 dB under the Physical engine's at 10 kHz
+and 1 dB over it at 16 kHz.
 
 ### 5.7 Loss FIR (`WallaceLoss`, `LossFir`, 1x)
 
@@ -1127,7 +1195,7 @@ Equations as today, in `Double2`, with independent `math::Random` streams per
 lane (seeds as today when `Parameters::seed == 0`, else mixed from it).
 
 ```
-oxide grain (Nx, before the hysteresis)   -66.9 dB + hissOffset,  cubed uniform (0.30's level under NAB; the same for every standard since 0.31.0)
+oxide grain (Nx, before the hysteresis)   -73.0 dB + hissOffset,  cubed uniform (0.32.0: the level that keeps its A-weighted share after playback where -66.9 dB had it under 0.31's equaliser)
 hiss (1x)   -74 dB + hissDb + hissOffset(formulation) + 3 age - 10 log10(trackWidth / 1.09 mm) + electronicsNoiseDb
             + 1.5 * log2(0.381 / v) dB,  through a 9 kHz low-pass, scaled by TransportSpeed
 modulation noise (1x)   audio x band-limited noise, two bands (180 Hz, 2.4 kHz), -34 / -30 dB + modulationNoiseDb, as today
@@ -1172,7 +1240,8 @@ nothing, bit for bit** (existing test).
 | Class | Mechanism | Parameters |
 |---|---|---|
 | A. Smoothed scalars | per-sample one-pole or ramp | all gains, `mix`, `wowFlutterDepth`, `wowFlutterBalance`, `scrapeDepth`, `amFlutterDepth`, `tiltDb`, `compression` and its times, `transformerDrive`, `azimuthDegrees` (delay slew), noise and hum trims |
-| B. Coefficients, state kept | retune in place | `bias`, `formulation` (hysteresis parameters, `M` kept), `emphasis` and `hfRecordTrim` at fixed rate, head bump, calibration trims (state carry as today), `crosstalkDb`, `mainsHz` |
+| B. Coefficients, state kept | retune in place | `bias`, `formulation` (hysteresis parameters, `M` kept), the 3180 us section and `hfRecordTrim` at fixed rate, head bump, calibration trims (state carry as today), `crosstalkDb`, `mainsHz` |
+| B2. Record equaliser's HF corners | 20 ms glide at the control rate, by equal ratios (0.32.0) | what moves `f_T`, `f_std` or `f_se`: `speed`, `emphasis`, the formulation's coating and erasure corner |
 | C. Crossfaded bundle | 20 ms tap fade (5.7) | everything that feeds `A(f)`: `speed`, `autoCal`, spacing, gap, coating, azimuth aperture, `age`, Sync or Repro |
 | D. Topology | 5 ms fade to silence at a block boundary, reconfigure and clear the affected state, 5 ms fade in | `quality`, `engine`, `solver`, `machine`, `stereo`, Input against Sync/Repro |
 | E. Immediate | no fade | to or from `Thru` (existing test requires an exact pass-through at once) |
@@ -1198,6 +1267,11 @@ for AC-biased behaviour, as tagged today].
 | Flux250 | 1.00 | 0.48 | 0.22 | 0.75 | 0.85 | 0.12 | 0.00 | 0.0 | 14.0 | 250 |
 | Flux355 | 1.22 | 0.52 | 0.20 | 0.80 | 1.08 | 0.20 | 0.04 | -2.0 | 15.5 | 355 |
 | Flux510 | 1.38 | 0.56 | 0.18 | 0.84 | 1.25 | 0.28 | 0.06 | -3.5 | 17.0 | 510 |
+
+The code's table (`GetFormulationSpec`) has moved on from these rows: 0.30.0
+added Flux400 and Flux468 and re-fitted the levels, and 0.32.0 re-pinned
+`Ms`, `a`, `k` and the self-erasure sensitivities to the SM 468 sheet (5.4,
+5.5). Its header gives each column's source.
 
 Reference fluxivities [spec: the standard operating levels]. Coating
 thicknesses [estimate: studio tapes carry 0.5 to 0.7 mil of oxide, the
@@ -1275,13 +1349,13 @@ the lowest figures.
 | Constant | Value | Tag |
 |---|---|---|
 | 0 VU | -18 dBFS | [spec, as today] |
-| `alpha` | 0.015 | [reported] |
-| `driveScale` | 2.8 | [estimate, as today] |
+| `alpha` | 0.015 in `JilesAthertonCore`; `-kOxideDemagnetising a / M_s`, 20, in `TapeMachine` | [reported]; [fit to spec, 5.4] |
+| `driveScale` | 2.8 in `JilesAthertonCore`; 3.402 less `SpeedMolDb` in `TapeMachine` | [estimate]; [fit, 5.4] |
 | Series threshold for the Langevin function | 0.05 | [estimate: truncation below 1e-16 there] |
 | Effective gap factor | 1.12 | [reported: Westmijze] |
 | Spacing loss | 54.6 dB per wavelength | [reported: Wallace] |
 | Alignment ceiling | 24 dB | [estimate, 5.7] |
-| Self-erasure base corner, slope, floor | 16.5 kHz at 15 in/s, 1.2 per unit envelope, 4.5 kHz | [estimate, as today] |
+| Self-erasure base corner, slope, floor | 16.5 kHz at 15 in/s, 1.2 per unit envelope, 4.5 kHz (defaults; the formulations' own in 6.1) | [estimate, as today] |
 | Iron `beta` | 1/3 | [estimate, 5.2] |
 | Compressor knee, slow weight | 12 dB, 0.7 | [estimate, 5.11] |
 | Wow, flutter, weave, AM corners; leak | 0.5, 12, 1.5, 8 Hz; 0.1 Hz | [estimate] |
@@ -1409,6 +1483,13 @@ cross-correlation delay estimator, a `long double` Jiles-Atherton reference
 | T84 | `Reset()`: rings primed with noise, `Reset`, then an impulse, against a fresh instance; a render repeated after `Reset` | bit for bit | exact |
 | T85 | Float tails (existing check) extended to Physical, all machines, iron and bump included | exact zero at the end; no value under 1e-20; no underflow flag | exact |
 | T86 | Mono: `ProcessMono` against lane 0 of `ProcessStereo` with a silent right input, crosstalk off, Linked | bit for bit | exact |
+
+Added since the matrix was written: T88 and T89 (calibration and the added
+archetypes, 0.30.0), T90 (varispeed, 0.31.0) and T91 (0.32.0):
+
+| ID | Check | Reference | Bound |
+|---|---|---|---|
+| T91 | The oxide against RMG SM 468's sheet, MasterHalf on Flux468 at 7.5, 15 and 30 in/s: the 3 % MOL against speed, the 1 % level under it, the third harmonic 12 and 8 dB under it at 15 in/s, and the most a 10 kHz and a 16 kHz (12.5 kHz at 7.5 in/s) tone play back at; then Eco against Physical | the sheet [spec]; the Physical engine | levels 1 dB, distortion a quarter; Eco's MOL 0.75 dB and treble ceilings 1.5 dB |
 
 Build-level checks that must stay green: `ProtocodusDSPCxx17` (the Rack's
 flags, warnings as errors), `ProtocodusDSP.NoLoadTimeGlobals`,
