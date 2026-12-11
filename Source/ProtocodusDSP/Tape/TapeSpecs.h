@@ -375,8 +375,8 @@ constexpr IronSpec NoIron() noexcept { return { false, 0.0, 0.0, 0.0, 0.0, 0.0, 
 
 } // namespace detail
 
-// Every figure is an [estimate]; none was tuned by ear against a product.
-// Reasoning by group:
+// Every figure is an [estimate] unless its group says otherwise; none was
+// tuned by ear against a product. Reasoning by group:
 // - Track width and pitch: the order of each tape format's tracks. A 2 in
 //   24 track head is quoted between 0.037 and 0.043 in wide on 0.084 in
 //   centres, a 1/2 in 4 track at 0.070 in, a 1/4 in 2 track between 0.075
@@ -384,14 +384,43 @@ constexpr IronSpec NoIron() noexcept { return { false, 0.0, 0.0, 0.0, 0.0, 0.0, 
 // - Gaps: repro gaps of 100 to 200 microinches, record (sync) gaps of a
 //   quarter to half a mil.
 // - Spacing: a lapped head and clean tape sit a fraction of a micron apart.
-// - Head bump: Swiss24's are 0.27.1's 15 in/s values (68 Hz at 15 in/s is a
-//   5.6 mm wavelength); a wider pole face lowers the bump.
+// - Head bump: a wider pole face lowers the bump. Four machines' wavelengths
+//   (and Swiss24's gain) are set, with the Q, the dip and the rolloff ratio
+//   of HeadBump as they were, so that the whole machine's bass re 1 kHz
+//   meets a document (T92):
+//     Swiss24     +1.5 dB at 100 Hz and -2.5 dB at 40 Hz at 30 in/s
+//                 [reported, sibling: J. Endino's measured Studer A80 Mk II
+//                 24 track, endino.com/graphs; the same maker's 2 in head
+//                 one generation earlier]
+//     OpAmp24     -1 dB at 40 Hz at 30 in/s [reported: Endino's Otari
+//                 MTR-90 24 track "aligned in customary manner"]
+//     Tube351     inside +/-2 dB from 30 Hz at 15 in/s [spec: Ampex 351
+//                 manual, October 1959], set 1.5 dB down at 30 Hz
+//     Classic60s  inside +/-2 dB from 30 Hz at 15 in/s [spec: Ampex AG-440B,
+//                 Professional Audio Catalog 1970], set 1.5 dB down at 30 Hz
+//   Before 0.33.0 they were 5.6, 5.0, 6.2 and 6.9 mm, which put Swiss24 and
+//   OpAmp24 3.5 and 4 dB down at 40 Hz at 30 in/s and the two Ampex-like
+//   decks 2.5 and 2.0 dB down at 30 Hz. The other five are estimates.
 // - Iron: a good line transformer reaches about 1 % distortion at 20 to
 //   30 Hz near +20 dBu, 16 dB over a 0 VU of +4 dBu, which places the better
 //   knees; the 1960s archetype has smaller cores and more standing
 //   magnetisation.
 // - Electronics: Swiss24's rows are 0.27.1's constants. Op-amp stages are
-//   symmetrical (odd harmonics only) with a high, harder ceiling.
+//   symmetrical (odd harmonics only) with a high, harder ceiling. The
+//   asymmetry of the two VintageTubeClassA decks (Classic60s, Tube351) sets
+//   their second harmonic, which the makers' documents bound: "less than
+//   0.4 %" of a 500 Hz tone at peak record level, where the third reaches
+//   3 % [spec, sibling: Ampex Professional Audio Catalog 1970, MM-800, the
+//   same family's electronics], and "negligible; measured distortion is
+//   predominately third order" [spec: Ampex 351 manual, October 1959,
+//   p. 2-6]. It is linear in the asymmetry; these give 0.17 and 0.19 %
+//   there, half the limit [estimate of where under it: at the limit Tube351's
+//   second harmonic at 0 VU would be half its third, which is not
+//   negligible; here it is a quarter].
+//   Before 0.33.0 they were 0.42/-0.32 and 0.48/-0.38: 1.2 and 1.3 %.
+//   Their amplifier bandwidths (50 and 36 kHz; 30 and 28 until 0.33.0) are
+//   as low as keeps the whole machine inside the same documents' +/-2 dB:
+//   to 18 kHz at 15 in/s for Classic60s, to 15 kHz for Tube351 (T92).
 // - Transport: professional machines are specified at 0.02 to 0.04 %
 //   weighted peak wow and flutter at 15 in/s, older or smaller ones at 0.06
 //   to 0.1 %; each machine's rows sum to that order. Swiss24's reel radius
@@ -406,12 +435,12 @@ constexpr MachineSpec GetMachineSpec(MachineModel model) noexcept
         case MachineModel::Classic60s:
             m.trackWidthM = 1.78e-3;  m.trackPitchM = 3.30e-3;
             m.reproGapM = 4.5e-6;     m.syncGapM = 11.0e-6;   m.nominalSpacingM = 0.50e-6;
-            m.bumpWavelengthM = 6.9e-3; m.bumpGainDb = 2.2;   m.bumpQ = 1.2;
+            m.bumpWavelengthM = 8.0e-3; m.bumpGainDb = 2.2;   m.bumpQ = 1.2;
             m.dipGainDb = -0.8;       m.dipQ = 1.6;
             m.inputIron = detail::Iron(8.0, 12.0, 0.05, 15000.0, -0.45);
             m.outputIron = detail::Iron(11.0, 10.5, 0.05, 15000.0, -0.45);
-            m.recThreshold = 0.72;    m.recAsymmetry = 0.42;  m.recWet = 0.10;  m.recClip = 1.35;
-            m.reproThreshold = 0.85;  m.reproAsymmetry = -0.32; m.reproWetBase = 0.06; m.reproWetPerFlux = 0.07;
+            m.recThreshold = 0.72;    m.recAsymmetry = 0.063; m.recWet = 0.10;  m.recClip = 1.35;
+            m.reproThreshold = 0.85;  m.reproAsymmetry = -0.048; m.reproWetBase = 0.06; m.reproWetPerFlux = 0.07;
             m.wowSigma = 0.043e-2;    m.reelDeviation = 0.026e-2; m.capstanDeviation = 0.030e-2;
             m.rollerDeviation = 0.022e-2; m.flutterSigma = 0.022e-2;
             m.reelRadiusM = 0.090;    m.capstanDiameterM = 0.0127; m.rollerDiameterM = 0.038;
@@ -419,7 +448,7 @@ constexpr MachineSpec GetMachineSpec(MachineModel model) noexcept
             m.weaveSigmaRadians = 1.5 * detail::kArcMinute;
             m.electronicsNoiseDb = 4.0; m.humOffsetDb = 6.0;  m.hum2 = 0.50; m.hum3 = 0.25; m.hum4 = 0.15;
             m.ampTopology = AmpTopology::VintageTubeClassA;
-            m.ampBandwidthHz = 30000.0;
+            m.ampBandwidthHz = 50000.0;
             return m;
         case MachineModel::MasterHalf:
             m.trackWidthM = 5.0e-3;   m.trackPitchM = 7.0e-3;
@@ -442,7 +471,7 @@ constexpr MachineSpec GetMachineSpec(MachineModel model) noexcept
         case MachineModel::OpAmp24:
             m.trackWidthM = 1.09e-3;  m.trackPitchM = 2.13e-3;
             m.reproGapM = 2.8e-6;     m.syncGapM = 7.0e-6;    m.nominalSpacingM = 0.32e-6;
-            m.bumpWavelengthM = 5.0e-3; m.bumpGainDb = 1.4;   m.bumpQ = 1.5;
+            m.bumpWavelengthM = 11.2e-3; m.bumpGainDb = 1.4;  m.bumpQ = 1.5;
             m.dipGainDb = -0.4;       m.dipQ = 1.7;
             m.inputIron = detail::NoIron();
             m.outputIron = detail::NoIron();
@@ -496,12 +525,12 @@ constexpr MachineSpec GetMachineSpec(MachineModel model) noexcept
         case MachineModel::Tube351:
             m.trackWidthM = 2.08e-3;  m.trackPitchM = 4.2e-3;
             m.reproGapM = 3.8e-6;     m.syncGapM = 9.5e-6;    m.nominalSpacingM = 0.42e-6;
-            m.bumpWavelengthM = 6.2e-3; m.bumpGainDb = 2.4;   m.bumpQ = 1.15;
+            m.bumpWavelengthM = 8.0e-3; m.bumpGainDb = 2.4;   m.bumpQ = 1.15;
             m.dipGainDb = -0.85;      m.dipQ = 1.5;
             m.inputIron = detail::Iron(9.0, 11.0, 0.065, 14500.0, -0.55);
             m.outputIron = detail::Iron(12.0, 10.0, 0.065, 14500.0, -0.55);
-            m.recThreshold = 0.68;    m.recAsymmetry = 0.48;  m.recWet = 0.11;  m.recClip = 1.28;
-            m.reproThreshold = 0.78;  m.reproAsymmetry = -0.38; m.reproWetBase = 0.07; m.reproWetPerFlux = 0.08;
+            m.recThreshold = 0.68;    m.recAsymmetry = 0.072; m.recWet = 0.11;  m.recClip = 1.28;
+            m.reproThreshold = 0.78;  m.reproAsymmetry = -0.057; m.reproWetBase = 0.07; m.reproWetPerFlux = 0.08;
             m.wowSigma = 0.045e-2;    m.reelDeviation = 0.028e-2; m.capstanDeviation = 0.032e-2;
             m.rollerDeviation = 0.024e-2; m.flutterSigma = 0.023e-2;
             m.reelRadiusM = 0.090;    m.capstanDiameterM = 0.0127; m.rollerDiameterM = 0.036;
@@ -509,7 +538,7 @@ constexpr MachineSpec GetMachineSpec(MachineModel model) noexcept
             m.weaveSigmaRadians = 1.6 * detail::kArcMinute;
             m.electronicsNoiseDb = 3.5; m.humOffsetDb = 5.5;  m.hum2 = 0.55; m.hum3 = 0.22; m.hum4 = 0.14;
             m.ampTopology = AmpTopology::VintageTubeClassA;
-            m.ampBandwidthHz = 28000.0;
+            m.ampBandwidthHz = 36000.0;
             return m;
         case MachineModel::ConsumerReel:
             m.trackWidthM = 1.09e-3;  m.trackPitchM = 2.13e-3;
@@ -552,7 +581,7 @@ constexpr MachineSpec GetMachineSpec(MachineModel model) noexcept
     }
     m.trackWidthM = 1.09e-3;  m.trackPitchM = 2.13e-3;
     m.reproGapM = 3.0e-6;     m.syncGapM = 7.0e-6;    m.nominalSpacingM = 0.30e-6;
-    m.bumpWavelengthM = 5.6e-3; m.bumpGainDb = 1.6;   m.bumpQ = 1.4;
+    m.bumpWavelengthM = 7.1e-3; m.bumpGainDb = 2.1;   m.bumpQ = 1.4;
     m.dipGainDb = -0.5;       m.dipQ = 1.7;
     m.inputIron = detail::Iron(4.0, 14.5, 0.02, 18000.0, -0.20);
     m.outputIron = detail::Iron(6.0, 13.0, 0.02, 18000.0, -0.20);

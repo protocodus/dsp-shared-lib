@@ -3,7 +3,7 @@
 // harmonic symmetry, AC-biased Jiles-Atherton gain/compression, wow/flutter
 // bounds, and end-to-end TapeMachine processing (the 14 checks of 0.27.1),
 // then the verification matrix of Docs/TAPE_MODEL.md, section 7, row by row
-// (T02 to T86), and T88 to T91 beyond it.
+// (T02 to T86), and T88 to T92 beyond it.
 //
 // Where a measurement showed a bound of the matrix to be wrong, the bound
 // was corrected and the reason is written beside the check: T06, T12, T22,
@@ -113,7 +113,7 @@ void CheckEmphasisCurvesAndCancellation()
     // What the record equaliser is, from 0.32.0: the standard's flux curve
     // (a pole at its turnover) over the coating's thickness loss (a zero at
     // v / (2 pi d)), then the make-up of the oxide's self-erasure at rest (a
-    // zero at its corner, a pole an octave above). Playback is the first
+    // zero at its corner, a pole at kEraseMakeUpRatio times it). Playback is the first
     // part's reciprocal, so record then playback leaves the make-up alone.
     // Until 0.32.0 the HF zero sat at the reference turnover with a pole at
     // 38 kHz: 10.4 dB more into the oxide at 10 kHz at 15 in/s.
@@ -121,7 +121,7 @@ void CheckEmphasisCurvesAndCancellation()
     const auto thickness = [&](TapeSpeed spd) { return SpeedMetresPerSecond(spd) / (2.0 * kPi * coating); };
     const auto erasure = [](TapeSpeed spd) { return 21000.0 * SpeedMetresPerSecond(spd) / 0.381; };
     const auto makeUpDb = [&](double f, TapeSpeed spd) {
-        return analogMagDb(f, erasure(spd), std::min(2.0 * erasure(spd), 0.42 * fs));
+        return analogMagDb(f, erasure(spd), std::min(EmphasisFilter::kEraseMakeUpRatio * erasure(spd), 0.42 * fs));
     };
 
     // NAB 15 IPS: 3180 us (a record boost: zero 50.05 Hz, pole 18 Hz) + 50 us (3183.1 Hz).
@@ -960,7 +960,7 @@ void CheckEmphasisT05()
             for (double f : { 30.0, 100.0, 1000.0, 3183.1, 8000.0, 16000.0 })
             {
                 double expected = analogDb(f, thicknessHz, spec.hfTurnoverHz)
-                                + analogDb(f, erasureHz, std::min(2.0 * erasureHz, 0.42 * fs));
+                                + analogDb(f, erasureHz, std::min(EmphasisFilter::kEraseMakeUpRatio * erasureHz, 0.42 * fs));
                 if (spec.hasLf)
                     expected += analogDb(f, spec.lfZeroHz, spec.lfPoleHz);
                 worst = std::fmax(worst, std::fabs(ResponseAt(pre, f, fs).magnitudeDb - expected));
@@ -4216,7 +4216,7 @@ void CheckMasteringTransparencyT70()
         const double dcBlocker = Decibels(std::abs(0.5 * (1.0 + r) * (1.0 - z) / (1.0 - r * z)));
         const auto pole = [](double x, double corner) { return -10.0 * std::log10(1.0 + (x / corner) * (x / corner)); };
         return Decibels(f / std::hypot(f, 12.0)) + dcBlocker + HeadBumpDb(f, 0.762 / machine.bumpWavelengthM, machine)
-             + pole(f, 2.0 * form.solCorner15IpsHz * 0.762 / 0.381) + pole(f, machine.ampBandwidthHz);
+             + pole(f, EmphasisFilter::kEraseMakeUpRatio * form.solCorner15IpsHz * 0.762 / 0.381) + pole(f, machine.ampBandwidthHz);
     };
     double worst = 0.0, at20k = 0.0;
     const MachinePtr reference = MakeMachine(fs, p);
@@ -4273,7 +4273,9 @@ void CheckMasteringTransparencyT70()
 
 // T71: sweetening on Swiss24. Harmonics bloom with level, odd order from
 // the tape; the low end is thicker than the middle; the head bump lifts
-// 70 Hz by 1 to 2 dB.
+// 55 Hz by 1 to 2 dB. (It was read at 70 Hz until 0.33.0 fitted Swiss24's
+// bump to a measured machine, T92, which moved it from 68 to 54 Hz at
+// 15 in/s; 55 Hz holds whole periods in the window.)
 //
 // The matrix's 0.05 to 0.5 % THD at 0 VU is, as in T70, a figure the kept
 // gain staging puts 20 dB and more lower: at Swiss24's defaults 0 VU reads
@@ -4314,8 +4316,8 @@ void CheckSweeteningT71()
     }
     p = QuietParameters();
     const MachinePtr a = MakeMachine(fs, p), b = MakeMachine(fs, p);
-    const double bump = MachineToneDb(*a, fs, 70.0, 0.01 * kZeroVu, 0.6) - MachineToneDb(*b, fs, 1000.0, 0.01 * kZeroVu, 0.1);
-    std::printf("T71 Swiss24 head bump: 70 Hz stands %.2f dB over 1 kHz\n", bump);
+    const double bump = MachineToneDb(*a, fs, 55.0, 0.01 * kZeroVu, 0.6) - MachineToneDb(*b, fs, 1000.0, 0.01 * kZeroVu, 0.1);
+    std::printf("T71 Swiss24 head bump: 55 Hz stands %.2f dB over 1 kHz\n", bump);
     CHECK(bump > 1.0 && bump < 2.0);
 }
 
@@ -4472,16 +4474,17 @@ void CheckLinkedAndMidSideT74()
 // without a comb. The matrix asked for 0.1 dB of ripple to 20 kHz, which
 // would need the wet path to have no phase of its own. It has: on the
 // mastering machine the record equaliser makes up the 51 kHz self-erasure
-// pole to within the pole that closes it an octave above (0.32.0; before,
-// the erasure pole stood alone and the sum fell 2.1 dB), and with the
-// 42 kHz record amplifier the sum of that and the dry signal is
-// 0.5 |1 + H(f)|: flat through the middle and rolling smoothly to -0.6 dB
-// at 20 kHz. Every tier is held to that closed form, which a comb notch
-// could not meet: Master within 0.15 dB (measured 0.10), Studio and Eco
-// within 0.5 dB (measured 0.16 and 0.15). The closed form is the tape's,
-// not each tier's filters': Studio and Eco close the make-up at 0.42 of
-// their oversampled rate, below that octave, and their sections near
-// Nyquist do not follow the analogue ones, so they are the looser two.
+// pole to within the pole that closes it at kEraseMakeUpRatio times that
+// (0.32.0, an octave above until 0.33.0; before, the erasure pole stood
+// alone and the sum fell 2.1 dB), and with the 42 kHz record amplifier the
+// sum of that and the dry signal is 0.5 |1 + H(f)|: flat through the
+// middle and rolling smoothly to -0.4 dB at 20 kHz. Every tier is held to
+// that closed form, which a comb notch could not meet: Master within
+// 0.15 dB (measured 0.10), Studio and Eco within 0.5 dB (measured 0.20
+// and 0.40). The closed form is the tape's, not each tier's filters':
+// Studio and Eco close the make-up at 0.42 of their oversampled rate,
+// below the tape's 153 kHz, and their sections near Nyquist do not follow
+// the analogue ones, so they are the looser two.
 void CheckMixT75()
 {
     const double fs = 48000.0;
@@ -4524,7 +4527,7 @@ void CheckMixT75()
         p.mix = 0.5;
         p.flux = 0.0;
         const double solHz = GetFormulationSpec(p.formulation).solCorner15IpsHz * 0.762 / 0.381;
-        const double makeUpHz = 2.0 * solHz;
+        const double makeUpHz = EmphasisFilter::kEraseMakeUpRatio * solHz;
         const double ampHz = GetMachineSpec(p.machine).ampBandwidthHz;
         double worst = 0.0, low = 1.0e9, high = -1.0e9, last = 0.0;
         for (double f : { 250.0, 500.0, 1000.0, 2000.0, 3000.0, 4500.0, 6500.0, 9000.0, 12000.0, 14500.0, 17000.0, 18500.0, 20000.0 })
@@ -5286,7 +5289,7 @@ void CheckExtendedArchetypesT89()
         CHECK(m->IronFlux() > 0.0);
     }
 
-    // Tube351: strong 2nd-harmonic triode warmth on Input path relative to SwissMaster & MasterHalf.
+    // Tube351: more second harmonic on the Input path than SwissMaster (small since 0.33.0, T92).
     pT351.path = SignalPath::Input;
     pSm.path = SignalPath::Input;
     const auto ht = MachineHarmonics(*MakeMachine(fs, pT351), fs, 1000.0, 2.0 * kZeroVu);
@@ -5438,6 +5441,90 @@ void CheckTapeSheetT91()
                 100.0 * atReference, 100.0 * fourOver);
     CHECK(std::fabs(atReference - 0.0012) < 0.25 * 0.0012);
     CHECK(std::fabs(fourOver - 0.0028) < 0.25 * 0.0028);
+}
+
+// T92: the decks against their makers' documents and published response
+// curves, which 0.33.0 set four head bumps and two amplifiers to
+// (GetMachineSpec has the sources). Through the whole machine:
+//
+//   Swiss24     30 in/s: +1.5 dB at 100 Hz, -2.5 dB at 40 Hz re 1 kHz
+//               [reported, sibling: Endino's Studer A80 Mk II 24 track]
+//   OpAmp24     30 in/s: -1 dB at 40 Hz [reported: Endino's Otari MTR-90]
+//   Tube351     inside +/-2 dB from 30 Hz to 15 kHz at 15 in/s, 40 Hz to
+//               10 kHz at 7.5 in/s (+/-4 dB to 15 kHz) and 50 Hz to 7.5 kHz
+//               at 3.75 in/s [spec: Ampex 351 manual, October 1959]
+//   Classic60s  inside +/-2 dB from 30 Hz to 18 kHz at 15 in/s and 40 Hz to
+//               15 kHz at 7.5 in/s [spec: Ampex AG-440B, 1970 catalogue]
+//   Tube351 and Classic60s: second harmonic of 500 Hz under 0.4 % at peak
+//               record level, where the third reaches 3 % [spec, sibling:
+//               Ampex MM-800], and under the third at 0 VU [spec: the 351
+//               manual's "predominately third order"]
+//
+// The reported points are held within 0.5 dB. Before 0.33.0 Swiss24 and
+// OpAmp24 were 3.5 and 4 dB down at 40 Hz at 30 in/s, Tube351 2.5 dB down
+// at 30 Hz, Classic60s 2.7 dB down at 18 kHz at 15 in/s and 3.1 dB at
+// 15 kHz at 7.5 in/s, and the second harmonics 1.2 and 1.3 %.
+void CheckDeckDocumentsT92()
+{
+    const double fs = 48000.0;
+    // The level at f against 1 kHz's, in dB.
+    const auto bass = [&](MachineModel model, TapeSpeed speed, double f) {
+        Parameters p = QuietParameters();
+        p.machine = model;
+        p.speed = speed;
+        const double small = 0.1 * kZeroVu;
+        return MachineToneDb(*MakeMachine(fs, p), fs, f, small, 0.6) - MachineToneDb(*MakeMachine(fs, p), fs, 1000.0, small, 0.6);
+    };
+    const double swiss100 = bass(MachineModel::Swiss24, TapeSpeed::Ips30, 100.0), swiss40 = bass(MachineModel::Swiss24, TapeSpeed::Ips30, 40.0);
+    const double otari40 = bass(MachineModel::OpAmp24, TapeSpeed::Ips30, 40.0);
+    std::printf("T92 bass re 1 kHz at 30 in/s: Swiss24 %+.2f dB at 100 Hz (+1.5), %+.2f at 40 Hz (-2.5); OpAmp24 %+.2f at 40 Hz (-1.0)\n",
+                swiss100, swiss40, otari40);
+    CHECK(std::fabs(swiss100 - 1.5) < 0.5 && std::fabs(swiss40 + 2.5) < 0.5);
+    CHECK(std::fabs(otari40 + 1.0) < 0.5);
+
+    for (MachineModel model : { MachineModel::Tube351, MachineModel::Classic60s })
+    {
+        const char* name = model == MachineModel::Tube351 ? "Tube351" : "Classic60s";
+        const bool tube = model == MachineModel::Tube351;
+        struct Band { TapeSpeed speed; const char* name; double from, to, limit; };
+        const Band bands[] = { { TapeSpeed::Ips15, "15", 30.0, tube ? 15000.0 : 18000.0, 2.0 },
+                               { TapeSpeed::Ips7_5, "7.5", 40.0, tube ? 10000.0 : 15000.0, 2.0 },
+                               { TapeSpeed::Ips7_5, "7.5", 30.0, tube ? 15000.0 : 0.0, 4.0 },
+                               { TapeSpeed::Ips3_75, "3.75", 50.0, tube ? 7500.0 : 0.0, 2.0 } };
+        for (const Band& band : bands)
+        {
+            if (band.to == 0.0)
+                continue;
+            double low = 1.0e9, high = -1.0e9;
+            for (double f : { 30.0, 40.0, 50.0, 60.0, 80.0, 100.0, 150.0, 250.0, 500.0, 2000.0, 5000.0, 7500.0, 10000.0, 12500.0, 15000.0, 18000.0 })
+                if (f >= band.from && f <= band.to)
+                {
+                    const double db = bass(model, band.speed, f);
+                    low = std::fmin(low, db);
+                    high = std::fmax(high, db);
+                }
+            std::printf("T92 %s at %s in/s, %g Hz to %g Hz: %+.2f to %+.2f dB re 1 kHz (+/-%g)\n", name, band.name, band.from, band.to, low, high, band.limit);
+            CHECK(low > -band.limit && high < band.limit);
+        }
+
+        Parameters p = QuietParameters();
+        p.machine = model;
+        const auto harmonics = [&](double vu) {
+            return MachineHarmonics(*MakeMachine(fs, p), fs, 500.0, kZeroVu * std::pow(10.0, vu / 20.0));
+        };
+        double lo = 0.0, hi = 20.0; // the peak record level, in VU
+        for (int it = 0; it < 12; ++it)
+        {
+            const double mid = 0.5 * (lo + hi);
+            const ToneHarmonics h = harmonics(mid);
+            (h.h[3] < 0.03 * h.h[1] ? lo : hi) = mid;
+        }
+        const ToneHarmonics peak = harmonics(0.5 * (lo + hi)), zero = harmonics(0.0);
+        std::printf("T92 %s 500 Hz: peak record level %+.1f VU, second harmonic %.3f %% there (under 0.4); at 0 VU second %.3f %%, third %.3f %%\n",
+                    name, 0.5 * (lo + hi), 100.0 * peak.h[2] / peak.h[1], 100.0 * zero.h[2] / zero.h[1], 100.0 * zero.h[3] / zero.h[1]);
+        CHECK(peak.h[2] < 0.004 * peak.h[1]);
+        CHECK(zero.h[2] < zero.h[3]);
+    }
 }
 
 
@@ -5597,5 +5684,6 @@ int main()
     CheckExtendedArchetypesT89();
     CheckVarispeedT90();
     CheckTapeSheetT91();
+    CheckDeckDocumentsT92();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Tape");
 }

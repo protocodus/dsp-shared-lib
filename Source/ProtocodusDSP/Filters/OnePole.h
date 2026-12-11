@@ -275,15 +275,17 @@ struct OnePoleSection
         a1 = -r;
     }
 
-    // H(s) = (1 + s / wz) / (1 + s / wp), prewarped at geometric mean sqrt(fz * fp).
-    void SetPreEmphasisPoleZero(double fs, double fz, double fp) noexcept
+    // H(s) = (1 + s / wz) / (1 + s / wp), prewarped at geometric mean sqrt(fz * fp),
+    // or at warpHz where one is given: a section whose corners stand above the
+    // band that matters follows the analog curve closer when warped inside it.
+    void SetPreEmphasisPoleZero(double fs, double fz, double fp, double warpHz = 0.0) noexcept
     {
         if (!(fs > 0.0) || !(fz > 0.0) || !(fp > 0.0))
         {
             SetUnity();
             return;
         }
-        const double f0 = math::Sqrt(math::Max(1.0, fz) * math::Max(1.0, fp));
+        const double f0 = warpHz > 0.0 ? warpHz : math::Sqrt(math::Max(1.0, fz) * math::Max(1.0, fp));
         const double fClamped = math::Clamp(f0, 5.0, fs * 0.45);
         const double alpha = (math::kTwoPi * fClamped) / math::Tan(math::kPi * fClamped / fs);
         const double wz = math::kTwoPi * fz;

@@ -254,14 +254,19 @@ struct EmphasisHfCorners
 //
 // eraseMakeUp is the rest of the record equaliser: it makes up what the
 // oxide's self-erasure takes at rest (SelfErasure's pole at f_se), so an
-// aligned machine plays back flat. [estimate] It makes up 6 dB at most, a
-// pole one octave above f_se (or 0.42 of the oversampled rate where that is
-// lower): that leaves 7.5 in/s 2.1 dB down at 16 kHz and 15 in/s 0.7 dB,
-// about where studio machines' specifications put them. Nothing on playback
-// undoes it; the oxide does.
+// aligned machine plays back flat. [estimate, bounded by a spec] It makes up
+// 9.5 dB at most, a pole at kEraseMakeUpRatio f_se (or 0.42 of the
+// oversampled rate where that is lower): that leaves 7.5 in/s 1.0 dB down at
+// 16 kHz and 15 in/s 0.3 dB. Until 0.33.0 the pole stood an octave above
+// f_se (2.1 and 0.7 dB), which with its electronics left Classic60s outside
+// the +/-2 dB to 15 kHz at 7.5 in/s Ampex specified for the AG-440B (T92);
+// at 2.5 it would sit on that limit. Nothing on playback undoes it; the
+// oxide does.
 template <typename T>
 struct EmphasisFilterT
 {
+    static constexpr double kEraseMakeUpRatio = 3.0;
+
     detail::Section<T>     preLF, preHF, eraseMakeUp, deLF, deHF;
     detail::BiquadState<T> hfRecordTrim;
     bool                   hasLf   = false; // the 3180 us section is in circuit
@@ -305,7 +310,11 @@ struct EmphasisFilterT
     void ConfigureHf(double fsOs, const EmphasisHfCorners& hf) noexcept
     {
         preHF.c.SetPreEmphasisPoleZero(fsOs, hf.thicknessHz, hf.turnoverHz);
-        eraseMakeUp.c.SetPreEmphasisPoleZero(fsOs, hf.erasureRestHz, math::Min(2.0 * hf.erasureRestHz, 0.42 * fsOs));
+        // Warped inside the audio band: at the corners' geometric mean, 36 kHz
+        // at 15 in/s, the section was 0.3 dB off its analog form at 20 kHz at 4x.
+        const double makeUpHz = math::Min(kEraseMakeUpRatio * hf.erasureRestHz, 0.42 * fsOs);
+        eraseMakeUp.c.SetPreEmphasisPoleZero(fsOs, hf.erasureRestHz, makeUpHz,
+                                             math::Min(math::Sqrt(hf.erasureRestHz * makeUpHz), 14000.0));
         deHF.c.SetReciprocalOf(preHF.c);
     }
 

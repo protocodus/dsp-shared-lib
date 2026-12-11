@@ -672,7 +672,10 @@ drove it 10.4 dB more at 10 kHz at 15 in/s, and the treble saturated about
 rest (5.5): a zero at that pole's resting corner `f_se` (bias 0, nominal
 speed) and a pole at `min(2 f_se, 0.42 fsN)` [estimate: 6 dB of make-up at
 most], so an aligned machine plays back flat to within the closing pole:
-0.7 dB down at 16 kHz at 15 in/s and 2.1 dB at 7.5 in/s. The three corners
+0.7 dB down at 16 kHz at 15 in/s and 2.1 dB at 7.5 in/s. **Since 0.33.0** the
+pole is at `kEraseMakeUpRatio f_se`, 3 (9.5 dB at most; 0.3 and 1.0 dB down):
+with the pole an octave up, Classic60s and its electronics stood outside
+Ampex's +/-2 dB to 15 kHz at 7.5 in/s for the AG-440B (T92). The three corners
 (`EmphasisHfCorners`) glide over 20 ms when speed, standard or coating
 changes (5.19).
 
@@ -962,8 +965,9 @@ rolloff: first-order high-pass at 0.3 f_b
 ```
 
 Two `filters::BiquadPair` and one `filters::OnePolePair`. Retunes use
-`Retune`, which keeps state. Swiss24's 5.6 mm gives 68 Hz at 15 in/s (today's
-value), 34 Hz at 7.5, 136 Hz at 30, 17 Hz at 3.75. The 1.2 Sync factor is the
+`Retune`, which keeps state. Swiss24's 5.6 mm gave 68 Hz at 15 in/s (0.27.1's
+value), 34 Hz at 7.5, 136 Hz at 30, 17 Hz at 3.75; since 0.33.0 it is 7.1 mm,
+54 Hz at 15 in/s (6.2). The 1.2 Sync factor is the
 mean of today's table (82/68, 135/115, 50/42) [estimate: a record head's
 shorter pole face]. The 2.25 ratio [estimate, as today]. The roll-off at
 `0.3 f_b` [estimate: output falls once the wavelength exceeds the head, giving
@@ -1301,6 +1305,18 @@ a micron apart]. Bump figures [estimate; Swiss24's are today's 15 in/s values].
 All five machines accept all four speeds, whether or not the archetype was
 built with them.
 
+**Since 0.33.0** four bumps are set to documents, with the Q, the dip and
+the `0.3 f_b` roll-off as they were, so that the whole machine's bass against
+1 kHz meets them (T92; `GetMachineSpec` has the sources). The other five
+machines' bumps are still estimates.
+
+| | Bump wavelength mm (Hz at 15 in/s), gain | Was | Set to |
+|---|---|---|---|
+| Swiss24 | 7.1 (54), +2.1 dB | 5.6, +1.6 dB | +1.5 dB at 100 Hz and -2.5 dB at 40 Hz at 30 in/s [reported, sibling: J. Endino's measured Studer A80 Mk II 24 track] |
+| OpAmp24 | 11.2 (34), +1.4 dB | 5.0 | -1 dB at 40 Hz at 30 in/s [reported: Endino's Otari MTR-90] |
+| Tube351 | 8.0 (48), +2.4 dB | 6.2 | inside +/-2 dB from 30 Hz at 15 in/s [spec: Ampex 351 manual, 1959]; 1.5 dB down at 30 Hz |
+| Classic60s | 8.0 (48), +2.2 dB | 6.9 | inside +/-2 dB from 30 Hz at 15 in/s [spec: Ampex AG-440B, 1970 catalogue]; 1.5 dB down at 30 Hz |
+
 ### 6.3 Machines: iron and electronics
 
 | | Swiss24 | Classic60s | MasterHalf | OpAmp24 | Broadcast |
@@ -1321,6 +1337,23 @@ A good line transformer reaches about 1 % distortion at 20 to 30 Hz near
 archetype is given smaller cores and more standing magnetisation. Op-amp stages
 are symmetrical (asymmetry near zero, odd harmonics only) with a high, harder
 ceiling. Today's hum weights are Swiss24's 2nd and 4th; the 3rd is new.
+
+**Since 0.33.0** the asymmetry of the two `VintageTubeClassA` decks is bound
+by the makers' documents: the second harmonic of a 500 Hz tone "less than
+0.4 %" at peak record level, where the third reaches 3 % [spec, sibling:
+Ampex Professional Audio Catalog 1970, MM-800], and "negligible; measured
+distortion is predominately third order" [spec: Ampex 351 manual, October
+1959, p. 2-6]. The second harmonic is linear in the asymmetry. Classic60s'
+record / repro asymmetry is 0.063 / -0.048 and Tube351's 0.072 / -0.057,
+which give 0.17 and 0.19 % there, half the limit [estimate of where under
+it], and a quarter of the third harmonic at 0 VU. They were 0.42 / -0.32
+and 0.48 / -0.38: 1.2 and 1.3 %, three times the limit (T92).
+
+The same two decks' `ampBandwidthHz` is 50 and 36 kHz (30 and 28 before):
+[estimate, bounded by spec] as low as keeps the whole machine inside the
+documents' +/-2 dB, to 18 kHz at 15 in/s and 15 kHz at 7.5 in/s for
+Classic60s (AG-440B), to 15 kHz at 15 in/s and 10 kHz at 7.5 in/s for
+Tube351 (351 manual).
 
 ### 6.4 Machines: transport (speed deviation at 15 in/s)
 
@@ -1485,11 +1518,12 @@ cross-correlation delay estimator, a `long double` Jiles-Atherton reference
 | T86 | Mono: `ProcessMono` against lane 0 of `ProcessStereo` with a silent right input, crosstalk off, Linked | bit for bit | exact |
 
 Added since the matrix was written: T88 and T89 (calibration and the added
-archetypes, 0.30.0), T90 (varispeed, 0.31.0) and T91 (0.32.0):
+archetypes, 0.30.0), T90 (varispeed, 0.31.0), T91 (0.32.0) and T92 (0.33.0):
 
 | ID | Check | Reference | Bound |
 |---|---|---|---|
 | T91 | The oxide against RMG SM 468's sheet, MasterHalf on Flux468 at 7.5, 15 and 30 in/s: the 3 % MOL against speed, the 1 % level under it, the third harmonic 12 and 8 dB under it at 15 in/s, and the most a 10 kHz and a 16 kHz (12.5 kHz at 7.5 in/s) tone play back at; then Eco against Physical | the sheet [spec]; the Physical engine | levels 1 dB, distortion a quarter; Eco's MOL 0.75 dB and treble ceilings 1.5 dB |
+| T92 | The decks against their documents: Swiss24 and OpAmp24 bass against 1 kHz at 30 in/s; Tube351 and Classic60s bass at 15 in/s from 30 Hz and their second harmonic of 500 Hz at peak record level and at 0 VU | Endino's measured machines [reported]; the Ampex 351 manual and 1970 catalogue [spec] | reported points 0.5 dB; the documents' +/-2 dB bands, bass and treble; under 0.4 %; under the third at 0 VU |
 
 Build-level checks that must stay green: `ProtocodusDSPCxx17` (the Rack's
 flags, warnings as errors), `ProtocodusDSP.NoLoadTimeGlobals`,
