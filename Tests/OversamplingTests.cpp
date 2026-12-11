@@ -501,20 +501,24 @@ void CheckRateBridgeAndResampler()
         CHECK(zeroRatePos.floor == 0ULL && zeroRatePos.ceil == 0ULL && zeroRatePos.fraction == 0.0);
     }
 
-    // RateBridge<2, 48000, 64>: direct passthrough + 44.1k/96k/192k passband fidelity.
+    // RateBridge<2, 48000, 64>: direct passthrough + 44.1k/96k/192k/384k passband fidelity.
     {
         auto bridge = std::make_unique<oversampling::RateBridge<2, 48000U, 64>>();
         bridge->Prepare(48000.0);
         CHECK(bridge->Direct() && bridge->LatencySamples() == 0);
 
-        for (double hostRate : { 44100.0, 96000.0, 192000.0, 384000.0 })
+        // The last row is the top of the audio band where the two rates are
+        // closest: in to 48 kHz and back out, 20 kHz stays whole at 44.1 kHz.
+        struct Tone { double hostRate, fHz; };
+        for (const Tone tone : { Tone { 44100.0, 1000.0 }, Tone { 96000.0, 1000.0 }, Tone { 192000.0, 1000.0 },
+                                 Tone { 384000.0, 1000.0 }, Tone { 44100.0, 20000.0 } })
         {
+            const double hostRate = tone.hostRate, fHz = tone.fHz;
             bridge->Prepare(hostRate);
             CHECK(!bridge->Direct() && bridge->LatencySamples() > 0);
             CHECK(bridge->Rate() == static_cast<std::uint32_t>(hostRate));
             constexpr int kFrames = 2048;
             std::vector<float> inL(kFrames), inR(kFrames), outL(kFrames), outR(kFrames);
-            const double fHz = 1000.0;
             for (int i = 0; i < kFrames; ++i)
             {
                 inL[static_cast<std::size_t>(i)] = static_cast<float>(std::sin(2.0 * kPi * fHz * i / hostRate));

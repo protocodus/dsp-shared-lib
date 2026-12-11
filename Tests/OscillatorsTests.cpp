@@ -226,29 +226,43 @@ void FixedPointSincStepBufferInvariantsAndExactSum()
     CHECK(buf.Settled() == 0);
 
     // 0. Verify every tap of kFixedBlepTable (257x33) against an independent
-    //    Kaiser-windowed sinc (beta = 10.0, cutoff = 0.5*fs, Q20 rounded) and
-    //    exact row sum == 2^kUnitBits (1048576).
+    //    integral: tap j is the Kaiser-windowed sinc (beta = 10.0, cutoff =
+    //    0.5*fs, half-span kFixedBlepDelay, centred kFixedBlepDelay - 1 + frac
+    //    samples after tap 0) integrated over [j - 1, j] by Simpson's rule, as
+    //    a share of the whole impulse in Q20; and every row sums to exactly
+    //    2^kUnitBits (1048576).
     const double invI0 = 1.0 / BesselI0Ref(10.0);
+    const double span = static_cast<double>(detail::kFixedBlepDelay);
+    const auto impulse = [&](double t) {
+        if (std::fabs(t) >= span)
+            return 0.0;
+        const double u = t / span;
+        const double w = BesselI0Ref(10.0 * std::sqrt(std::fmax(0.0, 1.0 - u * u))) * invI0;
+        return w * (std::fabs(t) < 1.0e-12 ? 1.0 : std::sin(kPi * t) / (kPi * t));
+    };
+    const auto integral = [&](double a, double b) {
+        a = std::fmax(a, -span);
+        b = std::fmin(b, span);
+        if (a >= b)
+            return 0.0;
+        constexpr int kPanels = 64;
+        const double h = (b - a) / kPanels;
+        double sum = impulse(a) + impulse(b);
+        for (int i = 1; i < kPanels; ++i)
+            sum += (i % 2 == 1 ? 4.0 : 2.0) * impulse(a + i * h);
+        return sum * h / 3.0;
+    };
+    double whole = 0.0;
+    for (int k = -detail::kFixedBlepDelay; k < detail::kFixedBlepDelay; ++k)
+        whole += integral(static_cast<double>(k), static_cast<double>(k + 1));
     for (int phase = 0; phase <= detail::kFixedBlepPhases; ++phase)
     {
         const double frac = static_cast<double>(phase) / static_cast<double>(detail::kFixedBlepPhases);
+        const double centre = static_cast<double>(detail::kFixedBlepDelay - 1) + frac;
         double raw[detail::kFixedBlepTaps] {};
-        double rawSum = 0.0;
         for (int tap = 0; tap < detail::kFixedBlepTaps; ++tap)
-        {
-            const double x = static_cast<double>(tap - detail::kFixedBlepDelay) - frac;
-            if (std::fabs(x) >= static_cast<double>(detail::kFixedBlepDelay))
-            {
-                raw[tap] = 0.0;
-                continue;
-            }
-            const double u = x / static_cast<double>(detail::kFixedBlepDelay);
-            const double w = BesselI0Ref(10.0 * std::sqrt(std::fmax(0.0, 1.0 - u * u))) * invI0;
-            const double sinc = std::fabs(x) < 1.0e-12 ? 1.0 : std::sin(kPi * x) / (kPi * x);
-            raw[tap] = w * sinc;
-            rawSum += raw[tap];
-        }
-        const double scale = static_cast<double>(1 << detail::kFixedBlepUnitBits) / rawSum;
+            raw[tap] = integral(static_cast<double>(tap - 1) - centre, static_cast<double>(tap) - centre);
+        const double scale = static_cast<double>(1 << detail::kFixedBlepUnitBits) / whole;
         std::int32_t expected[detail::kFixedBlepTaps] {};
         std::int64_t expSum = 0;
         int maxTap = 0;
@@ -299,14 +313,24 @@ void FixedPointSincStepBufferInvariantsAndExactSum()
     for (float s : tail)
         CHECK(s == 0.5f);
 
-    // 2. Integer step at position 0 produces exact Kronecker-delayed step at kDelay = 16.
+    // 2. A step at position 0 is the band-limited step about sample
+    //    kDelay - 1: half its level there, mirrored either side of it (the
+    //    taps are rounded to Q20, hence the 1e-5), nothing before it starts
+    //    and its exact level once it has passed.
     buf.Reset();
     CHECK(!buf.Pending() && buf.Settled() == 0);
     buf.Add(0, FixedPointSincStepBuffer::QuantizeLevel(-0.75f));
     float boundary[40] {};
     buf.Read(boundary, 40, 1.0);
-    for (int n = 0; n < 40; ++n)
-        CHECK(boundary[n] == (n >= FixedPointSincStepBuffer::kDelay ? -0.75f : 0.0f));
+    const int middle = FixedPointSincStepBuffer::kDelay - 1;
+    CHECK(std::fabs(boundary[middle] + 0.375f) < 1.0e-5f);
+    for (int k = 1; k <= middle; ++k)
+        CHECK(std::fabs(boundary[middle - k] + boundary[middle + k] + 0.75f) < 1.0e-5f);
+    // The step's own overshoot beside the edge: Si(pi)/pi - 1/2 = 8.95% of an
+    // ideal one, a little less through the window.
+    CHECK(boundary[middle + 1] < -0.75f && boundary[middle + 1] > -0.75f * 1.0895f);
+    for (int n = 2 * middle + 1; n < 40; ++n)
+        CHECK(boundary[n] == -0.75f);
     CHECK(!buf.Pending());
 
     // 3. Long train of sub-sample up/down steps returns to exact 0 with zero drift.
