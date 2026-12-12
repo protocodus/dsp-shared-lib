@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.58.0`)
+# Protocodus DSP Catalog (`v0.59.0`)
 
-Reference guide for choosing, placing, and integrating the 83 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 84 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -51,6 +51,7 @@ Reference guide for choosing, placing, and integrating the 83 headers across 19 
 | Passive hand contact on a folded delay line | `Filters/WaveguideContact.h` | `WaveguideContact` |
 | Point forces and magnetic pickup apertures on two circular rails per plane | `Filters/WaveguideTap.h` | `WaveguideTap<4>`, `WaveguideTap<8>` |
 | Evaluate a stiff-string trial with first-order allpasses and conjugate pole pairs | `Filters/StringDispersion.h` | `StringDispersionErrors` reports cents for partials 2 through N. Pass the minimum line delay in samples. `FirstOrderAllpassLag` and `FirstOrderAllpassGroupDelay` also work independently. |
+| Keep pitch through loss, read and dispersion changes | `Filters/StringLoopTuning.h` | `StringLoopLoss`, `StringAllpasses`, `StringLoopTuning` |
 | Fit a Thiran delay and one pole pair at three phase anchors | `Filters/StringDispersion.h` | `StringDispersionCollocation(omega0, maxDelay, omega, fixedLag).Refine(fit)` updates the delay, decay ratio and pole ratio. Frequencies are radians per sample. Keep the unwrapped upper anchor at low rates. |
 | Choose dispersion order for a stiff string | `Filters/StringDispersion.h` | `DesignStringDispersion` searches first-order stages, then adds pole pairs for longer strings and retries at maximum order when needed. `StringDispersionOptions` holds product-specific bounds and initial frequencies. |
 | Fit a stiff-string cascade at setup | `Filters/StringDispersion.h` | `SearchFirstOrderDispersion` returns the fewest stages within tolerance, the best feasible alternative or infinite error. Pass `FitStringDispersion` the starting coefficient, radius/angle pairs and a `DispersionBoundary` policy. A false return means the seed was invalid. Check the final cents before accepting a design. |
