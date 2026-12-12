@@ -287,6 +287,7 @@ C library on this machine.
 | 0.40.0 | Shared the capture room’s rate converter, three-point string phase refinement, cached allpass phase basis and fixed-rate gain slews (2026-12-12). |
 | 0.41.0 | Shared the staged string dispersion fit, fixed-frequency line tuning, first-trip pluck accumulation and bounded waveguide reset (2026-12-12). The instrument chooses the search bounds, phase convention, pole seeds and energy rule. |
 | 0.41.1 | Reused eliminated columns in the pivoted matrix inverse to skip work on untouched identity columns during instrument setup (2026-12-12). |
+| 0.41.2 | Preserved the 0.35.1 and 0.35.2 amp and cabinet transitions, moving microphone fades and stereo room history used by the electric instruments (2026-12-12). |
 
 ## References
 

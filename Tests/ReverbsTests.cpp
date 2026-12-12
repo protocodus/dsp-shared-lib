@@ -234,6 +234,39 @@ void SeparationSharesTheBass()
     CHECK(std::fabs(balance) < 0.5);
 }
 
+// Two identical rooms differ only in their initial mic separation.
+// After coincidence, opening the pair again must not restore a sample
+// from before the microphones met.
+void CoincidentMicrophones()
+{
+    auto a = std::make_unique<reverbs::DiffuseField>();
+    auto b = std::make_unique<reverbs::DiffuseField>();
+    a->Prepare(reverbs::kLivingRoom, kRate);
+    b->Prepare(reverbs::kLivingRoom, kRate);
+    a->SetSeparation(0.12);
+    double stale = 0.0, firstDifference = 0.0;
+    for (int i = 0; i < 8192; ++i)
+    {
+        if (i == 6000)
+            a->SetSeparation(0.0);
+        if (i == 7000)
+        {
+            a->SetSeparation(0.4);
+            b->SetSeparation(0.4);
+        }
+        double l, r, cl, cr;
+        const double v = 0.01 * std::sin(2.0 * kPi * i * 220.0 / kRate);
+        a->Process(v, l, r);
+        b->Process(v, cl, cr);
+        if (i < 6000)
+            firstDifference = std::max(firstDifference, std::fabs(r - cr));
+        else
+            stale = std::max(stale, std::fabs(r - cr));
+    }
+    std::printf("Coupling difference %.6g, stale %.6g\n", firstDifference, stale);
+    CHECK(firstDifference > 0.0 && stale == 0.0);
+}
+
 // More time to lose 60 dB must leave more energy in the late field;
 // clearing a ringing church must silence both its early paths and its tail.
 void ChurchDecayControlsTheTail()
@@ -1857,6 +1890,7 @@ int main()
     DecayMeetsTheReverberationTime();
     LevelMeetsSabine();
     SeparationSharesTheBass();
+    CoincidentMicrophones();
     ChurchDecayControlsTheTail();
     ChurchLateArrivalsFollowTheRate();
     CancellingSourcesWakeTheChurch();

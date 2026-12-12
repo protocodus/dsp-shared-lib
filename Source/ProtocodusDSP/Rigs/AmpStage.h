@@ -219,7 +219,9 @@ public:
             dual->Reset();
         lastPreampFactor = EffectivePreampFactor(rig.ActiveAmp());
         ampMix = 0.0;
+        coneMix = {};
         cabMix = 0.0;
+        coneWake = 1.0;
         ampBlendNow = current.ampBlend;
         cabBlendNow = current.cabBlend;
         ampDrySign = TargetAmpDrySign();
@@ -244,6 +246,8 @@ public:
         const bool ampWaking = clean.on && !current.on && ampMix == 0.0;
         const bool cabWaking = clean.cabinetOn && !current.cabinetOn && cabMix == 0.0;
         const bool doubleWaking = clean.doubleMode && !current.doubleMode;
+        if (clean.on != current.on && ampMix > 0.0 && ampMix < 1.0 && cabMix > 0.0)
+            coneMix.Turn(clean.on ? 1.0 - ampMix : ampMix, mixStep);
         current = clean;
         if (factorChanged)
         {
@@ -261,6 +265,8 @@ public:
             if (dual)
                 dual->rig.ResetAmp();
         }
+        if (cabWaking)
+            coneWake = !wasBypassed && (AmpShare() > 0.0 || springAmount > 0.0) ? 0.0 : 1.0;
         if (cabWaking && !factorChanged)
         {
             rig.ClearRoom();
@@ -315,9 +321,9 @@ public:
             for (int i = 0; i < samples; ++i)
             {
                 const float v = math::IsFinite(input[i]) ? input[i] : 0.0f;
-                dryAlign.Process(v, mixStep);
-                left[i] = v;
-                right[i] = v;
+                // A short on/off gesture can end warm-up before the dry
+                // tap has finished returning to zero delay.
+                left[i] = right[i] = static_cast<float>(dryAlign.Process(v, mixStep));
             }
             return;
         }
@@ -346,22 +352,28 @@ public:
             double springRev = 0.0;
             if (runCab)
             {
-                const double outScale = rig.OutputScale() * ampMix + (1.0 - ampMix);
+                const double levelMix = CabinetAmpMix();
+                const double coneShare = levelMix * ampBlendNow;
+                const double outScale = rig.OutputScale() * levelMix + (1.0 - levelMix);
                 double velocity = ampVelocity;
-                if (ampShare < 1.0 && (current.cabinetOn || !runAmp))
+                // Keep driving the cone with the full blend through the
+                // cabinet bypass fade. Cutting its dry feed clicks.
+                if (coneShare < 1.0)
                 {
                     // At the amp's scale, ungated, so Master's gate takes the
                     // dry guitar to silence with the amp (AmpRig::DryBlendScale).
-                    const double dryScale = rig.DryBlendScale() * ampMix + (1.0 - ampMix);
+                    const double dryScale = rig.DryBlendScale() * levelMix + (1.0 - levelMix);
                     const double directVel =
                         rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * ampDry, !runAmp) / dryScale;
-                    velocity = directVel + ampShare * (ampVelocity - directVel);
+                    velocity = directVel + coneShare * (ampVelocity - directVel);
                 }
                 if (config.useSpringReverb)
                 {
                     springRev = StepSpringVelocity(springReverb, velocity);
                     velocity += springMixGain * kSpringVelScale * springRev;
                 }
+                if (coneWake < 1.0)
+                    velocity *= NextConeGain();
                 double l = 0.0, r = 0.0;
                 const double roomSend = rig.ProcessWithRoomSend(velocity, l, r);
                 const double micGain = NextSingleMicGain();
@@ -424,10 +436,8 @@ public:
             {
                 const float l = math::IsFinite(inL[i]) ? inL[i] : 0.0f;
                 const float r = math::IsFinite(inR[i]) ? inR[i] : 0.0f;
-                dryAlign.Process(l, mixStep);
-                dual->dryAlign.Process(r, mixStep);
-                outL[i] = l;
-                outR[i] = r;
+                outL[i] = static_cast<float>(dryAlign.Process(l, mixStep));
+                outR[i] = static_cast<float>(dual->dryAlign.Process(r, mixStep));
             }
             return;
         }
@@ -461,20 +471,24 @@ public:
             double springRevL = 0.0, springRevR = 0.0;
             if (runCab)
             {
-                const double outScaleL = rig.OutputScale() * ampMix + (1.0 - ampMix);
-                const double outScaleR = dual->rig.OutputScale() * ampMix + (1.0 - ampMix);
+                const double levelMix = CabinetAmpMix();
+                const double coneShare = levelMix * ampBlendNow;
+                const double outScaleL = rig.OutputScale() * levelMix + (1.0 - levelMix);
+                const double outScaleR = dual->rig.OutputScale() * levelMix + (1.0 - levelMix);
                 double velL = ampVelL;
                 double velR = ampVelR;
-                if (ampShare < 1.0 && (current.cabinetOn || !runAmp))
+                // Keep driving the cone with the full blend through the
+                // cabinet bypass fade. Cutting its dry feed clicks.
+                if (coneShare < 1.0)
                 {
-                    const double dryScaleL = rig.DryBlendScale() * ampMix + (1.0 - ampMix);
-                    const double dryScaleR = dual->rig.DryBlendScale() * ampMix + (1.0 - ampMix);
+                    const double dryScaleL = rig.DryBlendScale() * levelMix + (1.0 - levelMix);
+                    const double dryScaleR = dual->rig.DryBlendScale() * levelMix + (1.0 - levelMix);
                     const double dirVelL =
                         rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * ampDryL, !runAmp) / dryScaleL;
                     const double dirVelR =
                         dual->rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * ampDryR, !runAmp) / dryScaleR;
-                    velL = dirVelL + ampShare * (ampVelL - dirVelL);
-                    velR = dirVelR + ampShare * (ampVelR - dirVelR);
+                    velL = dirVelL + coneShare * (ampVelL - dirVelL);
+                    velR = dirVelR + coneShare * (ampVelR - dirVelR);
                 }
                 if (config.useSpringReverb)
                 {
@@ -482,6 +496,12 @@ public:
                     springRevR = StepSpringVelocity(dual->springReverb, velR);
                     velL += springMixGain * kSpringVelScale * springRevL;
                     velR += springMixGain * kSpringVelScale * springRevR;
+                }
+                if (coneWake < 1.0)
+                {
+                    const double gain = NextConeGain();
+                    velL *= gain;
+                    velR *= gain;
                 }
                 double ll = 0.0, lr = 0.0, rl = 0.0, rr = 0.0;
                 const double roomSendL = rig.ProcessWithRoomSend(velL, ll, lr);
@@ -564,24 +584,27 @@ private:
         static constexpr int kSize = 32; // above OversamplingDelaySamples(4), 15
         std::array<double, kSize> ring {};
         int write = 0;
-        int from = 0, to = 0;
+        int from = 0, to = 0, requested = 0;
         double fade = 1.0;
 
         void Reset(int delay) noexcept
         {
             ring.fill(0.0);
             write = 0;
-            from = to = delay;
+            from = to = requested = delay;
             fade = 1.0;
         }
 
         void Target(int delay) noexcept
         {
-            if (delay == to)
+            // Reverse a bypass fade at its current position. If the
+            // oversampling changes to a third tap, finish this fade first.
+            requested = delay;
+            if (delay == to || (fade < 1.0 && delay != from))
                 return;
             from = to;
             to = delay;
-            fade = 0.0;
+            fade = 1.0 - fade;
         }
 
         double Process(double x, double fadeStep) noexcept
@@ -593,7 +616,10 @@ private:
             if (fade >= 1.0)
                 return next;
             fade = math::Min(fade + fadeStep, 1.0);
-            return last + fade * (next - last);
+            const double value = last + fade * (next - last);
+            if (fade == 1.0 && requested != to)
+                Target(requested);
+            return value;
         }
     };
 
@@ -833,6 +859,7 @@ private:
             --warm;
         else
             ampMix = Toward(ampMix, targetAmp, mixStep);
+        coneMix.Advance(ampMix);
         cabMix = Toward(cabMix, targetCab, mixStep);
         ampBlendNow = Toward(ampBlendNow, current.ampBlend, mixStep);
         cabBlendNow = Toward(cabBlendNow, current.cabBlend, mixStep);
@@ -854,6 +881,56 @@ private:
     double AmpDry(double dry, double aligned) const noexcept
     {
         return ampDrySign * (AmpShare() >= 1.0 ? dry : aligned);
+    }
+
+    // Reversing a live bypass fade creates a corner in the cone velocity.
+    // Blend the outgoing tangent into the returning ramp over its remaining
+    // travel. The return still reaches its endpoint at the original time.
+    // Keep the instantaneous slope for a second reversal during this turn.
+    struct ConeMix
+    {
+        double value = 0.0, slope = 0.0;
+        double tangent = 0.0, delta = 0.0, progress = 1.0, step = 0.0;
+
+        void Turn(double remaining, double mixStep) noexcept
+        {
+            tangent = value;
+            delta = slope;
+            progress = 0.0;
+            step = mixStep / math::Max(mixStep, remaining);
+        }
+
+        void Advance(double target) noexcept
+        {
+            double next = target;
+            if (progress < 1.0)
+            {
+                progress = (target == 0.0 || target == 1.0) ? 1.0 : math::Min(1.0, progress + step);
+                tangent += delta;
+                const double w = progress * progress * (3.0 - 2.0 * progress);
+                next = math::Clamp(w * target + (1.0 - w) * tangent, 0.0, 1.0);
+            }
+            slope = next - value;
+            value = next;
+        }
+    };
+
+    // The microphones hear acceleration. Ease both the amp share at
+    // the cone and its level compensation to zero slope at each end of
+    // bypass. The blend knob and direct output keep their linear fades.
+    double CabinetAmpMix() const noexcept
+    {
+        const double mix = coneMix.value;
+        return mix * mix * (3.0 - 2.0 * mix);
+    }
+
+    // When the amp is already sounding, a cleared cone sees a velocity
+    // step. Its acceleration impulse can reach a distant microphone well
+    // into the bypass fade. Ease the source in with zero slope at each end.
+    double NextConeGain() noexcept
+    {
+        coneWake = math::Min(1.0, coneWake + mixStep);
+        return coneWake * coneWake * (3.0 - 2.0 * coneWake);
     }
 
     void AdvanceSpring() noexcept
@@ -1324,6 +1401,8 @@ private:
     int controlCountdown = 0;
     double controlCoeff1 = 1.0, controlCoeff16 = 1.0;
     double ampMix = 0.0, cabMix = 0.0, mixStep = 0.0;
+    ConeMix coneMix;
+    double coneWake = 1.0;
     double ampBlendNow = 1.0, cabBlendNow = 1.0;
     double ampDrySign = 1.0, cabDrySign = 1.0;
     DryAlign dryAlign;

@@ -154,6 +154,163 @@ void MovingAMicrophoneKeepsItsLevel()
     CHECK(std::fabs(piston) > 3.0);
 }
 
+// A moving microphone must not step the live cone delay. Listen to the
+// left mic as it moves and compare to the right, parked at its destination.
+void LiveMicrophoneMoves()
+{
+    auto rig = MakeRig();
+    rig->SetRoom(0.0);
+    const MicPlacement start {true, 5, 0.0, 0.03, 0.0, 1.0, -1.0, false};
+    for (int move = 0; move < 5; ++move)
+    {
+        MicPlacement dest = start;
+        if (move == 0) dest.distance = 0.5;
+        if (move == 1) dest.position = 0.075;
+        if (move == 2) dest.angle = 1.2;
+        if (move == 3) dest.type = 8;
+        if (move == 4) dest.distance += 1.0e-9; // nearly stationary, no filter reset
+        MicPlacement ref = dest;
+        ref.pan = 1.0;
+        rig->SetMicrophone(0, start);
+        rig->SetMicrophone(1, ref);
+        rig->Reset();
+        constexpr int change = 6400;
+        double before = 0.0, moving = 0.0, after = 0.0, last = 0.0, peak = 0.0, error = 0.0;
+        for (int i = 0; i < 24000; ++i)
+        {
+            if (move == 1 && (i == change || i == change + 64))
+            {
+                auto p = start;
+                p.position = i == change ? 0.025 : 0.05;
+                rig->SetMicrophone(0, p);
+            }
+            if (i == change + (move == 1 ? 128 : 0))
+                rig->SetMicrophone(0, dest);
+            double l, r;
+            rig->Process(Velocity(i, 220.0), l, r);
+            const double step = std::fabs(l - last);
+            last = l;
+            if (i < change && i >= change - 1200)
+                before = std::max(before, step);
+            if (i >= change && i < change + 1440)
+                moving = std::max(moving, step);
+            if (i >= 22000)
+                after = std::max(after, step);
+            if (i >= 22000 || (move == 4 && i >= change))
+            {
+                peak = std::max(peak, std::fabs(r));
+                error = std::max(error, std::fabs(l - r));
+            }
+        }
+        std::printf("Live mic %d: step %.3g vs %.3g, destination error %.3g\n", move,
+                    moving, std::max(before, after), error / peak);
+        CHECK(moving <= 1.5 * std::max(before, after));
+        CHECK(peak > 0.0 && error < 1.0e-5 * peak);
+    }
+}
+
+// The stationary right mic hears the late field even when the moving left
+// mic is muted. A separation step or a changed delay tap produces a spike
+// in the second difference of a steady tone.
+void LiveRoomMoves()
+{
+    auto rig = MakeRig();
+    rig->SetRoom(1.0);
+    for (bool muted : {false, true})
+    {
+        MicPlacement a {!muted, 5, 0.0, 0.03, 0.0, 1.0, -1.0, false};
+        rig->SetMicrophone(0, a);
+        rig->SetMicrophone(1, {true, 5, 0.0, 0.03, 0.0, 1.0, 1.0, false});
+        rig->Reset();
+        constexpr int change = 16000;
+        double previous = 0.0, slope = 0.0, before = 0.0, moving = 0.0;
+        for (int i = 0; i < change + 5500; ++i)
+        {
+            if (i == change)
+            {
+                a.distance = 0.5;
+                rig->SetMicrophone(0, a);
+            }
+            double l, r;
+            rig->Process(Velocity(i, 220.0), l, r);
+            const double step = r - previous;
+            const double curvature = std::fabs(step - slope);
+            if (i >= change)
+                moving = std::max(moving, curvature);
+            else if (i >= change - 3000)
+                before = std::max(before, curvature);
+            slope = step;
+            previous = r;
+        }
+        std::printf("Live room move (muted %d): second difference %.3g vs %.3g\n", muted, moving, before);
+        CHECK(before > 0.0 && moving <= 1.5 * before);
+
+        // A cabinet swap after reset must never revive the dormant
+        // field tap left over from before the microphone moved.
+        rig->Reset();
+        rig->SnapState(rigs::Amp::HotRod, {}, rigs::Cabinet::Modern412);
+        double peak = 0.0;
+        for (int i = 0; i < 5000; ++i)
+        {
+            double l, r;
+            rig->Process(0.0, l, r);
+            peak = std::max({peak, std::fabs(l), std::fabs(r)});
+        }
+        CHECK(peak == 0.0);
+        rig->SnapState(rigs::Amp::HotRod, {}, rigs::Cabinet::OpenCombo);
+    }
+}
+
+// The cabinet's cone stops when swapped. The room and microphone
+// filters still ring even when the new cone receives exact silence.
+void CabinetTailMoves()
+{
+    auto rig = MakeRig();
+    auto control = MakeRig();
+    // A nearly stationary move is in progress or still pending at
+    // the swap. A large move starts one silent block after the swap.
+    for (int offset : {-100, 0, 64})
+    {
+        const MicPlacement a {true, 5, 0.0, 0.03, 0.0, 1.0, -1.0, false};
+        for (auto* p : {rig.get(), control.get()})
+        {
+            p->SnapState(rigs::Amp::HotRod, {}, rigs::Cabinet::OpenCombo);
+            p->SetRoom(1.0);
+            p->SetMicrophone(0, a);
+            p->SetMicrophone(1, {true, 5, 0.0, 0.03, 0.0, 1.0, 1.0, false});
+            p->Reset();
+        }
+        constexpr int swap = 16000;
+        double peak = 0.0, error = 0.0;
+        for (int i = 0; i < swap + 512; ++i)
+        {
+            if (i == swap + offset)
+            {
+                auto p = a;
+                p.distance += offset <= 0 ? 1.0e-9 : 0.47;
+                rig->SetMicrophone(0, p);
+            }
+            if (i == swap)
+                for (auto* p : {rig.get(), control.get()})
+                    p->SnapState(rigs::Amp::HotRod, {}, rigs::Cabinet::Modern412);
+            const double v = i < swap - 2400 ? Velocity(i, 220.0) : 0.0;
+            double l, r, cl, cr;
+            rig->Process(v, l, r);
+            control->Process(v, cl, cr);
+            if (i >= swap)
+            {
+                peak = std::max({peak, std::fabs(cl), std::fabs(cr)});
+                // Tiny moves must track the control. For the large move
+                // only the first eight samples should still match it.
+                if (offset <= 0 || (i >= swap + offset && i < swap + offset + 8))
+                    error = std::max({error, std::fabs(l - cl), std::fabs(r - cr)});
+            }
+        }
+        std::printf("Cabinet swap, mic offset %d: error %.6g, tail %.6g\n", offset, error, peak);
+        CHECK(peak > 0.0 && error < 0.005 * peak);
+    }
+}
+
 // A 2 ms burst of the cone's motion heard by the left microphone at 30 cm,
 // with the room at its full share and with none: the same for its first
 // millisecond, before the floor's reflection arrives (1.9 ms on), and with
@@ -351,33 +508,46 @@ void OversampledAmpFoldsLittle()
     CHECK(folded < -25.0);
 }
 
-// Development-machine figure, never a pass or fail: room + 2 mics cost.
+// Verify the cabinet selection. The timings for the room and both
+// microphones are informational, with no machine-specific threshold.
 void RigRoomCost()
 {
     for (auto cab : {rigs::Cabinet::OpenCombo, rigs::Cabinet::Modern412, rigs::Cabinet::Bass810})
     {
         auto rig = MakeRig();
-        rig->SetCabinet(cab);
-        // Settle past cabinet swap.
+        // This probe sends velocity directly, bypassing the power amp
+        // that normally advances a pending cabinet swap.
+        rig->SnapState(rigs::Amp::HotRod, {}, cab);
+        CHECK(rig->ActiveCabinet() == cab);
         for (int n = 0; n < static_cast<int>(0.1 * kRoomRate); ++n)
         {
             double l, r;
             rig->Process(0.0, l, r);
         }
         const int n = static_cast<int>(kRoomRate);
-        double sink = 0.0;
-        const auto start = std::chrono::steady_clock::now();
-        for (int i = 0; i < n; ++i)
+        for (bool moving : {false, true})
         {
-            double l = 0.0, r = 0.0;
-            rig->Process(0.01 * std::sin(2.0 * kPi * 220.0 * i / kRoomRate), l, r);
-            sink += l + r;
+            double sink = 0.0;
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < n; ++i)
+            {
+                if (moving && i % 64 == 0)
+                {
+                    const double distance = 0.03 + 0.97 * i / n;
+                    rig->SetMicrophone(0, {true, 5, 0.03, distance, 0.0, 1.0, -1.0, false});
+                    rig->SetMicrophone(1, {true, 6, 0.0, 1.03 - distance, 0.0, 1.0, 1.0, false});
+                }
+                double l = 0.0, r = 0.0;
+                rig->Process(0.01 * std::sin(2.0 * kPi * 220.0 * i / kRoomRate), l, r);
+                sink += l + r;
+            }
+            const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / n;
+            const char* label = cab == rigs::Cabinet::OpenCombo ? "1x12"
+                              : cab == rigs::Cabinet::Modern412 ? "4x12"
+                                                                : "8x10";
+            std::printf("AmpRig::Process (%s%s) costs %.0f ns a room sample here (%g)\n",
+                        label, moving ? ", moving" : "", ns, sink * 0.0);
         }
-        const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / n;
-        const char* label = cab == rigs::Cabinet::OpenCombo ? "1x12"
-                          : cab == rigs::Cabinet::Modern412 ? "4x12"
-                                                            : "8x10";
-        std::printf("AmpRig::Process (%s) costs %.0f ns a room sample here (%g)\n", label, ns, sink * 0.0);
     }
 }
 
@@ -1257,8 +1427,23 @@ void AmpAndCabinetMix()
     cabOff.cabBlend = 0.0;
     ampInv.ampDryInvert = true;
     cabInv.cabDryInvert = true;
+    // A metre away, a cold cone's first impulse reaches the microphones
+    // some 3 ms into the fade. Check that wake on one amp and on two.
+    rigs::AmpStageSettings far = rig;
+    far.amp = rigs::Amp::CaliforniaLead;
+    far.controls.channel = 0;
+    for (auto& mic : far.mics)
+        mic.distance = 1.0;
+    auto bypassAmp = far;
+    bypassAmp.on = false;
+    auto direct = far;
+    direct.cabinetOn = false;
+    auto farPair = far, directPair = direct;
+    farPair.doubleMode = directPair.doubleMode = true;
     for (const Move& m : {Move {"amp mix 1 -> 0", rig, ampOff}, Move {"cabinet mix 1 -> 0", rig, cabOff},
-                          Move {"amp dry polarity", blend, ampInv}, Move {"cabinet dry polarity", blend, cabInv}})
+                          Move {"amp dry polarity", blend, ampInv}, Move {"cabinet dry polarity", blend, cabInv},
+                          Move {"far cabinet on", direct, far}, Move {"far cabinets on", directPair, farPair},
+                          Move {"far amp off", far, bypassAmp}})
     {
         auto stage = std::make_unique<rigs::AmpStage>();
         stage->Prepare(rate, cfg);
@@ -1266,14 +1451,192 @@ void AmpAndCabinetMix()
         stage->Reset();
         std::vector<float> l(n), r(n);
         const int half = n / 2;
-        stage->Process(in.data(), l.data(), r.data(), half);
+        const auto run = [&](int at, int count) {
+            if (m.from.doubleMode)
+                stage->ProcessDual(in.data() + at, inR.data() + at, l.data() + at, r.data() + at, count);
+            else
+                stage->Process(in.data() + at, l.data() + at, r.data() + at, count);
+        };
+        run(0, half);
         stage->SetSettings(m.to);
-        stage->Process(in.data() + half, l.data() + half, r.data() + half, n - half);
+        run(half, n - half);
         const float before = largestStep(l, settled - 2400, half);
         const float moving = largestStep(l, half, half + 960);
         const float after = largestStep(l, n - 2400, n);
         std::printf("%s: step %.4f moving, %.4f / %.4f playing\n", m.what, moving, before, after);
         CHECK(moving <= 1.5f * std::max(before, after));
+    }
+}
+
+// Bypassing the cabinet must fade its output, keeping both parts of the
+// amp blend on the cone until the cabinet has left the mix. A step at the
+// cone becomes a loud impulse at the microphones a few samples later.
+void CabinetBypassPreservesAmpBlend(int factor)
+{
+    constexpr int start = 6400, fade = 480, n = start + fade + 64;
+    std::vector<float> in(n), inR(n);
+    for (int i = 0; i < n; ++i)
+    {
+        in[static_cast<std::size_t>(i)] = static_cast<float>(0.7 * std::sin(2.0 * kPi * 131.0 * i / kRoomRate));
+        inR[static_cast<std::size_t>(i)] = static_cast<float>(0.5 * std::sin(2.0 * kPi * 196.0 * i / kRoomRate));
+    }
+    rigs::AmpStageConfig cfg;
+    cfg.enableDualMono = true;
+    cfg.fastPowerAmp = cfg.hybridPowerAmpRate = cfg.adaptiveLeadPreamp = true;
+    cfg.buildBassAmps = false;
+    auto stage = std::make_unique<rigs::AmpStage>();
+    stage->Prepare(kRoomRate, cfg);
+    for (const bool dual : {false, true})
+        for (const double blend : {0.0, 0.5, 1.0})
+        {
+            const auto render = [&](bool cabinet, bool bypass) {
+                rigs::AmpStageSettings s;
+                s.on = true;
+                s.amp = rigs::Amp::CaliforniaLead;
+                s.oversampling = factor;
+                s.ampBlend = blend;
+                s.doubleMode = dual;
+                s.cabinetOn = cabinet;
+                s.room = 0.0;
+                stage->SetSettings(s);
+                stage->Reset();
+                std::array<std::vector<float>, 2> out {std::vector<float>(n), std::vector<float>(n)};
+                const auto run = [&](int at, int count) {
+                    if (dual)
+                        stage->ProcessDual(in.data() + at, inR.data() + at, out[0].data() + at, out[1].data() + at, count);
+                    else
+                        stage->Process(in.data() + at, out[0].data() + at, out[1].data() + at, count);
+                };
+                run(0, start);
+                if (bypass)
+                {
+                    s.cabinetOn = false;
+                    stage->SetSettings(s);
+                }
+                run(start, n - start);
+                return out;
+            };
+            const auto wet = render(true, false);
+            const auto dry = render(false, false);
+            const auto move = render(true, true);
+            double peak = 0.0, worst = 0.0;
+            for (std::size_t ch = 0; ch < 2; ++ch)
+                for (int i = start; i < n; ++i)
+                {
+                    const auto k = static_cast<std::size_t>(i);
+                    const double f = std::min(1.0, static_cast<double>(i - start + 1) / fade);
+                    const double expected = (1.0 - f) * wet[ch][k] + f * dry[ch][k];
+                    peak = std::max(peak, std::fabs(expected));
+                    worst = std::max(worst, std::fabs(move[ch][k] - expected));
+                }
+            std::printf("Cab bypass %dx amp mix %.1f dual %d: line error %.3e\n",
+                        factor, blend, dual, worst / peak);
+            CHECK(peak > 0.0 && worst < 1.0e-5 * peak);
+        }
+}
+
+// Interrupt the amp warm-up twice. The amp has not yet joined the mix,
+// so the only change we should hear is the reversible dry alignment fade.
+void AmpBypassReversesDryAlignment()
+{
+    constexpr int n = 1408;
+    std::array<float, n> in {}, inR {}, l {}, r {};
+    for (int i = 0; i < n; ++i)
+    {
+        const auto k = static_cast<std::size_t>(i);
+        in[k] = static_cast<float>(0.7 * std::sin(2.0 * kPi * 658.2 * i / kRoomRate));
+        inR[k] = static_cast<float>(0.7 * std::sin(2.0 * kPi * 523.0 * i / kRoomRate));
+    }
+    rigs::AmpStageConfig cfg;
+    cfg.enableDualMono = true;
+    cfg.fastPowerAmp = cfg.hybridPowerAmpRate = true;
+    cfg.buildBassAmps = false;
+    auto stage = std::make_unique<rigs::AmpStage>();
+    stage->Prepare(kRoomRate, cfg);
+    for (const bool dual : {false, true})
+        for (const double blend : {0.0, 0.5, 1.0})
+        {
+            rigs::AmpStageSettings s;
+            s.doubleMode = dual;
+            s.ampBlend = blend;
+            s.oversampling = 2;
+            stage->SetSettings(s);
+            stage->Reset();
+            int progress = 0;
+            double worst = 0.0;
+            for (int at = 0; at < n; at += 32)
+            {
+                s.on = (at >= 128 && at < 480) || (at >= 672 && at < 768);
+                stage->SetSettings(s);
+                if (dual)
+                    stage->ProcessDual(in.data() + at, inR.data() + at, l.data() + at, r.data() + at, 32);
+                else
+                    stage->Process(in.data() + at, l.data() + at, r.data() + at, 32);
+                for (int i = at; i < at + 32; ++i)
+                {
+                    progress = std::clamp(progress + (s.on ? 1 : -1), 0, 480);
+                    const double mix = blend == 1.0 ? 0.0 : static_cast<double>(progress) / 480.0;
+                    const auto k = static_cast<std::size_t>(i);
+                    const auto expected = [&](const auto& x) {
+                        return (1.0 - mix) * x[k] + mix * (k >= 11 ? x[k - 11] : 0.0);
+                    };
+                    worst = std::max(worst, std::fabs(l[k] - expected(in)));
+                    worst = std::max(worst, std::fabs(r[k] - expected(dual ? inR : in)));
+                }
+            }
+            CHECK(worst < 1.0e-6);
+        }
+}
+
+// Restore the amp 352 samples into the 480-sample fade, with a live
+// cabinet. A kink in the cone velocity reaches the mic as a pressure pulse.
+void LiveAmpReversal()
+{
+    constexpr int turn = 6400, n = turn + 1536;
+    std::vector<float> in(n), l(n), r(n);
+    for (int i = 0; i < n; ++i)
+        in[static_cast<std::size_t>(i)] = static_cast<float>(
+            0.7 * std::sin(2.0 * kPi * 658.2 * (i - turn) / kRoomRate + 0.45));
+    const rigs::AmpStageConfig cfg {0.234, 0.0216, false, 0.08, 0.01, 0.01, 0.04, 40.0,
+                                    true, true, true, false, false, true, false, false};
+    auto stage = std::make_unique<rigs::AmpStage>();
+    stage->Prepare(kRoomRate, cfg);
+    for (const bool dual : {false, true})
+    {
+        rigs::AmpStageSettings s;
+        s.on = s.cabinetOn = true;
+        s.doubleMode = dual;
+        s.amp = rigs::Amp::CaliforniaLead;
+        s.oversampling = 1;
+        s.room = 0.0;
+        for (auto& mic : s.mics)
+            mic = {true, 5, 0.0, 0.03, 0.0, 1.0, mic.pan, false};
+        stage->SetSettings(s);
+        stage->Reset();
+        const auto run = [&](int at, int count) {
+            if (dual)
+                stage->ProcessDual(in.data() + at, in.data() + at, l.data() + at, r.data() + at, count);
+            else
+                stage->Process(in.data() + at, l.data() + at, r.data() + at, count);
+        };
+        run(0, turn - 352);
+        s.on = false;
+        stage->SetSettings(s);
+        run(turn - 352, 352);
+        s.on = true;
+        stage->SetSettings(s);
+        run(turn, n - turn);
+        for (const auto* x : {&l, &r})
+        {
+            double playing = 0.0, switching = 0.0;
+            for (std::size_t i = turn - 192; i < turn + 192; ++i)
+            {
+                double& peak = i < turn ? playing : switching;
+                peak = std::max(peak, std::fabs(static_cast<double>((*x)[i] - (*x)[i - 1])));
+            }
+            std::printf("Live amp reversal: step %.3g vs %.3g\n", switching, playing);
+            CHECK(playing > 0.0 && switching <= 1.5 * playing);
+        }
     }
 }
 
@@ -2245,6 +2608,9 @@ int main()
 {
     OneMicrophoneFeedsBothSides();
     MovingAMicrophoneKeepsItsLevel();
+    LiveMicrophoneMoves();
+    LiveRoomMoves();
+    CabinetTailMoves();
     RoomScalesItsShare();
     RoomReprepareMatchesFresh();
     SwitchingCabinetsIsQuiet();
@@ -2261,5 +2627,9 @@ int main()
     CaptureArrivalTimes();
     CommercialReleaseFixesTests();
     AmpAndCabinetMix();
+    for (int factor : {1, 2, 4})
+        CabinetBypassPreservesAmpBlend(factor);
+    AmpBypassReversesDryAlignment();
+    LiveAmpReversal();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Rigs");
 }
