@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.44.0`)
+# Protocodus DSP Catalog (`v0.45.0`)
 
-Reference guide for choosing, placing, and integrating the 71 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 72 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -139,6 +139,7 @@ Reference guide for choosing, placing, and integrating the 71 headers across 19 
 | Fixed-capacity uniform partitioned overlap-save convolver | `Spectral/PartitionedConvolver.h` | `PartitionedConvolver<T, MaxBlockSize, MaxPartitions>` |
 | Tabulated ADAA1/ADAA2 + cancellation-free `Adaa1Algebraic<T>` waveshaping with `r = 2 - sqrt(3)` allpass droop compensator (`double` + `Double2`) | `Waveshapers/AdaaShaper.h` | `AdaaTable<MaxSize>`, `DroopCompensator<T>`, `Adaa1`, `Adaa1Pair`, `Adaa2`, `Adaa2Pair`, `Adaa1Algebraic<T>` |
 | Analytic PolyBLEP/PolyBLAMP, 3-tap `EdgeLevel`, 4-point Lagrange `PolyBlep4`, fixed-ring `SincStepBuffer`, and 64-bit `FixedPointSincStepBuffer` | `Oscillators/Blep.h` | `PolyBlep`, `PolyBlamp`, `EdgeLevel`, `PolyBlep4`, `SincStepBuffer<HalfWidth, Phases>`, `FixedPointSincStepBuffer` |
+| Drift-corrected sine and cosine from a unit phasor and a fixed or varying unit step | `Oscillators/Quadrature.h` | `RotateQuadrature`, `RotationOrder` |
 | SoA `lanes=4/8` SIMD modal resonator bank with AVX2/FMA3 dispatch, 4-ch quadrature, `RunModesPrecise`, `GroupKind` run-skipping, phase-preserving retune, and rate-invariant gain | `Modal/ModalBank.h` | `ModalBank<MaxModes, Lanes, MaxCoordinates, Outputs>`, `GroupKind`, `ResonatorDenominatorAt`, `RateInvariantResonatorGain`, `ModalResonatorPoles` |
 
 ---

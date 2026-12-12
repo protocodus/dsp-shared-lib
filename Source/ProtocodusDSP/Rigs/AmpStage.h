@@ -1382,7 +1382,9 @@ private:
     double rate = 48000.0;
     AmpRig rig;
     std::unique_ptr<DualChannel> dual;
-    HostReverb<reverbs::DiffuseRoomSized> captureRoom;
+    template <int Capacity>
+    using CaptureRoom = reverbs::DiffuseRoomSized<Capacity>;
+    HostReverb<CaptureRoom> captureRoom;
     Spring springReverb;
     filters::OnePole roomSendHpf;
     double roomAmount = 1.0, roomReturnMix = 0.0;

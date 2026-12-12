@@ -21,6 +21,7 @@
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Oscillators/Quadrature.h"
 #include "ProtocodusDSP/Tape/TapeSpecs.h"
 
 #include <array>
@@ -50,11 +51,10 @@ struct QuadratureOsc
 
     inline void Tick() noexcept
     {
-        const double nc = c * dC - s * dS;
-        const double ns = c * dS + s * dC;
-        const double norm = 1.5 - 0.5 * (nc * nc + ns * ns);
-        c = nc * norm;
-        s = ns * norm;
+        // Step first keeps the oscillator's c*dS + s*dC rounding order.
+        const auto next = oscillators::RotateQuadrature(dC, dS, c, s);
+        c = next.cosine;
+        s = next.sine;
     }
 };
 
