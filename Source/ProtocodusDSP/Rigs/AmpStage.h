@@ -349,18 +349,20 @@ public:
             double springRev = 0.0;
             if (runCab)
             {
-                const double outScale = rig.OutputScale() * ampMix + (1.0 - ampMix);
+                const double levelMix = CabinetAmpMix();
+                const double coneShare = levelMix * ampBlendNow;
+                const double outScale = rig.OutputScale() * levelMix + (1.0 - levelMix);
                 double velocity = ampVelocity;
                 // Keep driving the cone with the full blend through the
                 // cabinet bypass fade. Cutting its dry feed clicks.
-                if (ampShare < 1.0)
+                if (coneShare < 1.0)
                 {
                     // At the amp's scale, ungated, so Master's gate takes the
                     // dry guitar to silence with the amp (AmpRig::DryBlendScale).
-                    const double dryScale = rig.DryBlendScale() * ampMix + (1.0 - ampMix);
+                    const double dryScale = rig.DryBlendScale() * levelMix + (1.0 - levelMix);
                     const double directVel =
                         rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * ampDry, !runAmp) / dryScale;
-                    velocity = directVel + ampShare * (ampVelocity - directVel);
+                    velocity = directVel + coneShare * (ampVelocity - directVel);
                 }
                 if (config.useSpringReverb)
                 {
@@ -466,22 +468,24 @@ public:
             double springRevL = 0.0, springRevR = 0.0;
             if (runCab)
             {
-                const double outScaleL = rig.OutputScale() * ampMix + (1.0 - ampMix);
-                const double outScaleR = dual->rig.OutputScale() * ampMix + (1.0 - ampMix);
+                const double levelMix = CabinetAmpMix();
+                const double coneShare = levelMix * ampBlendNow;
+                const double outScaleL = rig.OutputScale() * levelMix + (1.0 - levelMix);
+                const double outScaleR = dual->rig.OutputScale() * levelMix + (1.0 - levelMix);
                 double velL = ampVelL;
                 double velR = ampVelR;
                 // Keep driving the cone with the full blend through the
                 // cabinet bypass fade. Cutting its dry feed clicks.
-                if (ampShare < 1.0)
+                if (coneShare < 1.0)
                 {
-                    const double dryScaleL = rig.DryBlendScale() * ampMix + (1.0 - ampMix);
-                    const double dryScaleR = dual->rig.DryBlendScale() * ampMix + (1.0 - ampMix);
+                    const double dryScaleL = rig.DryBlendScale() * levelMix + (1.0 - levelMix);
+                    const double dryScaleR = dual->rig.DryBlendScale() * levelMix + (1.0 - levelMix);
                     const double dirVelL =
                         rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * ampDryL, !runAmp) / dryScaleL;
                     const double dirVelR =
                         dual->rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * ampDryR, !runAmp) / dryScaleR;
-                    velL = dirVelL + ampShare * (ampVelL - dirVelL);
-                    velR = dirVelR + ampShare * (ampVelR - dirVelR);
+                    velL = dirVelL + coneShare * (ampVelL - dirVelL);
+                    velR = dirVelR + coneShare * (ampVelR - dirVelR);
                 }
                 if (config.useSpringReverb)
                 {
@@ -873,6 +877,14 @@ private:
     double AmpDry(double dry, double aligned) const noexcept
     {
         return ampDrySign * (AmpShare() >= 1.0 ? dry : aligned);
+    }
+
+    // The microphones hear acceleration. Ease both the amp share at
+    // the cone and its level compensation to zero slope at each end of
+    // bypass. The blend knob and direct output keep their linear fades.
+    double CabinetAmpMix() const noexcept
+    {
+        return ampMix * ampMix * (3.0 - 2.0 * ampMix);
     }
 
     // When the amp is already sounding, a cleared cone sees a velocity

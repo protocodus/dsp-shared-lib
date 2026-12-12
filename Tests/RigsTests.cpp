@@ -1264,13 +1264,16 @@ void AmpAndCabinetMix()
     far.controls.channel = 0;
     for (auto& mic : far.mics)
         mic.distance = 1.0;
+    auto bypassAmp = far;
+    bypassAmp.on = false;
     auto direct = far;
     direct.cabinetOn = false;
     auto farPair = far, directPair = direct;
     farPair.doubleMode = directPair.doubleMode = true;
     for (const Move& m : {Move {"amp mix 1 -> 0", rig, ampOff}, Move {"cabinet mix 1 -> 0", rig, cabOff},
                           Move {"amp dry polarity", blend, ampInv}, Move {"cabinet dry polarity", blend, cabInv},
-                          Move {"far cabinet on", direct, far}, Move {"far cabinets on", directPair, farPair}})
+                          Move {"far cabinet on", direct, far}, Move {"far cabinets on", directPair, farPair},
+                          Move {"far amp off", far, bypassAmp}})
     {
         auto stage = std::make_unique<rigs::AmpStage>();
         stage->Prepare(rate, cfg);
@@ -1298,7 +1301,7 @@ void AmpAndCabinetMix()
 // Bypassing the cabinet must fade its output, keeping both parts of the
 // amp blend on the cone until the cabinet has left the mix. A step at the
 // cone becomes a loud impulse at the microphones a few samples later.
-void CabinetBypassPreservesAmpBlend()
+void CabinetBypassPreservesAmpBlend(int factor)
 {
     constexpr int start = 6400, fade = 480, n = start + fade + 64;
     std::vector<float> in(n), inR(n);
@@ -1320,7 +1323,7 @@ void CabinetBypassPreservesAmpBlend()
                 rigs::AmpStageSettings s;
                 s.on = true;
                 s.amp = rigs::Amp::CaliforniaLead;
-                s.oversampling = 1;
+                s.oversampling = factor;
                 s.ampBlend = blend;
                 s.doubleMode = dual;
                 s.cabinetOn = cabinet;
@@ -1356,7 +1359,8 @@ void CabinetBypassPreservesAmpBlend()
                     peak = std::max(peak, std::fabs(expected));
                     worst = std::max(worst, std::fabs(move[ch][k] - expected));
                 }
-            std::printf("Cab bypass amp mix %.1f dual %d: line error %.3e\n", blend, dual, worst / peak);
+            std::printf("Cab bypass %dx amp mix %.1f dual %d: line error %.3e\n",
+                        factor, blend, dual, worst / peak);
             CHECK(peak > 0.0 && worst < 1.0e-5 * peak);
         }
 }
@@ -2398,7 +2402,8 @@ int main()
     CaptureArrivalTimes();
     CommercialReleaseFixesTests();
     AmpAndCabinetMix();
-    CabinetBypassPreservesAmpBlend();
+    for (int factor : {1, 2, 4})
+        CabinetBypassPreservesAmpBlend(factor);
     AmpBypassReversesDryAlignment();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Rigs");
 }
