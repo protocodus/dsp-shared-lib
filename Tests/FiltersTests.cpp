@@ -17,6 +17,7 @@
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Filters/TptStateVariable.h"
+#include "ProtocodusDSP/Filters/WaveguideBridge.h"
 #include "ProtocodusDSP/Filters/WaveguideDamper.h"
 #include "ProtocodusDSP/Filters/WaveguideDesign.h"
 #include "ProtocodusDSP/Filters/WaveguideLine.h"
@@ -40,6 +41,83 @@ namespace {
 
 constexpr double kRate = 48000.0;
 constexpr double kPi = 3.14159265358979323846;
+
+void WaveguideBridgeTracksOnePeriod()
+{
+    using Bridge = filters::WaveguideBridge<4>;
+    static_assert(alignof(Bridge) <= 8);
+    Bridge bridge;
+    std::array<float, 64> leftA {}, leftB {}, rightA {}, rightB {};
+    double meanA = 0.0, meanB = 0.0;
+    int period = 0;
+    for (int n = 0; n < 8000; ++n)
+    {
+        const auto w = static_cast<std::size_t>(n & 63);
+        const int origin = n + 8;
+        const auto now = static_cast<std::size_t>(origin & 63);
+        leftA[now] = static_cast<float>((n % 11) - 5) * 0.125f;
+        leftB[now] = static_cast<float>((n % 17) - 8) * 0.0625f;
+        // A direct sum over the *previous* window is the reference for
+        // this reflection. The control measurement below may resize it.
+        double a = 0.0, b = 0.0;
+        for (int age = 1; age <= period; ++age)
+        {
+            a += leftA[static_cast<std::size_t>((origin - age) & 63)];
+            b += leftB[static_cast<std::size_t>((origin - age) & 63)];
+        }
+        meanA += 0.125 * ((period ? a / period : 0.0) - meanA);
+        meanB += 0.125 * ((period ? b / period : 0.0) - meanB);
+        bridge.Reflect(n, origin, rightA, leftA, rightB, leftB, 0.125f, 0.01f);
+        CHECK(std::fabs(rightA[w] - (0.01 * period * meanA - leftA[now])) < 2e-7);
+        CHECK(std::fabs(rightB[w] - (0.01 * period * meanB - leftB[now])) < 2e-7);
+
+        const int desired = (n / 17) % 35 + 8;
+        if ((n % 4) == 0) period = std::min(desired, 32);
+        const double stretch = bridge.AdvanceStretch(leftA, leftB, origin, 32, kRate, kRate / desired, 1.0, 0.0);
+        CHECK(stretch == 0.0 && bridge.Length() == period);
+        double squares = 0.0;
+        for (int age = 1; age <= period; ++age)
+        {
+            const double v = leftA[static_cast<std::size_t>((origin - age) & 63)];
+            squares += v * v;
+        }
+        CHECK(bridge.Squares() == squares);
+    }
+    const double before = bridge.Squares();
+    bridge.ScaleHistory(0.5f);
+    CHECK(bridge.Squares() == 0.25 * before);
+    bridge.ClearHistory();
+    CHECK(bridge.Squares() == 0.0 && bridge.Length() == 0 && bridge.Stretch() == 0.0);
+}
+
+void WaveguideBridgeRejectsStaticDeflection()
+{
+    filters::WaveguideBridge<4> bridge;
+    std::array<float, 512> a {}, b {};
+    a.fill(0.5f);
+    b.fill(0.25f);
+    const auto turn = [&](double hz, double gain) {
+        return bridge.AdvanceStretch(a, b, 0, 500, kRate, hz, 2.0, gain);
+    };
+    CHECK(turn(120.0, 1e5) == 0.0);
+    CHECK(bridge.Length() == 400 && bridge.Squares() == 100.0);
+
+    // Alternating unit samples have zero mean. At Z=2 the energy is
+    // 800/48000 J. A 60 samples/J sensitivity shortens the loop by one.
+    for (std::size_t i = 0; i < a.size(); ++i) a[i] = i % 2 ? 1.0f : -1.0f;
+    bridge.Remeasure();
+    for (int i = 1; i <= 4; ++i)
+        CHECK(turn(120.0, 60.0) == 0.25 * i);
+    for (int i = 0; i < 4; ++i) (void)turn(120.0, 1e5);
+    CHECK(bridge.Stretch() == 24.0);
+    // A sudden jump from a fully stretched low note to a cycle shorter
+    // than the previous stretch must not produce an empty/negative window.
+    CHECK(std::isfinite(turn(2400.0, 1e5)));
+    CHECK(bridge.Length() == 1 && bridge.Squares() == 1.0);
+    bridge.Remeasure();
+    CHECK(turn(std::numeric_limits<double>::quiet_NaN(), 1.0) == 0.0);
+    CHECK(bridge.Length() == 0 && bridge.Squares() == 0.0);
+}
 
 void WaveguideDamperPlacementAndTuning()
 {
@@ -3285,6 +3363,8 @@ void Wave1FilterExtensions()
 
 int main()
 {
+    WaveguideBridgeTracksOnePeriod();
+    WaveguideBridgeRejectsStaticDeflection();
     WaveguideDamperPlacementAndTuning();
     WaveguideDamperScattering();
     StagedStringDispersion();
