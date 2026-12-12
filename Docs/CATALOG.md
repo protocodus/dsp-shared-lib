@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.35.0`)
+# Protocodus DSP Catalog (`v0.36.0`)
 
-Reference guide for choosing, placing, and integrating the 66 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 68 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -28,6 +28,7 @@ Reference guide for choosing, placing, and integrating the 66 headers across 19 
 | Continuous `b(s)/a(s)` up to order 3, bilinear discretizer with prewarp and `< 1e-60` tail settling | `Filters/AnalogFilter.h` | `AnalogFilter<MaxOrder>` (`Design`, `Reset`, `Settled`, `CopyStateFrom`, `Follow`, `Process`) |
 | Static or live-modulated RBJ EQ / filter stages (`Biquad`, stereo `BiquadPair` on `Double2`, or staggered-wavefront serial cascades `BiquadCascade2` / `BiquadCascade4`) | `Filters/Biquad.h` | `Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `Shape` (`HighPass`, `LowPass`, `BandPass`, `BandPassConstSkirt`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `DesignResonator`, `SetCoefficients`, `SetBoth`, `Retune`, `RetuneBoth`, `Clear`, `FlushDenormals` |
 | Fixed-storage fractional delay line (`float`, `double`, `Double2`) with polynomial & Kaiser-sinc interpolation + smoothstep tap crossfader | `Filters/DelayLine.h` | `DelayLine<T, Capacity>`, `DelayInterpolation`, `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `Lagrange7TapPair`, `KaiserSincTable<Taps, Phases>`, `CrossfadeTap` |
+| Difference over a reference period at varying sample rates | `Filters/FixedDerivative.h` | `FixedDerivative<MaxDelaySamples>` takes the sample rate divided by the reference rate. Use `ProcessAcrossRelease` for a level change or `ProcessAcrossStep` to preserve the preceding slope. |
 | Wideband 90-degree quadrature analytic signal `(inPhase, quadrature)` and ripple-free instantaneous envelope (`Double2` polyphase allpass) | `Filters/Hilbert.h` | `AnalyticSample`, `HilbertTransformer` (`Process`, `Envelope`, `Clear`) |
 | FP64 TPT one-pole, FOH ramp-invariant low-pass, DF-II shelves/emphasis/reciprocal, Nyquist-matched poles, Vicanek difference-form LP, DC blocker, and rate scaling | `Filters/OnePole.h` | `OnePole`, `OnePolePair`, `OnePoleFoh`, `OnePoleSection`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `VicanekOnePolePair`, `DcBlocker`, `BilinearPoleRemap`, `RestoreOnePoleState`, `DesignZeroFreeMatchedPole`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance` |
 | Nonlinear trapezoidal 2-integrator OTA SVF (`tanh` Newton + bracketed fallback, prewarp decramping, `Double2` `ProcessPair` & `TanhEstrin` `ProcessQuad`) | `Filters/OtaSvf.h` | `OtaSvfNetwork`, `OtaSvfOutputs`, `OtaSvf` (`Process`, `ProcessPair`, `ProcessQuad`) |
@@ -86,13 +87,14 @@ Reference guide for choosing, placing, and integrating the 66 headers across 19 
 | Class-AB push-pull power stage with sagging rectifier supply, phase inverter, OT, and loudspeaker coupling | `Amps/PowerAmp.h` | `PushPullDesign`, `PushPullAmp`, `HotRodDeluxe()`, `British50()`, `California100()`, `BassTubeStudioDesign()`, `BassRockStackDesign()` |
 | Complete electric bass amplifier heads with Clean/Overdrive/Distortion, passive James EQ, Contour, and ADAA1 SolidPunch | `Amps/BassAmp.h` | `BassModel` (`TubeStudio` 6SL7 + 2x 6L6GC, `RockStack` 12AX7/12AU7 + 6x 6550, `SolidPunch`), `BassChannel`, `BassAmplifier` |
 
-### Speakers, Microphones & Rigs (`speakers`, `microphones`, `rigs`)
+### Pickups, Speakers, Microphones & Rigs (`pickups`, `speakers`, `microphones`, `rigs`)
 
 | When to choose | Header | Key symbols |
 |---|---|---|
 | Loudspeaker electromechanical voice-coil + open/closed/vented enclosure impedance load | `Speakers/Loudspeaker.h` | `DriverParameters`, `Cabinet`, `LoadElements`, `LoudspeakerParts`, `Load`, `AddLoudspeaker`, `SetLoudspeaker`, `kCelestionAType`, `kCelestionG12T75`, `kCelestionVintage30`, `kCelestionF12X200`, `kBass15Driver`, `kBass10SealedDriver`, `kBass10StudioDriver` |
 | Off-axis cone diffraction, breakup radiation, O(1) `Clear()`, and distance attenuation (`ConePath`) | `Speakers/Radiation.h` | `ConeParameters`, `Cone`, `ConePath`, `ConePower`, `PistonLevel`, `kATypeCone`, `kG12T75Cone`, `kVintage30Cone`, `kBass115Cone`, `kBass810Cone`, `kBass410Cone` |
 | Magnetic pickup voltage from two planes of string motion | `Pickups/MagneticPickup.h` | `MagneticPickup`, with motion state supplied per sensing point |
+| Stiff-string compliance under a Gaussian pick | `Pickups/PickBendingProfile.h` | `PickBendingProfile(sigma, width).Corner(phase)` gives one periodic corner. Use round-trip units and combine mirrored corners in the instrument. |
 | Measured studio microphone capsule (polar pattern, proximity lift, off-axis tilt, bounded 2nd harmonic, >10 Pa high-SPL transformer saturation) | `Microphones/Microphone.h` | `MicrophoneParameters`, `Microphone`, `kDpa4006A`, `kSchoepsMk4`, `kSchoepsMk2S`, `kNeumannM150`, `kTelefunkenElaM251E`, `kShureSm57`, `kRoyerR121`, `kNeumannU87Ai`, `kLargeBassDynamic`, `kHighSplFetCondenser` |
 | Integrated amp + cabinet (open/closed/ported) + dual-mic + living-room processor | `Rigs/AmpRig.h` | `Amp` (`HotRod`, `BritishCrunch`, `CaliforniaLead`, `Bass*`), `Cabinet`, `AmpControls`, `kMicrophoneTypes` (`10`), `kMicrophoneList`, `MicPlacement`, `AmpRig`. `AmpRig::ProcessWithRoomSend` returns the summed capsule pressure after on/off fades and before mixing. `AmpRig::MicOutputGains` includes signed volume, pan and fade. Legacy `MicRoutingGains` excludes volume magnitude. |
 | Turnkey stereo host-rate amp/cab stage with auto 2x Kaiser oversampling (`DelaySamples()`), 16-sample circuit slew, delay-aligned bypass, amp and cabinet dry/wet mix (`ampBlend`, `cabBlend`) with dry polarity switches | `Rigs/AmpStage.h` | `AmpStageConfig`, `AmpStageSettings`, `AmpStage` (`DelaySamples`) |
@@ -127,15 +129,17 @@ Reference guide for choosing, placing, and integrating the 66 headers across 19 
 
 ---
 
-## 2. Seven-Reverb Comparison
+## 2. Seven rooms and halls
+
+For a mechanical tank, use `Reverbs/SpringReverb.h`. Its three coupled springs model the dispersion and decay of a guitar amplifier’s reverb tank.
 
 | Reverb | Acoustic Space & Origin | Early Field | Late Network | Sample-Rate Variants / Decay |
 |---|---|---|---|---|
-| `Reverbs/Room.h` | Parameterized small-hall diffuse room (Respira, Remit, Binaurel, Maremba) | 5 geometric XY reflections + 2 kHz absorption | 4 Schroeder diffusers + 16-line golden-angle Householder FDN + optional Cayley scatter & multi-anchor RT60 | 8–192 kHz or up to 384 kHz with `DiffuseRoomSized<2>`. Default `0.825 s` LF / `0.250` treble share, O(1) `Reset()` |
+| `Reverbs/Room.h` | Diffuse room (Respira). Remit uses the absorption filters separately. | 5 geometric XY reflections + 2 kHz absorption | 4 Schroeder diffusers + 16-line golden-angle Householder FDN + optional Cayley scatter & multi-anchor RT60 | 8–192 kHz or up to 384 kHz with `DiffuseRoomSized<2>`. Default `0.825 s` LF / `0.250` treble share, O(1) `Reset()` |
 | `Reverbs/StudioRoom.h` | `5 x 4 x 2.5 m` living room (paired with `Speakers::ConePath` & `AmpRig`) | 6 image-source first reflections | 8-line Hadamard FDN + ISO 9613-1 air loss | Arbitrary host/oversampled rate; `0.5 s` LF / `0.384 s` @ 8 kHz |
-| `Reverbs/HouseholderRoom.h` | Small acoustic room (Aculyre / Acukoto) | 6 early reflections per side | 4 Dattorro allpass diffusers + 8-line Householder FDN | Up to `192 kHz`; `1.1 s` low / `0.45 s` high RT60 |
+| `Reverbs/HouseholderRoom.h` | Original small room from Aculyre and Acukoto | 6 early reflections per side | 4 Dattorro allpass diffusers + 8-line Householder FDN | Up to `192 kHz`; `1.1 s` low / `0.45 s` high RT60 |
 | `Reverbs/AcousticCaptureRoom.h` | `5.2 x 4.1 x 2.7 m` capture room (Acustra / Aculele) | 10 image paths to spaced cardioid pair | 4 allpasses + 8 prime-length FDN lines | `AcousticCaptureRoomDesign::Decay` (`Capture`, `Long`); up to `64 kHz` control design / oversampled buffer variants |
-| `Reverbs/LongCaptureRoom.h` | Native-grid capture geometry (lyre / koto) | Shared `AcousticCaptureRoomCore<true>` geometry + 150 Hz HPF | 8-line FDN with `-1.10 dB` (`kReturnTrim`) return match | `22.05..192 kHz`; `1.1 s` DC / `0.45 s` @ 4 kHz RT60 |
+| `Reverbs/LongCaptureRoom.h` | Native-grid capture geometry (Aculyre and Acukoto) | Shared `AcousticCaptureRoomCore<true>` geometry + 150 Hz HPF | 8-line FDN with `-1.10 dB` (`kReturnTrim`) return match | `22.05..192 kHz`; `1.1 s` DC / `0.45 s` @ 4 kHz RT60 |
 | `Reverbs/Church.h` | Cruciform church (Nave + Transept/Crossing) | Geometric Nave + Crossing early reflections + 3-stage Schroeder + `>160 Hz` M/S Side diffuser | Coupled 16+16 Hadamard networks via unitary Givens aperture + freeze | `Church` (`MaxStages=4`, up to 192 kHz), `Church48k` (`MaxStages=1`, `<= 48 kHz`) |
 | `Reverbs/ConcertHall.h` | Golden-ratio (`1 : phi : phi^2`) Concert Hall (Keyra) | 13 geometric reflections (5 walls + canopy + 7 second-order) + 4-stage Fibonacci diffuser | 32-line Hadamard FDN (16 modulated lines, 8 dispersion allpasses, Thue-Morse outputs) | `ConcertHall` (up to 192 kHz), `ConcertHall48k` (`<= 48 kHz`); `0.340 s .. 2.330 s` RT60 |
 
@@ -285,7 +289,7 @@ constRfft.Inverse(re, im, timeOut, workRe, workIm); // thread-safe stateless ove
 
 ## 5. Adoption Guide by Product Class (FX & Synths)
 
-- **Spectral & Convolution FX (`Unrest`, `Binaurel`, `Maremba` close capture)**
+- **Spectral & Convolution FX (`Unrest`, `Reform`, `Binaurel`, `Maremba` close capture)**
   - `Spectral/Fft.h`: `ComplexFft` (`ForwardUnordered` / `Multiply` / `MultiplyAccumulate` / `InverseUnordered`) removes bit-reversal permutations from partitioned convolution and WOLA spectral paths; `RealFft` provides packed real transforms with a stateless `const` `Inverse(..., workRe, workIm)` overload for shared multi-voice/multi-thread engines.
   - `Filters/Biquad.h`: `BiquadCascade2` (`Double2`) and `BiquadCascade4` (`Float4`) accelerate multi-band serial EQ and tilt banks on block boundaries with zero latency.
   - `Filters/TptStateVariable.h` & `Filters/Hilbert.h`: `TptSvfSection` supports click-free modulated dynamic resonant cuts; `HilbertTransformer` gives low-latency ripple-free band/envelope detection.
@@ -293,7 +297,7 @@ constRfft.Inverse(re, im, timeOut, workRe, workIm); // thread-safe stateless ove
   - `Filters/DelayLine.h`: `DelayInterpolation::BSpline3` provides smooth $C^2$ LFO-modulated chorus/wobble reads, while `Lagrange5` preserves high-frequency accuracy in fractional ITD, room-reflection, and acoustic delay taps.
   - `Filters/TptStateVariable.h`: Control-rate/audio-rate `LowShelf`, `HighShelf`, `Peak`, `Notch`, `AllPass`, `LowPass`, and `HighPass` sections run libm-free via `Math/FastMath.h` and preserve state across cutoff sweeps.
   - `Filters/Hilbert.h`: `AnalyticSample` `(inPhase, quadrature)` enables single-sideband frequency shifting and Barberpole phasing with ~16 MACs/sample and zero FFT latency.
-- **Dynamics, Envelope & CV FX (`Convretor`, `Unrest`)**
+- **Dynamics, Envelope & CV FX (`Remix`, `Unrest`)**
   - `Filters/Hilbert.h` & `Filters/TptStateVariable.h`: `HilbertTransformer::Envelope` tracks instantaneous analytic magnitude $\sqrt{I^2 + Q^2}$ without zero-crossing bass ripple ahead of threshold/CV outputs, paired with `TptSvf<double>` pre-filtering.
 - **Synths & Physical-Modeling Instruments (`Trancera`, `YouKnow`, `Ceres`, `Press78`, `Keyra`, `Electry`, `Basstra`, `Oregana`, `Acustra`, `Aculele`, `Aculyre`, `Acukoto`, `Respira`)**
   - `Filters/TptStateVariable.h`: Modulation-safe `TptSvfSection` for audio-rate synth filters (including `float` voice paths with guaranteed post-quantization pole stability).

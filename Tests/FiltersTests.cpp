@@ -8,6 +8,7 @@
 #include "ProtocodusDSP/Filters/AnalogFilter.h"
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Filters/DelayLine.h"
+#include "ProtocodusDSP/Filters/FixedDerivative.h"
 #include "ProtocodusDSP/Filters/Hilbert.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Filters/OtaSvf.h"
@@ -35,6 +36,71 @@ namespace {
 
 constexpr double kRate = 48000.0;
 constexpr double kPi = 3.14159265358979323846;
+
+template <unsigned MaxDelay>
+void FixedDerivativePreservesMotion()
+{
+    using Difference = filters::FixedDerivative<MaxDelay>;
+    static_assert(alignof(Difference) <= 8);
+    Difference diff;
+    constexpr float maximum = static_cast<float>(MaxDelay);
+
+    // Linear interpolation gives a triangular impulse at the delayed tap.
+    // Subtract it from the unit impulse, including overlap below one sample.
+    for (float requested : { -1.0f, 0.0f, 0.5f, 1.0f, 1.25f, maximum - 0.25f,
+                             maximum, maximum + 1.0f, std::numeric_limits<float>::infinity(),
+                             std::numeric_limits<float>::quiet_NaN() })
+    {
+        const double delay = !std::isfinite(requested) || requested < 0.1f ? 0.1
+            : requested > maximum ? maximum : requested;
+        diff.Reset();
+        for (int n = 0; n < 80; ++n)
+        {
+            const float impulse = n == 0 ? 1.0f : 0.0f;
+            const double distance = std::fabs(n - delay);
+            const double expected = impulse - (distance < 1.0 ? 1.0 - distance : 0.0);
+            CHECK(std::fabs(diff.Process(impulse, requested) - expected) < 6.0e-8);
+        }
+    }
+
+    // A linear ramp gives the same slope times the delay even when the
+    // reference interval changes without resetting the signal history.
+    constexpr float slope = 0.125f;
+    diff.Reset();
+    for (int n = 0; n < 96; ++n)
+    {
+        const float delay = n % 2 == 0 ? 44100.0f / 48000.0f : maximum - 0.25f;
+        const float result = diff.Process(n * slope, delay);
+        if (n >= static_cast<int>(MaxDelay))
+            CHECK(std::fabs(result - delay * slope) < 1.0e-6f);
+    }
+
+    // Rebase at both sides of the ring wrap. A construction step keeps
+    // the ramp going. A release holds its previous value for one interval,
+    // so only the part of that interval inside the difference is missing.
+    for (int crossing : { 64, 65 })
+        for (float delay : { 0.5f, 1.0f, 1.25f, maximum - 0.5f, maximum })
+        {
+            diff.Reset();
+            for (int n = 0; n < crossing; ++n)
+                diff.Process(n * slope, delay);
+            Difference held = diff;
+            for (int n = 0; n < 40; ++n)
+            {
+                const float moving = 9.0f + (crossing + n) * slope;
+                const float stopped = moving - slope;
+                const float step = n == 0 ? diff.ProcessAcrossStep(moving, delay)
+                                          : diff.Process(moving, delay);
+                const float release = n == 0 ? held.ProcessAcrossRelease(stopped, delay)
+                                             : held.Process(stopped, delay);
+                const float overlap = delay <= n ? 0.0f : (delay >= n + 1 ? 1.0f : delay - n);
+                CHECK(step == slope * delay);
+                CHECK(release == slope * (delay - overlap));
+            }
+            diff.Reset(3.0f);
+            CHECK(diff.Process(3.0f, delay) == 0.0f);
+        }
+}
 
 std::complex<double> Response(const Biquad& f, double hertz)
 {
@@ -2592,6 +2658,8 @@ int main()
     TptSvfMultiModeMatchesAnalogPrototypes<float>();
     TptSvfMultiModeMatchesAnalogPrototypes<double>();
     DelayLineInterpolatorsAndBounds();
+    FixedDerivativePreservesMotion<8>();
+    FixedDerivativePreservesMotion<16>();
     HilbertTransformerQuadratureAndEnvelope();
     OnePoleTptAndPairMatchPrototypes();
     OnePoleSectionMatchedAndVicanek();
