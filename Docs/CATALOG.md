@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.56.0`)
+# Protocodus DSP Catalog (`v0.57.0`)
 
-Reference guide for choosing, placing, and integrating the 82 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 83 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -21,6 +21,7 @@ Reference guide for choosing, placing, and integrating the 82 headers across 19 
 | Two-word clipped Box–Muller noise or an existing SplitMix64 counter | `Math/Random.h` | `BoxMullerNoise` with `Seed`, `Bipolar`, `ClippedGaussian`. Use `Random::FromState` for a raw counter. |
 | Deterministic SplitMix64 uniform/bipolar PRNG + decoupled ziggurat Gaussian noise with O(1) `Skip(n)` | `Math/Random.h` | `Random`, `BoundedGaussianOf`, `Ziggurat` (`Gaussian`, `Sample`), `ZigguratProposal` |
 | Stack-allocated streaming Givens-QR least-squares solver (`alignof <= 8`) with weights and `AddRidge` | `Math/LinearAlgebra.h` | `GivensQrSolver<MaxCols>` (`Reset`, `AddRow`, `AddRidge`, `Solve`, `ResidualRms`) |
+| Reproduce bounded continuous variation at arbitrary times | `Math/NoiseCurve.h` | `NoiseCurve` and `Sample(axis)` |
 | Solve a small square real system with partial pivoting | `Math/LinearAlgebra.h` | `math::SolveLinearSystem(matrix, rhs, result, minPivot)` uses fixed-size double arrays and an absolute pivot floor. Failure leaves the output untouched. |
 | Invert a finite nonsingular real or complex matrix at setup | `Math/LinearAlgebra.h` | `math::Inverse(matrix)` takes a square nested `std::array`. The caller ensures nonzero pivots and representable intermediate values. |
 | Portable SIMD lanes (`alignof <= 8`), integer masks/select, scalar-broadcast ops, 4x4 transpose, FDN Hadamard, Catmull-Rom, vectorized math | `Math/Simd.h` | `Double2`, `Float2`, `Float2Fast` (no width barrier), `Float4`, `Int4`, `UInt4`, `Select`, `ToInt4`/`ToFloat4`, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `FlushDenormal`, `FlushTiny`, `AnyMagBitsExceed`, `Sanitize`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `SwapPairs`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom`, `TanhFast`, `Tanh`, `TanhEstrin`, `Exp2`, `Exp`, `Log2`, `Log2Fast`, `DecibelsToGain`, `GainToDecibels` |

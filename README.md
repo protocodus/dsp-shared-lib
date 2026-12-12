@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (82 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (83 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -108,6 +108,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Math/RandomBits.h` | Stateless 32-bit word operations for reproducible noise. `Mix32` permutes seeds and counters, `XorShift32` and scalar or four-lane `Lcg32` return the next state. | Room scattering, stroke variation, wind and dither | `Room` · Maremba, Oregana, YouKnow, Acustra, Aculele, Basstra, Electry, Respira, Trancera, Keyra, Binaurel, Remit, Reform, Retra |
 | `Math/Random.h` | `BoxMullerNoise` for two-word, three-sigma clipped draws. `Random::FromState` resumes a raw counter. `Random`: SplitMix64 noise with `Uniform` and `Bipolar` on open ranges, a ziggurat `Gaussian` and clamped `BoundedGaussian` from one draw (`GaussianOf`/`BoundedGaussianOf` on one word of a product's own stream), `Skip(n)` that jumps n draws exactly in one addition, and decoupled `Ziggurat::Gaussian` accepting any 64-bit uniform bit generator | Ceres's SplitMix64 with skip, YouKnow's ziggurat; the xorshift and LCG noise of Acukoto, Aculyre, Aculele, Acustra, Electry, Keyra, Oregana, Respira, Binaurel, Remit and Retra | `TapeMachine`, `TapeTransport` · Ceres, Churech, Electry, Keyra, Oregana, Respira, Trancera, YouKnow |
 | `Math/LinearAlgebra.h` | `GivensQrSolver<MaxCols>` solves weighted streaming least squares with optional ridge regularization. `SolveLinearSystem` solves fixed-size real systems with a configurable pivot floor. `Inverse` uses partial pivoting for fixed-size nonsingular real or complex matrices at setup. | Aculele, Acukoto | Aculele, Acukoto, Aculyre, Acustra |
+| `Math/NoiseCurve.h` | Seeded noise with monotone cubic interpolation between knots | Acustra, Aculele | Acustra, Aculele |
 | `Math/Simd.h` | `Double2`, `Float2`, `Float2Fast` (omits `KeepFloat2Width` barriers for FMA/throughput in dependent chains, trading cross-target rounding identity and x86 upper-lane scrubbing), `Float4`, `Int4` and `UInt4` at lane alignment (`<= 8`) for the Rack's heap; scalar-broadcast ops, comparison masks + `Select`, lane-wise `SelectGreater` for `Double2`, `ToInt4`/`ToFloat4`, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `FlushDenormal`, NaN-zeroing `FlushTiny`, `AnyMagBitsExceed`, `Sanitize`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `SwapPairs`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom`, and vectorized `TanhFast`/`Tanh`/`TanhEstrin`/`Exp2`/`Exp`/`Log2`/`Log2Fast`/`DecibelsToGain`/`GainToDecibels` | Keyra's `Four.h`, Maremba's `SimdLanes.h`, Aculyre's `Pair.h`, Oregana's `DspMath.h`, YouKnow's `Double2`, Basstra/Electry's `Float2`, Binaurel's, Remit's and Unrest's `Simd.h` | 31 library headers · All devices except Lamer, Press78, Reelism |
 | `Circuits/LinearCircuit.h` | any circuit of resistors, capacitors, inductors and pots, driven by voltage and current inputs, as a discrete state space (trapezoidal, the bilinear transform); `PairedRows` for parallel vector accumulation; re-discretised when a pot moves, keeping its charge; the steady state for constant inputs | new | `BassAmp`, `PowerAmp`, `TubeCircuit` · Basstra, Electry |
 | `Circuits/PiezoPreamp.h` | physical DI voltage from an open-circuit piezo element, including the loaded cable, diode protection, bootstrapped preamp and seven-sample band-limited rail clipping, plus `GatedPiezoPreamp` quiet-gate wrapper | Acustra, Aculele, Aculyre | Aculele, Aculyre, Acustra |
@@ -315,6 +316,7 @@ C library on this machine.
 | 0.54.0 | Shared the contact projection, aligned release and energy bound for a replucked string. The sparse contact solver accumulates coincident weights in one pass. |
 | 0.55.0 | Shared longitudinal string waves, two-mode loss with stored-coefficient checks and host-rate saddle force. |
 | 0.56.0 | Shared fractional hand contact with power-normalized taps, passive velocity scattering and smooth withdrawal. |
+| 0.57.0 | Seekable noise curves with bounded monotone interpolation and independent axes. |
 
 ## References
 
