@@ -40,16 +40,30 @@ namespace protocodus::dsp::reverbs {
 
 // Lossless 2x2 Cayley/half-angle scattering rotation pairs for FDN lines:
 //   t = halfAngle, c = (1 - t^2)/(1 + t^2), s = 2*t/(1 + t^2) => c^2 + s^2 = 1.
-template <std::size_t Pairs>
+// The clock and segment durations stay in double precision even for a
+// float feedback network. Coefficient controls both the angle calculation
+// and the multiply-adds in Apply. Existing users default to double.
+template <std::size_t Pairs, class Coefficient = double>
 class CayleyScatter
 {
     static_assert(Pairs >= 1, "CayleyScatter requires Pairs >= 1");
+    static_assert(std::is_same_v<Coefficient, float> || std::is_same_v<Coefficient, double>,
+                  "CayleyScatter requires float or double");
 
 public:
+    constexpr CayleyScatter() noexcept
+    {
+        for (std::size_t i = 0; i < Pairs; ++i)
+        {
+            duration_[i] = inverseDuration_[i] = 1.0;
+            random_[i] = 1u;
+        }
+    }
+
     struct Rotation
     {
-        double cosine = 1.0;
-        double sine = 0.0;
+        Coefficient cosine = 1;
+        Coefficient sine = 0;
     };
     using Coefficients = std::array<Rotation, Pairs>;
 
@@ -62,7 +76,7 @@ public:
             : 48000.0;
         stepSeconds_ = 1.0 / rate;
         seed_ = seed;
-        maxHalfAngle_ = math::Clamp(maxHalfAngle, 0.0, 0.5);
+        maxHalfAngle_ = static_cast<Coefficient>(math::Clamp(maxHalfAngle, 0.0, 0.5));
         minSeconds_ = math::Max(0.1, minSeconds);
         maxSeconds_ = math::Max(minSeconds_, maxSeconds);
         Reset();
@@ -72,27 +86,33 @@ public:
     {
         for (std::size_t i = 0; i < Pairs; ++i)
         {
-            Motion& m = motion_[i];
-            m = {};
-            m.random = math::Mix32(seed_ + 0x9e3779b9u * static_cast<std::uint32_t>(i + 1));
-            if (m.random == 0)
-                m.random = 0x6d2b79f5u;
-            NextSegment(m);
+            elapsed_[i] = 0.0;
+            to_[i] = 0;
+            auto& word = random_[i];
+            word = math::Mix32(seed_ + 0x9e3779b9u * static_cast<std::uint32_t>(i + 1));
+            if (word == 0)
+                word = 0x6d2b79f5u;
+            NextSegment(i);
         }
     }
 
     Coefficients Next() noexcept
     {
         Coefficients result {};
+        // Advance wraps before the next read. Every segment is at least
+        // 0.1 s, far longer than the largest step (1/8000 s), so phases
+        // stay in [0, 1]. Convert them together before computing rotations.
+        std::array<Coefficient, Pairs> phases;
+        for (std::size_t i = 0; i < Pairs; ++i)
+            phases[i] = static_cast<Coefficient>(elapsed_[i] * inverseDuration_[i]);
         for (std::size_t i = 0; i < Pairs; ++i)
         {
-            const Motion& m = motion_[i];
-            const double phase = math::Clamp(m.elapsed * m.inverseDuration, 0.0, 1.0);
-            const double smooth = phase * phase * (3.0 - 2.0 * phase);
-            const double halfAngle = m.from + smooth * (m.to - m.from);
-            const double sq = halfAngle * halfAngle;
-            const double inv = 1.0 / (1.0 + sq);
-            result[i] = { 1.0 - 2.0 * sq * inv, 2.0 * halfAngle * inv };
+            const auto phase = phases[i];
+            const Coefficient smooth = phase * phase * (3 - 2 * phase);
+            const Coefficient halfAngle = from_[i] + smooth * (to_[i] - from_[i]);
+            const Coefficient sq = halfAngle * halfAngle;
+            const Coefficient inv = 1 / (1 + sq);
+            result[i] = { 1 - 2 * sq * inv, 2 * halfAngle * inv };
         }
         Advance();
         return result;
@@ -100,13 +120,13 @@ public:
 
     void Advance() noexcept
     {
-        for (Motion& m : motion_)
+        for (std::size_t i = 0; i < Pairs; ++i)
         {
-            m.elapsed += stepSeconds_;
-            if (m.elapsed >= m.duration)
+            elapsed_[i] += stepSeconds_;
+            if (PROTOCODUSDSP_ROOM_UNLIKELY(elapsed_[i] >= duration_[i]))
             {
-                m.elapsed -= m.duration;
-                NextSegment(m);
+                elapsed_[i] -= duration_[i];
+                NextSegment(i);
             }
         }
     }
@@ -121,43 +141,41 @@ public:
             const Rotation& r = coeffs[i];
             const int i0 = indices[i][0];
             const int i1 = indices[i][1];
-            const double a = static_cast<double>(values[i0]);
-            const double b = static_cast<double>(values[i1]);
+            const auto a = static_cast<Coefficient>(values[i0]);
+            const auto b = static_cast<Coefficient>(values[i1]);
             values[i0] = static_cast<Sample>(r.cosine * a - r.sine * b);
             values[i1] = static_cast<Sample>(r.sine * a + r.cosine * b);
         }
     }
 
 private:
-    struct Motion
+    static Coefficient Uniform(std::uint32_t& word) noexcept
     {
-        double elapsed = 0.0;
-        double duration = 1.0;
-        double inverseDuration = 1.0;
-        double from = 0.0;
-        double to = 0.0;
-        std::uint32_t random = 1;
-    };
-
-    static double Uniform(Motion& m) noexcept
-    {
-        m.random = math::XorShift32(m.random);
-        return static_cast<double>(m.random >> 8) * 0x1.0p-24;
+        word = math::XorShift32(word);
+        return static_cast<Coefficient>(word >> 8) * 0x1.0p-24f;
     }
 
-    void NextSegment(Motion& m) noexcept
+    void NextSegment(std::size_t i) noexcept
     {
-        m.from = m.to;
-        m.to = (2.0 * Uniform(m) - 1.0) * maxHalfAngle_;
-        m.duration = minSeconds_ + (maxSeconds_ - minSeconds_) * Uniform(m);
-        m.inverseDuration = 1.0 / m.duration;
+        auto& word = random_[i];
+        from_[i] = to_[i];
+        to_[i] = (2 * Uniform(word) - 1) * maxHalfAngle_;
+        duration_[i] = minSeconds_ + (maxSeconds_ - minSeconds_) * Uniform(word);
+        inverseDuration_[i] = 1.0 / duration_[i];
     }
 
-    std::array<Motion, Pairs> motion_ {};
+    // Keep the clocks and angle endpoints contiguous for all pairs.
+    // Random words change only when the corresponding segment ends.
+    std::array<double, Pairs> elapsed_ {};
+    std::array<double, Pairs> duration_ {};
+    std::array<double, Pairs> inverseDuration_ {};
+    std::array<Coefficient, Pairs> from_ {};
+    std::array<Coefficient, Pairs> to_ {};
     double stepSeconds_ = 1.0 / 48000.0;
-    double maxHalfAngle_ = 0.015;
     double minSeconds_ = 2.5;
     double maxSeconds_ = 6.5;
+    std::array<std::uint32_t, Pairs> random_ {};
+    Coefficient maxHalfAngle_ = static_cast<Coefficient>(0.015);
     std::uint32_t seed_ = 0;
 };
 

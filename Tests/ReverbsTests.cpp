@@ -997,6 +997,52 @@ void ConcertHallStereoBalanceAndWalshOrthogonality()
     }
 }
 
+void SinglePrecisionScattering()
+{
+    using Scatter = reverbs::CayleyScatter<6, float>;
+    static_assert(alignof(Scatter) <= 8);
+    static_assert(sizeof(Scatter::Coefficients) == 12 * sizeof(float));
+    const std::array<std::array<int, 2>, 6> pairs {{
+        {{0, 3}}, {{1, 6}}, {{2, 9}}, {{4, 7}}, {{5, 10}}, {{8, 11}}
+    }};
+    Scatter active, follower;
+    // The first stream's mixed seed is zero. Its nonzero replacement must
+    // move, even with no input. The first rotation is the identity.
+    for (auto* scatter : { &active, &follower })
+        scatter->Configure(8000.0, 0x61c88647u, 0.015, 0.1, 0.2);
+    bool moved = false;
+    for (int i = 0; i < 16000; ++i)
+    {
+        const auto rotation = active.Next();
+        if (i == 0)
+            for (auto r : rotation)
+                CHECK(r.cosine == 1.0f && r.sine == 0.0f);
+        moved = moved || std::fabs(rotation[0].sine) > 0.001f;
+        if (i % 19)
+            follower.Advance();
+        else
+        {
+            const auto other = follower.Next();
+            for (std::size_t k = 0; k < rotation.size(); ++k)
+            {
+                CHECK(other[k].cosine == rotation[k].cosine && other[k].sine == rotation[k].sine);
+                const double c = rotation[k].cosine, s = rotation[k].sine;
+                CHECK(std::fabs(c * c + s * s - 1.0) < 1.0e-7);
+                CHECK(std::fabs(std::atan2(s, c)) <= 0.03);
+            }
+            float input[12] = { 1, 2, -3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+            Scatter::Apply(input, pairs, rotation);
+            double energy = 0.0;
+            for (double v : input) energy += v * v;
+            CHECK(std::fabs(energy - 650.0) < 0.0002);
+        }
+    }
+    CHECK(moved);
+    active.Reset();
+    for (auto r : active.Next())
+        CHECK(r.cosine == 1.0f && r.sine == 0.0f);
+}
+
 void DiffuseRoomScatterAbsorptionAndDecay()
 {
     static_assert(alignof(reverbs::CayleyScatter<8>) <= 8, "CayleyScatter alignment > 8");
@@ -1905,6 +1951,7 @@ int main()
     ConcertHallDecayAndSampleRates();
     ConcertHallBufferSplitAndGlideInvariance();
     ConcertHallStereoBalanceAndWalshOrthogonality();
+    SinglePrecisionScattering();
     DiffuseRoomScatterAbsorptionAndDecay();
     AbsorptionRelaxationCrossfadeAndBlockParity();
     SpringReverbDispersionAndStability();
