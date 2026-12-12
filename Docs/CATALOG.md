@@ -1,4 +1,4 @@
-# Protocodus DSP Catalog (`v0.48.0`)
+# Protocodus DSP Catalog (`v0.49.0`)
 
 Reference guide for choosing, placing, and integrating the 75 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
@@ -58,7 +58,7 @@ Reference guide for choosing, placing, and integrating the 75 headers across 19 
 |---|---|---|
 | Normalized `0..1` <-> physical unit mapping (`Linear`, `Log`, `Stepped`, `Sigmoid`) | `Control/ControlCurve.h` | `ControlCurve`, `ControlRange`, `Sigmoid`, `InverseSigmoid`, `FromNormalized`, `ToNormalized` |
 | Limit the gain change per sample, including immediate reversals | `Control/Smoother.h` | `Slew(value, target, step)` advances a scalar. `ApplySlewedGain(channels, frames, gain, target, step)` updates gain before multiplying the planar channels. |
-| Parameter ramps, settling glides, 3-pole S-curves, triangular FIR smoothers, quintic eases, and pending crossfaders | `Control/Smoother.h` | `LinearRamp`, `OnePoleSmoother`, `SettlingGlide`, `BatchGlide`, `TriangularSmoother<MaxHalfLength>`, `QuinticStep`, `QuinticDerivative`, `QuinticGlide`, `PendingCrossfader<T>` |
+| Parameter ramps, settling glides, 3-pole S-curves, triangular FIR smoothers, quintic eases, and pending crossfaders | `Control/Smoother.h` | `LinearRamp`, `LinearRampT<Sample>`, `OnePoleSmoother`, `SettlingGlide`, `BatchGlide`, `TriangularSmoother<MaxHalfLength>`, `QuinticStep`, `QuinticDerivative`, `QuinticGlide`, `PendingCrossfader<T>` |
 | 20 kHz bandwidth from 44.1 kHz with 31 host samples of delay at 2× and 4× | `Oversampling/LinearPhaseHalfband.h` | `Kaiser31::Decimator<4, math::Double2> filter` and `Kaiser31::Prepare(filter, factor)`. At 1× the caller handles alignment. |
 | Linear-phase FIR halfband 2x..8x & integer-factor up/down-samplers (`0/31/37/39` latency, `Double2` `ProcessDualIn`, multi-channel `KaiserHalfband2xN` / `KaiserHalfbandUpsampler2xN`, `IntegerFactorDecimator` w/ `PrepareSymmetric`) | `Oversampling/LinearPhaseHalfband.h` | `LinearPhaseOversampler8x<T>`, `LinearPhaseDownsampler8x<T>`, `KaiserHalfband2x`, `KaiserHalfband2xN`, `KaiserHalfbandUpsampler2xN`, `IntegerFactorDecimator`, `kKaiser127Taps`, `StereoFirOversampler` |
 | Low-latency IIR polyphase halfband 2x..16x stages (`KeepStages`, `FlushTiny`, `PolyphaseHalfband2x::ClearLane`, 12-pole elliptic, `Double2` 19th-order HIIR) | `Oversampling/PolyphaseHalfband.h` | compact float `Fast2Decimator2x` and `Hiir19Decimator2x`, `Fast2Halfband2x`, `PolyphaseDecimator`, `Elliptic12Halfband2x`, `AdaptivePolyphaseOversampler`, `Hiir19Halfband2x` |

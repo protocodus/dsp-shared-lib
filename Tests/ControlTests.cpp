@@ -28,7 +28,33 @@ void CheckAlignment()
 
 void CheckLinearRamp()
 {
+    static_assert(sizeof(control::LinearRampT<float>) == 4 * sizeof(float));
+    control::LinearRampT<float> speed;
+    speed.AimNext(1.0f, 1);
+    CHECK(speed.value == 0.0f && speed.target == 1.0f && !speed.Settled());
+    speed.AimNext(0.7f, 13);
+    float reference = 0.0f;
+    for (int i = 0; i < 7; ++i)
+    {
+        reference += 0.7f / 13.0f;
+        CHECK(speed.Next() == reference);
+    }
+    const float step = -reference / 7.0f;
+    speed.AimNext(0.0f, 7);
+    for (int i = 0; i < 6; ++i)
+    {
+        reference += step;
+        CHECK(speed.Next() == reference);
+    }
+    CHECK(speed.Next() == 0.0f && speed.Settled());
+    speed.AimNext(0.1f, 1);
+    CHECK(speed.Next() == 0.1f && speed.Settled());
+    speed.AimNext(0.4f, 0);
+    CHECK(speed.value == 0.4f && speed.Settled());
+
     control::LinearRamp ramp;
+    ramp.Aim(1.0, 1);
+    CHECK(ramp.value == 1.0 && ramp.Settled());
     ramp.Snap(0.25);
     CHECK(ramp.Settled() && ramp.Next() == 0.25);
 
