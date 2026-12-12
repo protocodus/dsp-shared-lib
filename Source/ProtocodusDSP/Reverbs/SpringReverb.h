@@ -40,14 +40,18 @@ struct SpringReverbConfig
     double shimmer = 0.055;    // Fast longitudinal HF metallic splash share [0.0, 0.25]
 };
 
-class SpringReverb
+// The storage multiplier preserves the physical tank length at host rates
+// through 384 kHz without growing ordinary 192 kHz tanks.
+template <int Capacity>
+class SpringReverbSized
 {
 public:
+    static_assert(Capacity == 1 || Capacity == 2, "192 or 384 kHz delay storage");
     static constexpr int kSprings = 3;
     static constexpr int kDispSections = 12;
     static constexpr int kLfDispSections = 4;
-    static constexpr int kMaxDelay = 16384;    // Covers >= 58 ms @ 192 kHz (power of 2)
-    static constexpr int kMaxLongDelay = 4096; // Covers > 15 ms @ 192 kHz (power of 2)
+    static constexpr int kMaxDelay = 16384 * Capacity;
+    static constexpr int kMaxLongDelay = 4096 * Capacity;
 
     void Prepare(double sampleRate) noexcept
     {
@@ -57,7 +61,7 @@ public:
     void Prepare(const SpringReverbConfig& config, double sampleRate) noexcept
     {
         rate_ = (math::IsFinite(sampleRate) && sampleRate > 0.0)
-            ? math::Clamp(sampleRate, 8000.0, 192000.0)
+            ? math::Clamp(sampleRate, 8000.0, 192000.0 * Capacity)
             : 48000.0;
         config_ = SanitizeConfig(config);
 
@@ -314,5 +318,7 @@ private:
     bool resting_ = true;
     int quietFor_ = 0;
 };
+
+class SpringReverb : public SpringReverbSized<1> {};
 
 } // namespace protocodus::dsp::reverbs

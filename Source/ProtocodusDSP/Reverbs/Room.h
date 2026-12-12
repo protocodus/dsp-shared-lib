@@ -1447,15 +1447,19 @@ struct DiffuseRoomConfig
 // diffusers + 5 XY early reflections, with optional multi-anchor RT60 decay,
 // ear coherence, and Cayley scatter modulation. Heap-allocate via make_unique.
 // Reset() is strictly O(1) via valid-horizon tracking.
-class DiffuseRoom
+// AmpStage also runs at 352.8/384 kHz host rates. Keep the 192 kHz
+// footprint for ordinary users and double the time buffers only there.
+template <int Capacity>
+class DiffuseRoomSized
 {
 public:
+    static_assert(Capacity == 1 || Capacity == 2, "192 or 384 kHz delay storage");
     static constexpr int kLines = 16;
-    static constexpr int kMaxLine = 16384; // 85.3 ms @ 192 kHz (must be power of 2)
+    static constexpr int kMaxLine = 16384 * Capacity; // 85.3 ms at the maximum rate
     static constexpr int kDiffusers = 4;
-    static constexpr int kMaxDiffuser = 2048; // Power of 2
+    static constexpr int kMaxDiffuser = 2048 * Capacity;
     static constexpr int kEarlyCount = 5;
-    static constexpr int kMaxEarly = 8192; // Power of 2
+    static constexpr int kMaxEarly = 8192 * Capacity;
 
     static constexpr std::array<double, kLines> kLineSeconds { {
         0.023396, 0.025354, 0.027646, 0.030146, 0.032729, 0.035604, 0.038771, 0.042229,
@@ -1491,7 +1495,7 @@ public:
     void Prepare(const DiffuseRoomConfig& config, double sampleRate) noexcept
     {
         rate_ = (math::IsFinite(sampleRate) && sampleRate > 0.0)
-            ? math::Clamp(sampleRate, 8000.0, 192000.0)
+            ? math::Clamp(sampleRate, 8000.0, 192000.0 * Capacity)
             : 48000.0;
         config_ = config;
         config_.sizeScale = math::Clamp(config_.sizeScale, 0.25, 2.5);
@@ -1981,6 +1985,8 @@ private:
     int quietFor_ = 0;
     long long skipped_ = 0;
 };
+
+class DiffuseRoom : public DiffuseRoomSized<1> {};
 
 } // namespace protocodus::dsp::reverbs
 

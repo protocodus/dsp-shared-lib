@@ -131,6 +131,7 @@ public:
     // runs at, `roomRate` Process's (and ProcessPowerAmp's when powerAmpAtRoomRate is set).
     void Prepare(double ampRate, double roomRate, const AmpRigOptions& options = {}) noexcept
     {
+        const bool sameRoomRate = built && roomRateHz == roomRate;
         rigOptions = options;
         if (!built)
         {
@@ -200,7 +201,13 @@ public:
         switching = false;
         hold = 0;
 
-        field.Prepare(reverbs::kLivingRoom, roomRate);
+        // An oversampling switch changes only the amp rate. Keep the
+        // fixed room's impulse calibration and discard all delay history.
+        // PrepareRoom below always updates mic separation and paths.
+        if (sameRoomRate)
+            field.Clear();
+        else
+            field.Prepare(reverbs::kLivingRoom, roomRate);
         for (int side = 0; side < 2; ++side)
             microphones[side].Prepare(*kMicrophoneList[placements[side].type], roomRate);
         PrepareRoom();
@@ -216,6 +223,9 @@ public:
         SnapState(nextAmp, controls, nextCabinet);
         ResetAmp();
         ClearRoom();
+        // A reset has no live tail to fade. In particular a capture-room
+        // stage sets this built-in room to zero after preparing the rig.
+        roomGain = room;
         SnapMicrophones();
     }
 
@@ -299,14 +309,26 @@ public:
     const AmpRigOptions& Options() const noexcept { return rigOptions; }
     amps::PowerAmpMode GuitarPowerAmpMode() const noexcept { return hotRodPower.Mode(); }
 
-    // Per-mic smoothed routing gains (mute fade * polarity * pan, excluding volume)
-    // so external room returns obey mic muting, polarity, and stereo panning identically.
+    // Legacy sign-only routing, excluding volume.
     void MicRoutingGains(int side, double& outL, double& outR) const noexcept
     {
         const double sign = micLevel[side] < 0.0 ? -1.0 : 1.0;
         const double g = micGain[side] * sign;
         outL = panL[side] * g;
         outR = panR[side] * g;
+    }
+
+    // A room return passes through the same fader as the direct pressure.
+    // During a polarity flip the signed level glides through zero.
+    struct MicMix
+    {
+        double left, right, fade;
+    };
+
+    MicMix MicOutputGains(int side) const noexcept
+    {
+        const double level = micGain[side] * micLevel[side];
+        return {panL[side] * level, panR[side] * level, micGain[side]};
     }
 
     // A guitar amp's clean Master, as a gain after the cabinet (1 on every
@@ -502,6 +524,13 @@ public:
     // cone on its axis.
     void Process(double velocity, double& left, double& right) noexcept
     {
+        ProcessWithRoomSend(velocity, left, right);
+    }
+
+    // Also return the sum of the active capsule pressures ahead of the
+    // mixer. Keep the on/off fades so waking a capsule cannot step the send.
+    double ProcessWithRoomSend(double velocity, double& left, double& right) noexcept
+    {
         if (roomCabinet != ampCabinet)
         {
             roomCabinet = ampCabinet;
@@ -530,6 +559,7 @@ public:
         }
         left = 0.0;
         right = 0.0;
+        double roomSend = 0.0;
         const double levelStep = 2.0 * micStep;
         for (int side = 0; side < 2; ++side)
         {
@@ -553,11 +583,14 @@ public:
                 Wake(side);
             if (micGain[side] > 0.0)
             {
-                const double signal = micGain[side] * micLevel[side] * Hear(side, diffuse[side]);
+                const double pressure = Hear(side, diffuse[side]);
+                roomSend += micGain[side] * pressure;
+                const double signal = micGain[side] * micLevel[side] * pressure;
                 left += panL[side] * signal;
                 right += panR[side] * signal;
             }
         }
+        return roomSend;
     }
 
 private:

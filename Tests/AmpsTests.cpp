@@ -726,7 +726,41 @@ void BassAmplifierModelsAndChannels()
         };
         CHECK(run400(1.0) < run400(0.0));
 
-        if (model != amps::BassModel::SolidPunch)
+        if (model == amps::BassModel::SolidPunch)
+        {
+            // A sealed 8x10 has two cones in series per branch. At the
+            // terminals V/2 = Bl u + (Re + jw Le) i, with Bl i = Zm u.
+            // Test the complex ratio so preamp gain, sag and distortion
+            // cancel. The 0.25 ohm source resistor is outside this load.
+            constexpr auto d = speakers::kBass10SealedDriver;
+            constexpr speakers::Cabinet cab {2, 4, 0.028};
+            amp->SetLoad(d, cab);
+            amp->Reset();
+            constexpr int period = 240; // 400 Hz at 96 kHz
+            std::complex<double> volts {}, velocity {};
+            for (int i = 0; i < 96000; ++i)
+            {
+                const double phase = 2.0 * kPi * i / period;
+                double terminal = 0.0;
+                const double u = amp->Process(0.1 * std::sin(phase), &terminal);
+                if (i >= 86400)
+                {
+                    const auto basis = std::polar(1.0, -phase);
+                    volts += terminal * basis;
+                    velocity += u * basis;
+                }
+            }
+            const std::complex<double> jw(0.0, 2.0 * 96000.0 * std::tan(kPi / period));
+            const double stiffness = 1.0 / d.Cms() + speakers::kAirDensity * speakers::kSoundSpeed
+                * speakers::kSoundSpeed * d.sd * d.sd / cab.volumePerDriver;
+            const auto zm = jw * d.mms + d.Rms() + stiffness / jw;
+            const auto expected = double(cab.series) * (d.bl + (d.re + jw * d.le) * zm / d.bl);
+            const double error = std::abs(volts / velocity / expected - 1.0);
+            std::printf("SolidPunch terminal voltage relative error %.3g\n", error);
+            CHECK(std::abs(velocity) > 1e-3);
+            CHECK(error < 1e-6);
+        }
+        else
         {
             amp->Settle();
             amp->Reset();

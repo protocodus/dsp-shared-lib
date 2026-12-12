@@ -1,6 +1,6 @@
-# Protocodus DSP (`v0.33.0`)
+# Protocodus DSP (`v0.34.0`)
 
-> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 61 headers across 18 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
+> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 64 headers across 18 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
 Before writing custom math, filters, limiters, circuit solvers, tubes, amps, speakers, mics, rooms, or tape models, check this index and `Docs/CATALOG.md`.
 
@@ -59,7 +59,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 - **`Filters/`** (`protocodus::dsp::filters`)
   - `Filters/AnalogFilter.h`: `AnalogFilter<MaxOrder>` (continuous `b(s)/a(s)` bilinear discretizer for orders up to 3 with `matchHz` prewarp, configurable `maxNormalizedHz`, `Follow`, `Settled()`, denormal flush).
   - `Filters/Biquad.h`: `Biquad`, `BiquadPair`, `BiquadCascade2` (`Double2` serial 2x), `BiquadCascade4` (`Float4` serial 4x) with zero-latency in-place `ProcessBlock` (~2x speedup over scalar chains), `Shape` (`HighPass`, `LowPass`, `BandPass`, `BandPassConstSkirt`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `DesignResonator`.
-  - `Filters/DelayLine.h`: `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `DelayInterpolation`, `DelayLine<T, Capacity>` (`float`, `double`, `Double2`), `KaiserSincTable<Taps, Phases>`, `CrossfadeTap`.
+  - `Filters/DelayLine.h`: `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `Lagrange7TapPair`, `DelayInterpolation`, `DelayLine<T, Capacity>` (`float`, `double`, `Double2`), `KaiserSincTable<Taps, Phases>`, `CrossfadeTap`.
   - `Filters/Hilbert.h`: `AnalyticSample`, `HilbertTransformer` (17th-order elliptic halfband polyphase quadrature network).
   - `Filters/OnePole.h`: `OnePole`, `OnePolePair`, `OnePoleFoh`, `OnePoleSection`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `VicanekOnePolePair`, `DcBlocker`, `BilinearPoleRemap`, `RestoreOnePoleState`, `DesignZeroFreeMatchedPole`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance`.
   - `Filters/OtaSvf.h`: `OtaSvfNetwork`, `OtaSvfOutputs`, `OtaSvf` (nonlinear trapezoidal 2-integrator OTA SVF with `tanh` Newton solver, `SolveBracketed` fallback, prewarp decramping, `Double2` `ProcessPair`, and `TanhEstrin` `ProcessQuad`).

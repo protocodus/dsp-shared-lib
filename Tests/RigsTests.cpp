@@ -187,6 +187,42 @@ double RoomTail(double share, std::vector<double>& early)
     return tail;
 }
 
+// An amp oversampling change may reuse the fixed room calibration only
+// while the host rate stays the same. A previous note must never survive.
+void RoomReprepareMatchesFresh()
+{
+    auto reused = MakeRig();
+    for (double rate : {kRoomRate, 96000.0})
+    {
+        for (int n = 0; n < 8000; ++n)
+        {
+            double l, r;
+            reused->Process(Velocity(n, 440.0), l, r);
+        }
+        auto fresh = std::make_unique<AmpRig>();
+        for (auto* rig : {reused.get(), fresh.get()})
+        {
+            MicPlacement moved;
+            moved.distance = 0.25;
+            moved.position = 0.08;
+            rig->SetMicrophone(0, moved);
+            rig->SetRoom(0.7);
+            rig->Prepare(rate, rate);
+            rig->Reset();
+        }
+        double error = 0.0;
+        for (int n = 0; n < 12000; ++n)
+        {
+            const double v = Velocity(n, 220.0);
+            double l, r, refL, refR;
+            reused->Process(v, l, r);
+            fresh->Process(v, refL, refR);
+            error = std::max({error, std::fabs(l - refL), std::fabs(r - refR)});
+        }
+        CHECK(error == 0.0);
+    }
+}
+
 void RoomScalesItsShare()
 {
     std::vector<double> full, none;
@@ -1861,6 +1897,158 @@ void AmpStageCaptureRoomMode()
     }
 }
 
+// Exercise the capture mixer through the cabinet alone. With the two
+// microphones hard-panned, the entire right signal (including a ringing
+// room and the other cabinet's bleed) must follow the right fader alone.
+void CaptureRoomFollowsMicFaders()
+{
+    rigs::AmpStageConfig config;
+    config.useCaptureRoom = true;
+    config.enableDualMono = true;
+    config.monoSingleMic = true;
+    config.buildBassAmps = false;
+    auto stage = std::make_unique<rigs::AmpStage>();
+    stage->Prepare(kRoomRate, config);
+    constexpr int frames = 14400;
+    std::vector<float> x(frames), y(frames);
+    for (int n = 0; n < 4800; ++n)
+    {
+        x[n] = static_cast<float>(0.25 * std::sin(2.0 * kPi * 220.0 * n / kRoomRate));
+        y[n] = static_cast<float>(0.25 * std::sin(2.0 * kPi * 337.0 * n / kRoomRate));
+    }
+
+    std::vector<float> refL(frames), refR(frames), l(frames), r(frames);
+    // At Auto the first cabinet wake uses the rig as prepared. Its own
+    // image-source room must already be silent when capture is selected.
+    rigs::AmpStageSettings dry;
+    dry.cabinetOn = true;
+    dry.room = 0.0;
+    stage->SetSettings(dry);
+    stage->Process(x.data(), refL.data(), refR.data(), frames);
+    stage->Prepare(std::numeric_limits<double>::quiet_NaN(), config);
+    stage->Process(x.data(), l.data(), r.data(), frames);
+    CHECK(l == refL && r == refR); // non-finite host rate falls back to 48 kHz
+
+    for (bool dual : {false, true})
+    {
+        rigs::AmpStageSettings s;
+        s.oversampling = 1;
+        s.cabinetOn = true;
+        s.doubleMode = dual;
+        s.room = 1.0;
+        s.mics[0] = {true, 5, 0.0, 0.03, 0.0, 1.0, -1.0, false};
+        s.mics[1] = {true, 5, 0.0, 0.03, 0.0, 1.0, 1.0, false};
+        const auto render = [&](std::vector<float>& left, std::vector<float>& right) {
+            stage->SetSettings(s);
+            stage->Reset();
+            if (dual)
+                stage->ProcessDual(x.data(), y.data(), left.data(), right.data(), frames);
+            else
+                stage->Process(x.data(), left.data(), right.data(), frames);
+        };
+        render(refL, refR);
+        float tail = 0.0f;
+        for (int n = 9600; n < frames; ++n)
+            tail = std::max(tail, std::fabs(refR[n]));
+        CHECK(tail > 1e-4f);
+        // Move only the left mic to centre. Its direct signal and its
+        // share of the tail both drop by the constant-power pan law.
+        s.mics[0].pan = 0.0;
+        render(l, r);
+        float panError = 0.0f;
+        for (int n = 600; n < frames; ++n)
+            panError = std::max(panError, std::fabs(l[n] - refL[n] * 0.70710678f));
+        CHECK(panError < 1e-6f);
+        s.mics[0].pan = -1.0;
+        for (float gain : {0.0f, 0.5f, -1.0f})
+        {
+            s.mics[1].volume = std::fabs(gain);
+            s.mics[1].phaseInvert = gain < 0.0f;
+            render(l, r);
+            CHECK(l == refL);
+            float error = 0.0f;
+            for (int n = 600; n < frames; ++n) // bypass fade complete
+                error = std::max(error, std::fabs(r[n] - gain * refR[n]));
+            CHECK(error == 0.0f);
+        }
+
+        // Off differs from volume zero. The surviving mic is centred,
+        // and flipping it inverts the room along with the direct signal.
+        s.mics[1].on = false;
+        render(refL, refR);
+        CHECK(std::equal(refL.begin() + 600, refL.end(), refR.begin() + 600));
+        s.mics[0].phaseInvert = true;
+        render(l, r);
+        CHECK(std::equal(l.begin() + 600, l.end(), r.begin() + 600));
+        float error = 0.0f;
+        for (int n = 600; n < frames; ++n)
+            error = std::max(error, std::fabs(l[n] + refL[n]));
+        CHECK(error == 0.0f);
+
+        if (!dual)
+        {
+            // A ribbon farther out hears a different return. Inverting it
+            // against the close dynamic must still leave a room tail.
+            s.mics[0].pan = 0.0;
+            s.mics[1] = {true, 6, 0.05, 0.25, 0.0, 1.0, 0.0, false};
+            render(l, r);
+            float remaining = 0.0f;
+            for (int n = 9600; n < frames; ++n)
+                remaining = std::max(remaining, std::fabs(l[n]));
+            CHECK(remaining > 1e-4f);
+        }
+    }
+}
+
+// Compare the first room and spring arrivals to the same dry cabinet
+// impulse. At a 384 kHz host a tank dimensioned for 192 kHz sounded twice
+// as fast. Reprepare at 48 kHz to exercise releasing the larger buffers.
+void CaptureArrivalTimes()
+{
+    rigs::AmpStageConfig config;
+    config.buildBassAmps = false;
+    config.useCaptureRoom = true;
+    config.useSpringReverb = true;
+    auto stage = std::make_unique<rigs::AmpStage>();
+    for (double rate : {384000.0, 48000.0})
+    {
+        stage->Prepare(rate, config);
+        const int frames = static_cast<int>(0.035 * rate);
+        std::vector<float> x(frames), right(frames);
+        x[static_cast<int>(0.015 * rate)] = 1.0f;
+        const auto render = [&](double room, double spring) {
+            std::vector<float> left(frames);
+            rigs::AmpStageSettings s;
+            s.cabinetOn = true;
+            s.mics[0] = {true, 5, 0.0, 0.03, 0.0, 1.0, -1.0, false};
+            s.mics[1].on = false;
+            s.room = room;
+            s.spring = spring;
+            stage->SetSettings(s);
+            stage->Reset();
+            stage->Process(x.data(), left.data(), right.data(), frames);
+            return left;
+        };
+        const auto direct = render(0.0, 0.0);
+        const auto room = render(1.0, 0.0);
+        const auto tank = render(0.0, 1.0);
+        const auto onset = [&](const std::vector<float>& signal, const std::vector<float>& reference) {
+            for (int n = 0; n < frames; ++n)
+                if (signal[n] != reference[n])
+                    return n;
+            return frames;
+        };
+        const int first = onset(direct, std::vector<float>(frames));
+        const int early = onset(room, direct) - first;
+        const int shimmer = onset(tank, direct) - first;
+        std::printf("Capture at %.0f Hz: room %d, spring %d samples\n", rate, early, shimmer);
+        // First image and longitudinal spring tap, plus a few samples
+        // for the quiet onset to clear float rounding over the dry sound.
+        CHECK(std::fabs(early - 0.00407 * rate) < 8.0);
+        CHECK(std::fabs(shimmer - 0.0117 * rate) < 8.0);
+    }
+}
+
 void CommercialReleaseFixesTests()
 {
     rigs::AmpStageConfig cfg {};
@@ -2034,6 +2222,7 @@ int main()
     OneMicrophoneFeedsBothSides();
     MovingAMicrophoneKeepsItsLevel();
     RoomScalesItsShare();
+    RoomReprepareMatchesFresh();
     SwitchingCabinetsIsQuiet();
     OversampledAmpFoldsLittle();
     AmpStageGuitarAndBass();
@@ -2044,6 +2233,8 @@ int main()
     LowCpuHybridAndAdaptiveLeadModes();
     CleanHeadroomAndDriveDistinction();
     AmpStageCaptureRoomMode();
+    CaptureRoomFollowsMicFaders();
+    CaptureArrivalTimes();
     CommercialReleaseFixesTests();
     AmpAndCabinetMix();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Rigs");

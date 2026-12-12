@@ -102,6 +102,7 @@ public:
         const auto load = speakers::Load(driver, cabinet);
         loadVelocityPerVolt = load.velocityPerVolt;
         loadParts = speakers::AddLoudspeaker(speakerLoad, 2, 0, 3, 4, load, 5);
+        terminalOutput = speakerLoad.AddVoltageOutput(2);
         InvalidateToneCache();
         built = true;
     }
@@ -294,12 +295,13 @@ public:
             const double asymPwr = pwrDrive + 0.04 * pwrDrive * pwrDrive / (1.0 + math::Abs(pwrDrive));
             const double vAmp = 14.0 * sagDrop * asymPwr / math::Sqrt(1.0 + asymPwr * asymPwr);
 
-            double eq = ApplyToneStack(vAmp);
-            if (speakerVoltage)
-                *speakerVoltage = eq;
-
+            const double eq = ApplyToneStack(vAmp);
             speakerLoad.Ready();
             const double vMotional = speakerLoad.Output(loadParts.motional, &eq);
+            // Read the same loaded speaker terminals as the tube heads.
+            // The source voltage precedes the 0.25 ohm damping resistor.
+            if (speakerVoltage)
+                *speakerVoltage = speakerLoad.Output(terminalOutput, &eq);
             speakerLoad.Advance(&eq);
             return vMotional * loadVelocityPerVolt;
         }
@@ -605,8 +607,8 @@ private:
     circuits::LinearCircuit<7, 4, 1, 1> toneStack {};
     int toneIn = 0, toneBassPot = 0, toneTreblePot = 0, toneOut = 0;
 
-    circuits::LinearCircuit<5, 5, 1, 1> speakerLoad {};
-    int loadSourceResistance = 0;
+    circuits::LinearCircuit<5, 5, 1, 2> speakerLoad {};
+    int loadSourceResistance = 0, terminalOutput = 0;
     speakers::LoudspeakerParts loadParts {};
     double loadVelocityPerVolt = 0.05;
 };

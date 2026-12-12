@@ -136,13 +136,13 @@ public:
     void Prepare(double hostRate, const AmpStageConfig& cfg = {}) noexcept
     {
         config = cfg;
-        rate = math::Clamp(hostRate, 8000.0, 384000.0);
+        // Delay taps and warm-up lengths are converted to integer indices.
+        // Clamp alone lets NaN reach those conversions.
+        rate = math::IsFinite(hostRate) && hostRate > 0.0 ? math::Clamp(hostRate, 8000.0, 384000.0) : 48000.0;
         factor = ResolveOversampling(current.oversampling, rate);
 
         if (config.useCaptureRoom)
         {
-            if (!captureRoom)
-                captureRoom = std::make_unique<reverbs::DiffuseRoom>();
             reverbs::DiffuseRoomConfig roomCfg;
             roomCfg.rt60 = 0.825;
             roomCfg.trebleShare = 0.250;
@@ -153,42 +153,30 @@ public:
             roomCfg.earCoherenceHz = 220.0;
             roomCfg.useMultiAnchor = false;
             roomCfg.scatterDepth = 0.0;
-            captureRoom->Prepare(roomCfg, rate);
+            captureRoom.Prepare(rate, roomCfg);
         }
         else
         {
-            captureRoom.reset();
+            captureRoom.Release();
         }
 
         if (config.useSpringReverb)
-        {
-            if (!springReverb)
-                springReverb = std::make_unique<reverbs::SpringReverb>();
-            springReverb->Prepare(rate);
-        }
+            springReverb.Prepare(rate);
         else
-        {
-            springReverb.reset();
-        }
+            springReverb.Release();
 
         if (config.enableDualMono)
         {
             if (!dual)
                 dual = std::make_unique<DualChannel>();
             if (config.useSpringReverb)
-            {
-                if (!dual->springReverb)
-                    dual->springReverb = std::make_unique<reverbs::SpringReverb>();
-                dual->springReverb->Prepare(rate);
-            }
+                dual->springReverb.Prepare(rate);
             else
-            {
-                dual->springReverb.reset();
-            }
+                dual->springReverb.Release();
             dual->roomSendHpfR.Set(160.0, rate);
             dual->crossLpfL.Set(2000.0, rate);
             dual->crossLpfR.Set(2000.0, rate);
-            dual->crossDelaySamples = math::Clamp(math::RoundToInt(0.0115 * rate), 1, kCrossRoomMaxDelay - 1);
+            dual->crossDelaySamples = math::Clamp(math::RoundToInt(0.0115 * rate), 1, kCrossRoomMaxDelay);
             dual->up.Design();
             dual->down.Design();
             dual->downDirect.Design();
@@ -287,8 +275,7 @@ public:
         {
             dual->ClearResamplers();
             dual->ClearCross();
-            if (dual->springReverb)
-                dual->springReverb->Reset();
+            dual->springReverb.Reset();
             dual->rig.Reset();
             dual->dryAlign.Reset(DryDelaySamples());
         }
@@ -370,19 +357,19 @@ public:
                         rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * ampDry, !runAmp) / dryScale;
                     velocity = directVel + ampShare * (ampVelocity - directVel);
                 }
-                if (config.useSpringReverb && springReverb)
+                if (config.useSpringReverb)
                 {
-                    springRev = StepSpringVelocity(*springReverb, velocity);
+                    springRev = StepSpringVelocity(springReverb, velocity);
                     velocity += springMixGain * kSpringVelScale * springRev;
                 }
                 double l = 0.0, r = 0.0;
-                rig.Process(velocity, l, r);
+                const double roomSend = rig.ProcessWithRoomSend(velocity, l, r);
                 const double micGain = NextSingleMicGain();
                 const double scale = NextCabScale() * outScale * micGain;
                 wetL = scale * l;
                 wetR = scale * r;
-                if (config.useCaptureRoom && captureRoom)
-                    ApplySingleCaptureRoom(wetL, wetR, micGain);
+                if (config.useCaptureRoom)
+                    ApplySingleCaptureRoom(scale * roomSend, wetL, wetR, micGain);
             }
 
             if (cabShare >= 1.0 && ampShare >= 1.0)
@@ -393,10 +380,10 @@ public:
             else
             {
                 double directAmpOut = rig.OutputScale() * config.directOutPerSpeakerVolt * ampDirect;
-                if (runAmp && config.useSpringReverb && springReverb)
+                if (runAmp && config.useSpringReverb)
                 {
                     if (!runCab)
-                        directAmpOut = ApplySpringToDirect(*springReverb, directAmpOut);
+                        directAmpOut = ApplySpringToDirect(springReverb, directAmpOut);
                     else
                         directAmpOut += springMixGain * kSpringDirectScale * springRev;
                 }
@@ -488,27 +475,27 @@ public:
                     velL = dirVelL + ampShare * (ampVelL - dirVelL);
                     velR = dirVelR + ampShare * (ampVelR - dirVelR);
                 }
-                if (config.useSpringReverb && springReverb && dual->springReverb)
+                if (config.useSpringReverb)
                 {
-                    springRevL = StepSpringVelocity(*springReverb, velL);
-                    springRevR = StepSpringVelocity(*dual->springReverb, velR);
+                    springRevL = StepSpringVelocity(springReverb, velL);
+                    springRevR = StepSpringVelocity(dual->springReverb, velR);
                     velL += springMixGain * kSpringVelScale * springRevL;
                     velR += springMixGain * kSpringVelScale * springRevR;
                 }
                 double ll = 0.0, lr = 0.0, rl = 0.0, rr = 0.0;
-                rig.Process(velL, ll, lr);
-                dual->rig.Process(velR, rl, rr);
+                const double roomSendL = rig.ProcessWithRoomSend(velL, ll, lr);
+                const double roomSendR = dual->rig.ProcessWithRoomSend(velR, rl, rr);
                 const double cabScale = NextCabScale();
                 const double micGain = NextSingleMicGain();
                 const double scaleL = cabScale * outScaleL * micGain;
                 const double scaleR = cabScale * outScaleR * micGain;
                 wetL = scaleL * ll + scaleR * rl;
                 wetR = scaleL * lr + scaleR * rr;
-                if (config.useCaptureRoom && captureRoom)
+                if (config.useCaptureRoom)
                 {
                     const double roomSendScale = cabScale / micGain;
-                    ApplyDualCaptureRoom(roomSendScale * outScaleL * (ll + lr),
-                                         roomSendScale * outScaleR * (rl + rr),
+                    ApplyDualCaptureRoom(roomSendScale * outScaleL * roomSendL,
+                                         roomSendScale * outScaleR * roomSendR,
                                          wetL, wetR, micGain);
                 }
             }
@@ -522,12 +509,12 @@ public:
             {
                 double dirAmpL = rig.OutputScale() * config.directOutPerSpeakerVolt * ampDirL;
                 double dirAmpR = dual->rig.OutputScale() * config.directOutPerSpeakerVolt * ampDirR;
-                if (runAmp && config.useSpringReverb && springReverb && dual->springReverb)
+                if (runAmp && config.useSpringReverb)
                 {
                     if (!runCab)
                     {
-                        dirAmpL = ApplySpringToDirect(*springReverb, dirAmpL);
-                        dirAmpR = ApplySpringToDirect(*dual->springReverb, dirAmpR);
+                        dirAmpL = ApplySpringToDirect(springReverb, dirAmpL);
+                        dirAmpR = ApplySpringToDirect(dual->springReverb, dirAmpR);
                     }
                     else
                     {
@@ -555,7 +542,7 @@ private:
     static constexpr int kControlStepSamples = 16;
     static constexpr double kCaptureRoomTrim = 0.48;
     static constexpr double kCrossRoomBleed = 0.14;
-    static constexpr int kCrossRoomMaxDelay = 4096;
+    static constexpr int kCrossRoomMaxDelay = 4416; // 11.5 ms at 384 kHz
     static constexpr double kSpringVelScale = 0.35;
     static constexpr double kSpringMixTrim = 0.95;
     static constexpr double kSpringDirectScale = 0.35;
@@ -609,11 +596,61 @@ private:
         }
     };
 
+    // Choose the buffer sizes at preparation only. A 384 kHz host needs
+    // twice the delay samples for the same room and spring lengths. Each
+    // instance owns just one set of buffers, including in Double mode.
+    template <template <int> class Reverb>
+    struct HostReverb
+    {
+        std::unique_ptr<Reverb<1>> standard;
+        std::unique_ptr<Reverb<2>> expanded;
+
+        template <class... Settings>
+        void Prepare(double hostRate, const Settings&... settings)
+        {
+            if (hostRate > 192000.0)
+            {
+                standard.reset();
+                if (!expanded)
+                    expanded = std::make_unique<Reverb<2>>();
+                expanded->Prepare(settings..., hostRate);
+            }
+            else
+            {
+                expanded.reset();
+                if (!standard)
+                    standard = std::make_unique<Reverb<1>>();
+                standard->Prepare(settings..., hostRate);
+            }
+        }
+
+        void Release() noexcept
+        {
+            standard.reset();
+            expanded.reset();
+        }
+
+        void Reset() noexcept
+        {
+            if (standard)
+                standard->Reset();
+            else if (expanded)
+                expanded->Reset();
+        }
+
+        template <class... Args>
+        auto Process(Args&&... args) noexcept
+        {
+            return standard ? standard->Process(args...) : expanded->Process(args...);
+        }
+    };
+    using Spring = HostReverb<reverbs::SpringReverbSized>;
+
     struct DualChannel
     {
         AmpRig rig;
         DryAlign dryAlign;
-        std::unique_ptr<reverbs::SpringReverb> springReverb;
+        Spring springReverb;
         KaiserHalfband2x up, down, downDirect;
         KaiserHalfband2xStage2 up2, down2, downDirect2;
         double delay2xVel = 0.0, delay2xDirect = 0.0;
@@ -650,8 +687,7 @@ private:
         {
             ClearResamplers();
             rig.Reset();
-            if (springReverb)
-                springReverb->Reset();
+            springReverb.Reset();
             ClearCross();
         }
     };
@@ -821,7 +857,7 @@ private:
 
     void AdvanceSpring() noexcept
     {
-        if (!config.useSpringReverb || !springReverb)
+        if (!config.useSpringReverb)
             return;
         const double targetSpring = current.spring;
         if (springAmount == targetSpring && springAmount == springMixFor)
@@ -831,9 +867,9 @@ private:
                                                    : math::Max(springAmount - mixStep, targetSpring);
         if (springWaking)
         {
-            springReverb->Reset();
-            if (dual && dual->springReverb)
-                dual->springReverb->Reset();
+            springReverb.Reset();
+            if (dual)
+                dual->springReverb.Reset();
         }
         if (springAmount != springMixFor)
         {
@@ -842,12 +878,12 @@ private:
         }
     }
 
-    double StepSpringVelocity(reverbs::SpringReverb& tank, double velocity) const noexcept
+    double StepSpringVelocity(Spring& tank, double velocity) const noexcept
     {
         return springAmount > 0.0 ? tank.Process(velocity / kSpringVelScale) : 0.0;
     }
 
-    double ApplySpringToDirect(reverbs::SpringReverb& tank, double directSig) const noexcept
+    double ApplySpringToDirect(Spring& tank, double directSig) const noexcept
     {
         if (springAmount <= 0.0)
             return directSig;
@@ -899,7 +935,7 @@ private:
                                                      : math::Max(roomReturnMix - mixStep, returnTarget);
         if (roomWaking)
         {
-            captureRoom->Reset();
+            captureRoom.Reset();
             roomSendHpf.Reset();
             if (dual)
                 dual->ClearCross();
@@ -911,21 +947,32 @@ private:
         }
     }
 
-    void ApplySingleCaptureRoom(double& wetL, double& wetR, double micGain) noexcept
+    void ApplySingleCaptureRoom(double pressure, double& wetL, double& wetR, double micGain) noexcept
     {
         StepRoomEnvelope();
         if (roomAmount <= 0.0 && roomReturnMix <= 0.0)
             return;
-        const double mono = 0.5 * (wetL + wetR);
+        // Average the two pre-fader captures. With one auto-centred mic the
+        // two sqrt(2) factors (one in pressure) recover its full pressure.
+        // Volume, pan and polarity belong only on the return.
+        const double mono = 0.5 * pressure * micGain;
         const double send = roomSendHpf.High(roomSendGain * mono);
         double revL = 0.0, revR = 0.0;
-        captureRoom->Process(send, send, revL, revR);
+        captureRoom.Process(send, send, revL, revR);
         const double revScale = roomReturnMix * kCaptureRoomTrim * micGain;
-        double l0 = 0.0, r0 = 0.0, l1 = 0.0, r1 = 0.0;
-        rig.MicRoutingGains(0, l0, r0);
-        rig.MicRoutingGains(1, l1, r1);
-        wetL += revScale * (l0 * revL + l1 * revR);
-        wetR += revScale * (r0 * revL + r1 * revR);
+        // Distinct captures hear their respective sides of the room.
+        // Identical coincident capsules share the stereo field: equal
+        // and opposite mixer gains must cancel its return too. Fade
+        // between these routings when a capsule moves or changes type.
+        const auto a = rig.MicOutputGains(0);
+        const auto b = rig.MicOutputGains(1);
+        if (sharedCapture != sharedTarget)
+            sharedCapture = Toward(sharedCapture, sharedTarget, mixStep);
+        const double share = sharedCapture * a.fade * b.fade;
+        const double leftOfB = (1.0 - share) * revR + share * revL;
+        const double rightOfA = (1.0 - share) * revL + share * revR;
+        wetL += revScale * (a.left * revL + b.left * leftOfB);
+        wetR += revScale * (a.right * rightOfA + b.right * revR);
     }
 
     void ApplyDualCaptureRoom(double monoCabL, double monoCabR, double& wetL, double& wetR, double micGain) noexcept
@@ -934,43 +981,36 @@ private:
         if (roomAmount <= 0.0 && roomReturnMix <= 0.0)
             return;
 
-        double l0 = 0.0, r0 = 0.0, l1 = 0.0, r1 = 0.0;
-        rig.MicRoutingGains(0, l0, r0);
-        dual->rig.MicRoutingGains(1, l1, r1);
-
-        // Remove constant-power pan sum (|l + r| / sqrt(l^2 + r^2) in [1, sqrt(2)])
-        // so room & cross-bleed send stays invariant across pan -1..0..+1 while preserving mic mute fades.
-        const double mag0Sq = l0 * l0 + r0 * r0;
-        const double mag1Sq = l1 * l1 + r1 * r1;
-        const double panSum0 = mag0Sq > 1.0e-24 ? math::Abs(l0 + r0) / math::Sqrt(mag0Sq) : 1.0;
-        const double panSum1 = mag1Sq > 1.0e-24 ? math::Abs(l1 + r1) / math::Sqrt(mag1Sq) : 1.0;
-        monoCabL = (mag0Sq > 1.0e-24 && panSum0 > 1.0e-12) ? (monoCabL / panSum0) : 0.0;
-        monoCabR = (mag1Sq > 1.0e-24 && panSum1 > 1.0e-12) ? (monoCabR / panSum1) : 0.0;
+        // Both cabinets feed the room before the mic mixer. Bleed is
+        // controlled by the receiving microphone's fader and polarity.
+        const auto a = rig.MicOutputGains(0);
+        const auto b = dual->rig.MicOutputGains(1);
 
         // Opposite-side cabinet room cross-bleed (~11.5 ms, dark 2 kHz, scaled by room).
-        const int readIdx = (dual->crossWrite - dual->crossDelaySamples) & (kCrossRoomMaxDelay - 1);
+        const int readIdx = dual->crossWrite;
         const bool crossValid = dual->crossDelaySamples <= dual->crossWritten;
         const double delayedL = crossValid ? static_cast<double>(dual->crossBufL[static_cast<std::size_t>(readIdx)]) : 0.0;
         const double delayedR = crossValid ? static_cast<double>(dual->crossBufR[static_cast<std::size_t>(readIdx)]) : 0.0;
         dual->crossBufL[static_cast<std::size_t>(dual->crossWrite)] = static_cast<float>(monoCabL);
         dual->crossBufR[static_cast<std::size_t>(dual->crossWrite)] = static_cast<float>(monoCabR);
-        dual->crossWrite = (dual->crossWrite + 1) & (kCrossRoomMaxDelay - 1);
-        if (dual->crossWritten < kCrossRoomMaxDelay)
+        if (++dual->crossWrite == dual->crossDelaySamples)
+            dual->crossWrite = 0;
+        if (dual->crossWritten < dual->crossDelaySamples)
             ++dual->crossWritten;
 
         const double bleedScale = kCrossRoomBleed * roomSendGain * roomReturnMix * micGain;
         const double bleedToRightMic = bleedScale * dual->crossLpfL.Low(delayedL);
         const double bleedToLeftMic = bleedScale * dual->crossLpfR.Low(delayedR);
-        wetL += l0 * bleedToLeftMic + l1 * bleedToRightMic;
-        wetR += r0 * bleedToLeftMic + r1 * bleedToRightMic;
+        wetL += a.left * bleedToLeftMic + b.left * bleedToRightMic;
+        wetR += a.right * bleedToLeftMic + b.right * bleedToRightMic;
 
         const double sendL = roomSendHpf.High(roomSendGain * monoCabL);
         const double sendR = dual->roomSendHpfR.High(roomSendGain * monoCabR);
         double revL = 0.0, revR = 0.0;
-        captureRoom->Process(sendL, sendR, revL, revR);
+        captureRoom.Process(sendL, sendR, revL, revR);
         const double revScale = roomReturnMix * kCaptureRoomTrim * micGain;
-        wetL += revScale * (l0 * revL + l1 * revR);
-        wetR += revScale * (r0 * revL + r1 * revR);
+        wetL += revScale * (a.left * revL + b.left * revR);
+        wetR += revScale * (a.right * revL + b.right * revR);
     }
 
     MicPlacement EffectiveMic(int side) const noexcept
@@ -986,6 +1026,12 @@ private:
         const MicPlacement m0 = EffectiveMic(0);
         const MicPlacement m1 = EffectiveMic(1);
         const MicPlacement offMic {false, 5, 0.0, 0.03, 0.0, 1.0, 0.0, false};
+
+        // Position and rotation point in opposite directions on each side.
+        sharedTarget = !current.doubleMode && m0.type == m1.type && m0.distance == m1.distance
+            && m0.position == 0.0 && m1.position == 0.0 && m0.angle == 0.0 && m1.angle == 0.0 ? 1.0 : 0.0;
+        if (forceMain)
+            sharedCapture = sharedTarget;
 
         if (current.doubleMode && dual)
         {
@@ -1007,12 +1053,12 @@ private:
 
     void ResetCaptureRoomState() noexcept
     {
-        if (captureRoom)
-            captureRoom->Reset();
+        captureRoom.Reset();
         roomSendHpf.Reset();
         if (dual)
             dual->ClearCross();
         roomAmount = current.room;
+        sharedCapture = sharedTarget;
         roomReturnMix = (config.useCaptureRoom && current.room > 0.0) ? 1.0 : 0.0;
         roomSendFor = -1.0;
         roomSendGain = 0.0;
@@ -1020,10 +1066,9 @@ private:
 
     void ResetSpringState() noexcept
     {
-        if (springReverb)
-            springReverb->Reset();
-        if (dual && dual->springReverb)
-            dual->springReverb->Reset();
+        springReverb.Reset();
+        if (dual)
+            dual->springReverb.Reset();
         springAmount = (config.useSpringReverb) ? current.spring : 0.0;
         springMixFor = -1.0;
         springMixGain = 0.0;
@@ -1260,10 +1305,11 @@ private:
     double rate = 48000.0;
     AmpRig rig;
     std::unique_ptr<DualChannel> dual;
-    std::unique_ptr<reverbs::DiffuseRoom> captureRoom;
-    std::unique_ptr<reverbs::SpringReverb> springReverb;
+    HostReverb<reverbs::DiffuseRoomSized> captureRoom;
+    Spring springReverb;
     filters::OnePole roomSendHpf;
     double roomAmount = 1.0, roomReturnMix = 0.0;
+    double sharedCapture = 0.0, sharedTarget = 0.0;
     double roomSendFor = -1.0, roomSendGain = 0.0;
     double springAmount = 0.0, springMixFor = -1.0, springMixGain = 0.0;
     AmpStageSettings current {}, applied {};
