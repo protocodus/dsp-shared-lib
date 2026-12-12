@@ -1,4 +1,4 @@
-# Protocodus DSP Catalog (`v0.42.0`)
+# Protocodus DSP Catalog (`v0.43.0`)
 
 Reference guide for choosing, placing, and integrating the 71 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
@@ -121,7 +121,7 @@ Reference guide for choosing, placing, and integrating the 71 headers across 19 
 | Convert a mono send and stereo return around the 64 kHz capture grid | `Reverbs/AcousticCaptureRoom.h` | `MultirateCaptureRoom::Prepare(hostRate, directional, corrected)` supports 8–768 kHz. Enable corrected conversion for delay-compensated Blackman FIRs. Call `coherentSide` after reconstruction if needed. |
 | Small acoustic capture room with 10 image paths to spaced cardioids + 8-line FDN | `Reverbs/AcousticCaptureRoom.h` | `AcousticCaptureRoomDesign`, `AcousticCaptureRoomCore`, `AcousticCaptureRoom`, `MultirateCaptureRoom` |
 | Native-grid long-decay acoustic room variant calibrated to match capture-room wet return balance | `Reverbs/LongCaptureRoom.h` | `LongCaptureRoom` |
-| Parameterized 16-line diffuse room + multi-anchor RT60 absorption (`DesignBoundFixed`, `DesignBoundCoeffs`, dual-bank crossfade, 2/4-pair block ops) + lossless Cayley scatter + LF ear coherence | `Reverbs/Room.h` | `DiffuseRoom`, `DiffuseRoomConfig`, `RoomReflection`, `AbsorptionFilter`, `AbsorptionPair<Anchors, Order>`, `CayleyScatter<Pairs>`. `DiffuseRoomSized<Capacity>` uses 1 for hosts through 192 kHz and 2 through 384 kHz. `DiffuseRoom` uses 1. |
+| Parameterized 16-line diffuse room + multi-anchor RT60 absorption (`DesignBoundFixed`, `DesignBoundCoeffs`, dual-bank crossfade, 2/4-pair block ops) + lossless Cayley scatter + LF ear coherence | `Reverbs/Room.h` | `DiffuseRoom`, `DiffuseRoomConfig`, `RoomReflection`, `AbsorptionFilter`, `AbsorptionPair<Anchors, Order>`, `CayleyScatter<Pairs, Coefficient>` (float or double, default double). `DiffuseRoomSized<Capacity>` uses 1 for hosts through 192 kHz and 2 through 384 kHz. `DiffuseRoom` uses 1. |
 | Three-spring guitar combo tank with dispersive lines and live controls | `Reverbs/SpringReverb.h` | `SpringReverbConfig`, `SpringReverb`. `SpringReverbSized<Capacity>` uses 1 for hosts through 192 kHz and 2 through 384 kHz. `SpringReverb` uses 1. |
 | Cruciform two-volume cathedral/church reverb with coupled 16+16 Hadamard FDN and M/S diffusers | `Reverbs/Church.h` | `ChurchNetwork<MaxStages>`, `Church` (up to 192 kHz), `Church48k` (`<= 48 kHz`) |
 | Golden-ratio / Fibonacci concert hall with 13 geometric reflections + 32-line modulated Hadamard FDN | `Reverbs/ConcertHall.h` | `ConcertHallSizing`, `ConcertHallGeometry`, `ConcertHallDesign`, `ConcertHallNetwork<...>`, `ConcertHall` (up to 192 kHz), `ConcertHall48k` (`<= 48 kHz`) |
