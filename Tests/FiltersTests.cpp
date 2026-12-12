@@ -8,17 +8,21 @@
 #include "ProtocodusDSP/Filters/AnalogFilter.h"
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Filters/DelayLine.h"
+#include "ProtocodusDSP/Filters/FixedDerivative.h"
 #include "ProtocodusDSP/Filters/Hilbert.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Filters/OtaSvf.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
+#include "ProtocodusDSP/Filters/StringDispersion.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Filters/TptStateVariable.h"
 #include "ProtocodusDSP/Filters/WaveguideDesign.h"
+#include "ProtocodusDSP/Filters/WaveguideLine.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Random.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
@@ -35,6 +39,236 @@ namespace {
 
 constexpr double kRate = 48000.0;
 constexpr double kPi = 3.14159265358979323846;
+
+void StagedStringDispersion()
+{
+    using filters::DesignStringDispersion;
+    using filters::DispersionBoundary;
+    filters::StringDispersionOptions options {
+        8, 8.0, 5000.0, 800.0, { 1250.0, 2500.0, 3000.0, 3000.0 },
+        DispersionBoundary::ClampToZero, 2.0
+    };
+    constexpr double f = 100.0, b = 3.0e-5, w = 2.0 * kPi * f / kRate;
+    const auto simple = DesignStringDispersion(f, b, kRate, options, false);
+    const auto extended = DesignStringDispersion(f, b, kRate, options);
+    CHECK(simple.stages == 1 && simple.pairs == 0);
+    CHECK(extended.stages == 1 && extended.pairs == 3 && extended.worstCents < 1.0);
+
+    // Check the final coefficients independently. Solve each resonance by
+    // bisection on the continuous phase of the allpass denominators.
+    const auto lag = [&](double omega) {
+        const auto z = std::polar(1.0, -omega);
+        double total = extended.stages * (omega + 2.0 * std::arg(1.0 + extended.coefficient * z));
+        for (int i = 0; i < extended.pairs; ++i)
+        {
+            const auto& c = extended.pair[static_cast<std::size_t>(i)];
+            total += 2.0 * (omega + std::arg(1.0 + c[0] * z + c[1] * z * z));
+        }
+        return total;
+    };
+    const double delay = (2.0 * kPi - lag(w)) / w;
+    CHECK(delay >= options.minimumDelay);
+    double worst = 0.0;
+    for (int n = 2; ; ++n)
+    {
+        const double target = n * w * std::sqrt((1.0 + b * n * n) / (1.0 + b));
+        if (target >= 2.0 * kPi * options.bandLimitHz / kRate)
+            break;
+        double low = w, high = kPi;
+        for (int step = 0; step < 60; ++step)
+        {
+            const double mid = 0.5 * (low + high);
+            if (delay * mid + lag(mid) < 2.0 * kPi * n)
+                low = mid;
+            else
+                high = mid;
+        }
+        worst = std::max(worst, std::abs(1200.0 * std::log2(low / target)));
+    }
+    CHECK(std::abs(worst - extended.worstCents) < 1.0e-7);
+
+    // The retry threshold is strict. A tighter target earns another
+    // search at the maximum stage count, with a different pair count.
+    options.retryCents = extended.worstCents;
+    CHECK(DesignStringDispersion(f, b, kRate, options).stages == extended.stages);
+    options.retryCents = 0.5;
+    const auto retry = DesignStringDispersion(f, b, kRate, options);
+    CHECK(retry.stages == 8 && retry.pairs == 2 && retry.worstCents < 0.5);
+    options.retryCents = 1.5;
+    options.boundary = DispersionBoundary::RejectPositive;
+    const auto four = DesignStringDispersion(f, 1.0e-4, kRate, options);
+    CHECK(four.stages == 8 && four.pairs == 4 && four.worstCents < 2.0);
+    CHECK(std::isinf(DesignStringDispersion(0.0, b, kRate, options).worstCents));
+    CHECK(std::isinf(DesignStringDispersion(f, b, 0.0, options).worstCents));
+    CHECK(std::isinf(DesignStringDispersion(f, -1.0, kRate, options).worstCents));
+    options.poleFrequenciesHz[1] = std::numeric_limits<double>::quiet_NaN();
+    CHECK(std::isinf(DesignStringDispersion(f, b, kRate, options).worstCents));
+}
+
+void WaveguideLineTuningAndTap()
+{
+    using filters::WaveguideLineTap;
+    // At a short integer delay the section can keep two samples. Moving
+    // the crossover by 0.0001 moves the adjacent tap boundary with it.
+    CHECK(WaveguideLineTap(3.0, 2.0) == 1);
+    CHECK(WaveguideLineTap(3.00005, 2.0) == 2);
+    CHECK(WaveguideLineTap(3.00005, 2.0001) == 1);
+    CHECK(WaveguideLineTap(7.99, 2.0) == 6);
+    CHECK(WaveguideLineTap(8.0, 2.0) == 6);
+    CHECK(WaveguideLineTap(8.31, 2.0) == 7);
+
+    const auto phase = [](int order, double a1, double a2, double omega) {
+        return order == 1 ? filters::FirstOrderAllpassLag(a1, omega)
+                          : filters::Thiran2PhaseLag(a1, a2, omega);
+    };
+    for (double cutoff : {2.0, 2.0001})
+    for (double omega : {0.0008, 0.12, 0.8, 2.5, 3.08})
+    {
+        const filters::WaveguideLineTuning tune { omega, 0.37, -0.02, cutoff };
+        // Full 60-step reference with the original integer-delay rule.
+        const auto lag = [&](double samples) {
+            const double n = samples < 8.0 ? std::max(1.0, std::ceil(samples - cutoff))
+                                           : std::floor(samples - 1.3);
+            double a1, a2 = 0.0;
+            if (samples <= cutoff)
+                a1 = filters::Thiran1Coefficient(samples - n);
+            else
+                filters::Thiran2Coefficients(samples - n, a1, a2);
+            return omega * n + phase(samples <= cutoff ? 1 : 2, a1, a2, omega) + 0.37 - (-0.02);
+        };
+        for (double d : {1.01, 2.0, 2.00005, 2.0001, 4.6, 8.0, 98.25})
+            CHECK(tune.Lag(d, phase) == lag(d));
+        for (double end : {8.0, 16368.0})
+        {
+            double lo = 1.01, hi = end;
+            for (int i = 0; i < 60; ++i)
+            {
+                const double mid = 0.5 * (lo + hi);
+                if (lag(mid) < 2.0 * kPi)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+            CHECK(tune.Solve(1.01, end, phase) == 0.5 * (lo + hi));
+        }
+    }
+}
+
+void WaveguideHistoryWrapAndOverlap()
+{
+    using History = filters::WaveguideHistory<16>;
+    // Sentinels beyond the logical ring model a padded bank of strings.
+    std::array<float, 18> line {}, pending {}, squares {};
+    for (int cursor = 0; cursor < 16; ++cursor)
+    for (int reach : {0, 1, 7, 16, 20})
+    for (int ahead : {0, 1, 5, 16})
+    for (bool rewind : {false, true})
+    {
+        line.fill(3.0f);
+        pending.fill(4.0f);
+        int write = cursor, count = ahead;
+        History::Clear(line.data(), pending.data(), write, count, reach, rewind);
+        CHECK(write == (rewind ? 0 : cursor) && count == 0);
+        for (int i = 0; i < 16; ++i)
+        {
+            CHECK(line[i] == (((write + 15 - i) % 16 < reach) ? 0.0f : 3.0f));
+            CHECK(pending[i] == (((i + 16 - cursor) % 16 < ahead) ? 0.0f : 4.0f));
+        }
+        CHECK(line[16] == 3.0f && pending[16] == 4.0f);
+    }
+    line.fill(3.0f);
+    const auto untouched = line;
+    History::ClearSpan(line.data(), -3, -1);
+    CHECK(line == untouched);
+    pending.fill(0.0f);
+    squares.fill(0.0f);
+    int ahead = 0;
+    const auto energy = [](double x) { return static_cast<float>(x * x); };
+    const double wave[] { 1.00000004, -2.0, 0.25, 4.25, -0.75 };
+    CHECK(History::AddFirstTrip(wave, 5, 0.0, pending.data(), 14, ahead,
+                                squares.data(), 1, 3, energy) == wave[0]);
+    CHECK(squares[14] == energy(wave[0]) && squares[14] > 1.0f);
+    CHECK(squares[15] == 4.0f && squares[0] == 0.0625f && squares[1] == 0.0f);
+    const auto firstSquares = squares;
+    CHECK(History::AddFirstTrip(wave, 2, 0.25, pending.data(), 14, ahead,
+                                nullptr, 0, 0, energy) == wave[0] - 0.25);
+    CHECK(ahead == 5 && squares == firstSquares);
+    for (int i = 0; i < 5; ++i)
+    {
+        const int cursor = (14 + i) % 16;
+        const float overlap = i < 2 ? static_cast<float>(wave[i] - 0.25) : 0.0f;
+        CHECK(History::Consume(pending.data(), cursor, ahead) == static_cast<float>(wave[i]) + overlap);
+        CHECK(pending[cursor] == 0.0f && ahead == 4 - i);
+    }
+    CHECK(History::Consume(pending.data(), 3, ahead) == 0.0f && ahead == 0);
+    CHECK(History::AddFirstTrip(nullptr, 0, 0.0, pending.data(), 0, ahead,
+                                nullptr, 0, 0, energy) == 0.0);
+}
+
+template <unsigned MaxDelay>
+void FixedDerivativePreservesMotion()
+{
+    using Difference = filters::FixedDerivative<MaxDelay>;
+    static_assert(alignof(Difference) <= 8);
+    Difference diff;
+    constexpr float maximum = static_cast<float>(MaxDelay);
+
+    // Linear interpolation gives a triangular impulse at the delayed tap.
+    // Subtract it from the unit impulse, including overlap below one sample.
+    for (float requested : { -1.0f, 0.0f, 0.5f, 1.0f, 1.25f, maximum - 0.25f,
+                             maximum, maximum + 1.0f, std::numeric_limits<float>::infinity(),
+                             std::numeric_limits<float>::quiet_NaN() })
+    {
+        const double delay = !std::isfinite(requested) || requested < 0.1f ? 0.1
+            : requested > maximum ? maximum : requested;
+        diff.Reset();
+        for (int n = 0; n < 80; ++n)
+        {
+            const float impulse = n == 0 ? 1.0f : 0.0f;
+            const double distance = std::fabs(n - delay);
+            const double expected = impulse - (distance < 1.0 ? 1.0 - distance : 0.0);
+            CHECK(std::fabs(diff.Process(impulse, requested) - expected) < 6.0e-8);
+        }
+    }
+
+    // A linear ramp gives the same slope times the delay even when the
+    // reference interval changes without resetting the signal history.
+    constexpr float slope = 0.125f;
+    diff.Reset();
+    for (int n = 0; n < 96; ++n)
+    {
+        const float delay = n % 2 == 0 ? 44100.0f / 48000.0f : maximum - 0.25f;
+        const float result = diff.Process(n * slope, delay);
+        if (n >= static_cast<int>(MaxDelay))
+            CHECK(std::fabs(result - delay * slope) < 1.0e-6f);
+    }
+
+    // Rebase at both sides of the ring wrap. A construction step keeps
+    // the ramp going. A release holds its previous value for one interval,
+    // so only the part of that interval inside the difference is missing.
+    for (int crossing : { 64, 65 })
+        for (float delay : { 0.5f, 1.0f, 1.25f, maximum - 0.5f, maximum })
+        {
+            diff.Reset();
+            for (int n = 0; n < crossing; ++n)
+                diff.Process(n * slope, delay);
+            Difference held = diff;
+            for (int n = 0; n < 40; ++n)
+            {
+                const float moving = 9.0f + (crossing + n) * slope;
+                const float stopped = moving - slope;
+                const float step = n == 0 ? diff.ProcessAcrossStep(moving, delay)
+                                          : diff.Process(moving, delay);
+                const float release = n == 0 ? held.ProcessAcrossRelease(stopped, delay)
+                                             : held.Process(stopped, delay);
+                const float overlap = delay <= n ? 0.0f : (delay >= n + 1 ? 1.0f : delay - n);
+                CHECK(step == slope * delay);
+                CHECK(release == slope * (delay - overlap));
+            }
+            diff.Reset(3.0f);
+            CHECK(diff.Process(3.0f, delay) == 0.0f);
+        }
+}
 
 std::complex<double> Response(const Biquad& f, double hertz)
 {
@@ -1660,6 +1894,74 @@ void ThiranAllpassAndPhaseDelay()
     }
 }
 
+void ThiranFractionalPairPreservesFixedDelays()
+{
+    using Pair = filters::ThiranFractionalPair;
+    static_assert(alignof(Pair) <= 8 && sizeof(Pair) <= 96);
+    Pair pair;
+    const std::array<float, 2> zeros {};
+    for (int capacity : { 8192, 16384, 32768 })
+    {
+        // A unit impulse through a lossless allpass has unit energy, DC
+        // gain one and zero autocorrelation at nonzero lags. Its signed
+        // first moment gives the group delay at DC. Add the separate
+        // integer flight time only once, after filtering.
+        for (const auto& delays : {
+                 std::array<float, 2> { -3.0f, 0.010001f },
+                 { 0.99f, 1.0f }, { std::nextafter(1.1f, 0.0f), 1.1f },
+                 { 2.0f, 2.25f }, { 138.22f, 1024.75f },
+                 { 8190.1f, 40000.0f } })
+        {
+            pair.Reset(delays[0], delays[1], capacity);
+            CHECK(!pair.active && pair.Quiet(0.0) && pair.Process(0.0f) == zeros);
+            std::array<double, 2> dc {}, moment {}, energy {}, correlation {}, previous {};
+            for (int n = 0; n < 8192; ++n)
+            {
+                const auto paths = pair.Process(n == 0 ? 1.0f : 0.0f);
+                for (std::size_t i = 0; i < paths.size(); ++i)
+                {
+                    const double y = paths[i];
+                    dc[i] += y;
+                    moment[i] += n * y;
+                    energy[i] += y * y;
+                    correlation[i] += y * previous[i];
+                    previous[i] = y;
+                }
+                if (!pair.active)
+                    break;
+            }
+            CHECK(!pair.active && pair.Quiet(1.0e-30) && pair.Process(0.0f) == zeros);
+            for (std::size_t i = 0; i < delays.size(); ++i)
+            {
+                const double delay = std::min<double>(capacity - 3, std::max(0.0f, delays[i]));
+                CHECK(pair.taps[i].order == (delay >= 1.1 ? 2 : delay > 0.0 ? 1 : 0));
+                CHECK(pair.taps[i].whole == std::max(0.0, std::floor(delay - 1.1)));
+                CHECK(std::fabs(dc[i] - 1.0) < 2.0e-7);
+                CHECK(std::fabs(moment[i] + pair.taps[i].whole - delay) < 1.0e-5);
+                CHECK(std::fabs(energy[i] - 1.0) < 2.0e-7);
+                CHECK(std::fabs(correlation[i]) < 1.0e-7);
+            }
+        }
+    }
+
+    // At exactly one and two samples the allpasses are pure delays.
+    // Even a permissive bound must wait until the last input has left.
+    pair.Reset(1.0f, 2.0f, 8192);
+    CHECK(pair.Process(0.5f) == zeros && !pair.Quiet(1.0));
+    CHECK((pair.Process(0.0f) == std::array<float, 2> { 0.5f, 0.0f }));
+    CHECK(!pair.Quiet(1.0));
+    CHECK((pair.Process(0.0f) == std::array<float, 2> { 0.0f, 0.5f }));
+    CHECK(pair.Quiet(1.0) && !pair.Quiet(0.0));
+
+    // Replacing a path discards both its delayed input and feedback.
+    pair.Process(0.25f);
+    pair.Reset(1.0e-8f, std::numeric_limits<float>::quiet_NaN(), 8192);
+    CHECK(pair.Quiet(0.0) && !pair.active);
+    CHECK((pair.Process(-0.25f) == std::array<float, 2> { -0.25f, -0.25f }));
+    pair.Reset(4.5f, 77.0f, 3);
+    CHECK(pair.taps[0].order == 0 && pair.taps[1].order == 0);
+}
+
 void SecondOrderAllpassDispersion()
 {
     static_assert(alignof(filters::SecondOrderAllpass<float>) <= 8, "SecondOrderAllpass<float> alignment > 8");
@@ -1728,6 +2030,299 @@ void SecondOrderAllpassDispersion()
         CHECK(std::fabs(yp[0] - sL.Process(xl, a1, a2)) < 1.0e-14);
         CHECK(std::fabs(yp[1] - sR.Process(xr, b1, b2)) < 1.0e-14);
     }
+}
+
+void ThreePointStringDispersion()
+{
+    using filters::StringDispersionCollocation;
+    using Triple = std::array<double, 3>;
+    static_assert(alignof(StringDispersionCollocation) <= 8);
+
+    // Generate independent loop phases from the complex transfer functions
+    // of the Thiran read and a conjugate pole pair.
+    const Triple omega { 0.057, 0.417, 0.67 };
+    const auto lag = [](double w, double a1, double a2) {
+        const auto z = std::polar(1.0, -w);
+        const auto h = (a2 + a1 * z + z * z) / (1.0 + a1 * z + a2 * z * z);
+        const double phase = -std::arg(h);
+        return phase < 0.0 ? phase + 2.0 * kPi : phase;
+    };
+    const auto phase = [&](double fundamental, double w, const Triple& fit) {
+        const double tap = std::floor(fit[0] - 1.1);
+        const double d = fit[0] - tap;
+        const double read = lag(w, -2.0 * (d - 2.0) / (d + 1.0),
+                                (d - 2.0) * (d - 1.0) / ((d + 1.0) * (d + 2.0)));
+        const double radius = std::exp(-fundamental * fit[1]);
+        const double a1 = -2.0 * radius * std::cos(fundamental * fit[2]);
+        return tap * w + read + lag(w, a1, radius * radius);
+    };
+    const Triple target { 93.66, 8.0, 3.2 };
+    Triple fixedLag {};
+    for (std::size_t i = 0; i < 3; ++i)
+        fixedLag[i] = -phase(omega[0], omega[i], target);
+    const auto error = [&](const Triple& fit) {
+        double worst = 0.0;
+        for (std::size_t i = 0; i < 3; ++i)
+            worst = std::max(worst, std::abs(phase(omega[0], omega[i], fit) + fixedLag[i]));
+        return worst;
+    };
+    const StringDispersionCollocation solve(omega[0], 128.0, omega, fixedLag);
+    // Both sides of the target tap, including a move of several taps.
+    for (double start : { 92.7, 93.75, 94.8, 98.0 })
+    {
+        Triple fit { start, 8.5, 3.8 };
+        const double residual = solve.Refine(fit);
+        CHECK(residual < 1.0e-10);
+        CHECK(std::abs(residual - error(fit)) < 1.0e-12);
+        for (std::size_t i = 0; i < 3; ++i)
+            CHECK(std::abs(fit[i] - target[i]) < 1.0e-8);
+    }
+
+    // An unreachable target still reports the error at the returned tap.
+    const StringDispersionCollocation limited(omega[0], 93.0, omega, fixedLag);
+    Triple fit { 92.7, 8.5, 3.8 };
+    const double residual = limited.Refine(fit);
+    CHECK(fit[0] <= 93.0 && residual > 1.0e-5);
+    CHECK(std::abs(residual - error(fit)) < 1.0e-12);
+
+    // A repeated frequency gives a singular Jacobian. Leave the seed alone.
+    const Triple repeated { omega[0], omega[0], omega[0] };
+    const StringDispersionCollocation singular(omega[0], 128.0, repeated, {});
+    fit = target;
+    CHECK(std::abs(singular.Refine(fit) - phase(omega[0], omega[0], target)) < 1.0e-12);
+    CHECK(fit == target);
+    CHECK(std::isinf(limited.Refine(fit)));
+    CHECK(fit == target);
+    fit[0] = std::numeric_limits<double>::quiet_NaN();
+    CHECK(std::isinf(solve.Refine(fit)));
+    CHECK(std::isnan(fit[0]));
+
+    // At 8 kHz the 2.5th partial of a 1,760 Hz note is above Nyquist.
+    // The tap keeps the full phase, even at the minimum delay.
+    const double high = 2.0 * kPi * 1760.0 / 8000.0;
+    const Triple top { high, 2.0 * high, 2.5 * high };
+    fit = { 3.0, 5.0, 1.0 };
+    for (std::size_t i = 0; i < 3; ++i)
+        fixedLag[i] = -phase(high, top[i], fit);
+    const StringDispersionCollocation treble(high, 8189.0, top, fixedLag);
+    CHECK(treble.Refine(fit) < 1.0e-12);
+}
+
+void StringDispersionMatchesLoopResonances()
+{
+    using filters::StringDispersionErrors;
+    // The negative phase of H and its derivative (logarithmic derivative
+    // of numerator minus that of denominator) give lag and group delay.
+    for (double a : {-0.94, -0.5, 0.0, 0.7})
+        for (double w : {0.0, 0.02, 0.5, 2.9})
+        {
+            const auto z = std::polar(1.0, -w);
+            const auto h = (a + z) / (1.0 + a * z);
+            const double delay = std::real(z / (a + z) - a * z / (1.0 + a * z));
+            CHECK(std::abs(filters::FirstOrderAllpassLag(a, w) + std::arg(h)) < 1.0e-13);
+            // Near DC at a = -0.94 the denominator is about 0.004. Without
+            // FMA its rounding alone can move a 29-sample delay by 1e-12.
+            // Check the residual scaled back to the numerator's units.
+            const double error = filters::FirstOrderAllpassGroupDelay(a, w) - delay;
+            CHECK(std::abs(error) * std::norm(1.0 + a * z)
+                  <= 8.0 * std::numeric_limits<double>::epsilon() * (1.0 + delay));
+        }
+
+    // Two first-order stages and two pole pairs. Evaluate the cascade
+    // directly on the unit circle. Its lag crosses pi but stays below
+    // one turn throughout the bisection interval.
+    constexpr std::array<double, 5> fit {-0.54, 0.60, 0.18, 0.22, 0.85};
+    const auto lag = [&](double w) {
+        const auto z = std::polar(1.0, -w);
+        const auto first = (fit[0] + z) / (1.0 + fit[0] * z);
+        auto h = first * first;
+        for (std::size_t i : {1u, 3u})
+        {
+            const double a = -2.0 * fit[i] * std::cos(fit[i + 1]);
+            const double b = fit[i] * fit[i];
+            h *= (b + a * z + z * z) / (1.0 + a * z + b * z * z);
+        }
+        const double phase = -std::arg(h);
+        return phase < 0.0 ? phase + 2.0 * kPi : phase;
+    };
+
+    constexpr double fundamental = 0.035, stiffness = 0.00013;
+    const double line = (2.0 * kPi - lag(fundamental)) / fundamental;
+    std::array<double, 9> cents {};
+    CHECK(StringDispersionErrors(fit, 2, 2, fundamental, stiffness, 10, 8.0, cents));
+    for (int n = 2; n <= 10; ++n)
+    {
+        double lo = 0.0, hi = 0.4;
+        for (int i = 0; i < 55; ++i)
+        {
+            const double w = (lo + hi) * 0.5;
+            if (w * line + lag(w) < 2.0 * kPi * n)
+                lo = w;
+            else
+                hi = w;
+        }
+        const double target = n * fundamental * std::sqrt((1.0 + stiffness * n * n) / (1.0 + stiffness));
+        CHECK(std::abs(cents[static_cast<std::size_t>(n - 2)] - 1200.0 * std::log2(hi / target)) < 1.0e-10);
+    }
+
+    // The two unit delays leave exactly 14 samples of a 16-sample loop.
+    constexpr std::array<double, 1> unit {0.0};
+    constexpr double w = kPi / 8.0;
+    CHECK(StringDispersionErrors(unit, 2, 0, w, 0.0, 3, 14.0, cents));
+    CHECK(std::abs(cents[0]) < 1.0e-10 && std::abs(cents[1]) < 1.0e-10);
+    CHECK(!StringDispersionErrors(unit, 2, 0, w, 0.0, 3, 14.01, cents));
+    // A poor trial can put the 44th resonance above Nyquist even though
+    // its target is in band. Preserve that finite error for the fitter.
+    constexpr double low = 2.0 * kPi * 27.5 / 22050.0;
+    constexpr std::array<double, 1> slow {-0.979};
+    std::array<double, 43> misses {};
+    CHECK(StringDispersionErrors(slow, 8, 0, low, 1e-6, 44, 8.0, misses));
+    const double target44 = low * 44 * std::sqrt((1.0 + 1e-6 * 44 * 44) / (1.0 + 1e-6));
+    CHECK(misses[42] > 1200.0 * std::log2(kPi / target44));
+
+    CHECK(!StringDispersionErrors(fit, 2, 3, fundamental, stiffness, 10, 8.0, cents));
+    CHECK(!StringDispersionErrors(fit, 2, 2, fundamental, stiffness, 11, 8.0, cents));
+    CHECK(!StringDispersionErrors(fit, 2, 2, 0.0, stiffness, 10, 8.0, cents));
+    CHECK(!StringDispersionErrors(unit, 2, 0, w, 0.0, 8, 8.0, cents)); // eighth target at Nyquist
+    CHECK(!StringDispersionErrors(fit, 2, 2, fundamental, stiffness, 1, 8.0, cents));
+    CHECK(!StringDispersionErrors(fit, 2, -1, fundamental, stiffness, 2, 8.0, cents));
+    CHECK(!StringDispersionErrors(fit, -1, 2, fundamental, stiffness, 2, 8.0, cents));
+    CHECK(!StringDispersionErrors(fit, 2, 2, fundamental, -stiffness, 2, 8.0, cents));
+    for (std::size_t i : {0u, 1u, 2u})
+    {
+        auto invalid = fit;
+        invalid[i] = i == 2 ? std::numeric_limits<double>::quiet_NaN() : 1.0;
+        CHECK(!StringDispersionErrors(invalid, 2, 2, fundamental, stiffness, 2, 8.0, cents));
+    }
+}
+
+void StringDispersionSearchAndFit()
+{
+    using filters::DispersionBoundary;
+    using filters::FitStringDispersion;
+    using filters::SearchFirstOrderDispersion;
+    constexpr double w = 0.035, b = 0.00013;
+    constexpr int partials = 12;
+    const auto first = SearchFirstOrderDispersion(w, b, partials, 8.0, 1, 8, 1.0);
+    CHECK(first.stages == 2);
+    CHECK(first.worstCents < 1.0);
+    CHECK(SearchFirstOrderDispersion(w, b, partials, 8.0, 1, 1, 1.0).worstCents > 1.0);
+    const auto fixed = SearchFirstOrderDispersion(w, b, partials, 8.0, 2, 2, 0.0);
+    CHECK(fixed.coefficient == first.coefficient && fixed.worstCents == first.worstCents);
+
+    // Independent loop crossings by bisection. The first-order response
+    // stays within one half turn over this interval.
+    const auto lag = [&] (double omega) {
+        const auto z = std::polar(1.0, -omega);
+        return -first.stages * std::arg((first.coefficient + z) / (1.0 + first.coefficient * z));
+    };
+    const double delay = (2.0 * kPi - lag(w)) / w;
+    double worst = 0.0;
+    for (int n = 2; n <= partials; ++n)
+    {
+        double lo = w, hi = 0.6;
+        for (int i = 0; i < 60; ++i)
+        {
+            const double mid = 0.5 * (lo + hi);
+            if (delay * mid + lag(mid) < 2.0 * kPi * n)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        const double target = n * w * std::sqrt((1.0 + b * n * n) / (1.0 + b));
+        worst = std::max(worst, std::abs(1200.0 * std::log2(lo / target)));
+    }
+    CHECK(std::abs(worst - first.worstCents) < 1.0e-8);
+
+    // A non-power-of-two order exposes rounding the lag before the
+    // delay subtraction. Re-evaluate the selected grid point with the
+    // original first-order expression under the same compiler FP mode.
+    constexpr double low = 2.0 * kPi * 65.42683500860625 / 22050.0;
+    constexpr double stiffness = 0.00017166352386288337;
+    const auto grid = SearchFirstOrderDispersion(low, stiffness, 12, 8.0, 1, 8, 1.0);
+    CHECK(grid.stages == 5);
+    const double a = grid.coefficient;
+    const double d = (2.0 * kPi - grid.stages * filters::FirstOrderAllpassLag(a, low)) / low;
+    double peak = 0.0;
+    for (int n = 2; n <= 12; ++n)
+    {
+        const double target = low * filters::StretchedPartial(n, stiffness);
+        double omega = target;
+        for (int i = 0; i < 4; ++i)
+            omega -= (omega * d + grid.stages * filters::FirstOrderAllpassLag(a, omega) - 2.0 * kPi * n)
+                   / (d + grid.stages * filters::FirstOrderAllpassGroupDelay(a, omega));
+        peak = std::max(peak, math::Abs(1200.0 * math::Log2(omega / target)));
+    }
+    CHECK(peak == grid.worstCents);
+
+    // Test that adding a pair of conjugate sections improves the model
+    // and that each reported resonance closes the actual complex loop.
+    std::array<double, 5> fit {first.coefficient, 0.9, 0.16, 0.9, 0.33};
+    std::array<double, partials - 1> cents {};
+    CHECK(FitStringDispersion(fit, first.stages, 2, w, b, partials, 8.0,
+                              DispersionBoundary::RejectPositive, cents));
+    const auto response = [&] (double omega) {
+        const auto z = std::polar(1.0, -omega);
+        const auto h = (fit[0] + z) / (1.0 + fit[0] * z);
+        auto cascade = h * h;
+        for (std::size_t k : {1u, 3u})
+        {
+            const double a1 = -2.0 * fit[k] * std::cos(fit[k + 1]);
+            const double a2 = fit[k] * fit[k];
+            cascade *= (a2 + a1 * z + z * z) / (1.0 + a1 * z + a2 * z * z);
+        }
+        return cascade;
+    };
+    const double line = (2.0 * kPi + std::arg(response(w))) / w;
+    for (int n = 2; n <= partials; ++n)
+    {
+        const double error = cents[static_cast<std::size_t>(n - 2)];
+        const double target = n * w * std::sqrt((1.0 + b * n * n) / (1.0 + b));
+        const double omega = target * std::exp2(error / 1200.0);
+        CHECK(std::abs(error) < 0.001);
+        CHECK(std::abs(response(omega) * std::polar(1.0, -line * omega) - 1.0) < 1.0e-9);
+    }
+
+    // At 0.14 radians/sample the best projected step stays on the
+    // boundary. At 0.10 a later accepted step can return just inside it
+    // (about -1e-10 in a sanitizer build). Check the fit there by error.
+    for (double omega : {0.14, 0.10})
+        for (const auto policy : {DispersionBoundary::RejectPositive, DispersionBoundary::ClampToZero})
+        {
+            std::array<double, 5> seed {omega == 0.14 ? -0.005 : -0.01, 0.9, 0.16, 0.9, 0.33};
+            CHECK(FitStringDispersion(seed, 1, 2, omega, 1.0e-6, partials, 8.0, policy, cents));
+            CHECK(seed[0] <= 0.0);
+            if (policy == DispersionBoundary::RejectPositive)
+                CHECK(seed[0] < 0.0);
+            else if (omega == 0.14)
+                CHECK(seed[0] == 0.0);
+            else
+                for (double error : cents)
+                    CHECK(std::abs(error) < 1.0e-5);
+            std::array<double, partials - 1> verify {};
+            CHECK(filters::StringDispersionErrors(seed, 1, 2, omega, 1.0e-6, partials, 8.0, verify));
+            CHECK(cents == verify);
+        }
+
+    // With no first-order stages its derivative vanishes. A singular
+    // damped system leaves the initial feasible fit untouched.
+    std::array<double, 1> single {-0.4};
+    constexpr auto reject = DispersionBoundary::RejectPositive;
+    CHECK(FitStringDispersion(single, 0, 0, w, b, partials, 8.0, reject, cents));
+    CHECK(single[0] == -0.4 && std::isfinite(cents.back()) && cents.back() < 0.0);
+    CHECK(!FitStringDispersion(single, 1, 1, w, b, partials, 8.0, reject, cents));
+    CHECK(!FitStringDispersion(single, 1, -1, w, b, partials, 8.0, reject, cents));
+    CHECK(!FitStringDispersion(single, 1, 0, w, b, partials + 1, 8.0, reject, cents));
+    CHECK(!FitStringDispersion(single, 1, 0, w, b, 1, 8.0, reject, cents));
+    CHECK(!FitStringDispersion(single, 1, 0, w, b, partials, 200.0, reject, cents));
+    for (double invalid : {-0.98, 0.1, std::numeric_limits<double>::quiet_NaN()})
+    {
+        single[0] = invalid;
+        CHECK(!FitStringDispersion(single, 1, 0, w, b, partials, 8.0, reject, cents));
+    }
+    CHECK(std::isinf(SearchFirstOrderDispersion(w, b, partials, 8.0, 3, 2, 1.0).worstCents));
+    CHECK(std::isinf(SearchFirstOrderDispersion(w, b, partials, 200.0, 1, 8, 1.0).worstCents));
+    CHECK(std::isinf(SearchFirstOrderDispersion(kPi / 8.0, 0.0, 8, 0.0, 1, 8, 1.0).worstCents));
 }
 
 void WaveguideDesignMatchesDecayAndPhase()
@@ -2583,6 +3178,9 @@ void Wave1FilterExtensions()
 
 int main()
 {
+    StagedStringDispersion();
+    WaveguideLineTuningAndTap();
+    WaveguideHistoryWrapAndOverlap();
     TptCornerAndState<float>();
     TptCornerAndState<double>();
     TptStateUpdatesKeepTheirRounding();
@@ -2592,12 +3190,18 @@ int main()
     TptSvfMultiModeMatchesAnalogPrototypes<float>();
     TptSvfMultiModeMatchesAnalogPrototypes<double>();
     DelayLineInterpolatorsAndBounds();
+    FixedDerivativePreservesMotion<8>();
+    FixedDerivativePreservesMotion<16>();
     HilbertTransformerQuadratureAndEnvelope();
     OnePoleTptAndPairMatchPrototypes();
     OnePoleSectionMatchedAndVicanek();
     AnalogFilterDiscretizationAndSettling();
     ThiranAllpassAndPhaseDelay();
+    ThiranFractionalPairPreservesFixedDelays();
     SecondOrderAllpassDispersion();
+    ThreePointStringDispersion();
+    StringDispersionMatchesLoopResonances();
+    StringDispersionSearchAndFit();
     WaveguideDesignMatchesDecayAndPhase();
     StringLossAndUnitDcSections();
     TptSvfDouble2ParityAndIndependentLanes();

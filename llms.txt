@@ -1,6 +1,6 @@
-# Protocodus DSP (`v0.35.2`)
+# Protocodus DSP (`v0.41.2`)
 
-> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 66 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
+> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 70 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
 Before writing custom math, filters, limiters, circuit solvers, tubes, amps, speakers, mics, rooms, or tape models, check this index and `Docs/CATALOG.md`.
 
@@ -17,7 +17,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 - **Fast trig, exp, log, tanh, dB/gain**: `Math/FastMath.h` (scalars + tables in `Math/FastMathTables.h`)
 - **Inline IEEE ops, bit casts, denormal flush, pi constants**: `Math/Builtins.h` (and `Math/ConstexprMath.h` for `constexpr` sqrt/exp/log)
 - **Portable 2-float/4-float/2-double/4-int SIMD & Hadamard**: `Math/Simd.h` (`Double2`, `Float2`, `Float4`, `Int4`, `UInt4`, `SwapPairs`, `Hadamard4`/`8`/`16`)
-- **Streaming Givens-QR least-squares solver**: `Math/LinearAlgebra.h` (`GivensQrSolver<MaxCols>`)
+- **Small dense systems and streaming least squares**: `Math/LinearAlgebra.h` (`SolveLinearSystem`, `Inverse`, `GivensQrSolver<MaxCols>`)
 - **Freestanding x86-64 AVX2/FMA3 detection**: `Math/CpuFeatures.h` (`HasAvx2`, `HasAvx2Fma`)
 - **Cubic Hermite lookup table / SplitMix64 + ziggurat Gaussian PRNG**: `Math/HermiteTable.h` / `Math/Random.h`
 - **First-order TPT / bilinear / Nyquist-matched / Vicanek 1-pole, DC blocker, & rate helpers**: `Filters/OnePole.h` (`OnePole`, `OnePolePair`, `OnePoleSection`, `MatchedPole`, `MatchedPolePair`, `VicanekOnePole`, `DcBlocker`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance`)
@@ -41,6 +41,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 - **Loudspeaker electrical load & off-axis piston radiation**: `Speakers/Loudspeaker.h`, `Speakers/Radiation.h`
 - **Measured studio microphone models (10 capsules/mics + pattern/proximity + high-SPL saturation)**: `Microphones/Microphone.h`
 - **Room / hall reverberation (7 acoustic topologies)**: `Reverbs/Room.h` (`DiffuseRoom`), `Reverbs/StudioRoom.h`, `Reverbs/HouseholderRoom.h`, `Reverbs/AcousticCaptureRoom.h`, `Reverbs/LongCaptureRoom.h`, `Reverbs/Church.h`, `Reverbs/ConcertHall.h`
+- **Guitar amp spring tank** — `Reverbs/SpringReverb.h` (`SpringReverb`, `SpringReverbSized<Capacity>`)
 - **Analog magnetic tape machine** (mastering to full degradation; 5 machines, 4 speeds, 4 formulations, Eco/Studio/Master tiers): `Tape/TapeMachine.h` (includes `TapeSpecs.h`, `TapeLoss.h`, `TapeHysteresis.h`, `TapeTransport.h`); specification in `Docs/TAPE_MODEL.md`
 
 ## Complete 66-Header Index (by Folder)
@@ -54,25 +55,29 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Math/FastMathTables.h` (`detail`): generated `constexpr` tables for `FastMath.h` (`kExp2Table`, `kLogTable`, `kLog2Table`, `kTanhFastFine`, `kTanhFastTail`).
   - `Math/HermiteTable.h`: `HermiteTable<Size>` (cubic Hermite LUT storing `{value, slope}`, scalar `Evaluate` & `Double2` `EvaluatePair`).
   - `Math/Random.h`: `Random` (SplitMix64 `Uniform`, `Bipolar`, ziggurat `Gaussian`, clamped `BoundedGaussian`, `Skip`), `BoundedGaussianOf`, `Ziggurat` (`Ziggurat::Gaussian` / `Sample` accepting any 64-bit uniform bit generator), `ZigguratProposal`.
-  - `Math/LinearAlgebra.h`: `GivensQrSolver<MaxCols>` (stack-allocated streaming Givens-QR solver with weighted rows and `AddRidge` regularization, `alignof <= 8`).
+  - `Math/LinearAlgebra.h`: `SolveLinearSystem` for square real systems with an absolute pivot floor, `Inverse` for nonsingular real or complex matrices, `GivensQrSolver<MaxCols>` (stack-allocated streaming Givens-QR solver with weighted rows and `AddRidge` regularization, `alignof <= 8`).
+  - `math::Inverse` in the same header inverts a fixed-size nonsingular float, double or complex matrix during setup.
   - `Math/Simd.h`: `Double2`, `Float2`, `Float2Fast` (no width barrier), `Float4`, `Int4`, `UInt4`, comparisons + `Select`, `ToInt4`/`ToFloat4`, scalar-broadcast ops, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `Copysign`, `FlushDenormal`, NaN-zeroing `FlushTiny`, `AnyMagBitsExceed`, `Sanitize`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `SwapPairs`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom`, `TanhFast`, `Tanh`, `TanhEstrin`, `Exp2`, `Exp`, `Log`, `Log2`, `Log2Fast`, `Atan`, `DecibelsToGain`, `GainToDecibels`.
 - **`Filters/`** (`protocodus::dsp::filters`)
   - `Filters/AnalogFilter.h`: `AnalogFilter<MaxOrder>` (continuous `b(s)/a(s)` bilinear discretizer for orders up to 3 with `matchHz` prewarp, configurable `maxNormalizedHz`, `Follow`, `Settled()`, denormal flush).
   - `Filters/Biquad.h`: `Biquad`, `BiquadPair`, `BiquadCascade2` (`Double2` serial 2x), `BiquadCascade4` (`Float4` serial 4x) with zero-latency in-place `ProcessBlock` (~2x speedup over scalar chains), `Shape` (`HighPass`, `LowPass`, `BandPass`, `BandPassConstSkirt`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `DesignResonator`.
   - `Filters/DelayLine.h`: `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `Lagrange7TapPair`, `DelayInterpolation`, `DelayLine<T, Capacity>` (`float`, `double`, `Double2`), `KaiserSincTable<Taps, Phases>`, `CrossfadeTap`.
+  - `Filters/FixedDerivative.h` computes a fractional-delay difference in `FixedDerivative<MaxDelaySamples>`. Supply a rate ratio to `Process`, `ProcessAcrossRelease` or `ProcessAcrossStep`.
   - `Filters/Hilbert.h`: `AnalyticSample`, `HilbertTransformer` (17th-order elliptic halfband polyphase quadrature network).
   - `Filters/OnePole.h`: `OnePole`, `OnePolePair`, `OnePoleFoh`, `OnePoleSection`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `VicanekOnePolePair`, `DcBlocker`, `BilinearPoleRemap`, `RestoreOnePoleState`, `DesignZeroFreeMatchedPole`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance`.
   - `Filters/OtaSvf.h`: `OtaSvfNetwork`, `OtaSvfOutputs`, `OtaSvf` (nonlinear trapezoidal 2-integrator OTA SVF with `tanh` Newton solver, `SolveBracketed` fallback, prewarp decramping, `Double2` `ProcessPair`, and `TanhEstrin` `ProcessQuad`).
-  - `Filters/SecondOrderAllpass.h`: `SecondOrderAllpass<T>` (`float`, `double`, `Float2`, `Double2`, exact `H(1) = 1`), `ProcessPair` (`MulAdd` `Double2`), `SecondOrderAllpassCoefficients`, `SecondOrderAllpassPhase`.
+  - `Filters/SecondOrderAllpass.h`: `SecondOrderAllpass<T>` (`float`, `double`, `Float2`, `Double2`, exact `H(1) = 1`), `ProcessPair` (`MulAdd` `Double2`), `SecondOrderAllpassCoefficients`, `SecondOrderAllpassBasis`, `SecondOrderAllpassPhase`.
+  - `Filters/WaveguideLine.h` solves a fixed-frequency line delay (`WaveguideLineTuning`, `WaveguideLineTap`) and handles first-trip waves and bounded clears in caller-owned rings (`WaveguideHistory`).
   - `Filters/WaveguideDesign.h` fits three decay times and winding loss (`DesignWaveguideLoss`) and stiff-string partials (`FitWaveguideDispersion`).
+  - `Filters/StringDispersion.h` provides `DesignStringDispersion` for staged order selection and refinement, plus `SearchFirstOrderDispersion`, `StringDispersionErrors` and `FitStringDispersion`. `StringDispersionCollocation` caches three anchor frequencies for a single allpass and a Thiran read. The caller sets the partial count, delay reserve, pole seeds, boundary policy and acceptance criteria.
   - `Filters/StringLoss.h`: `LossSectionDesign`, `StretchedPartial`, `BendingLossRate`, `DesignBendingLoss`, `DesignConstantLoss` (optional `viscous`), `UnitDcSection<T>`, `ProcessPair` (`MulAdd`/`MulSub` `Double2`).
-  - `Filters/Thiran.h`: `Thiran1<T>`, `Thiran2<T>` (`float`, `double`, `Float2`, `Double2` `MulAdd`, exact `H(1) = 1`), `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, `Thiran2PhaseLag`.
+  - `Filters/Thiran.h`: `ThiranDelayTap` and `ThiranFractionalPair` for fixed offsets with external integer delay, `Thiran1<T>`, `Thiran2<T>` (`float`, `double`, `Float2`, `Double2` `MulAdd`, exact `H(1) = 1`), `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, `Thiran2PhaseLag`.
   - `Filters/TptStateVariable.h`: `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>` (`float`, `double`, `Double2`), `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>`, `TptSvfFoldedSection<T>`, `TptSvfFoldedQuad`.
 - **`Control/`** (`protocodus::dsp::control`)
   - `Control/ControlCurve.h`: `ControlCurve` (`Linear`, `Log`, `Stepped`, `Sigmoid`), `ControlRange`, `Sigmoid`, `InverseSigmoid`, `FromNormalized`, `ToNormalized`.
-  - `Control/Smoother.h`: `LinearRamp`, `OnePoleSmoother`, `SettlingGlide`, `BatchGlide`, `TriangularSmoother<MaxHalfLength>`, `QuinticStep`, `QuinticDerivative`, `QuinticGlide`, `PendingCrossfader<Settings>`.
+  - `Control/Smoother.h`: `Slew`, `ApplySlewedGain`, `LinearRamp`, `OnePoleSmoother`, `SettlingGlide`, `BatchGlide`, `TriangularSmoother<MaxHalfLength>`, `QuinticStep`, `QuinticDerivative`, `QuinticGlide`, `PendingCrossfader<Settings>`.
 - **`Oversampling/`** (`protocodus::dsp::oversampling`)
-  - `Oversampling/LinearPhaseHalfband.h`: `LinearPhaseOversampler8x<T>`, `LinearPhaseDownsampler8x<T>`, `KaiserHalfband2x`, `KaiserHalfband2xN`, `KaiserHalfbandUpsampler2xN`, `IntegerFactorDecimator` (`PrepareSymmetric` odd-tap `Double2` mode), `kKaiser127Taps`, `StereoFirOversampler` (`Double2`, `0/31/37/39` latency for `1x/2x/4x/8x`, `ProcessDualIn`).
+  - `Oversampling/LinearPhaseHalfband.h`: `LinearPhaseOversampler8x<T>`, `LinearPhaseDownsampler8x<T>`, `KaiserHalfband2x`, `KaiserHalfband2xN`, `KaiserHalfbandUpsampler2xN`, `IntegerFactorDecimator` (`PrepareSymmetric` odd-tap `Double2` mode), `Kaiser31` (20 kHz passband from 44.1 kHz, 31 samples at 2× and 4×), `kKaiser127Taps`, `StereoFirOversampler` (`Double2`, `0/31/37/39` latency for `1x/2x/4x/8x`, `ProcessDualIn`).
   - `Oversampling/PolyphaseHalfband.h`: `Fast2Halfband2x`, `PolyphaseDecimator` (1x..16x, `KeepStages`, `FlushTiny`), `Elliptic12Halfband2x`, `AdaptivePolyphaseOversampler`, `Hiir19Halfband2x` (`Double2`), `PolyphaseHalfband2x::ClearLane`.
   - `Oversampling/RateBridge.h`: `GridPosition`, `ComputeGridPosition`, `ExactLatencySamples`, `RateBridge<Outputs, EngineRate, Taps, MinHostRate>`, `WindowedSincResampler<Taps, Phases>`.
 - **`Dynamics/`** (`protocodus::dsp::dynamics`; `OutputStage.h` re-exported in `protocodus`)
@@ -101,12 +106,13 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Speakers/Radiation.h`: `ConeParameters`, `Cone` (O(1) `Clear()`), `ConePath`, `ConePower`, `PistonLevel`, `kATypeCone`, `kG12T75Cone`, `kVintage30Cone`, `kBass115Cone`, `kBass810Cone`, `kBass410Cone`, `kBreakupHz`, `kInnerRadius`.
 - **`Pickups/`** (`protocodus::dsp::pickups`)
   - `Pickups/MagneticPickup.h` shares a prepared flux table across sensing points. Keep separate displacement histories per string and coil.
+  - `Pickups/PickBendingProfile.h` provides `PickBendingProfile(sigma, width).Corner(phase)` for a Gaussian contact on a stiff string. Use round-trip units.
 - **`Microphones/`** (`protocodus::dsp::microphones`)
   - `Microphones/Microphone.h`: `MicrophoneParameters`, `Microphone`, `kDpa4006A`, `kSchoepsMk4`, `kSchoepsMk2S`, `kNeumannM150`, `kTelefunkenElaM251E`, `kShureSm57`, `kRoyerR121`, `kNeumannU87Ai`, `kLargeBassDynamic`, `kHighSplFetCondenser`.
 - **`Reverbs/`** (`protocodus::dsp::reverbs`)
   - `Reverbs/StudioRoom.h`: `Point`, `Room`, `DiffuseField`, `kLivingRoom`, `kAirLossAt8k`, `Image`, `Turn`, `Reflection`.
   - `Reverbs/HouseholderRoom.h`: `HouseholderRoom`.
-  - `Reverbs/AcousticCaptureRoom.h`: `AcousticCaptureRoomDesign`, `AcousticCaptureRoomCore`, `AcousticCaptureRoom`.
+  - `Reverbs/AcousticCaptureRoom.h`: `AcousticCaptureRoomDesign`, `AcousticCaptureRoomCore`, `AcousticCaptureRoom`, `MultirateCaptureRoom`.
   - `Reverbs/LongCaptureRoom.h`: `LongCaptureRoom`.
   - `Reverbs/Room.h`: `CayleyScatter<Pairs>`, `AbsorptionFilter` (`DesignBoundFixed`), `AbsorptionPair<Anchors, Order>` (`DesignBoundCoeffs`, dual-bank crossfading, 2/4-pair interleaved block ops), `RoomReflection`, `DiffuseRoomConfig`, `DiffuseRoom`. `DiffuseRoomSized<Capacity>` uses 1 for hosts through 192 kHz and 2 through 384 kHz. `DiffuseRoom` uses 1.
   - `Reverbs/SpringReverb.h`: `SpringReverbConfig`, `SpringReverb` (vintage 17" guitar combo 3-spring helical tank with sample-rate-invariant 12-stage `SecondOrderAllpass` HF dispersion + 4-stage LF splash allpasses, bright-cap tube/coil driver saturation, passive 3x3 bar coupling, longitudinal HF shimmer, live `SetConfig`, `ProcessBlock`, O(1) `Reset()`, zero-input sleep). `SpringReverbSized<Capacity>` uses 1 for hosts through 192 kHz and 2 through 384 kHz. `SpringReverb` uses 1.
@@ -133,6 +139,6 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 
 ## Documentation Map
 
-- `Docs/CATALOG.md`: Decision matrices for all 19 folders, 7-reverb comparison, latency/placement/RT contracts, CMake & code recipes.
+- `Docs/CATALOG.md`: Decision matrices for all 19 folders, comparison of seven rooms and halls, latency/placement/RT contracts, CMake & code recipes.
 - `README.md`: Overview, scope rules, indexed header table (`Tests/check_index.py`), planned components, build/test commands, version history.
 - `CLAUDE.md`: Contributor rules, Rack toolchain & constexpr constraints, test conventions.

@@ -13,6 +13,7 @@
 #include "ProtocodusDSP/Math/Simd.h"
 
 #include <algorithm>
+#include <array>
 #include <cfenv>
 #include <cmath>
 #include <cstddef>
@@ -2143,6 +2144,150 @@ void BesselI0AndComplex()
     }
 }
 
+// A row permutation forces successive pivots. Before permutation the matrix
+// differs from I by less than 1/2 in max row sum, so it is well conditioned.
+template <std::size_t N, typename T>
+void CheckInverseResidual(T coupling)
+{
+    std::array<std::array<T, N>, N> a {};
+    for (std::size_t i = 0; i < N; ++i)
+        for (std::size_t j = 0; j < N; ++j)
+        {
+            const double weight = (static_cast<double>((7 * i + 3 * j) % 17) - 8.0) / (16.0 * N);
+            a[(i + 1) % N][j] = (i == j ? 1.0 : 0.0) + coupling * weight;
+        }
+    const auto inverse = m::Inverse(a);
+    constexpr double tolerance = 8.0 * N * std::numeric_limits<double>::epsilon();
+    for (std::size_t i = 0; i < N; ++i)
+        for (std::size_t j = 0; j < N; ++j)
+        {
+            T left {}, right {};
+            for (std::size_t k = 0; k < N; ++k)
+            {
+                left += inverse[i][k] * a[k][j];
+                right += a[i][k] * inverse[k][j];
+            }
+            const T expected = i == j ? 1.0 : 0.0;
+            CHECK(m::Abs(left - expected) < tolerance);
+            CHECK(m::Abs(right - expected) < tolerance);
+        }
+}
+
+void MatrixInverse()
+{
+    // A small but well-scaled pivot must survive without an absolute cutoff.
+    const std::array<std::array<float, 1>, 1> tiny {{ { -0x1p-90f } }};
+    CHECK(m::Inverse(tiny)[0][0] == -0x1p90f);
+
+    // First row wins a tie. Its off-diagonal entry is computed as -1/10
+    // directly. Swapping the rows would round 1 - 11 * (1/10) differently.
+    const std::array<std::array<double, 2>, 2> tied {{ { 1.0, 1.0 }, { 1.0, 11.0 } }};
+    CHECK(m::Inverse(tied)[0][1] == -0.1);
+
+    // Only the imaginary part of the second row supplies a nonzero pivot.
+    const std::array<std::array<m::Complex, 2>, 2> imaginary {{
+        { 0.0, 1.0 }, { m::Complex(0.0, 2.0), 1.0 }
+    }};
+    const auto z = m::Inverse(imaginary);
+    CHECK(z[0][0] == m::Complex(0.0, 0.5) && z[0][1] == m::Complex(0.0, -0.5));
+    CHECK(z[1][0] == 1.0 && z[1][1] == 0.0);
+
+    // Permuting the rows of an upper bidiagonal matrix permutes the
+    // columns of its inverse. Cover every pivot order, including cycles
+    // that would fail if the final permutation were applied backwards.
+    std::array<std::size_t, 4> rows { 0, 1, 2, 3 };
+    do
+    {
+        std::array<std::array<double, 4>, 4> a {};
+        for (std::size_t i = 0; i < rows.size(); ++i)
+        {
+            a[rows[i]][i] = 1.0;
+            if (i + 1 < rows.size())
+                a[rows[i]][i + 1] = 2.0;
+        }
+        const auto inverse = m::Inverse(a);
+        for (std::size_t i = 0; i < rows.size(); ++i)
+        {
+            double entry = 1.0;
+            for (std::size_t j = 0; j < rows.size(); ++j)
+            {
+                CHECK(inverse[i][rows[j]] == (j < i ? 0.0 : entry));
+                if (j >= i)
+                    entry *= -2.0;
+            }
+        }
+    } while (std::next_permutation(rows.begin(), rows.end()));
+
+    // Real junctions and complex mobility systems at both setup sizes.
+    CheckInverseResidual<10>(1.0);
+    CheckInverseResidual<26>(1.0);
+    CheckInverseResidual<10>(m::Complex(0.75, -0.5));
+    CheckInverseResidual<26>(m::Complex(0.75, -0.5));
+}
+
+// Rotate a diagonally dominant tridiagonal system to force successive
+// row swaps. Check both its known solution and the original equations.
+template <std::size_t N>
+void CheckSolveResidual()
+{
+    double matrix[N][N] {}, rhs[N] {}, x[N] {};
+    for (std::size_t i = 0; i < N; ++i)
+    {
+        const std::size_t row = (i + 1) % N;
+        matrix[row][i] = 4.0;
+        if (i > 0)
+            matrix[row][i - 1] = -1.0;
+        if (i + 1 < N)
+            matrix[row][i + 1] = -1.0;
+        rhs[row] = 2.0 * (i + 1) + (i + 1 == N ? N + 1 : 0);
+    }
+    CHECK(m::SolveLinearSystem(matrix, rhs, x, 1.0e-13));
+    constexpr double tolerance = 16.0 * N * std::numeric_limits<double>::epsilon();
+    for (std::size_t i = 0; i < N; ++i)
+    {
+        CHECK(std::fabs(x[i] - (i + 1)) < tolerance);
+        double sum = 0.0;
+        for (std::size_t j = 0; j < N; ++j)
+            sum += matrix[i][j] * x[j];
+        CHECK(std::fabs(sum - rhs[i]) < tolerance);
+    }
+}
+
+void LinearSystem()
+{
+    CheckSolveResidual<3>();
+    CheckSolveResidual<9>();
+
+    // Swapping tied pivots would give 2 * (1/3) instead of 1 - (1/3).
+    const double tied[2][2] { { 1, 1 }, { 1, -2 } };
+    double inPlace[2] { 1, 0 };
+    CHECK(m::SolveLinearSystem(tied, inPlace, inPlace, 0.0));
+    CHECK(inPlace[0] == 1.0 - 1.0 / 3.0 && inPlace[1] == 1.0 / 3.0);
+
+    constexpr double floor = 1.0e-13;
+    double matrix[2][2] { { 1, 0 }, { 0, -floor } };
+    const double rhs[2] { 3, floor };
+    double x[2] {};
+    CHECK(m::SolveLinearSystem(matrix, rhs, x, floor));
+    CHECK(x[0] == 3 && x[1] == -1);
+    matrix[1][1] = -std::nextafter(floor, 0.0);
+    CHECK(!m::SolveLinearSystem(matrix, rhs, x, floor));
+    matrix[1][1] = 0.0;
+    CHECK(!m::SolveLinearSystem(matrix, rhs, x, 0.0));
+    matrix[1][1] = std::numeric_limits<double>::infinity();
+    CHECK(!m::SolveLinearSystem(matrix, rhs, x, floor));
+    matrix[1][1] = std::numeric_limits<double>::quiet_NaN();
+    CHECK(!m::SolveLinearSystem(matrix, rhs, x, floor));
+    CHECK(!m::SolveLinearSystem(tied, rhs, x, -1.0));
+    CHECK(!m::SolveLinearSystem(tied, rhs, x, std::numeric_limits<double>::quiet_NaN()));
+
+    // Back substitution solves the last row before the first overflows.
+    const double small[2][2] { { 0.25, 0 }, { 0, 1 } };
+    const double huge[2] { std::numeric_limits<double>::max(), 2 };
+    CHECK(!m::SolveLinearSystem(small, huge, x, floor));
+    CHECK(x[0] == 3 && x[1] == -1);
+}
+
 void Wave1MathExtensions()
 {
     CHECK(m::Abs(0) == 0 && m::Abs(42) == 42 && m::Abs(-42) == 42);
@@ -2241,6 +2386,8 @@ int main()
     FloatOverloads();
     UlpBounds();
     BesselI0AndComplex();
+    MatrixInverse();
+    LinearSystem();
     Wave1MathExtensions();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }

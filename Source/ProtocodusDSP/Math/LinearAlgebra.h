@@ -4,11 +4,119 @@
 // zero exceptions, alignof <= 8).
 
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/Complex.h"
 
 #include <array>
 #include <cstddef>
+#include <type_traits>
+#include <utility>
 
 namespace protocodus::dsp::math {
+
+// Setup only. The caller must supply a finite, nonsingular matrix whose
+// pivots stay nonzero and whose intermediates are representable in T.
+// Gauss-Jordan with partial pivoting keeps the first row on equal magnitudes.
+// Use the space of each eliminated column for one column of the inverse.
+// The identity column corresponding to the chosen row is untouched until
+// that row becomes a pivot. Introduce it then, in pivot order, and restore
+// the original column order once at the end.
+template <typename T, std::size_t N>
+std::array<std::array<T, N>, N> Inverse(std::array<std::array<T, N>, N> a) noexcept
+{
+    static_assert(N > 0, "Inverse requires a nonempty square matrix");
+    static_assert(std::is_same_v<T, float> || std::is_same_v<T, double> || std::is_same_v<T, Complex>,
+                  "Inverse requires float, double or Complex elements");
+    std::array<std::size_t, N> original {};
+    for (std::size_t i = 0; i < N; ++i)
+        original[i] = i;
+    for (std::size_t c = 0; c < N; ++c)
+    {
+        std::size_t pivot = c;
+        for (std::size_t i = c + 1; i < N; ++i)
+            if (Abs(a[i][c]) > Abs(a[pivot][c]))
+                pivot = i;
+        std::swap(a[c], a[pivot]);
+        std::swap(original[c], original[pivot]);
+        const T scale = T(1.0) / a[c][c];
+        a[c][c] = T(1.0);
+        for (std::size_t j = 0; j < N; ++j)
+            a[c][j] *= scale;
+        for (std::size_t i = 0; i < N; ++i)
+            if (i != c)
+            {
+                const T factor = a[i][c];
+                a[i][c] = T(0.0);
+                for (std::size_t j = 0; j < N; ++j)
+                    a[i][j] -= factor * a[c][j];
+            }
+    }
+    std::array<std::array<T, N>, N> r {};
+    for (std::size_t i = 0; i < N; ++i)
+        for (std::size_t j = 0; j < N; ++j)
+            r[i][original[j]] = a[i][j];
+    return r;
+}
+
+// Solve A x = b by partial pivoting and back substitution. The first row
+// wins a tie. minPivot is an absolute floor in the units of A. A nonzero
+// pivot at the floor is valid. Leave result untouched on failure, including
+// a nonfinite pivot or solution. The caller may reuse rhs for result.
+template <std::size_t N>
+bool SolveLinearSystem(const double (&matrix)[N][N], const double (&rhs)[N],
+                       double (&result)[N], double minPivot) noexcept
+{
+    static_assert(N > 0, "SolveLinearSystem requires a nonempty square matrix");
+    if (!IsFinite(minPivot) || minPivot < 0.0)
+        return false;
+    double a[N][N + 1];
+    for (std::size_t i = 0; i < N; ++i)
+    {
+        for (std::size_t j = 0; j < N; ++j)
+            a[i][j] = matrix[i][j];
+        a[i][N] = rhs[i];
+    }
+
+    for (std::size_t c = 0; c < N; ++c)
+    {
+        std::size_t pivot = c;
+        double magnitude = Abs(a[c][c]);
+        for (std::size_t i = c + 1; i < N; ++i)
+        {
+            const double candidate = Abs(a[i][c]);
+            if (candidate > magnitude)
+            {
+                pivot = i;
+                magnitude = candidate;
+            }
+        }
+        if (!IsFinite(magnitude) || magnitude == 0.0 || magnitude < minPivot)
+            return false;
+        if (pivot != c)
+            for (std::size_t j = c; j <= N; ++j)
+                std::swap(a[c][j], a[pivot][j]);
+        for (std::size_t i = c + 1; i < N; ++i)
+        {
+            const double factor = a[i][c] / a[c][c];
+            // Once the factor is known, column c is dead below the diagonal.
+            for (std::size_t j = c + 1; j <= N; ++j)
+                a[i][j] -= factor * a[c][j];
+        }
+    }
+
+    // Keep the solution in the augmented column until every row succeeds.
+    for (std::size_t i = N; i-- > 0; )
+    {
+        double sum = a[i][N];
+        for (std::size_t j = i + 1; j < N; ++j)
+            sum -= a[i][j] * a[j][N];
+        a[i][N] = sum / a[i][i];
+        if (!IsFinite(a[i][N]))
+            return false;
+    }
+    for (std::size_t i = 0; i < N; ++i)
+        result[i] = a[i][N];
+    return true;
+}
 
 // Streaming Givens-QR least-squares solver for dense problems up to MaxCols
 // unknowns: solves min ||A x - b||_2 via incremental orthogonal rotations

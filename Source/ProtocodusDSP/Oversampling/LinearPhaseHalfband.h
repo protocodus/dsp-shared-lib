@@ -723,12 +723,14 @@ public:
         tapsPerPhase_ = 2 * hostDelay_;
         totalTaps_ = 2 * hostDelay_ * factor_ + 1;
 
-        const double middle = 0.5 * static_cast<double>(totalTaps_ - 1);
+        const int middle = totalTaps_ / 2;
         const double cutoff = math::Clamp(cutoffRatio / static_cast<double>(factor_), 0.01, 0.49);
         const double denom = math::BesselI0(beta);
-        double raw[kMaxStorageTaps] {};
+        // The convolution only reads through the centre tap. Design that
+        // half once, retaining the full left-to-right normalization order.
+        double raw[kMaxStorageTaps / 2 + 1] {};
         double sum = 0.0;
-        for (int k = 0; k < totalTaps_; ++k)
+        for (int k = 0; k <= middle; ++k)
         {
             const double d = static_cast<double>(k) - middle;
             const double r = d / middle;
@@ -738,8 +740,10 @@ public:
             raw[static_cast<std::size_t>(k)] = tap;
             sum += tap;
         }
+        for (int k = middle - 1; k >= 0; --k)
+            sum += raw[static_cast<std::size_t>(k)];
         const double invSum = sum != 0.0 ? (1.0 / sum) : 1.0;
-        for (int k = 0; k < totalTaps_; ++k)
+        for (int k = 0; k <= middle; ++k)
             taps_[static_cast<std::size_t>(k)] = static_cast<Scalar>(raw[static_cast<std::size_t>(k)] * invSum);
         Reset();
     }
@@ -1024,6 +1028,29 @@ private:
     bool delayAt1x_ = false;
     std::array<Scalar, kMaxStorageTaps> taps_ {};
     std::array<std::array<Sample, 2 * kMaxStorageTaps>, Channels> history_ {};
+};
+
+// Flat through 20 kHz at host rates >= 44.1 kHz. The transition from
+// 20 to 24.1 kHz at 44.1 kHz is centred on the host Nyquist frequency.
+// Kaiser (ISCAS 1974) gives ~90.8 dB attenuation for 62 taps per phase.
+// At 1x this bypasses the FIR. The caller owns any alignment delay.
+struct Kaiser31
+{
+    static constexpr int kHostDelay = 31;
+    static constexpr int kTapsPerPhase = 2 * kHostDelay;
+    static constexpr double kTransition = (44100.0 - 2.0 * 20000.0) / 44100.0;
+    static constexpr double kAttenuation = 8.0 + 2.285 * (math::kTwoPi * kTransition) * kTapsPerPhase;
+    static constexpr double kBeta = 0.1102 * (kAttenuation - 8.7);
+    static constexpr double kCutoff = 0.5;
+
+    template <int MaxFactor, typename Sample = double, int Channels = 1>
+    using Decimator = IntegerFactorDecimator<kTapsPerPhase, MaxFactor, Sample, Channels>;
+
+    template <int MaxFactor, typename Sample, int Channels>
+    static void Prepare(Decimator<MaxFactor, Sample, Channels>& filter, int factor) noexcept
+    {
+        filter.PrepareSymmetric(factor, kHostDelay, kBeta, kCutoff);
+    }
 };
 
 // Downsample-only mirrored-ring linear-phase FIR half-band stage generic over scalar or Double2.
