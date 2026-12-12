@@ -20,6 +20,7 @@
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Filters/TptStateVariable.h"
 #include "ProtocodusDSP/Filters/WaveguideBridge.h"
+#include "ProtocodusDSP/Filters/WaveguideContact.h"
 #include "ProtocodusDSP/Filters/WaveguideDamper.h"
 #include "ProtocodusDSP/Filters/WaveguideDesign.h"
 #include "ProtocodusDSP/Filters/WaveguideFret.h"
@@ -47,6 +48,81 @@ namespace {
 
 constexpr double kRate = 48000.0;
 constexpr double kPi = 3.14159265358979323846;
+
+void WaveguideContactEnergyAndRelease()
+{
+    using filters::WaveguideContact;
+    WaveguideContact contact;
+    std::array<float, 64> delay {};
+    // Rotate the write head over both supports and the wrap boundary.
+    for (float period : { 8.0f, 19.25f, 35.17f, 100.0f })
+        for (float position : { 0.02f, 0.314f, 0.5f, 0.98f })
+            for (int write = 0; write < 64; ++write)
+            {
+                contact.Begin(delay.size(), period, position, 0.22f, 137);
+                CHECK(contact.active && !contact.seeded && contact.memory == 0);
+                CHECK(contact.firstAge >= 1 && contact.secondAge > contact.firstAge + 1);
+                const double span = (contact.firstAge + contact.firstFraction)
+                                  + (contact.secondAge + contact.secondFraction);
+                CHECK(std::abs(span - std::min(period, 62.f)) <= 4.e-6);
+                double norm = 0;
+                for (double w : contact.spatialWeights)
+                    norm += w * w;
+                CHECK(std::abs(norm - 2.0) < 6e-7);
+                const auto a = static_cast<std::size_t>(write - 1 - contact.firstAge);
+                const auto b = static_cast<std::size_t>(write - 1 - contact.secondAge);
+                const std::size_t taps[] { a & 63, (a - 1) & 63, b & 63, (b - 1) & 63 };
+                std::array<double, 4> lastIn {}, lastOut {};
+                delay.fill(0.0f);
+                for (int step = 0; step < 64; ++step)
+                {
+                    for (int j = 0; j < 4; ++j)
+                        delay[taps[j]] = static_cast<float>(std::sin((step + 1) * (0.13 + j * 0.11)));
+                    const auto incoming = delay;
+                    const double old = contact.memory;
+                    contact.Apply(delay, write);
+                    CHECK(contact.seeded);
+                    if (step == 0)
+                        CHECK(delay == incoming);
+                    double in = 0.5 * old * old;
+                    double out = 0.5 * static_cast<double>(contact.memory) * contact.memory;
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        const double x = incoming[taps[j]], y = delay[taps[j]];
+                        in += (x - lastIn[j]) * (x - lastIn[j]);
+                        out += (y - lastOut[j]) * (y - lastOut[j]);
+                        lastIn[j] = x;
+                        lastOut[j] = y;
+                    }
+                    CHECK(out <= in * 1.0001 + 1.0e-12);
+                }
+                CHECK(contact.memory != 0.0f);
+                const auto beforeRelease = delay;
+                contact.withdraw(1);
+                contact.Apply(delay, write);
+                CHECK(delay == beforeRelease && contact.withdrawalScale == 0.0f);
+            }
+
+    contact.Begin(64, 24.0f, 0.5f, 0.1f, 20);
+    contact.withdraw(21);
+    CHECK(contact.withdrawalScale == 1.0f);
+    contact.withdraw(11);
+    CHECK(contact.withdrawalScale == 0.5f);
+    contact.withdraw(std::numeric_limits<int>::min());
+    CHECK(contact.withdrawalScale == 0.0f);
+    for (int capacity : { 0, 3, 8, 41 })
+    {
+        contact.Begin(capacity, 20.0f, 0.5f, 0.22f, 10);
+        CHECK(!contact.active && !contact.seeded);
+        const auto before = delay;
+        contact.Apply(delay, 1);
+        CHECK(delay == before);
+    }
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    contact.Begin(64, nan, nan, nan, -1);
+    CHECK(!contact.active && contact.withdrawalSamples == 1);
+    CHECK(contact.firstAge == 1 && contact.secondAge == 7);
+}
 
 void AxialWaveResonanceAndPassivity()
 {
@@ -3791,6 +3867,7 @@ void Wave1FilterExtensions()
 
 int main()
 {
+    WaveguideContactEnergyAndRelease();
     AxialWaveResonanceAndPassivity();
     WaveguideTapReadAndInjection<4>();
     WaveguideTapReadAndInjection<8>();

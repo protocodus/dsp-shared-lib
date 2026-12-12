@@ -1,6 +1,6 @@
-# Protocodus DSP (`v0.55.0`)
+# Protocodus DSP (`v0.56.0`)
 
-> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 81 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
+> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 82 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
 Before writing custom math, filters, limiters, circuit solvers, tubes, amps, speakers, mics, rooms, or tape models, check this index and `Docs/CATALOG.md`.
 
@@ -77,6 +77,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Filters/WaveguideFret.h`: `WaveguideFret<Sections, Bypass>` applies paired loss, winding and allpass sections. `PhaseDelay` gives their delay in samples. `WrapBypass` tracks or holds the winding state.
   - `Filters/WaveguideDamper.h`: `WaveguideDamper::Place` returns the absorption for a physical contact. Choose `SetTarget` and `Advance` timing in the model. `PhaseDelay` takes the live or target amount. `Scatter` updates both planes of four circular rails in place.
   - `Filters/WaveguideBridge.h`: `WaveguideBridge` reflects both planes with a DC bleed. Call `Reflect` before moving the fret and `AdvanceStretch` afterwards. `Remeasure` forces a fresh period sum on the next excitation.
+  - `Filters/WaveguideContact.h`: `WaveguideContact` gathers a fractional pair, scatters incoming velocity with passive memory and distributes the reaction through the adjoint taps.
   - `Filters/WaveguideTap.h`: `WaveguideTap<4>::Lagrange3` fits a fractional point. `ReadPair` applies a four- or eight-weight aperture to both planes. Supply the right and left origins separately.
   - `Filters/StringDispersion.h` provides `DesignStringDispersion` for staged order selection and refinement, plus `SearchFirstOrderDispersion`, `StringDispersionErrors` and `FitStringDispersion`. `StringDispersionCollocation` caches three anchor frequencies for a single allpass and a Thiran read. The caller sets the partial count, delay reserve, pole seeds, boundary policy and acceptance criteria.
   - `Filters/StringLoss.h`: `LossSectionDesign`, `StretchedPartial`, `BendingLossRate`, `DesignBendingLoss`, `DesignConstantLoss` (optional `viscous`), `UnitDcSection<T>`, `ProcessPair` (`MulAdd`/`MulSub` `Double2`).

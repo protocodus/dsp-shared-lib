@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.55.0`)
+# Protocodus DSP Catalog (`v0.56.0`)
 
-Reference guide for choosing, placing, and integrating the 81 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 82 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -47,6 +47,7 @@ Reference guide for choosing, placing, and integrating the 81 headers across 19 
 | Matched fret termination and tuning, including state transfer on refits | `Filters/WaveguideFret.h` | `WaveguideFret<Sections, Bypass>`, `WrapBypass` |
 | Two-plane waveguide mute with fractional contact and tuning correction | `Filters/WaveguideDamper.h` | `WaveguideDamper` |
 | Period-energy measurement and feedback at a rigid saddle | `Filters/WaveguideBridge.h` | `WaveguideBridge<ControlPeriod>` |
+| Passive hand contact on a folded delay line | `Filters/WaveguideContact.h` | `WaveguideContact` |
 | Point forces and magnetic pickup apertures on two circular rails per plane | `Filters/WaveguideTap.h` | `WaveguideTap<4>`, `WaveguideTap<8>` |
 | Evaluate a stiff-string trial with first-order allpasses and conjugate pole pairs | `Filters/StringDispersion.h` | `StringDispersionErrors` reports cents for partials 2 through N. Pass the minimum line delay in samples. `FirstOrderAllpassLag` and `FirstOrderAllpassGroupDelay` also work independently. |
 | Fit a Thiran delay and one pole pair at three phase anchors | `Filters/StringDispersion.h` | `StringDispersionCollocation(omega0, maxDelay, omega, fixedLag).Refine(fit)` updates the delay, decay ratio and pole ratio. Frequencies are radians per sample. Keep the unwrapped upper anchor at low rates. |
