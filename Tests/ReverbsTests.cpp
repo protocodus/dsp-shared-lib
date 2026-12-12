@@ -98,7 +98,7 @@ void ImagesAreTheReflectedPaths()
 
 // The time a band's energy takes to fall 60 dB, from Schroeder's backward
 // integral of the impulse response, fitted from -5 to -25 dB.
-double ReverberationTime(const std::vector<double>& energy)
+double ReverberationTime(const std::vector<double>& energy, double rate = kRate)
 {
     std::vector<double> remaining(energy.size() + 1, 0.0);
     for (size_t n = energy.size(); n-- > 0;)
@@ -110,7 +110,7 @@ double ReverberationTime(const std::vector<double>& energy)
         const double level = 10.0 * std::log10(remaining[n] / remaining[0]);
         if (level <= -5.0 && level >= -25.0)
         {
-            const double x = n / kRate;
+            const double x = n / rate;
             sx += x;
             sy += level;
             sxx += x * x;
@@ -1644,6 +1644,76 @@ void SpringReverbDispersionAndStability()
     CHECK(tank->IsResting());
 }
 
+void HighRateReverbTailsAndReset()
+{
+    using Room = reverbs::DiffuseRoomSized<2>;
+    using Tank = reverbs::SpringReverbSized<2>;
+    static_assert(alignof(Room) <= 8 && alignof(Tank) <= 8, "Rack heap alignment");
+    constexpr int rate = 384000;
+    auto room = std::make_unique<Room>();
+    auto tank = std::make_unique<Tank>();
+    reverbs::DiffuseRoomConfig roomCfg;
+    roomCfg.rt60 = 0.9;
+    reverbs::SpringReverbConfig tankCfg;
+    tankCfg.decaySeconds = 1.2;
+    tankCfg.tankScale = 1.35; // All three springs exceed the ordinary delay capacity.
+    room->Prepare(roomCfg, rate);
+    tank->Prepare(tankCfg, rate);
+
+    // Measure the low band, below the room and spring damping corners.
+    auto roomBand = filters::Design(filters::Shape::BandPass, 250.0, 1.4, 0.0, rate);
+    auto tankBand = roomBand;
+    std::vector<double> roomEnergy(rate), tankEnergy(rate);
+    struct Sample { double left, right, spring; };
+    std::vector<Sample> first(rate / 8);
+    for (std::size_t n = 0; n < roomEnergy.size(); ++n)
+    {
+        const double x = n == 0 ? 1.0 : 0.0;
+        Sample s {};
+        room->Process(x, x, s.left, s.right);
+        s.spring = tank->Process(x);
+        if (n < first.size())
+            first[n] = s;
+        const double r = roomBand.Process(s.left);
+        const double t = tankBand.Process(s.spring);
+        roomEnergy[n] = r * r;
+        tankEnergy[n] = t * t;
+    }
+    const double roomTime = ReverberationTime(roomEnergy, rate);
+    const double tankTime = ReverberationTime(tankEnergy, rate);
+    std::printf("384 kHz bass RT60: room=%.3f s, spring=%.3f s\n", roomTime, tankTime);
+    CHECK(std::fabs(roomTime - roomCfg.rt60) < 0.25 * roomCfg.rt60);
+
+    // The tank's end-bar coupling and DC blockers shorten the nominal loop
+    // decay. Compare with the same physical tank in ordinary storage at 192 kHz.
+    constexpr int referenceRate = rate / 2;
+    auto reference = std::make_unique<reverbs::SpringReverb>();
+    reference->Prepare(tankCfg, referenceRate);
+    auto referenceBand = filters::Design(filters::Shape::BandPass, 250.0, 1.4, 0.0, referenceRate);
+    std::vector<double> referenceEnergy(referenceRate);
+    for (std::size_t n = 0; n < referenceEnergy.size(); ++n)
+    {
+        const double t = referenceBand.Process(reference->Process(n == 0 ? 1.0 : 0.0));
+        referenceEnergy[n] = t * t;
+    }
+    const double referenceTime = ReverberationTime(referenceEnergy, referenceRate);
+    CHECK(tankTime > 0.5 * tankCfg.decaySeconds && tankTime < tankCfg.decaySeconds);
+    CHECK(std::fabs(tankTime - referenceTime) < 0.02 * referenceTime);
+
+    // Wake both after reset and replay beyond a full wrap of the enlarged rings.
+    room->Reset();
+    tank->Reset();
+    CHECK(room->IsResting() && tank->IsResting());
+    for (std::size_t n = 0; n < first.size(); ++n)
+    {
+        const double x = n == 0 ? 1.0 : 0.0;
+        double l = 0.0, r = 0.0;
+        room->Process(x, x, l, r);
+        CHECK(l == first[n].left && r == first[n].right);
+        CHECK(tank->Process(x) == first[n].spring);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1668,5 +1738,6 @@ int main()
     DiffuseRoomScatterAbsorptionAndDecay();
     AbsorptionRelaxationCrossfadeAndBlockParity();
     SpringReverbDispersionAndStability();
+    HighRateReverbTailsAndReset();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");
 }
