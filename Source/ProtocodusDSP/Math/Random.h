@@ -219,6 +219,15 @@ public:
     // with a few bits flipped, start unrelated streams.
     constexpr explicit Random(std::uint64_t seed = 0) noexcept : state(detail::SplitMix(seed)) {}
 
+    // Resume a saved SplitMix64 counter, including zero, without applying
+    // the constructor's seed permutation a second time.
+    static constexpr Random FromState(std::uint64_t counter) noexcept
+    {
+        Random random;
+        random.state = counter;
+        return random;
+    }
+
     constexpr std::uint64_t Next() noexcept
     {
         state += detail::kSplitMixGamma;
@@ -260,5 +269,39 @@ inline double Random::BoundedGaussian(double limitSigma) noexcept
 {
     return BoundedGaussianOf(Next(), limitSigma);
 }
+
+// For calibrated streams that need the (13, 7, 17) xorshift64 transition
+// and two draws per normal. No cached spare sample. Each draw uses 53 bits.
+class BoxMullerNoise
+{
+public:
+    constexpr void Seed(std::uint64_t seed) noexcept { state_ = seed ? seed : kSeed; }
+
+    // Uniform in [-1, 1).
+    constexpr double Bipolar() noexcept
+    {
+        return static_cast<double>(Next() >> 11) * 0x1.0p-52 - 1.0;
+    }
+
+    // Standard normal, clipped to three deviations. The radius uses (0, 1]
+    // to avoid log(0), then the second word supplies the phase.
+    double ClippedGaussian() noexcept
+    {
+        const double u = (static_cast<double>(Next() >> 11) + 1.0) * 0x1.0p-53;
+        return Clamp(Sqrt(-2.0 * Log(u)) * Cos(kPi * Bipolar()), -3.0, 3.0);
+    }
+
+private:
+    static constexpr std::uint64_t kSeed = 0x9e3779b97f4a7c15ull;
+    std::uint64_t state_ = kSeed;
+
+    constexpr std::uint64_t Next() noexcept
+    {
+        state_ ^= state_ << 13;
+        state_ ^= state_ >> 7;
+        state_ ^= state_ << 17;
+        return state_;
+    }
+};
 
 } // namespace protocodus::dsp::math

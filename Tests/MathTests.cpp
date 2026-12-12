@@ -10,6 +10,7 @@
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/LinearAlgebra.h"
 #include "ProtocodusDSP/Math/Random.h"
+#include "ProtocodusDSP/Math/RandomBits.h"
 #include "ProtocodusDSP/Math/Simd.h"
 
 #include <algorithm>
@@ -429,6 +430,50 @@ void ConstexprMaths()
     CHECK(m::ConstexprSqrt(0.0) == 0.0 && m::ConstexprSqrt(inf) == inf && std::isnan(m::ConstexprSqrt(-1.0)));
     CHECK(m::ConstexprExp(800.0) == inf && m::ConstexprExp(-800.0) == 0.0 && m::ConstexprExp(-745.0) == std::exp(-745.0));
     CHECK(m::ConstexprLog(0.0) == -inf && std::isnan(m::ConstexprLog(-1.0)) && m::ConstexprLog(4.9e-324) == std::log(4.9e-324));
+}
+
+void ReproducibleNoise()
+{
+    // Fixed word vectors exercise high-bit shifts and unsigned wrap.
+    static_assert(m::Mix32(0) == 0 && m::Mix32(1) == 0x688990c0u);
+    static_assert(m::Mix32(0xdeadbeefu) == 0xe628c683u && m::Mix32(0xffffffffu) == 0x6768824au);
+    static_assert(m::XorShift32(0) == 0 && m::XorShift32(1) == 0x42021u);
+    static_assert(m::XorShift32(0xffffffffu) == 0x3e01fu && m::XorShift32(0x80000000u) == 0x80084000u);
+    static_assert(m::Lcg32(std::uint32_t{0xffffffffu}) == 0x3c558d52u);
+
+    // Check both scalar and vector transitions against widened arithmetic.
+    std::uint32_t words[4] = { 0u, 1u, 0x80000000u, 0xffffffffu };
+    auto lanes = m::UInt4::Load(words);
+    for (int step = 0; step < 4096; ++step)
+    {
+        lanes = m::Lcg32(lanes);
+        for (int i = 0; i < 4; ++i)
+        {
+            const auto next = static_cast<std::uint32_t>(1664525ull * words[i] + 1013904223ull);
+            CHECK(m::Lcg32(words[i]) == next && lanes[i] == next);
+            words[i] = next;
+        }
+    }
+
+    auto resumed = m::Random::FromState(0x9e3779b97f4a7c15ull);
+    CHECK(resumed.Next() == 0x6e789e6aa1b965f4ull);
+    resumed = m::Random::FromState(0);
+    resumed.Skip(2);
+    CHECK(resumed.Next() == 0x06c45d188009454full);
+
+    // The first normal clips. The next one uses words 3 and 4, then
+    // bipolar uses word 5, even when the previous draw clipped.
+    m::BoxMullerNoise noise;
+    noise.Seed(1);
+    CHECK(noise.ClippedGaussian() == -3.0);
+    const double radius = std::sqrt(-2.0 * std::log((double(0x9b1e842f6e862629ull >> 11) + 1.0) * 0x1.0p-53));
+    const double angle = std::acos(-1.0) * (double(0xf554f503555d8025ull >> 11) * 0x1.0p-52 - 1.0);
+    CHECK(std::fabs(noise.ClippedGaussian() - radius * std::cos(angle)) < 1.0e-14);
+    CHECK(noise.Bipolar() == double(0x860c1fb090599265ull >> 11) * 0x1.0p-52 - 1.0);
+    noise.Seed(0);
+    m::BoxMullerNoise fresh;
+    const double first = noise.Bipolar();
+    CHECK(first == fresh.Bipolar() && first > -1.0 && first < 1.0);
 }
 
 // Random against the published SplitMix64 and against the normal law by
@@ -2375,6 +2420,7 @@ int main()
     Atan2Accuracy();
     Rounding();
     ConstexprMaths();
+    ReproducibleNoise();
     Randomness();
     Lanes();
     Float2DivisionExceptions();
