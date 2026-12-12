@@ -9,6 +9,7 @@
 #include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/LinearAlgebra.h"
+#include "ProtocodusDSP/Math/NoiseCurve.h"
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/RandomBits.h"
 #include "ProtocodusDSP/Math/Simd.h"
@@ -430,6 +431,41 @@ void ConstexprMaths()
     CHECK(m::ConstexprSqrt(0.0) == 0.0 && m::ConstexprSqrt(inf) == inf && std::isnan(m::ConstexprSqrt(-1.0)));
     CHECK(m::ConstexprExp(800.0) == inf && m::ConstexprExp(-800.0) == 0.0 && m::ConstexprExp(-745.0) == std::exp(-745.0));
     CHECK(m::ConstexprLog(0.0) == -inf && std::isnan(m::ConstexprLog(-1.0)) && m::ConstexprLog(4.9e-324) == std::log(4.9e-324));
+}
+
+void SeekableNoiseCurve()
+{
+    constexpr auto seed = 0x7f4a7c15u;
+    for (auto axis : { 0u, 0x68e31da4u })
+        for (int knot = -128; knot < 128; ++knot)
+        {
+            const double t = knot;
+            const auto bits = static_cast<std::uint64_t>(knot);
+            const auto word = m::Mix32(seed ^ axis ^ static_cast<std::uint32_t>(bits)
+                ^ (0x9e3779b9u * static_cast<std::uint32_t>(bits >> 32)));
+            const float a = m::NoiseCurve(seed, t).Sample(axis);
+            const float b = m::NoiseCurve(seed, t + 1).Sample(axis);
+            CHECK(a == static_cast<float>(2.0 * word / 4294967295.0 - 1.0));
+            float previous = a;
+            for (int i = 1; i < 128; ++i)
+            {
+                const auto curve = m::NoiseCurve(seed, t + i / 128.0);
+                const float v = curve.Sample(axis);
+                CHECK(v >= std::min(a, b) && v <= std::max(a, b));
+                CHECK(a <= b ? v >= previous : v <= previous);
+                CHECK(curve.Sample(axis) == v);
+                previous = v;
+            }
+            constexpr double h = 1.0 / 2048.0;
+            const double left = (a - m::NoiseCurve(seed, t - h).Sample(axis)) / h;
+            const double right = (m::NoiseCurve(seed, t + h).Sample(axis) - a) / h;
+            CHECK(std::abs(left - right) < 0.006);
+        }
+    CHECK(m::NoiseCurve(seed, 0.5).Sample() != m::NoiseCurve(seed, 0.5).Sample(12));
+    CHECK(m::NoiseCurve(seed, 0x1p32).Sample() != m::NoiseCurve(seed, 0).Sample());
+    CHECK(m::NoiseCurve(seed, -0x1p63).Sample() != m::NoiseCurve(seed, 0).Sample());
+    for (double t : { -0x1p64, 0x1p63, std::numeric_limits<double>::quiet_NaN() })
+        CHECK(m::NoiseCurve(seed, t).Sample() == m::NoiseCurve(seed, 0).Sample());
 }
 
 void ReproducibleNoise()
@@ -2420,6 +2456,7 @@ int main()
     Atan2Accuracy();
     Rounding();
     ConstexprMaths();
+    SeekableNoiseCurve();
     ReproducibleNoise();
     Randomness();
     Lanes();
