@@ -12,6 +12,7 @@
 #include "ProtocodusDSP/Filters/Hilbert.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Filters/OtaSvf.h"
+#include "ProtocodusDSP/Filters/Repluck.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StringDispersion.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
@@ -215,6 +216,91 @@ void WaveguideSplitMovesWithoutLeavingHoles()
     split.Snap(40.0);
     split.Reflect(rail, 0, 1.0f);
     CHECK(rail[28] == 1.0f && rail[37] == -0.5f);
+}
+
+void RepluckProjectionAndWork()
+{
+    using Ring = std::array<float, 128>;
+    Ring source {};
+    for (int i = 0; i < 128; ++i)
+        source[static_cast<std::size_t>(i)] = static_cast<float>(std::sin(i * 0.19) + 0.15 * std::cos(i * 1.7));
+    const auto at = [](const Ring& x, int age) {
+        return static_cast<double>(x[static_cast<std::size_t>((2 - 1 - age) & 127)]);
+    };
+    constexpr float period = 36.375f;
+    constexpr int length = 38;
+    const auto energy = [&](const Ring& x) {
+        double sum = 0.0;
+        for (int i = 0; i < length; ++i)
+        {
+            const double slope = at(x, i) - at(x, (i + 1) % length);
+            sum += slope * slope;
+        }
+        return sum;
+    };
+    for (float position : { 0.05f, 0.31f, 0.82f, 0.997f })
+    {
+        const auto displacement = [&](const Ring& x, int step) {
+            const auto read = [&](float t) {
+                const int age = static_cast<int>(t);
+                const double part = t - age;
+                const int k = (age + length - step) % length;
+                return (1.0 - part) * at(x, k) + part * at(x, (k + 1) % length);
+            };
+            const float near = 0.5f * period * position;
+            return read(period - near) - read(near);
+        };
+        for (bool velocity : { false, true })
+        {
+            Ring held = source;
+            filters::RepluckCycle cycle(held, 2, period);
+            CHECK(cycle.Length() == length);
+            CHECK(cycle.Condition(position, velocity));
+            CHECK(std::fabs(displacement(held, 0)) < 5.0e-7);
+            if (velocity)
+                CHECK(std::fabs(displacement(held, 1)) < 5.0e-7);
+            CHECK(energy(held) <= energy(source));
+            Ring soft = source;
+            CHECK(filters::RepluckCycle(soft, 2, period).Condition(position, velocity, 0.5f));
+            CHECK(std::fabs(displacement(soft, 0) - 0.5 * displacement(source, 0)) < 5.0e-7);
+            CHECK(std::fabs(energy(soft) - (0.25 * energy(source) + 0.75 * energy(held))) < 2.0e-6);
+            for (int i = length; i < 128; ++i)
+                CHECK(at(held, i) == at(source, i));
+        }
+    }
+
+    Ring a = source, b = source;
+    const Ring fresh = source;
+    filters::RepluckCycle old(a, 2, period);
+    const filters::RepluckCycle release(fresh, 125, 29.5f);
+    std::array<float, length + 2> scratch {};
+    scratch.front() = scratch.back() = 99.0f;
+    const auto work = old.Work(release, scratch.data() + 1);
+    CHECK(work == old.Work(release) && work[0] > 0.0);
+    CHECK(scratch.front() == 99.0f && scratch.back() == 99.0f);
+    const auto gain = filters::RepluckGain(work[0], work[1]);
+    CHECK(gain > 0.0f && gain <= 1.0f);
+    old.Add(release, gain, scratch.data() + 1);
+    filters::RepluckCycle(b, 2, period).Add(release, gain);
+    CHECK(a == b);
+    CHECK(std::fabs(energy(a) - energy(source) - gain * (gain * work[0] + 2.0 * work[1])) < 2.0e-6);
+    CHECK(energy(a) - energy(source) <= work[0] + 2.0e-6);
+    CHECK(filters::RepluckGain(2.0, -0.5) == 1.0f);
+    CHECK(std::fabs(filters::RepluckGain(1.0, 1.0) - (std::sqrt(2.0) - 1.0)) < 1.0e-7);
+
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    for (float delay : { 0.0f, -1.0f, nan, 1.0e20f })
+    {
+        Ring unchanged = source;
+        filters::RepluckCycle invalid(unchanged, 0, delay);
+        CHECK(!invalid.Condition(0.5f, true));
+        invalid.Add(release, 1.0f);
+        CHECK(unchanged == source);
+    }
+    Ring untouched = source;
+    filters::RepluckCycle cycle(untouched, 0, period);
+    CHECK(!cycle.Condition(nan, false) && !cycle.Condition(0.5f, true, 0.0f));
+    CHECK(untouched == source);
 }
 
 void ActiveDelayHistoryCopiesOnlyLiveSamples()
@@ -3622,6 +3708,7 @@ int main()
     WaveguideTapReadAndInjection<8>();
     WaveguideFretMatchesItsTuning();
     WaveguideSplitMovesWithoutLeavingHoles();
+    RepluckProjectionAndWork();
     ActiveDelayHistoryCopiesOnlyLiveSamples();
     WaveguideArrivalsKeepOnlyPendingPackets<false, 64>();
     WaveguideArrivalsKeepOnlyPendingPackets<false, 256>();
