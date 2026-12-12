@@ -1,13 +1,15 @@
 #pragma once
 
-// Setup-time phase and tuning error for a dispersive string waveguide.
+// Setup-time phase, tuning error and fitting for a dispersive string waveguide.
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <limits>
 
 namespace protocodus::dsp::filters {
 
@@ -37,23 +39,20 @@ inline double FirstOrderAllpassGroupDelay(double a, double omega) noexcept
     return detail::AllpassGroupDelayAt(a, math::Cos(omega));
 }
 
-// Tune a pure delay plus allpasses to omega1 (radians/sample). fit[0] is
-// the coefficient of each of 'stages' first-order sections, followed by
-// 'pairs' (radius, angle in radians) conjugate pole pairs. The caller picks
-// the trial parameters, highest partial and minimum remaining delay in samples.
-// On success cents[n - 2] holds the signed error for n = 2 through partials.
-// Discard the trial on failure, including any partially written errors.
-template <std::size_t Parameters, std::size_t Errors>
-inline bool StringDispersionErrors(const std::array<double, Parameters>& fit,
-                                   int stages, int pairs, double omega1, double inharmonicity,
-                                   int partials, double minimumDelay,
-                                   std::array<double, Errors>& cents) noexcept
+namespace detail {
+
+// Both the bounded first-order search and the mixed-order fit use the
+// same loop equation. A visitor can stop at the first uncompetitive error.
+template <std::size_t Parameters, class Visit>
+inline bool VisitDispersionErrors(const std::array<double, Parameters>& fit,
+                                  int stages, int pairs, double omega1, double inharmonicity,
+                                  int partials, double minimumDelay, Visit visit) noexcept
 {
     static_assert(Parameters >= 1, "The fit needs a first-order coefficient");
     constexpr std::size_t capacity = (Parameters - 1) / 2;
     constexpr double pi = math::kPi;
     if (stages < 0 || pairs < 0 || static_cast<std::size_t>(pairs) > capacity
-        || partials < 2 || static_cast<std::size_t>(partials - 1) > Errors
+        || partials < 2 || partials == std::numeric_limits<int>::max()
         || !(omega1 > 0.0 && omega1 < pi && inharmonicity >= 0.0 && minimumDelay >= 0.0)
         || !(math::Abs(fit[0]) < 1.0))
         return false;
@@ -117,7 +116,243 @@ inline bool StringDispersionErrors(const std::array<double, Parameters>& fit,
         // when an intermediate trial puts a resonance above Nyquist.
         if (!(omega > 0.0) || !math::IsFinite(omega))
             return false;
-        cents[static_cast<std::size_t>(n - 2)] = 1200.0 * math::Log2(omega / target);
+        if (!visit(n, 1200.0 * math::Log2(omega / target)))
+            break;
+    }
+    return true;
+}
+
+} // namespace detail
+
+// Tune a pure delay plus allpasses to omega1 (radians/sample). fit[0] is
+// the coefficient of each of 'stages' first-order sections, followed by
+// 'pairs' (radius, angle in radians) conjugate pole pairs. The caller picks
+// the trial parameters, highest partial and minimum remaining delay in samples.
+// On success cents[n - 2] holds the signed error for n = 2 through partials.
+// Discard the trial on failure, including any partially written errors.
+template <std::size_t Parameters, std::size_t Errors>
+inline bool StringDispersionErrors(const std::array<double, Parameters>& fit,
+                                   int stages, int pairs, double omega1, double inharmonicity,
+                                   int partials, double minimumDelay,
+                                   std::array<double, Errors>& cents) noexcept
+{
+    if (partials < 2 || static_cast<std::size_t>(partials - 1) > Errors)
+        return false;
+    return detail::VisitDispersionErrors(fit, stages, pairs, omega1, inharmonicity, partials,
+                                         minimumDelay, [&] (int n, double error) {
+        cents[static_cast<std::size_t>(n - 2)] = error;
+        return true;
+    });
+}
+
+struct FirstOrderDispersion
+{
+    int stages = 1;
+    double coefficient = 0.0;
+    double worstCents = std::numeric_limits<double>::infinity();
+};
+
+// Search the fewest identical sections meeting tolerance, or the smallest
+// worst error if none qualifies. Set firstStage == lastStage to retry at
+// a fixed order. Infinite worstCents indicates no feasible section count.
+inline FirstOrderDispersion SearchFirstOrderDispersion(double omega1, double inharmonicity,
+                                                       int partials, double minimumDelay,
+                                                       int firstStage, int lastStage,
+                                                       double toleranceCents) noexcept
+{
+    FirstOrderDispersion best;
+    if (firstStage < 1 || firstStage > lastStage || !(toleranceCents >= 0.0)
+        || partials < 2 || !(omega1 > 0.0 && omega1 < math::kPi && inharmonicity >= 0.0)
+        || !(omega1 * StretchedPartial(partials, inharmonicity) < math::kPi))
+        return best;
+
+    // Coarse grid from 0 to -0.95 at 0.02 spacing, then refine at 0.0025
+    // around its winner. A tie keeps the earlier (coarser) candidate.
+    constexpr int lastStep = 380, coarse = 8;
+    for (int stages = firstStage; ; ++stages)
+    {
+        FirstOrderDispersion found;
+        const auto tryStep = [&] (int step) {
+            const std::array<double, 1> fit {-0.0025 * step};
+            double worst = 0.0;
+            const bool valid = detail::VisitDispersionErrors(fit, stages, 0, omega1,
+                inharmonicity, partials, minimumDelay, [&] (int, double error) {
+                    worst = std::max(worst, math::Abs(error));
+                    return worst < found.worstCents;
+                });
+            if (valid && worst < found.worstCents)
+                found = { stages, fit[0], worst };
+            return valid;
+        };
+
+        int centre = 0;
+        for (int step = 0; step <= lastStep; step += coarse)
+        {
+            const double previous = found.worstCents;
+            if (!tryStep(step))
+                break;
+            if (found.worstCents < previous)
+                centre = step;
+        }
+        for (int step = std::max(0, centre - coarse + 1); step < std::min(lastStep + 1, centre + coarse); ++step)
+            tryStep(step);
+        if (found.worstCents < best.worstCents)
+            best = found;
+        if (best.worstCents <= toleranceCents || stages == lastStage
+            || !math::IsFinite(found.worstCents))
+            return best;
+    }
+}
+
+namespace detail {
+
+// Solve the damped normal equations by elimination with partial pivoting.
+// Only the leading active columns of the fit and residuals rows of J are used.
+template <std::size_t Parameters, std::size_t Errors>
+inline bool DispersionStep(const std::array<std::array<double, Errors>, Parameters>& jacobian,
+                           const std::array<double, Errors>& cents,
+                           std::size_t active, std::size_t residuals, double damping,
+                           std::array<double, Parameters>& delta) noexcept
+{
+    std::array<std::array<double, Parameters + 1>, Parameters> system {};
+    for (std::size_t row = 0; row < active; ++row)
+    {
+        const auto& u = jacobian[row];
+        for (std::size_t column = 0; column < active; ++column)
+        {
+            double sum = 0.0;
+            for (std::size_t i = 0; i < residuals; ++i)
+                sum += u[i] * jacobian[column][i];
+            system[row][column] = sum;
+        }
+        double gradient = 0.0;
+        for (std::size_t i = 0; i < residuals; ++i)
+            gradient += u[i] * cents[i];
+        system[row][active] = -gradient;
+        system[row][row] *= 1.0 + damping;
+    }
+    for (std::size_t column = 0; column < active; ++column)
+    {
+        std::size_t pivot = column;
+        for (std::size_t row = column + 1; row < active; ++row)
+            if (math::Abs(system[row][column]) > math::Abs(system[pivot][column]))
+                pivot = row;
+        std::swap(system[column], system[pivot]);
+        const double diagonal = system[column][column];
+        if (!(math::Abs(diagonal) > 1.0e-300))
+            return false;
+        for (std::size_t row = column + 1; row < active; ++row)
+        {
+            const double factor = system[row][column] / diagonal;
+            for (std::size_t k = column; k <= active; ++k)
+                system[row][k] -= factor * system[column][k];
+        }
+    }
+    for (std::size_t row = active; row-- > 0; )
+    {
+        double sum = system[row][active];
+        for (std::size_t k = row + 1; k < active; ++k)
+            sum -= system[row][k] * delta[k];
+        delta[row] = sum / system[row][row];
+    }
+    return true;
+}
+
+} // namespace detail
+
+// Positive first-order coefficients flatten the upper partials. A trial
+// crossing zero can either be rejected or projected onto the boundary.
+enum class DispersionBoundary { RejectPositive, ClampToZero };
+
+// Levenberg-Marquardt refinement of a caller-seeded StringDispersionErrors
+// cascade. False means the starting fit was invalid. Otherwise keep the
+// best accepted fit and its errors, even when the solve stalls. The caller
+// decides whether to add more sections or keep the first-order design.
+template <std::size_t Parameters, std::size_t Errors>
+inline bool FitStringDispersion(std::array<double, Parameters>& fit, int stages, int pairs,
+                                double omega1, double inharmonicity, int partials, double minimumDelay,
+                                DispersionBoundary boundary, std::array<double, Errors>& cents) noexcept
+{
+    static_assert(Parameters >= 1, "The fit needs a first-order coefficient");
+    if (pairs < 0 || static_cast<std::size_t>(pairs) > (Parameters - 1) / 2
+        || partials < 2 || static_cast<std::size_t>(partials - 1) > Errors)
+        return false;
+
+    const std::size_t active = 1 + 2 * static_cast<std::size_t>(pairs);
+    const auto residuals = static_cast<std::size_t>(partials - 1);
+    const auto cost = [&] (const auto& p, auto& errors) {
+        constexpr double invalid = std::numeric_limits<double>::infinity();
+        // Keep the search away from unit poles and real-axis pole pairs.
+        if (!(p[0] <= 0.0 && p[0] > -0.98))
+            return invalid;
+        for (std::size_t k = 1; k < active; k += 2)
+            if (!(p[k] >= 0.0 && p[k] < 0.99 && p[k + 1] > 0.0 && p[k + 1] < math::kPi))
+                return invalid;
+        if (!StringDispersionErrors(p, stages, pairs, omega1, inharmonicity, partials, minimumDelay, errors))
+            return invalid;
+        double sum = 0.0;
+        for (std::size_t i = 0; i < residuals; ++i)
+            sum += errors[i] * errors[i];
+        return sum;
+    };
+    double current = cost(fit, cents);
+    if (!math::IsFinite(current))
+        return false;
+    double damping = 1.0e-3;
+    std::array<std::array<double, Errors>, Parameters> jacobian {};
+    std::array<double, Errors> trial {};
+    bool refresh = true;
+    for (int iteration = 0; iteration < 100 && damping < 1.0e10; ++iteration)
+    {
+        // A rejected step changes only damping. Reuse the derivatives at
+        // the unchanged fit until the next accepted update.
+        if (refresh)
+        {
+            for (std::size_t j = 0; j < active; ++j)
+            {
+                constexpr double step = 1.0e-7;
+                auto& column = jacobian[j];
+                auto nudged = fit;
+                nudged[j] += step;
+                double sign = 1.0;
+                if (!math::IsFinite(cost(nudged, trial)))
+                {
+                    nudged[j] -= 2.0 * step;
+                    sign = -1.0;
+                    if (!math::IsFinite(cost(nudged, trial)))
+                    {
+                        column.fill(0.0);
+                        continue;
+                    }
+                }
+                for (std::size_t i = 0; i < residuals; ++i)
+                    column[i] = sign * (trial[i] - cents[i]) / step;
+            }
+            refresh = false;
+        }
+        std::array<double, Parameters> delta {};
+        if (detail::DispersionStep(jacobian, cents, active, residuals, damping, delta))
+        {
+            auto next = fit;
+            for (std::size_t k = 0; k < active; ++k)
+                next[k] += delta[k];
+            if (boundary == DispersionBoundary::ClampToZero)
+                next[0] = std::min(0.0, next[0]);
+            const double candidate = cost(next, trial);
+            if (candidate < current)
+            {
+                const bool settled = current - candidate < 1.0e-6 * current;
+                fit = next;
+                cents = trial;
+                current = candidate;
+                damping = std::max(1.0e-9, damping / 3.0);
+                if (settled)
+                    break;
+                refresh = true;
+                continue;
+            }
+        }
+        damping *= 4.0;
     }
     return true;
 }

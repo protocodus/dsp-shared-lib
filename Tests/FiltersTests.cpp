@@ -1885,6 +1885,114 @@ void StringDispersionMatchesLoopResonances()
     }
 }
 
+void StringDispersionSearchAndFit()
+{
+    using filters::DispersionBoundary;
+    using filters::FitStringDispersion;
+    using filters::SearchFirstOrderDispersion;
+    constexpr double w = 0.035, b = 0.00013;
+    constexpr int partials = 12;
+    const auto first = SearchFirstOrderDispersion(w, b, partials, 8.0, 1, 8, 1.0);
+    CHECK(first.stages == 2);
+    CHECK(first.worstCents < 1.0);
+    CHECK(SearchFirstOrderDispersion(w, b, partials, 8.0, 1, 1, 1.0).worstCents > 1.0);
+    const auto fixed = SearchFirstOrderDispersion(w, b, partials, 8.0, 2, 2, 0.0);
+    CHECK(fixed.coefficient == first.coefficient && fixed.worstCents == first.worstCents);
+
+    // Independent loop crossings by bisection. The first-order response
+    // stays within one half turn over this interval.
+    const auto lag = [&] (double omega) {
+        const auto z = std::polar(1.0, -omega);
+        return -first.stages * std::arg((first.coefficient + z) / (1.0 + first.coefficient * z));
+    };
+    const double delay = (2.0 * kPi - lag(w)) / w;
+    double worst = 0.0;
+    for (int n = 2; n <= partials; ++n)
+    {
+        double lo = w, hi = 0.6;
+        for (int i = 0; i < 60; ++i)
+        {
+            const double mid = 0.5 * (lo + hi);
+            if (delay * mid + lag(mid) < 2.0 * kPi * n)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        const double target = n * w * std::sqrt((1.0 + b * n * n) / (1.0 + b));
+        worst = std::max(worst, std::abs(1200.0 * std::log2(lo / target)));
+    }
+    CHECK(std::abs(worst - first.worstCents) < 1.0e-8);
+
+    // Test that adding a pair of conjugate sections improves the model
+    // and that each reported resonance closes the actual complex loop.
+    std::array<double, 5> fit {first.coefficient, 0.9, 0.16, 0.9, 0.33};
+    std::array<double, partials - 1> cents {};
+    CHECK(FitStringDispersion(fit, first.stages, 2, w, b, partials, 8.0,
+                              DispersionBoundary::RejectPositive, cents));
+    const auto response = [&] (double omega) {
+        const auto z = std::polar(1.0, -omega);
+        const auto h = (fit[0] + z) / (1.0 + fit[0] * z);
+        auto cascade = h * h;
+        for (std::size_t k : {1u, 3u})
+        {
+            const double a1 = -2.0 * fit[k] * std::cos(fit[k + 1]);
+            const double a2 = fit[k] * fit[k];
+            cascade *= (a2 + a1 * z + z * z) / (1.0 + a1 * z + a2 * z * z);
+        }
+        return cascade;
+    };
+    const double line = (2.0 * kPi + std::arg(response(w))) / w;
+    for (int n = 2; n <= partials; ++n)
+    {
+        const double error = cents[static_cast<std::size_t>(n - 2)];
+        const double target = n * w * std::sqrt((1.0 + b * n * n) / (1.0 + b));
+        const double omega = target * std::exp2(error / 1200.0);
+        CHECK(std::abs(error) < 0.001);
+        CHECK(std::abs(response(omega) * std::polar(1.0, -line * omega) - 1.0) < 1.0e-9);
+    }
+
+    // At 0.14 radians/sample the best projected step stays on the
+    // boundary. At 0.10 a later accepted step can return just inside it
+    // (about -1e-10 in a sanitizer build). Check the fit there by error.
+    for (double omega : {0.14, 0.10})
+        for (const auto policy : {DispersionBoundary::RejectPositive, DispersionBoundary::ClampToZero})
+        {
+            std::array<double, 5> seed {omega == 0.14 ? -0.005 : -0.01, 0.9, 0.16, 0.9, 0.33};
+            CHECK(FitStringDispersion(seed, 1, 2, omega, 1.0e-6, partials, 8.0, policy, cents));
+            CHECK(seed[0] <= 0.0);
+            if (policy == DispersionBoundary::RejectPositive)
+                CHECK(seed[0] < 0.0);
+            else if (omega == 0.14)
+                CHECK(seed[0] == 0.0);
+            else
+                for (double error : cents)
+                    CHECK(std::abs(error) < 1.0e-5);
+            std::array<double, partials - 1> verify {};
+            CHECK(filters::StringDispersionErrors(seed, 1, 2, omega, 1.0e-6, partials, 8.0, verify));
+            CHECK(cents == verify);
+        }
+
+    // With no first-order stages its derivative vanishes. A singular
+    // damped system leaves the initial feasible fit untouched.
+    std::array<double, 1> single {-0.4};
+    constexpr auto reject = DispersionBoundary::RejectPositive;
+    CHECK(FitStringDispersion(single, 0, 0, w, b, partials, 8.0, reject, cents));
+    CHECK(single[0] == -0.4 && std::isfinite(cents.back()) && cents.back() < 0.0);
+    CHECK(!FitStringDispersion(single, 1, 1, w, b, partials, 8.0, reject, cents));
+    CHECK(!FitStringDispersion(single, 1, -1, w, b, partials, 8.0, reject, cents));
+    CHECK(!FitStringDispersion(single, 1, 0, w, b, partials + 1, 8.0, reject, cents));
+    CHECK(!FitStringDispersion(single, 1, 0, w, b, 1, 8.0, reject, cents));
+    CHECK(!FitStringDispersion(single, 1, 0, w, b, partials, 200.0, reject, cents));
+    for (double invalid : {-0.98, 0.1, std::numeric_limits<double>::quiet_NaN()})
+    {
+        single[0] = invalid;
+        CHECK(!FitStringDispersion(single, 1, 0, w, b, partials, 8.0, reject, cents));
+    }
+    CHECK(std::isinf(SearchFirstOrderDispersion(w, b, partials, 8.0, 3, 2, 1.0).worstCents));
+    CHECK(std::isinf(SearchFirstOrderDispersion(w, b, partials, 200.0, 1, 8, 1.0).worstCents));
+    CHECK(std::isinf(SearchFirstOrderDispersion(kPi / 8.0, 0.0, 8, 0.0, 1, 8, 1.0).worstCents));
+}
+
 void WaveguideDesignMatchesDecayAndPhase()
 {
     using filters::WaveguideRootLimit;
@@ -2756,6 +2864,7 @@ int main()
     ThiranAllpassAndPhaseDelay();
     SecondOrderAllpassDispersion();
     StringDispersionMatchesLoopResonances();
+    StringDispersionSearchAndFit();
     WaveguideDesignMatchesDecayAndPhase();
     StringLossAndUnitDcSections();
     TptSvfDouble2ParityAndIndependentLanes();

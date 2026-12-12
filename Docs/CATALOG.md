@@ -1,4 +1,4 @@
-# Protocodus DSP Catalog (`v0.37.0`)
+# Protocodus DSP Catalog (`v0.38.0`)
 
 Reference guide for choosing, placing, and integrating the 69 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
@@ -19,6 +19,7 @@ Reference guide for choosing, placing, and integrating the 69 headers across 19 
 | Smooth $C^1$ cubic Hermite lookup table evaluated for `{value, slope}` at runtime | `Math/HermiteTable.h` | `HermiteTable<Size>` |
 | Deterministic SplitMix64 uniform/bipolar PRNG + decoupled ziggurat Gaussian noise with O(1) `Skip(n)` | `Math/Random.h` | `Random`, `BoundedGaussianOf`, `Ziggurat` (`Gaussian`, `Sample`), `ZigguratProposal` |
 | Stack-allocated streaming Givens-QR least-squares solver (`alignof <= 8`) with weights and `AddRidge` | `Math/LinearAlgebra.h` | `GivensQrSolver<MaxCols>` (`Reset`, `AddRow`, `AddRidge`, `Solve`, `ResidualRms`) |
+| Invert a finite nonsingular real or complex matrix at setup | `Math/LinearAlgebra.h` | `math::Inverse(matrix)` takes a square nested `std::array`. The caller ensures nonzero pivots and representable intermediate values. |
 | Portable SIMD lanes (`alignof <= 8`), integer masks/select, scalar-broadcast ops, 4x4 transpose, FDN Hadamard, Catmull-Rom, vectorized math | `Math/Simd.h` | `Double2`, `Float2`, `Float2Fast` (no width barrier), `Float4`, `Int4`, `UInt4`, `Select`, `ToInt4`/`ToFloat4`, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `FlushDenormal`, `FlushTiny`, `AnyMagBitsExceed`, `Sanitize`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `SwapPairs`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom`, `TanhFast`, `Tanh`, `TanhEstrin`, `Exp2`, `Exp`, `Log2`, `Log2Fast`, `DecibelsToGain`, `GainToDecibels` |
 
 ### Filters (`namespace protocodus::dsp::filters`)
@@ -35,6 +36,7 @@ Reference guide for choosing, placing, and integrating the 69 headers across 19 
 | Difference-form 2nd-order dispersion allpass with exact `H(1) = 1` across retuning | `Filters/SecondOrderAllpass.h` | `SecondOrderAllpass<T>`, `ProcessPair`, `SecondOrderAllpassCoefficients`, `SecondOrderAllpassPhase` |
 | Three measured decay times plus winding loss and stiff-string partial spacing | `Filters/WaveguideDesign.h` | `DesignWaveguideLoss`, `FitWaveguideDispersion` |
 | Evaluate a stiff-string trial with first-order allpasses and conjugate pole pairs | `Filters/StringDispersion.h` | `StringDispersionErrors` reports cents for partials 2 through N. Pass the minimum line delay in samples. `FirstOrderAllpassLag` and `FirstOrderAllpassGroupDelay` also work independently. |
+| Fit a stiff-string cascade at setup | `Filters/StringDispersion.h` | `SearchFirstOrderDispersion` returns the fewest stages within tolerance, the best feasible alternative or infinite error. Pass `FitStringDispersion` the starting coefficient, radius/angle pairs and a `DispersionBoundary` policy. A false return means the seed was invalid. Check the final cents before accepting a design. |
 | Waveguide string HF bending & constant-angle/viscous loss sections with exact `H(1) = 1` | `Filters/StringLoss.h` | `LossSectionDesign`, `DesignBendingLoss`, `DesignConstantLoss` (optional `viscous`), `UnitDcSection<T>`, `ProcessPair` |
 | Difference-form 1st/2nd-order Thiran maximally-flat fractional-delay allpass (`H(1) = 1`) | `Filters/Thiran.h` | `Thiran1<T>`, `Thiran2<T>`, `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, `Thiran2PhaseLag` |
 | Zero-delay topology-preserving SVF with core bands and multi-mode trapezoidal EQ sections (`float`, `double`, `Double2`, folded `TptSvfFoldedQuad`) safe for audio-rate sweeps | `Filters/TptStateVariable.h` | `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>`, `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>`, `TptSvfFoldedSection<T>`, `TptSvfFoldedQuad` |

@@ -1,4 +1,4 @@
-# Protocodus DSP (`v0.37.0`)
+# Protocodus DSP (`v0.38.0`)
 
 > Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 69 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
@@ -56,6 +56,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Math/HermiteTable.h`: `HermiteTable<Size>` (cubic Hermite LUT storing `{value, slope}`, scalar `Evaluate` & `Double2` `EvaluatePair`).
   - `Math/Random.h`: `Random` (SplitMix64 `Uniform`, `Bipolar`, ziggurat `Gaussian`, clamped `BoundedGaussian`, `Skip`), `BoundedGaussianOf`, `Ziggurat` (`Ziggurat::Gaussian` / `Sample` accepting any 64-bit uniform bit generator), `ZigguratProposal`.
   - `Math/LinearAlgebra.h`: `GivensQrSolver<MaxCols>` (stack-allocated streaming Givens-QR solver with weighted rows and `AddRidge` regularization, `alignof <= 8`).
+  - `math::Inverse` in the same header inverts a fixed-size nonsingular float, double or complex matrix during setup.
   - `Math/Simd.h`: `Double2`, `Float2`, `Float2Fast` (no width barrier), `Float4`, `Int4`, `UInt4`, comparisons + `Select`, `ToInt4`/`ToFloat4`, scalar-broadcast ops, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `Copysign`, `FlushDenormal`, NaN-zeroing `FlushTiny`, `AnyMagBitsExceed`, `Sanitize`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `SwapPairs`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom`, `TanhFast`, `Tanh`, `TanhEstrin`, `Exp2`, `Exp`, `Log`, `Log2`, `Log2Fast`, `Atan`, `DecibelsToGain`, `GainToDecibels`.
 - **`Filters/`** (`protocodus::dsp::filters`)
   - `Filters/AnalogFilter.h`: `AnalogFilter<MaxOrder>` (continuous `b(s)/a(s)` bilinear discretizer for orders up to 3 with `matchHz` prewarp, configurable `maxNormalizedHz`, `Follow`, `Settled()`, denormal flush).
@@ -67,7 +68,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Filters/OtaSvf.h`: `OtaSvfNetwork`, `OtaSvfOutputs`, `OtaSvf` (nonlinear trapezoidal 2-integrator OTA SVF with `tanh` Newton solver, `SolveBracketed` fallback, prewarp decramping, `Double2` `ProcessPair`, and `TanhEstrin` `ProcessQuad`).
   - `Filters/SecondOrderAllpass.h`: `SecondOrderAllpass<T>` (`float`, `double`, `Float2`, `Double2`, exact `H(1) = 1`), `ProcessPair` (`MulAdd` `Double2`), `SecondOrderAllpassCoefficients`, `SecondOrderAllpassPhase`.
   - `Filters/WaveguideDesign.h` fits three decay times and winding loss (`DesignWaveguideLoss`) and stiff-string partials (`FitWaveguideDispersion`).
-  - `Filters/StringDispersion.h` evaluates `StringDispersionErrors` in cents for a trial cascade. The caller sets the partial count, delay reserve and fitting policy.
+  - `Filters/StringDispersion.h` provides `SearchFirstOrderDispersion`, `StringDispersionErrors` and `FitStringDispersion`. The caller sets the partial count, delay reserve, pole seeds, boundary policy and acceptance criteria.
   - `Filters/StringLoss.h`: `LossSectionDesign`, `StretchedPartial`, `BendingLossRate`, `DesignBendingLoss`, `DesignConstantLoss` (optional `viscous`), `UnitDcSection<T>`, `ProcessPair` (`MulAdd`/`MulSub` `Double2`).
   - `Filters/Thiran.h`: `Thiran1<T>`, `Thiran2<T>` (`float`, `double`, `Float2`, `Double2` `MulAdd`, exact `H(1) = 1`), `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, `Thiran2PhaseLag`.
   - `Filters/TptStateVariable.h`: `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>` (`float`, `double`, `Double2`), `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>`, `TptSvfFoldedSection<T>`, `TptSvfFoldedQuad`.

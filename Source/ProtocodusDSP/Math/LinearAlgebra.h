@@ -4,11 +4,54 @@
 // zero exceptions, alignof <= 8).
 
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/Complex.h"
 
 #include <array>
 #include <cstddef>
+#include <type_traits>
+#include <utility>
 
 namespace protocodus::dsp::math {
+
+// Setup only. The caller must supply a finite, nonsingular matrix whose
+// pivots stay nonzero and whose intermediates are representable in T.
+// Gauss-Jordan with partial pivoting keeps the first row on equal magnitudes.
+// Once column c supplies its factors, later pivots and factors depend only
+// on columns to its right. All columns of the inverse remain live.
+template <typename T, std::size_t N>
+std::array<std::array<T, N>, N> Inverse(std::array<std::array<T, N>, N> a) noexcept
+{
+    static_assert(N > 0, "Inverse requires a nonempty square matrix");
+    static_assert(std::is_same_v<T, float> || std::is_same_v<T, double> || std::is_same_v<T, Complex>,
+                  "Inverse requires float, double or Complex elements");
+    std::array<std::array<T, N>, N> r {};
+    for (std::size_t i = 0; i < N; ++i)
+        r[i][i] = T(1.0);
+    for (std::size_t c = 0; c < N; ++c)
+    {
+        std::size_t pivot = c;
+        for (std::size_t i = c + 1; i < N; ++i)
+            if (Abs(a[i][c]) > Abs(a[pivot][c]))
+                pivot = i;
+        std::swap(a[c], a[pivot]);
+        std::swap(r[c], r[pivot]);
+        const T scale = T(1.0) / a[c][c];
+        for (std::size_t j = c + 1; j < N; ++j)
+            a[c][j] *= scale;
+        for (std::size_t j = 0; j < N; ++j)
+            r[c][j] *= scale;
+        for (std::size_t i = 0; i < N; ++i)
+            if (i != c)
+            {
+                const T factor = a[i][c];
+                for (std::size_t j = c + 1; j < N; ++j)
+                    a[i][j] -= factor * a[c][j];
+                for (std::size_t j = 0; j < N; ++j)
+                    r[i][j] -= factor * r[c][j];
+            }
+    }
+    return r;
+}
 
 // Streaming Givens-QR least-squares solver for dense problems up to MaxCols
 // unknowns: solves min ||A x - b||_2 via incremental orthogonal rotations
