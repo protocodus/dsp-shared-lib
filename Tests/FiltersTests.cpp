@@ -18,6 +18,7 @@
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Filters/TptStateVariable.h"
 #include "ProtocodusDSP/Filters/WaveguideDesign.h"
+#include "ProtocodusDSP/Filters/WaveguideLine.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Random.h"
 
@@ -38,6 +39,171 @@ namespace {
 
 constexpr double kRate = 48000.0;
 constexpr double kPi = 3.14159265358979323846;
+
+void StagedStringDispersion()
+{
+    using filters::DesignStringDispersion;
+    using filters::DispersionBoundary;
+    filters::StringDispersionOptions options {
+        8, 8.0, 5000.0, 800.0, { 1250.0, 2500.0, 3000.0, 3000.0 },
+        DispersionBoundary::ClampToZero, 2.0
+    };
+    constexpr double f = 100.0, b = 3.0e-5, w = 2.0 * kPi * f / kRate;
+    const auto simple = DesignStringDispersion(f, b, kRate, options, false);
+    const auto extended = DesignStringDispersion(f, b, kRate, options);
+    CHECK(simple.stages == 1 && simple.pairs == 0);
+    CHECK(extended.stages == 1 && extended.pairs == 3 && extended.worstCents < 1.0);
+
+    // Check the final coefficients independently. Solve each resonance by
+    // bisection on the continuous phase of the allpass denominators.
+    const auto lag = [&](double omega) {
+        const auto z = std::polar(1.0, -omega);
+        double total = extended.stages * (omega + 2.0 * std::arg(1.0 + extended.coefficient * z));
+        for (int i = 0; i < extended.pairs; ++i)
+        {
+            const auto& c = extended.pair[static_cast<std::size_t>(i)];
+            total += 2.0 * (omega + std::arg(1.0 + c[0] * z + c[1] * z * z));
+        }
+        return total;
+    };
+    const double delay = (2.0 * kPi - lag(w)) / w;
+    CHECK(delay >= options.minimumDelay);
+    double worst = 0.0;
+    for (int n = 2; ; ++n)
+    {
+        const double target = n * w * std::sqrt((1.0 + b * n * n) / (1.0 + b));
+        if (target >= 2.0 * kPi * options.bandLimitHz / kRate)
+            break;
+        double low = w, high = kPi;
+        for (int step = 0; step < 60; ++step)
+        {
+            const double mid = 0.5 * (low + high);
+            if (delay * mid + lag(mid) < 2.0 * kPi * n)
+                low = mid;
+            else
+                high = mid;
+        }
+        worst = std::max(worst, std::abs(1200.0 * std::log2(low / target)));
+    }
+    CHECK(std::abs(worst - extended.worstCents) < 1.0e-7);
+
+    // The retry threshold is strict. A tighter target earns another
+    // search at the maximum stage count, with a different pair count.
+    options.retryCents = extended.worstCents;
+    CHECK(DesignStringDispersion(f, b, kRate, options).stages == extended.stages);
+    options.retryCents = 0.5;
+    const auto retry = DesignStringDispersion(f, b, kRate, options);
+    CHECK(retry.stages == 8 && retry.pairs == 2 && retry.worstCents < 0.5);
+    options.retryCents = 1.5;
+    options.boundary = DispersionBoundary::RejectPositive;
+    const auto four = DesignStringDispersion(f, 1.0e-4, kRate, options);
+    CHECK(four.stages == 8 && four.pairs == 4 && four.worstCents < 2.0);
+    CHECK(std::isinf(DesignStringDispersion(0.0, b, kRate, options).worstCents));
+    CHECK(std::isinf(DesignStringDispersion(f, b, 0.0, options).worstCents));
+    CHECK(std::isinf(DesignStringDispersion(f, -1.0, kRate, options).worstCents));
+    options.poleFrequenciesHz[1] = std::numeric_limits<double>::quiet_NaN();
+    CHECK(std::isinf(DesignStringDispersion(f, b, kRate, options).worstCents));
+}
+
+void WaveguideLineTuningAndTap()
+{
+    using filters::WaveguideLineTap;
+    // At a short integer delay the section can keep two samples. Moving
+    // the crossover by 0.0001 moves the adjacent tap boundary with it.
+    CHECK(WaveguideLineTap(3.0, 2.0) == 1);
+    CHECK(WaveguideLineTap(3.00005, 2.0) == 2);
+    CHECK(WaveguideLineTap(3.00005, 2.0001) == 1);
+    CHECK(WaveguideLineTap(7.99, 2.0) == 6);
+    CHECK(WaveguideLineTap(8.0, 2.0) == 6);
+    CHECK(WaveguideLineTap(8.31, 2.0) == 7);
+
+    const auto phase = [](int order, double a1, double a2, double omega) {
+        return order == 1 ? filters::FirstOrderAllpassLag(a1, omega)
+                          : filters::Thiran2PhaseLag(a1, a2, omega);
+    };
+    for (double cutoff : {2.0, 2.0001})
+    for (double omega : {0.0008, 0.12, 0.8, 2.5, 3.08})
+    {
+        const filters::WaveguideLineTuning tune { omega, 0.37, -0.02, cutoff };
+        // Full 60-step reference with the original integer-delay rule.
+        const auto lag = [&](double samples) {
+            const double n = samples < 8.0 ? std::max(1.0, std::ceil(samples - cutoff))
+                                           : std::floor(samples - 1.3);
+            double a1, a2 = 0.0;
+            if (samples <= cutoff)
+                a1 = filters::Thiran1Coefficient(samples - n);
+            else
+                filters::Thiran2Coefficients(samples - n, a1, a2);
+            return omega * n + phase(samples <= cutoff ? 1 : 2, a1, a2, omega) + 0.37 - (-0.02);
+        };
+        for (double d : {1.01, 2.0, 2.00005, 2.0001, 4.6, 8.0, 98.25})
+            CHECK(tune.Lag(d, phase) == lag(d));
+        for (double end : {8.0, 16368.0})
+        {
+            double lo = 1.01, hi = end;
+            for (int i = 0; i < 60; ++i)
+            {
+                const double mid = 0.5 * (lo + hi);
+                if (lag(mid) < 2.0 * kPi)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+            CHECK(tune.Solve(1.01, end, phase) == 0.5 * (lo + hi));
+        }
+    }
+}
+
+void WaveguideHistoryWrapAndOverlap()
+{
+    using History = filters::WaveguideHistory<16>;
+    // Sentinels beyond the logical ring model a padded bank of strings.
+    std::array<float, 18> line {}, pending {}, squares {};
+    for (int cursor = 0; cursor < 16; ++cursor)
+    for (int reach : {0, 1, 7, 16, 20})
+    for (int ahead : {0, 1, 5, 16})
+    for (bool rewind : {false, true})
+    {
+        line.fill(3.0f);
+        pending.fill(4.0f);
+        int write = cursor, count = ahead;
+        History::Clear(line.data(), pending.data(), write, count, reach, rewind);
+        CHECK(write == (rewind ? 0 : cursor) && count == 0);
+        for (int i = 0; i < 16; ++i)
+        {
+            CHECK(line[i] == (((write + 15 - i) % 16 < reach) ? 0.0f : 3.0f));
+            CHECK(pending[i] == (((i + 16 - cursor) % 16 < ahead) ? 0.0f : 4.0f));
+        }
+        CHECK(line[16] == 3.0f && pending[16] == 4.0f);
+    }
+    line.fill(3.0f);
+    const auto untouched = line;
+    History::ClearSpan(line.data(), -3, -1);
+    CHECK(line == untouched);
+    pending.fill(0.0f);
+    squares.fill(0.0f);
+    int ahead = 0;
+    const auto energy = [](double x) { return static_cast<float>(x * x); };
+    const double wave[] { 1.00000004, -2.0, 0.25, 4.25, -0.75 };
+    CHECK(History::AddFirstTrip(wave, 5, 0.0, pending.data(), 14, ahead,
+                                squares.data(), 1, 3, energy) == wave[0]);
+    CHECK(squares[14] == energy(wave[0]) && squares[14] > 1.0f);
+    CHECK(squares[15] == 4.0f && squares[0] == 0.0625f && squares[1] == 0.0f);
+    const auto firstSquares = squares;
+    CHECK(History::AddFirstTrip(wave, 2, 0.25, pending.data(), 14, ahead,
+                                nullptr, 0, 0, energy) == wave[0] - 0.25);
+    CHECK(ahead == 5 && squares == firstSquares);
+    for (int i = 0; i < 5; ++i)
+    {
+        const int cursor = (14 + i) % 16;
+        const float overlap = i < 2 ? static_cast<float>(wave[i] - 0.25) : 0.0f;
+        CHECK(History::Consume(pending.data(), cursor, ahead) == static_cast<float>(wave[i]) + overlap);
+        CHECK(pending[cursor] == 0.0f && ahead == 4 - i);
+    }
+    CHECK(History::Consume(pending.data(), 3, ahead) == 0.0f && ahead == 0);
+    CHECK(History::AddFirstTrip(nullptr, 0, 0.0, pending.data(), 0, ahead,
+                                nullptr, 0, 0, energy) == 0.0);
+}
 
 template <unsigned MaxDelay>
 void FixedDerivativePreservesMotion()
@@ -3012,6 +3178,9 @@ void Wave1FilterExtensions()
 
 int main()
 {
+    StagedStringDispersion();
+    WaveguideLineTuningAndTap();
+    WaveguideHistoryWrapAndOverlap();
     TptCornerAndState<float>();
     TptCornerAndState<double>();
     TptStateUpdatesKeepTheirRounding();

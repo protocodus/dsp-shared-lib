@@ -366,6 +366,126 @@ inline bool FitStringDispersion(std::array<double, Parameters>& fit, int stages,
     return true;
 }
 
+struct StringDispersionDesign
+{
+    static constexpr std::size_t maxPairs = 4;
+    int stages = 1;
+    double coefficient = 0.0;
+    double worstCents = std::numeric_limits<double>::infinity();
+    int pairs = 0;
+    // Denominator coefficients { c1, c2 } of each second-order allpass.
+    std::array<std::array<double, 2>, maxPairs> pair {};
+};
+
+struct StringDispersionOptions
+{
+    int maximumStages;
+    double minimumDelay;
+    double bandLimitHz;
+    double poleWidthHz;
+    std::array<double, StringDispersionDesign::maxPairs> poleFrequenciesHz;
+    DispersionBoundary boundary;
+    double retryCents;
+};
+
+// First search identical first-order stages over at most twelve harmonics.
+// For longer strings, refine over the stretched partials below the band
+// limit. Infinite worstCents means no feasible design.
+inline StringDispersionDesign DesignStringDispersion(double fundamental, double inharmonicity,
+                                                     double sampleRate, const StringDispersionOptions& options,
+                                                     bool refine = true) noexcept
+{
+    if (!(fundamental > 0.0 && math::IsFinite(fundamental) && sampleRate > 0.0 && math::IsFinite(sampleRate)
+          && options.bandLimitHz > 0.0 && math::IsFinite(options.bandLimitHz)
+          && inharmonicity >= 0.0 && math::IsFinite(inharmonicity)
+          && options.minimumDelay >= 0.0 && math::IsFinite(options.minimumDelay)
+          && options.maximumStages >= 1 && options.retryCents >= 0.0))
+        return {};
+    if (refine)
+    {
+        if (!(options.poleWidthHz > 0.0 && math::IsFinite(options.poleWidthHz)))
+            return {};
+        for (double hz : options.poleFrequenciesHz)
+            if (!(hz > 0.0 && math::IsFinite(hz)))
+                return {};
+    }
+    const double omega1 = 2.0 * math::kPi * fundamental / sampleRate;
+    const double count = std::clamp(options.bandLimitHz / fundamental, 2.0, 12.0);
+    const auto search = [&](int firstStage) {
+        const auto best = SearchFirstOrderDispersion(omega1, inharmonicity, static_cast<int>(count),
+            options.minimumDelay, firstStage, options.maximumStages, 1.0);
+        return StringDispersionDesign { best.stages, best.coefficient, best.worstCents };
+    };
+    const auto chosen = search(1);
+    if (!refine)
+        return chosen;
+
+    // Count once for both the initial design and a possible fixed-order retry.
+    constexpr int maxErrors = 64;
+    int partials = 1;
+    while (partials < maxErrors + 1
+           && fundamental * StretchedPartial(partials + 1, inharmonicity) < options.bandLimitHz)
+        ++partials;
+    const double radius = partials > 12 ? math::Exp(-2.0 * math::kPi * options.poleWidthHz / sampleRate) : 0.0;
+    const auto extend = [&](StringDispersionDesign best) {
+        if (partials <= 12)
+            return best;
+        std::array<double, maxErrors> cents {};
+        std::array<double, 1 + 2 * StringDispersionDesign::maxPairs> fit {};
+        fit[0] = best.coefficient;
+        if (!StringDispersionErrors(fit, best.stages, 0, omega1, inharmonicity, partials,
+                                    options.minimumDelay, cents))
+            return best;
+        const auto worst = [&] {
+            double error = 0.0;
+            for (int n = 2; n <= partials; ++n)
+                error = std::max(error, math::Abs(cents[static_cast<std::size_t>(n - 2)]));
+            return error;
+        };
+        best.worstCents = worst();
+        // Start with two pairs. Append one seed at a time to the last
+        // accepted fit, even if an earlier order still has the best peak error.
+        for (std::size_t pairs = 2; pairs <= best.pair.size(); ++pairs)
+        {
+            for (std::size_t k = pairs == 2 ? 0 : pairs - 1; k < pairs; ++k)
+            {
+                fit[1 + 2 * k] = radius;
+                fit[2 + 2 * k] = 2.0 * math::kPi * options.poleFrequenciesHz[k] / sampleRate;
+            }
+            if (!FitStringDispersion(fit, best.stages, static_cast<int>(pairs), omega1, inharmonicity,
+                                     partials, options.minimumDelay, options.boundary, cents))
+                break;
+            const double error = worst();
+            if (error < best.worstCents)
+            {
+                best.coefficient = fit[0];
+                best.pairs = static_cast<int>(pairs);
+                best.worstCents = error;
+                for (std::size_t k = 0; k < pairs; ++k)
+                {
+                    const double r = fit[1 + 2 * k];
+                    best.pair[k] = { -2.0 * r * math::Cos(fit[2 + 2 * k]), r * r };
+                }
+            }
+            if (best.worstCents <= 2.0)
+                break;
+        }
+        return best;
+    };
+    auto best = extend(chosen);
+    if (best.worstCents > options.retryCents && chosen.stages < options.maximumStages)
+    {
+        const auto most = search(options.maximumStages);
+        if (math::IsFinite(most.worstCents))
+        {
+            const auto retry = extend(most);
+            if (retry.worstCents < best.worstCents)
+                best = retry;
+        }
+    }
+    return best;
+}
+
 // Match the loop phase at three frequencies with a Thiran read and one
 // dispersive allpass. fixedLag is the remaining filter lag less the target
 // phase at each point, in radians. Reuse this setup for different seeds.
