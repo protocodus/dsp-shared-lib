@@ -487,6 +487,65 @@ void ActiveDelayHistoryCopiesOnlyLiveSamples()
     CHECK(std::all_of(other.begin(), other.end(), [](float x) { return x == 0.0f; }));
 }
 
+template <bool RateSized>
+void WaveguideTravelMatchesFreshHistory()
+{
+    using Travel = filters::WaveguideTravel<128, RateSized>;
+    Travel travel;
+    for (const int size : { 32, 64, 128, 16, 32 })
+    {
+        if constexpr (RateSized)
+            CHECK(travel.history.prepareSize(size));
+        const int length = static_cast<int>(travel.history.size());
+        for (float direct : { 0.0f, 0.25f, 0.75f, 1.1f, 1.49f, 7.5f, 18.37f, 129.f })
+        {
+            const float reflected = 0.875f * length - 0.31f;
+            travel.history.fill(10.0f);
+            travel.reset(direct, reflected);
+            CHECK(!travel.active && travel.writeIndex == 0);
+            for (int i = 0; i < 10; ++i)
+            {
+                const auto y = travel.process(0.0f);
+                CHECK(y[0] == 0.0f && y[1] == 0.0f && travel.writeIndex == 0);
+            }
+            // Reference the same two filters against a linear buffer with
+            // no circular addressing, tap sharing, or early retirement.
+            std::array<float, 8192> line {};
+            auto taps = travel.taps;
+            for (std::size_t i = 0; i < line.size(); ++i)
+            {
+                const float source = i < 320 ? static_cast<float>(std::cos(i * 0.217)) : 0.0f;
+                line[i] = source;
+                const auto y = travel.process(source);
+                for (std::size_t k = 0; k < taps.size(); ++k)
+                {
+                    auto& tap = taps[k];
+                    const auto read = [&](int extra)
+                    {
+                        const auto lag = static_cast<std::size_t>(tap.whole + extra);
+                        return i < lag ? 0.0f : line[i - lag];
+                    };
+                    CHECK(y[k] == tap.Process(read(0), read(1), read(2)));
+                }
+            }
+            CHECK(!travel.active && travel.historyRemaining == 0);
+        }
+    }
+
+    // Reset in flight with a longer delay. Previously unobservable samples
+    // must not leak into the newly exposed part of the history.
+    travel.reset(0, 0);
+    for (int i = 0; i < 256; ++i)
+        travel.process(1.0f);
+    travel.reset(7.0f, 21.0f);
+    for (int i = 0; i < 24; ++i)
+    {
+        const auto y = travel.process(i == 0 ? 1.f : 0.f);
+        CHECK(y[0] == (i == 7 ? 1.f : 0.f));
+        CHECK(y[1] == (i == 21 ? 1.f : 0.f));
+    }
+}
+
 template <bool RateSized, int Capacity>
 void WaveguideArrivalsKeepOnlyPendingPackets()
 {
@@ -3875,6 +3934,8 @@ int main()
     WaveguideSplitMovesWithoutLeavingHoles();
     RepluckProjectionAndWork();
     ActiveDelayHistoryCopiesOnlyLiveSamples();
+    WaveguideTravelMatchesFreshHistory<false>();
+    WaveguideTravelMatchesFreshHistory<true>();
     WaveguideArrivalsKeepOnlyPendingPackets<false, 64>();
     WaveguideArrivalsKeepOnlyPendingPackets<false, 256>();
     WaveguideArrivalsKeepOnlyPendingPackets<true, 64>();

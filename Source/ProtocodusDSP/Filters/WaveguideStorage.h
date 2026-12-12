@@ -2,9 +2,12 @@
 
 // A fixed upper bound on storage with a sample-rate dependent working set.
 // No allocations. The active prefix of each history is a power-of-two ring.
+#include "ProtocodusDSP/Filters/Thiran.h"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <limits>
 #include <type_traits>
 
 namespace protocodus::dsp::filters {
@@ -60,6 +63,74 @@ private:
     // initializes the full allocation.
     std::array<float, Capacity> values_;
     std::size_t mask_ = Initial - 1;
+};
+
+// Fixed direct and reflected paths from a contact to the bridge. Apply the
+// integer delays before the allpasses. Retuning starts a fresh packet.
+template <int Capacity, bool RateSized = false>
+struct WaveguideTravel
+{
+    static_assert(Capacity >= 4 && (Capacity & (Capacity - 1)) == 0,
+                  "Power-of-two capacity of at least four required");
+    using History = std::conditional_t<RateSized, ActiveDelayHistory<Capacity>, std::array<float, Capacity>>;
+    History history {};
+    std::array<ThiranDelayTap, 2> taps {};
+    int writeIndex = 0, historyLength = 0, historyRemaining = 0;
+    bool active = false;
+
+    void reset(float directDelay, float reflectedDelay) noexcept
+    {
+        writeIndex = historyRemaining = 0;
+        active = false;
+        const int length = static_cast<int>(history.size());
+        taps[0].Reset(directDelay, length);
+        taps[1].Reset(reflectedDelay, length);
+        historyLength = 1 + std::max(taps[0].whole + taps[0].order, taps[1].whole + taps[1].order);
+
+        // Only the suffix behind the write head can be read before it is
+        // overwritten. Include both predecessors, even for lower orders.
+        const int clear = std::min(length, 2 + std::max(taps[0].whole, taps[1].whole));
+        std::fill_n(history.data() + (length - clear), clear, 0.0f);
+    }
+
+    std::array<float, 2> process(float source) noexcept
+    {
+        if (source != 0.0f)
+        {
+            active = true;
+            historyRemaining = historyLength;
+        }
+        if (!active)
+            return {};
+
+        // The active history folds physical offsets to the selected rate.
+        const auto write = static_cast<std::size_t>(writeIndex);
+        constexpr auto mask = static_cast<std::size_t>(Capacity - 1);
+        history[write] = source;
+        std::array<float, 2> result {};
+        for (std::size_t i = 0; i < taps.size(); ++i)
+        {
+            auto& tap = taps[i];
+            const auto read = write - static_cast<std::size_t>(tap.whole);
+            result[i] = tap.Process(history[read & mask], history[(read - 1) & mask],
+                                    history[(read - 2) & mask]);
+        }
+        writeIndex = (writeIndex + 1) & (Capacity - 1);
+        if (historyRemaining > 0)
+            --historyRemaining;
+        if (historyRemaining == 0)
+        {
+            // Fixed taps have an absolute feedback sum below one. Once all
+            // input has passed, these states can never produce a nonzero float.
+            constexpr double silent = 0.25 * std::numeric_limits<float>::denorm_min();
+            bool quiet = true;
+            for (const auto& tap : taps)
+                quiet = quiet && math::Abs(tap.y1) <= silent && math::Abs(tap.y2) <= silent;
+            if (quiet)
+                active = false;
+        }
+        return result;
+    }
 };
 
 // Contact packets already travelling toward the bridge survive a repluck

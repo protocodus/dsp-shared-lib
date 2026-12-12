@@ -135,7 +135,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Filters/SecondOrderAllpass.h` | Difference-form 2nd-order dispersion allpass `SecondOrderAllpass<T>` (`float`, `double`, `Float2`, `Double2`) with exact `H(1) = 1` across retuning, `MulAdd`-safe `Double2` `ProcessPair`, plus `SecondOrderAllpassCoefficients`, `SecondOrderAllpassBasis` and `SecondOrderAllpassPhase` | Aculele `SecondOrderAllpass` | `SpringReverb` · Aculele, Aculyre, Acustra |
 | `Filters/WaveguideLine.h` | `WaveguideLineTuning` holds fixed phase terms while solving a Thiran delay. `WaveguideLineTap` selects the same tap at setup and playback. `WaveguideHistory` handles pending plucks, energy windows and bounded clears on caller-owned rings. |
 | `Filters/WaveguideSplit.h` | Moving split between integer and fractional string rails | Basstra, Electry | Basstra, Electry |
-| `Filters/WaveguideStorage.h` | Rate-sized delay history and two-plane contact packets | Acustra, Aculele | Acustra, Aculele |
+| `Filters/WaveguideStorage.h` | Rate-sized delay history, paired contact delays and two-plane arrivals | Acustra, Aculele | Acustra, Aculele |
 | `Filters/WaveguideDesign.h` | Fit a loop filter to three decay times and winding loss. Fit the dispersion allpasses against the partials at the operating rate. | Electry and Basstra | Electry and Basstra (instrument repositories) |
 | `Filters/WaveguideFret.h` | Two-plane fret loss, winding memory and dispersion | Basstra, Electry | Basstra, Electry |
 | `Filters/WaveguideDamper.h` | Resistive point and distributed string contacts, damped-pole phase compensation, gain ramps and two-plane scattering | BassString and StratString | Basstra, Electry |
@@ -317,6 +317,7 @@ C library on this machine.
 | 0.55.0 | Shared longitudinal string waves, two-mode loss with stored-coefficient checks and host-rate saddle force. |
 | 0.56.0 | Shared fractional hand contact with power-normalized taps, passive velocity scattering and smooth withdrawal. |
 | 0.57.0 | Seekable noise curves with bounded monotone interpolation and independent axes. |
+| 0.58.0 | Paired contact travel with bounded reset work and exact retirement after both Thiran paths decay. |
 
 ## References
 
