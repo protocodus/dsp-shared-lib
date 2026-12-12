@@ -17,6 +17,7 @@
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Filters/TptStateVariable.h"
+#include "ProtocodusDSP/Filters/WaveguideDamper.h"
 #include "ProtocodusDSP/Filters/WaveguideDesign.h"
 #include "ProtocodusDSP/Filters/WaveguideLine.h"
 #include "ProtocodusDSP/Math/Builtins.h"
@@ -39,6 +40,112 @@ namespace {
 
 constexpr double kRate = 48000.0;
 constexpr double kPi = 3.14159265358979323846;
+
+void WaveguideDamperPlacementAndTuning()
+{
+    filters::WaveguideDamper d;
+    static_assert(alignof(decltype(d)) <= 8);
+    d.metres = 0.125;
+    d.resistance = 2.0;
+    // At 12.5 samples, beyond the bridge quarter of the second partial,
+    // a force shared equally between two points has w dot w = 1/2.
+    const float fractional = d.Place(100.0, 40.0, 1.0, 600.0, kRate);
+    CHECK(d.position == 12 && d.count == 1 && d.next == 0.5f);
+    CHECK(fractional == 2.0f / 3.0f);
+    CHECK(d.PhaseDelay(0.01, fractional) == 0.0);
+    d.SetTarget(fractional, 7);
+    for (int i = 0; i < 4; ++i) d.Advance();
+    const float inFlight = d.absorption;
+    CHECK(inFlight > 0.0f && inFlight < fractional);
+
+    // Replacing a fractional point with a span clears the interpolation
+    // weight. The client can finish a ramp or choose a new target.
+    d.width = 0.04;
+    const float spread = d.Place(100.0, 40.0, 1.0, 600.0, kRate);
+    CHECK(d.position == 11 && d.count == 4 && d.next == 0.0f);
+    CHECK(spread == 0.2f);
+    CHECK(d.absorption == inFlight && d.absorptionRamp == 3);
+    CHECK(d.PhaseDelay(0.1, spread) == 0.0);
+    d.SetTarget(spread, 3);
+    for (int i = 0; i < 4; ++i) d.Advance();
+    CHECK(d.absorption == spread && d.absorptionRamp == 0);
+
+    // A palm near the bridge advances the phase. The returned displacement
+    // cannot shorten the loop past the far edge of the contact.
+    d.metres = 0.031;
+    d.width = 0.0;
+    const double omega = 2.0 * kPi * 110.0 / kRate;
+    const float palm = d.Place(100.0, 40.0, 1.0, 110.0, kRate);
+    CHECK(d.position == 3 && d.next == 0.0f && palm > 0.0f && palm < 1.0f);
+    CHECK(d.PhaseDelay(omega, palm) >= -6.0 && d.PhaseDelay(omega, palm) < 0.0);
+    CHECK(d.PhaseDelay(omega, 0.0f) == 0.0);
+    CHECK(d.PhaseDelay(0.0, palm) == 0.0);
+    d.width = 0.4;
+    d.SetTarget(d.Place(100.0, 4.0, 1.0, 110.0, kRate));
+    CHECK(d.position == 1 && d.count == 4 && d.absorption == d.targetAbsorption);
+    CHECK(d.Place(100.0, std::numeric_limits<double>::quiet_NaN(), 1.0, 110.0, kRate) == 0.0f);
+    CHECK(d.Place(100.0, 10.0, 0.0, 110.0, kRate) == 0.0f);
+    CHECK(d.position == 1 && d.count == 1 && d.next == 0.0f);
+}
+
+void WaveguideDamperScattering()
+{
+    // Compare the paired paths (including both wraps) with an independent
+    // collocated double-precision dashpot on each plane.
+    using Rails = std::array<std::array<float, 16>, 4>;
+    for (int count : { 1, 2, 5, 16 })
+    for (float next : { 0.0f, 0.25f, 0.5f, 0.875f })
+    {
+        if (count != 1 && next != 0.0f) continue;
+        filters::WaveguideDamper d;
+        d.position = 2;
+        d.count = count;
+        d.next = next;
+        const double a = 1.0 - next;
+        const double gain = 8.0 / (2.0 + 8.0 * (a * a + next * next));
+        d.SetTarget(static_cast<float>(gain));
+        for (int write = 0; write < 16; ++write)
+        {
+            Rails rails {};
+            double before = 0.0;
+            int k = write;
+            for (auto& rail : rails)
+                for (auto& v : rail)
+                {
+                    v = static_cast<float>(std::sin(0.31 * ++k));
+                    before += static_cast<double>(v) * v;
+                }
+            auto expected = rails;
+            const int origin = write + 5;
+            for (int i = 0; i < count; ++i)
+            {
+                const auto r = static_cast<std::size_t>((write - d.position - i) & 15);
+                const auto l = static_cast<std::size_t>((origin + d.position + i) & 15);
+                const auto rn = (r + 15) & 15, ln = (l + 1) & 15;
+                for (std::size_t plane : { 0u, 2u })
+                {
+                    auto& right = expected[plane];
+                    auto& left = expected[plane + 1];
+                    const double force = gain * (a * (right[r] + left[l]) + next * (right[rn] + left[ln]));
+                    right[r] -= static_cast<float>(a * force);
+                    left[l] -= static_cast<float>(a * force);
+                    right[rn] -= static_cast<float>(next * force);
+                    left[ln] -= static_cast<float>(next * force);
+                }
+            }
+            d.Scatter(write, origin, rails[0], rails[1], rails[2], rails[3]);
+            double after = 0.0;
+            for (std::size_t p = 0; p < rails.size(); ++p)
+                for (std::size_t i = 0; i < rails[p].size(); ++i)
+                {
+                    const double v = rails[p][i];
+                    CHECK(std::fabs(v - expected[p][i]) < 5e-7);
+                    after += v * v;
+                }
+            CHECK(after <= before + 1.0e-6);
+        }
+    }
+}
 
 void StagedStringDispersion()
 {
@@ -3178,6 +3285,8 @@ void Wave1FilterExtensions()
 
 int main()
 {
+    WaveguideDamperPlacementAndTuning();
+    WaveguideDamperScattering();
     StagedStringDispersion();
     WaveguideLineTuningAndTap();
     WaveguideHistoryWrapAndOverlap();
