@@ -36,7 +36,7 @@ public:
         length_ = 0;
         sumA_ = sumB_ = squares_ = 0.0;
         stretch_ = step_ = 0.0;
-        dc_ = {};
+        dc_ = Pair::Splat(0.0f);
     }
 
     // Apply the same attenuation as the host just applied to both rails.
