@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (75 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (76 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -172,6 +172,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Waveshapers/AdaaShaper.h` | Tabulated ADAA1/ADAA2 waveshapers (`AdaaTable<MaxSize>`, `Adaa1`/`Adaa1Pair`, `Adaa2`/`Adaa2Pair`, `DroopCompensator`), plus closed-form cancellation-free `Adaa1Algebraic<T>` for `u/sqrt(1+u^2)` with `r = 2 - sqrt(3)` allpass droop compensator and `Double2` SIMD lanes | Retra `Shaper.h`, Unrest `AnalogStage.cpp` | `BassAmp` · Remix, Retra, Trancera, Unrest |
 | `Oscillators/Blep.h` | Analytic 2-sample `PolyBlep`/`PolyBlamp`, 3-tap minimum-phase `1/sinc^2` `EdgeLevel` compensator, 4-point Lagrange `PolyBlep4`, fixed-ring Kaiser-sinc `SincStepBuffer<HalfWidth, Phases>`, and 64-bit fixed-point `FixedPointSincStepBuffer`, whose step table `Tools/generate_blep_table.py` writes and `ProtocodusDSP.BlepTable` holds | Ceres `ceres.cpp`, YouKnow `YouKnowChorus.cpp`, Reboot `StepBuffer.h` | Basstra, Ceres, Electry, Reboot, YouKnow |
 | `Oscillators/Quadrature.h` | Unit-circle rotation with one Newton correction, scalar and paired double precision | Tremulant, church and diffuse room drift, tape transport | Oregana, Churech, Respira, Reelism, Electry, Basstra |
+| `Oscillators/StringRub.h` | Band-limited winding ridges and fixed-rate fingertip noise | Basstra, Electry | Basstra, Electry |
 | `Modal/ModalBank.h` | SoA `lanes=4/8` SIMD modal resonator bank (`ModalBank<MaxModes, Lanes, MaxCoordinates, Outputs>`) with `Float4`/`Double2` execution, optional `strikeShape`/`strikeForce` excitation, x86-64 AVX2/FMA3 runtime dispatch (`HasAvx2Fma`), optional 4-channel quadrature radiation (`Process4`, `RunModesPrecise4`, `SetModeQuadrature`), `RunModesPrecise` Nyquist-tail precision mode, `GroupKind` run-skipping, phase-preserving retune, and `RateInvariantResonatorGain` | Aculyre `ModeBank.h`, Acukoto `ModeBank`, Aculele `AculeleEngine.cpp`, Maremba `DspMath.h` | Maremba |
 
 ## Planned
@@ -301,6 +302,7 @@ C library on this machine.
 | 0.47.0 | Shared one-period energy, stretch and bridge reflection for two-plane string waveguides. Keep the history window positive even when pitch rises faster than the tension settles. |
 | 0.48.0 | Shared four- and eight-sample spatial taps. Paired pickup reads transpose four contiguous rails while preserving accumulation order. Circular boundaries use masked indices. |
 | 0.49.0 | Added `LinearRampT<float>` for single-precision controls and `AimNext` for one-sample retargets. `LinearRamp` retains double precision and the existing snap behavior. |
+| 0.50.0 | Shared the sliding fingertip excitation from Basstra and Electry. `StringRub` preserves winding phase through the Nyquist fade and keeps skin texture on the same timeline at different sample rates. |
 
 ## References
 

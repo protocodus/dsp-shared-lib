@@ -7,6 +7,7 @@
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Oscillators/Blep.h"
 #include "ProtocodusDSP/Oscillators/Quadrature.h"
+#include "ProtocodusDSP/Oscillators/StringRub.h"
 
 #include <cmath>
 #include <complex>
@@ -20,6 +21,66 @@ using namespace protocodus::dsp::oscillators;
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+
+void StringRubKeepsTextureOnItsOwnClock()
+{
+    static_assert(alignof(StringRub) <= 8);
+    // Compare the signed noise and one-pole recurrence independently, then
+    // sample the same trajectory at half, double and non-integer rates.
+    float draws[2049] {};
+    std::uint32_t word = 0x2545F491u;
+    const auto pole = static_cast<float>(1.0 - std::exp(-2.0 * kPi * 2000.0 / 96000.0));
+    for (int i = 1; i < 2049; ++i)
+    {
+        word ^= word << 13;
+        word ^= word >> 17;
+        word ^= word << 5;
+        const double signedWord = word >= 0x80000000u ? word - 4294967296.0 : word;
+        const float white = static_cast<float>(signedWord / 2147483648.0);
+        draws[i] = draws[i - 1] + pole * (white - draws[i - 1]);
+    }
+
+    StringRub rub;
+    for (double rate : { 8000.0, 44100.0, 48000.0, 88200.0, 96000.0, 192000.0, 384000.0 })
+    {
+        rub.Prepare(rate);
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            rub.Reset();
+            for (int i = 1; i < 2048 * rate / 96000.0; ++i)
+            {
+                const double t = i * 96000.0 / rate;
+                const int n = static_cast<int>(t);
+                const double expected = draws[n] + (t - n) * (draws[n + 1] - draws[n]);
+                CHECK(std::fabs(rub.Process(0.25f, 0.0, 1.0, 1.0) - expected) < 3.0e-7);
+            }
+        }
+    }
+
+    // One wrap at 1 m/s lasts one sample. The first step ends outside
+    // the BLEP tail. Check both edges of the fade and re-entry below it.
+    rub.Prepare(96000.0);
+    constexpr double spacing = 1.0 / 96000.0;
+    for (float speed : { 0.125f, 0.35f, 0.425f, 0.49f, 0.5f, 1.125f })
+    {
+        rub.Reset();
+        const float ridge = rub.Process(speed, spacing, 0.75, 0.0);
+        const double gain = speed <= 0.35 ? 1.0 : speed >= 0.49 ? 0.0 : (0.49 - speed) / 0.14;
+        CHECK(std::fabs(ridge - gain * 0.75 * (2.0 * speed - 1.0)) < 1.0e-7);
+    }
+    CHECK(rub.Process(0.125f, spacing, 1.0, 0.0) == -0.5f);
+    rub.Reset();
+    for (int i = 0; i < 7; ++i)
+        rub.Process(0.125f, spacing, 1.0, 0.0);
+    CHECK(rub.Process(0.125f, spacing, 1.0, 0.0) == 0.0f); // corrected crest
+
+    for (double rate : { 0.0, -1.0, 1.0e-300, std::numeric_limits<double>::quiet_NaN() })
+    {
+        rub.Prepare(rate);
+        rub.Reset();
+        CHECK(std::fabs(rub.Process(0.25f, 0.0, 0.0, 1.0) - draws[1]) < 1.0e-7f);
+    }
+}
 
 void QuadratureStaysOnTheUnitCircle()
 {
@@ -489,6 +550,7 @@ void FixedPointSincStepBufferSuppressesAliasing()
 
 int main()
 {
+    StringRubKeepsTextureOnItsOwnClock();
     QuadratureStaysOnTheUnitCircle();
     PolyBlepSawtoothSuppressesAliasing();
     PolyBlampTriangleSmoothsCorner();
