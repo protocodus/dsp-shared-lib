@@ -6,6 +6,7 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Oscillators/Blep.h"
+#include "ProtocodusDSP/Oscillators/Quadrature.h"
 
 #include <cmath>
 #include <complex>
@@ -19,6 +20,39 @@ using namespace protocodus::dsp::oscillators;
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+
+void QuadratureStaysOnTheUnitCircle()
+{
+    using protocodus::dsp::math::Double2;
+    static_assert(alignof(Quadrature<Double2>) <= 8);
+    // Opposite signs and unrelated frequencies exercise both lanes. Also
+    // verify phase after long runs, where a gain test alone can miss drift.
+    const double rates[] { 0.000018375, -0.03519 };
+    const auto dc = Double2::Of(std::cos(rates[0]), std::cos(rates[1]));
+    const auto ds = Double2::Of(std::sin(rates[0]), std::sin(rates[1]));
+    Quadrature<double> scalar[2] { { 1.0, 0.0 }, { 1.0, 0.0 } };
+    Quadrature<Double2> pair { Double2::Splat(1.0), Double2::Splat(0.0) };
+    auto separate = pair;
+    for (int i = 1; i <= 500000; ++i)
+    {
+        pair = RotateQuadrature(pair.cosine, pair.sine, dc, ds);
+        separate = RotateQuadrature<RotationOrder::SeparateProducts>(separate.cosine, separate.sine, dc, ds);
+        for (int lane = 0; lane < 2; ++lane)
+        {
+            auto& phasor = scalar[lane];
+            phasor = RotateQuadrature(phasor.cosine, phasor.sine, dc[lane], ds[lane]);
+            if (i % 1000 != 0) continue;
+            const auto check = [i, step = rates[lane]](double c, double s) {
+                CHECK(std::fabs(c * c + s * s - 1.0) < 1.0e-15);
+                CHECK(std::fabs(c - std::cos(i * step)) < 1.0e-10);
+                CHECK(std::fabs(s - std::sin(i * step)) < 1.0e-10);
+            };
+            check(phasor.cosine, phasor.sine);
+            check(pair.cosine[lane], pair.sine[lane]);
+            check(separate.cosine[lane], separate.sine[lane]);
+        }
+    }
+}
 
 double BesselI0Ref(double x) noexcept
 {
@@ -455,6 +489,7 @@ void FixedPointSincStepBufferSuppressesAliasing()
 
 int main()
 {
+    QuadratureStaysOnTheUnitCircle();
     PolyBlepSawtoothSuppressesAliasing();
     PolyBlampTriangleSmoothsCorner();
     EdgeLevelMatchesInverseSincSquaredTarget();

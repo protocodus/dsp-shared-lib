@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (71 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (72 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -168,6 +168,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Spectral/PartitionedConvolver.h` | Fixed-capacity zero-allocation uniform partitioned overlap-save convolver (`PartitionedConvolver<T, MaxBlockSize, MaxPartitions>`) with runtime `Prepare(blockSize)` and `alignof <= 8` | Maremba `CloseCapture.h`, Binaurel | — |
 | `Waveshapers/AdaaShaper.h` | Tabulated ADAA1/ADAA2 waveshapers (`AdaaTable<MaxSize>`, `Adaa1`/`Adaa1Pair`, `Adaa2`/`Adaa2Pair`, `DroopCompensator`), plus closed-form cancellation-free `Adaa1Algebraic<T>` for `u/sqrt(1+u^2)` with `r = 2 - sqrt(3)` allpass droop compensator and `Double2` SIMD lanes | Retra `Shaper.h`, Unrest `AnalogStage.cpp` | `BassAmp` · Remix, Retra, Trancera, Unrest |
 | `Oscillators/Blep.h` | Analytic 2-sample `PolyBlep`/`PolyBlamp`, 3-tap minimum-phase `1/sinc^2` `EdgeLevel` compensator, 4-point Lagrange `PolyBlep4`, fixed-ring Kaiser-sinc `SincStepBuffer<HalfWidth, Phases>`, and 64-bit fixed-point `FixedPointSincStepBuffer`, whose step table `Tools/generate_blep_table.py` writes and `ProtocodusDSP.BlepTable` holds | Ceres `ceres.cpp`, YouKnow `YouKnowChorus.cpp`, Reboot `StepBuffer.h` | Basstra, Ceres, Electry, Reboot, YouKnow |
+| `Oscillators/Quadrature.h` | Unit-circle rotation with one Newton correction, scalar and paired double precision | Tremulant, church and diffuse room drift, tape transport | Oregana, Churech, Respira, Reelism, Electry, Basstra |
 | `Modal/ModalBank.h` | SoA `lanes=4/8` SIMD modal resonator bank (`ModalBank<MaxModes, Lanes, MaxCoordinates, Outputs>`) with `Float4`/`Double2` execution, optional `strikeShape`/`strikeForce` excitation, x86-64 AVX2/FMA3 runtime dispatch (`HasAvx2Fma`), optional 4-channel quadrature radiation (`Process4`, `RunModesPrecise4`, `SetModeQuadrature`), `RunModesPrecise` Nyquist-tail precision mode, `GroupKind` run-skipping, phase-preserving retune, and `RateInvariantResonatorGain` | Aculyre `ModeBank.h`, Acukoto `ModeBank`, Aculele `AculeleEngine.cpp`, Maremba `DspMath.h` | Maremba |
 
 ## Planned
@@ -294,6 +295,7 @@ C library on this machine.
 | 0.42.0 | Shared deterministic word mixing, xorshift, scalar and four-lane LCG updates, raw SplitMix64 state restoration and clipped two-draw Box–Muller noise (2026-12-12). |
 | 0.43.0 | Added float Cayley rotations with double-precision timing. Grouped angle and clock values by field for the six-pair and eight-pair feedback networks (2026-12-12). |
 | 0.44.0 | Added compact float-only Fast2 and Hiir19 decimation stages. Each allpass cascade shares adjacent input and output history while preserving its original arithmetic and flush cadence. |
+| 0.45.0 | Shared scalar and paired quadrature rotation for modulation. DiffuseRoomSized keeps its original paired arithmetic by default and can match the scalar drift expression at compile time. |
 
 ## References
 

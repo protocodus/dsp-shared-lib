@@ -27,6 +27,7 @@
 
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Oscillators/Quadrature.h"
 
 #if defined(__clang__) || defined(__GNUC__)
 #define PROTOCODUSDSP_CHURCH_ALWAYS_INLINE __attribute__((always_inline))
@@ -1566,11 +1567,9 @@ private:
         for (std::size_t i = 0; i < kLines; ++i) {
             const double ai = static_cast<double>(airIn[i]);
             rmsSum += ai * ai;
-            const double c = driftCos[i] * turnCos[i] - driftSin[i] * turnSin[i];
-            const double s = driftSin[i] * turnCos[i] + driftCos[i] * turnSin[i];
-            const double norm = 1.5 - 0.5 * (c * c + s * s);
-            driftCos[i] = c * norm;
-            driftSin[i] = s * norm;
+            const auto next = oscillators::RotateQuadrature(driftCos[i], driftSin[i], turnCos[i], turnSin[i]);
+            driftCos[i] = next.cosine;
+            driftSin[i] = next.sine;
             offsetStep[i] = (static_cast<float>(driftPeak * driftSin[i]) - offset[i]) * (1.0f / kTurn);
             if (freezeActiveNow) {
                 const double apA = static_cast<double>(freezeMix) * apDepth * driftSin[i];

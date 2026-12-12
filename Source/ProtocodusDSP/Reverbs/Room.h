@@ -18,6 +18,7 @@
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/RandomBits.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Oscillators/Quadrature.h"
 
 #include <array>
 #include <cstddef>
@@ -1455,7 +1456,9 @@ struct DiffuseRoomConfig
 // Reset() is strictly O(1) via valid-horizon tracking.
 // AmpStage also runs at 352.8/384 kHz host rates. Keep the 192 kHz
 // footprint for ordinary users and double the time buffers only there.
-template <int Capacity>
+// The paired default retains the phase trajectory of the capture rooms.
+// Scalar order supports devices voiced with the original scalar drift.
+template <int Capacity, oscillators::RotationOrder DriftOrder = oscillators::RotationOrder::SeparateProducts>
 class DiffuseRoomSized
 {
 public:
@@ -1907,19 +1910,13 @@ private:
 
     void TurnDrift() noexcept
     {
-        const math::Double2 half = math::Double2::Splat(0.5);
-        const math::Double2 threeHalf = math::Double2::Splat(1.5);
         for (int i = 0; i < kLines; i += 2)
         {
-            const math::Double2 dc = math::Double2::Load(driftCos_.data() + i);
-            const math::Double2 ds = math::Double2::Load(driftSin_.data() + i);
-            const math::Double2 tc = math::Double2::Load(turnCos_.data() + i);
-            const math::Double2 ts = math::Double2::Load(turnSin_.data() + i);
-            const math::Double2 c = dc * tc - ds * ts;
-            const math::Double2 s = ds * tc + dc * ts;
-            const math::Double2 norm = threeHalf - half * (c * c + s * s);
-            (c * norm).Store(driftCos_.data() + i);
-            (s * norm).Store(driftSin_.data() + i);
+            const auto next = oscillators::RotateQuadrature<DriftOrder>(
+                math::Double2::Load(driftCos_.data() + i), math::Double2::Load(driftSin_.data() + i),
+                math::Double2::Load(turnCos_.data() + i), math::Double2::Load(turnSin_.data() + i));
+            next.cosine.Store(driftCos_.data() + i);
+            next.sine.Store(driftSin_.data() + i);
         }
     }
 
