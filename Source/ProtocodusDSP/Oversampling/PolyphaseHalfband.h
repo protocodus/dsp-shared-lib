@@ -7,11 +7,12 @@
 //   half-band 2x stage with upsampling, decimation, and denormal flush.
 // - Presets:
 //   * Fast2Halfband2x<Sample>: 2-pole (1+1 allpass) stage used by
-//     Respira/Maremba multi-stage 1x..16x decimators.
+//     multi-stage 1x..16x decimators.
 //   * Elliptic12Halfband2x<Sample>: 12-pole (6+6 allpass) elliptic half-band
 //     (>159 dB stopband from 0.275*Fs_2x to Nyquist, used by TapeMachine).
 //   * Hiir19Halfband2x<Sample>: 19th-order (5+4 allpass) HIIR half-band
 //     (~115 dB rejection above 20 kHz @ 44.1 kHz, ~2.6..6.0 sample group delay).
+// - Compact float stages Fast2Decimator2x and Hiir19Decimator2x (down only).
 // - PolyphaseDecimator<Sample, MaxStages, Stage>: 1x..16x cascaded IIR
 //   decimator with KeepStages() history retention and FlushTiny().
 // - AdaptivePolyphaseOversampler<Sample, Stage>: sample-rate-adaptive 1x/2x/4x
@@ -337,7 +338,7 @@ private:
     Sample dnDelay_ {};
 };
 
-// Lightweight 2-pole (1+1 allpass) polyphase half-band stage (Respira/Maremba).
+// Lightweight 2-pole (1+1 allpass) polyphase half-band stage.
 template <typename Sample = float>
 struct Fast2Halfband2x : PolyphaseHalfband2x<Sample, 1, 1>
 {
@@ -376,6 +377,101 @@ struct Hiir19Halfband2x : PolyphaseHalfband2x<Sample, 5, 4>
     };
 
     Hiir19Halfband2x() noexcept : PolyphaseHalfband2x<Sample, 5, 4>(kCoeffsA, kCoeffsB) {}
+};
+
+// Fixed-coefficient, down-only versions. Fast2 matches the general float
+// stage, including the per-step flush of the stored (not returned) outputs.
+// Keep each pair of input and output histories contiguous for both phases.
+class Fast2Decimator2x
+{
+    using Profile = Fast2Halfband2x<float>;
+
+public:
+    void Reset() noexcept { *this = {}; }
+
+    float Decimate(float even, float odd) noexcept
+    {
+        const float a = static_cast<float>(Profile::kCoeffsA[0]) * (even - y_[0]) + x_[0];
+        const float b = static_cast<float>(Profile::kCoeffsB[0]) * (delay_ - y_[1]) + x_[1];
+        x_ = { even, delay_ };
+        y_ = { math::FlushDenormal(a), math::FlushDenormal(b) };
+        delay_ = odd;
+        return (a + b) * 0.5f;
+    }
+
+    void FlushTiny(double threshold = 1.0e-20) noexcept
+    {
+        const float limit = static_cast<float>(threshold);
+        for (auto& sample : x_) sample = math::FlushTiny(sample, limit);
+        for (auto& sample : y_) sample = math::FlushTiny(sample, limit);
+        delay_ = math::FlushTiny(delay_, limit);
+    }
+
+    bool HasNoSubnormalState() const noexcept
+    {
+        for (float sample : x_) if (math::IsSubnormal(sample)) return false;
+        for (float sample : y_) if (math::IsSubnormal(sample)) return false;
+        return !math::IsSubnormal(delay_);
+    }
+
+private:
+    std::array<float, 2> x_ {}, y_ {};
+    float delay_ = 0.0f;
+};
+
+// Expanded float allpass form with control-rate flushing. Each section's
+// last output is the next section's last input, so N sections need N+1
+// history cells. The extra delayed odd sample aligns the two branches.
+class Hiir19Decimator2x
+{
+    using Profile = Hiir19Halfband2x<float>;
+
+    template <std::size_t N>
+    static float Cascade(float x, const double (&coefficients)[N], std::array<float, N + 1>& history) noexcept
+    {
+        float previous = history[0];
+        history[0] = x;
+        for (std::size_t i = 0; i < N; ++i)
+        {
+            const float a = static_cast<float>(coefficients[i]);
+            const float y1 = history[i + 1];
+            x = a * x + previous - a * y1;
+            history[i + 1] = x;
+            previous = y1;
+        }
+        return x;
+    }
+
+public:
+    void Reset() noexcept { *this = {}; }
+
+    float Decimate(float even, float odd) noexcept
+    {
+        const float a = Cascade(even, Profile::kCoeffsA, even_);
+        const float b = Cascade(delay_, Profile::kCoeffsB, odd_);
+        delay_ = odd;
+        return (a + b) * 0.5f;
+    }
+
+    void FlushTiny(double threshold = 1.0e-20) noexcept
+    {
+        const float limit = static_cast<float>(threshold);
+        for (auto& sample : even_) if (math::Abs(sample) < limit) sample = 0.0f;
+        for (auto& sample : odd_) if (math::Abs(sample) < limit) sample = 0.0f;
+        if (math::Abs(delay_) < limit) delay_ = 0.0f;
+    }
+
+    bool HasNoSubnormalState() const noexcept
+    {
+        for (float sample : even_) if (math::IsSubnormal(sample)) return false;
+        for (float sample : odd_) if (math::IsSubnormal(sample)) return false;
+        return !math::IsSubnormal(delay_);
+    }
+
+private:
+    std::array<float, 6> even_ {};
+    std::array<float, 5> odd_ {};
+    float delay_ = 0.0f;
 };
 
 // Multi-stage 2^n -> 1 IIR polyphase decimator (n = 1..MaxStages, up to 16x).
