@@ -6,6 +6,7 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Filters/AnalogFilter.h"
+#include "ProtocodusDSP/Filters/AxialWave.h"
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Filters/DelayLine.h"
 #include "ProtocodusDSP/Filters/FixedDerivative.h"
@@ -46,6 +47,92 @@ namespace {
 
 constexpr double kRate = 48000.0;
 constexpr double kPi = 3.14159265358979323846;
+
+void AxialWaveResonanceAndPassivity()
+{
+    using filters::AxialWave;
+    using filters::AxialTuning;
+    const auto stringAt = [](double frequency, float loss)
+    {
+        return filters::AxialString { 0.5f, 60.0f, 0.001,
+                                      0.001 * frequency * frequency, 0.0005f, loss };
+    };
+    AxialWave wave;
+    for (double rate : { 8000., 11025., 22050., 44100., 48000., 96000., 192000., 384000. })
+        for (double hz : { 902., 2703., 4400., 5100., 10900., 17000. })
+            for (float loss : { 0.0f, 0.004f, 0.04f, 0.168f, 0.21f })
+                for (auto tuning : { AxialTuning::Iterative, AxialTuning::ExactSingleMode })
+                {
+                    CHECK(wave.Design(rate, stringAt(hz, loss), true, tuning,
+                                      tuning == AxialTuning::Iterative ? 0.0 : 0.1));
+                    CHECK(wave.ringDelay >= 1 && wave.ringDelay < AxialWave::ringSize - 1);
+                    CHECK(std::abs(wave.thiran) < 1.0f);
+                    CHECK(std::abs(wave.roundTrip - rate / hz) < 2.0e-5);
+                    const double a = wave.lossPole, b = wave.lossGain;
+                    CHECK(loss == 0 ? a == 0 && b == 1 : std::abs(a) + b < 1.0);
+                    const double omega = 2.0 * kPi * hz / rate;
+                    const double target = std::exp(-2.0 * kPi * loss);
+                    for (int m = 1; m <= (a != 0 ? 2 : 1); ++m)
+                    {
+                        const double power = b * b / (1.0 - 2.0 * a * std::cos(m * omega) + a * a);
+                        CHECK(std::abs(power - (m == 1 ? target : target * target)) < 1.0e-5);
+                    }
+                    if (omega >= 0.5 * kPi && omega < kPi
+                        && tuning == AxialTuning::ExactSingleMode)
+                    {
+                        const auto z = std::polar(1.0, -omega);
+                        const double c = wave.thiran;
+                        const auto loop = std::pow(z, wave.ringDelay) * (c + z) / (1.0 + c * z);
+                        CHECK(std::abs(loop - 1.0) < 3.0e-6);
+                    }
+                }
+
+    // The full two-mode fit is barely passive here, yet retains DC for
+    // over a second. Enforcing the static leak keeps only the first mode.
+    CHECK(wave.Design(48000, stringAt(2703, 0.168f), true, AxialTuning::Iterative, 0.0));
+    CHECK(wave.lossPole > 0);
+    CHECK(wave.Design(48000, stringAt(2703, 0.168f), true));
+    CHECK(wave.lossPole == 0);
+    CHECK(wave.banded && wave.stride == 8);
+    wave.Process(1.0f, true);
+    for (int i = 0; i < 8192; ++i)
+        CHECK(std::isfinite(wave.Process(0.0f, true)));
+    CHECK(wave.force == 0 && wave.thiranY1 == 0 && wave.lossY1 == 0);
+    CHECK(wave.Process(0.0f, true) == 0);
+
+    // Impulse arrival at the designed integer delay. The allpass supplies
+    // the next sample when the fraction is exactly one sample.
+    wave = AxialWave {};
+    CHECK(wave.Design(12000, stringAt(4000, 0.0f), true));
+    CHECK(!wave.banded && wave.ringDelay == 2 && wave.thiran == 0.0f);
+    for (int i = 0; i < 3 * AxialWave::ringSize; ++i)
+        CHECK(wave.Process(i == 0 ? 1.f : 0.f, true) == (i % 3 == 0 ? 1.f : 0.f));
+    const auto oldIndex = wave.writeIndex;
+    const auto oldRing = wave.ring;
+    CHECK(wave.Design(12000, stringAt(4100, 0.12f), true));
+    CHECK(wave.writeIndex == oldIndex && wave.ring == oldRing);
+
+    wave = AxialWave {};
+    CHECK(wave.Design(12000, stringAt(4000, 0.12f), false));
+    CHECK(wave.lossGain == 0 && !wave.banded);
+    CHECK(wave.Process(1.0f, false) == 1.0f);
+    CHECK(wave.Process(0.0f, false) == wave.lossPole);
+    CHECK(std::abs(wave.force - std::exp(-kPi * 0.12 / 3)) < 1e-7);
+    CHECK(wave.Process(0.0f, false) > 0.0f && wave.writeIndex == 0);
+    wave.force = 0;
+    CHECK(wave.Process(1.e-32f, false) == 0.0f);
+    CHECK(wave.Process<false>(1.e-32f, false) == 1.e-32f);
+    auto invalid = stringAt(4000, 0.04f);
+    const auto stored = wave.lossPole;
+    for (double rate : { 0., -1., 1.e-20, 1.e50, std::numeric_limits<double>::quiet_NaN() })
+        CHECK(!wave.Design(rate, invalid, true));
+    invalid.length = 0;
+    CHECK(!wave.Design(44100, invalid, true));
+    invalid.length = 0.5f;
+    invalid.linearMass = std::numeric_limits<double>::denorm_min();
+    CHECK(!wave.Design(44100, invalid, true));
+    CHECK(wave.lossPole == stored && wave.force == 1.e-32f);
+}
 
 template <int Width>
 void WaveguideTapReadAndInjection()
@@ -3704,6 +3791,7 @@ void Wave1FilterExtensions()
 
 int main()
 {
+    AxialWaveResonanceAndPassivity();
     WaveguideTapReadAndInjection<4>();
     WaveguideTapReadAndInjection<8>();
     WaveguideFretMatchesItsTuning();
