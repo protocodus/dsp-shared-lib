@@ -28,41 +28,54 @@ namespace protocodus::dsp::control {
 
 // Linear ramp from current value to target over an integer number of samples,
 // snapping to the exact target on the final sample.
-struct LinearRamp
+template <typename Sample>
+struct LinearRampT
 {
-    double value = 0.0;
-    double target = 0.0;
-    double step = 0.0;
+    static_assert(std::is_floating_point_v<Sample>, "Expected a floating-point sample");
+
+    Sample value = Sample(0);
+    Sample target = Sample(0);
+    Sample step = Sample(0);
     int remaining = 0;
 
-    void Snap(double v) noexcept
+    void Snap(Sample v) noexcept
     {
         value = v;
         target = v;
-        step = 0.0;
+        step = Sample(0);
         remaining = 0;
     }
 
-    void Aim(double newTarget, int samples) noexcept
+    void Aim(Sample newTarget, int samples) noexcept
     {
         if (samples <= 1)
+            Snap(newTarget);
+        else
+            AimNext(newTarget, samples);
+    }
+
+    // A one-frame event takes effect on the next tick. Several events can
+    // arrive before a tick, so retain the current value until then.
+    void AimNext(Sample newTarget, int samples) noexcept
+    {
+        if (samples <= 0)
         {
             Snap(newTarget);
             return;
         }
         target = newTarget;
         remaining = samples;
-        step = (newTarget - value) / static_cast<double>(samples);
+        step = (newTarget - value) / static_cast<Sample>(samples);
     }
 
-    double Next() noexcept
+    Sample Next() noexcept
     {
         if (remaining <= 0)
             return value;
         if (--remaining == 0)
         {
             value = target;
-            step = 0.0;
+            step = Sample(0);
         }
         else
         {
@@ -73,6 +86,8 @@ struct LinearRamp
 
     bool Settled() const noexcept { return remaining <= 0; }
 };
+
+using LinearRamp = LinearRampT<double>;
 
 // Move toward target at a fixed rate. Reversing a partial fade takes only
 // the steps back from its current value. Use finite values and a nonnegative
