@@ -22,6 +22,7 @@
 #include "ProtocodusDSP/Filters/WaveguideDesign.h"
 #include "ProtocodusDSP/Filters/WaveguideFret.h"
 #include "ProtocodusDSP/Filters/WaveguideLine.h"
+#include "ProtocodusDSP/Filters/WaveguideSplit.h"
 #include "ProtocodusDSP/Filters/WaveguideTap.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Random.h"
@@ -159,6 +160,60 @@ void WaveguideFretMatchesItsTuning()
     }
     track.Reset();
     CHECK(track.Process(zero, wound, -0.5f)[0] == 0.0f);
+}
+
+void WaveguideSplitMovesWithoutLeavingHoles()
+{
+    using Split = filters::WaveguideSplit<128, 8>;
+    static_assert(alignof(Split) <= 8);
+    CHECK(Split::Bound(-1.0) == 8.0 && Split::Bound(256.0) == 208.0);
+    CHECK(Split::Bound(std::numeric_limits<double>::quiet_NaN()) == 8.0);
+    Split split;
+    split.Snap(60.5);
+    CHECK(split.SettledAt(30) && split.LastTap() == 27.0);
+    CHECK(split.NeedsRelocation(33.25, 0.125, 0.5, 0.25));
+    CHECK(!split.NeedsRelocation(33.5, 0.25, 0.5, 0.25));
+    CHECK(!split.NeedsRelocation(153.0, 0.0, 0.0, 0.0));
+    CHECK(split.NeedsRelocation(153.01, 0.0, 0.0, 0.0));
+
+    // A bend inside the deadband uses only the fractional read. A glide
+    // follows the midpoint even for the same target.
+    split.Aim(64.5, 4);
+    CHECK(!split.SettledAt(30) && split.StableLeft() == 30);
+    for (int i = 1; i <= 4; ++i)
+    {
+        split.Advance();
+        CHECK(split.Total() == 60.5 + i && split.Left() == 30);
+    }
+    CHECK(split.SettledAt(30));
+    split.Aim(64.5, 1, true);
+    CHECK(split.StableLeft() == -1 && split.TargetLeft() == 32);
+    split.Advance();
+    CHECK(split.Left() == 31 && !split.SettledAt(31));
+    std::array<float, 128> rail {};
+    split.Reflect(rail, 89, 0.875f);
+    CHECK(rail[127] == 0.875f && rail[0] == 0.875f);
+
+    // Reversing within the deadband must cancel the old target. Shrinking
+    // should write exactly one cell, even after a growth tick.
+    split.Aim(58.5, 2);
+    CHECK(split.TargetLeft() == 29 && split.LastTap() == 26.0);
+    split.Advance();
+    CHECK(split.Left() == 30 && split.Total() == 61.5);
+    split.Reflect(rail, 89, 0.5f);
+    CHECK(rail[127] == 0.5f && rail[0] == 0.875f);
+    split.Advance();
+    CHECK(split.SettledAt(29) && split.TargetTotal() == 58.5);
+
+    split.Aim(100.0, 3);
+    split.Advance();
+    split.Snap(40.0);
+    split.Reflect(rail, 0, -0.5f);
+    CHECK(rail[28] == -0.5f && rail[37] == -0.5f);
+    split.Reset();
+    split.Snap(40.0);
+    split.Reflect(rail, 0, 1.0f);
+    CHECK(rail[28] == 1.0f && rail[37] == -0.5f);
 }
 
 void WaveguideBridgeTracksOnePeriod()
@@ -3485,6 +3540,7 @@ int main()
     WaveguideTapReadAndInjection<4>();
     WaveguideTapReadAndInjection<8>();
     WaveguideFretMatchesItsTuning();
+    WaveguideSplitMovesWithoutLeavingHoles();
     WaveguideBridgeTracksOnePeriod();
     WaveguideBridgeRejectsStaticDeflection();
     WaveguideDamperPlacementAndTuning();
