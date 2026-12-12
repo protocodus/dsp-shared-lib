@@ -49,6 +49,68 @@ double MeasureSineGainDb(double normFreq, int settleSamples, int measureSamples,
     return 20.0 * std::log10(std::fmax(1.0e-12, std::hypot(a, b)));
 }
 
+// Recover the complete high-rate impulse response, including the phases
+// that a single impulse followed by host-rate reads would miss.
+void CheckKaiser31()
+{
+    using Profile = oversampling::Kaiser31;
+    Profile::Decimator<4> mono;
+    Profile::Decimator<4, math::Double2> stereo;
+    for (const int factor : { 2, 4 })
+    {
+        Profile::Prepare(mono, factor);
+        Profile::Prepare(stereo, factor);
+        const int centre = factor * 31;
+        CHECK(mono.TotalTaps() == 2 * centre + 1);
+        CHECK(mono.OutputDelaySamples() == 31.0);
+        CHECK(stereo.OutputDelaySamples() == 31.0);
+        std::vector<double> impulse(static_cast<std::size_t>(2 * centre + 1));
+        for (int phase = 0; phase < factor; ++phase)
+        {
+            mono.Reset();
+            stereo.Reset();
+            for (int frame = 0; frame < 64; ++frame)
+            {
+                double input[4] {};
+                for (int sub = 0; sub < factor; ++sub)
+                {
+                    const double x = (frame == 0 && sub == phase) ? 1.0 : 0.0;
+                    input[sub] = x;
+                    stereo.Push(math::Double2::Of(x, -0.5 * x));
+                }
+                const double tap = mono.Decimate(input);
+                const auto pair = stereo.Output();
+                CHECK(pair[0] == tap && pair[1] == -0.5 * tap);
+                const int lag = frame * factor + factor - 1 - phase;
+                if (lag <= 2 * centre)
+                    impulse[static_cast<std::size_t>(lag)] = tap;
+                else
+                    CHECK(tap == 0.0);
+            }
+        }
+
+        for (int i = 0; i < centre; ++i)
+            CHECK(impulse[i] == impulse[2 * centre - i]);
+        // Zero-phase frequency response at the narrowest design rate.
+        const auto gain = [&](int hz) {
+            const double w = (2.0 * kPi * hz) / (44100.0 * factor);
+            double response = impulse[centre];
+            for (int i = 1; i <= centre; ++i)
+                response += 2.0 * impulse[centre + i] * std::cos(w * i);
+            return std::abs(response);
+        };
+        CHECK(std::abs(gain(0) - 1.0) < 1.0e-14);
+        for (int hz = 0; hz <= 20000; hz += 10)
+            CHECK(std::abs(20.0 * std::log10(gain(hz))) < 0.001);
+        for (int hz = 24100; hz <= 22050 * factor; hz += 10)
+            CHECK(gain(hz) < std::pow(10.0, -90.0 / 20.0));
+    }
+    Profile::Prepare(mono, 1);
+    const double sample = -0.375;
+    CHECK(mono.OutputDelaySamples() == 0.0);
+    CHECK(mono.Decimate(&sample) == sample);
+}
+
 void CheckAlignment()
 {
     static_assert(alignof(oversampling::Fast2Halfband2x<float>) <= 8, "alignment > 8");
@@ -1042,6 +1104,7 @@ void CheckGeneralKaiserDecimators()
 int main()
 {
     CheckAlignment();
+    CheckKaiser31();
     CheckPolyphaseHalfband();
     CheckLinearPhaseHalfband();
     CheckRateBridgeAndResampler();

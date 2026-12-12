@@ -21,6 +21,7 @@
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Random.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
@@ -1727,6 +1728,74 @@ void ThiranAllpassAndPhaseDelay()
     }
 }
 
+void ThiranFractionalPairPreservesFixedDelays()
+{
+    using Pair = filters::ThiranFractionalPair;
+    static_assert(alignof(Pair) <= 8 && sizeof(Pair) <= 96);
+    Pair pair;
+    const std::array<float, 2> zeros {};
+    for (int capacity : { 8192, 16384, 32768 })
+    {
+        // A unit impulse through a lossless allpass has unit energy, DC
+        // gain one and zero autocorrelation at nonzero lags. Its signed
+        // first moment gives the group delay at DC. Add the separate
+        // integer flight time only once, after filtering.
+        for (const auto& delays : {
+                 std::array<float, 2> { -3.0f, 0.010001f },
+                 { 0.99f, 1.0f }, { std::nextafter(1.1f, 0.0f), 1.1f },
+                 { 2.0f, 2.25f }, { 138.22f, 1024.75f },
+                 { 8190.1f, 40000.0f } })
+        {
+            pair.Reset(delays[0], delays[1], capacity);
+            CHECK(!pair.active && pair.Quiet(0.0) && pair.Process(0.0f) == zeros);
+            std::array<double, 2> dc {}, moment {}, energy {}, correlation {}, previous {};
+            for (int n = 0; n < 8192; ++n)
+            {
+                const auto paths = pair.Process(n == 0 ? 1.0f : 0.0f);
+                for (std::size_t i = 0; i < paths.size(); ++i)
+                {
+                    const double y = paths[i];
+                    dc[i] += y;
+                    moment[i] += n * y;
+                    energy[i] += y * y;
+                    correlation[i] += y * previous[i];
+                    previous[i] = y;
+                }
+                if (!pair.active)
+                    break;
+            }
+            CHECK(!pair.active && pair.Quiet(1.0e-30) && pair.Process(0.0f) == zeros);
+            for (std::size_t i = 0; i < delays.size(); ++i)
+            {
+                const double delay = std::min<double>(capacity - 3, std::max(0.0f, delays[i]));
+                CHECK(pair.taps[i].order == (delay >= 1.1 ? 2 : delay > 0.0 ? 1 : 0));
+                CHECK(pair.taps[i].whole == std::max(0.0, std::floor(delay - 1.1)));
+                CHECK(std::fabs(dc[i] - 1.0) < 2.0e-7);
+                CHECK(std::fabs(moment[i] + pair.taps[i].whole - delay) < 1.0e-5);
+                CHECK(std::fabs(energy[i] - 1.0) < 2.0e-7);
+                CHECK(std::fabs(correlation[i]) < 1.0e-7);
+            }
+        }
+    }
+
+    // At exactly one and two samples the allpasses are pure delays.
+    // Even a permissive bound must wait until the last input has left.
+    pair.Reset(1.0f, 2.0f, 8192);
+    CHECK(pair.Process(0.5f) == zeros && !pair.Quiet(1.0));
+    CHECK((pair.Process(0.0f) == std::array<float, 2> { 0.5f, 0.0f }));
+    CHECK(!pair.Quiet(1.0));
+    CHECK((pair.Process(0.0f) == std::array<float, 2> { 0.0f, 0.5f }));
+    CHECK(pair.Quiet(1.0) && !pair.Quiet(0.0));
+
+    // Replacing a path discards both its delayed input and feedback.
+    pair.Process(0.25f);
+    pair.Reset(1.0e-8f, std::numeric_limits<float>::quiet_NaN(), 8192);
+    CHECK(pair.Quiet(0.0) && !pair.active);
+    CHECK((pair.Process(-0.25f) == std::array<float, 2> { -0.25f, -0.25f }));
+    pair.Reset(4.5f, 77.0f, 3);
+    CHECK(pair.taps[0].order == 0 && pair.taps[1].order == 0);
+}
+
 void SecondOrderAllpassDispersion()
 {
     static_assert(alignof(filters::SecondOrderAllpass<float>) <= 8, "SecondOrderAllpass<float> alignment > 8");
@@ -2883,6 +2952,7 @@ int main()
     OnePoleSectionMatchedAndVicanek();
     AnalogFilterDiscretizationAndSettling();
     ThiranAllpassAndPhaseDelay();
+    ThiranFractionalPairPreservesFixedDelays();
     SecondOrderAllpassDispersion();
     StringDispersionMatchesLoopResonances();
     StringDispersionSearchAndFit();

@@ -2199,6 +2199,69 @@ void MatrixInverse()
     CheckInverseResidual<26>(m::Complex(0.75, -0.5));
 }
 
+// Rotate a diagonally dominant tridiagonal system to force successive
+// row swaps. Check both its known solution and the original equations.
+template <std::size_t N>
+void CheckSolveResidual()
+{
+    double matrix[N][N] {}, rhs[N] {}, x[N] {};
+    for (std::size_t i = 0; i < N; ++i)
+    {
+        const std::size_t row = (i + 1) % N;
+        matrix[row][i] = 4.0;
+        if (i > 0)
+            matrix[row][i - 1] = -1.0;
+        if (i + 1 < N)
+            matrix[row][i + 1] = -1.0;
+        rhs[row] = 2.0 * (i + 1) + (i + 1 == N ? N + 1 : 0);
+    }
+    CHECK(m::SolveLinearSystem(matrix, rhs, x, 1.0e-13));
+    constexpr double tolerance = 16.0 * N * std::numeric_limits<double>::epsilon();
+    for (std::size_t i = 0; i < N; ++i)
+    {
+        CHECK(std::fabs(x[i] - (i + 1)) < tolerance);
+        double sum = 0.0;
+        for (std::size_t j = 0; j < N; ++j)
+            sum += matrix[i][j] * x[j];
+        CHECK(std::fabs(sum - rhs[i]) < tolerance);
+    }
+}
+
+void LinearSystem()
+{
+    CheckSolveResidual<3>();
+    CheckSolveResidual<9>();
+
+    // Swapping tied pivots would give 2 * (1/3) instead of 1 - (1/3).
+    const double tied[2][2] { { 1, 1 }, { 1, -2 } };
+    double inPlace[2] { 1, 0 };
+    CHECK(m::SolveLinearSystem(tied, inPlace, inPlace, 0.0));
+    CHECK(inPlace[0] == 1.0 - 1.0 / 3.0 && inPlace[1] == 1.0 / 3.0);
+
+    constexpr double floor = 1.0e-13;
+    double matrix[2][2] { { 1, 0 }, { 0, -floor } };
+    const double rhs[2] { 3, floor };
+    double x[2] {};
+    CHECK(m::SolveLinearSystem(matrix, rhs, x, floor));
+    CHECK(x[0] == 3 && x[1] == -1);
+    matrix[1][1] = -std::nextafter(floor, 0.0);
+    CHECK(!m::SolveLinearSystem(matrix, rhs, x, floor));
+    matrix[1][1] = 0.0;
+    CHECK(!m::SolveLinearSystem(matrix, rhs, x, 0.0));
+    matrix[1][1] = std::numeric_limits<double>::infinity();
+    CHECK(!m::SolveLinearSystem(matrix, rhs, x, floor));
+    matrix[1][1] = std::numeric_limits<double>::quiet_NaN();
+    CHECK(!m::SolveLinearSystem(matrix, rhs, x, floor));
+    CHECK(!m::SolveLinearSystem(tied, rhs, x, -1.0));
+    CHECK(!m::SolveLinearSystem(tied, rhs, x, std::numeric_limits<double>::quiet_NaN()));
+
+    // Back substitution solves the last row before the first overflows.
+    const double small[2][2] { { 0.25, 0 }, { 0, 1 } };
+    const double huge[2] { std::numeric_limits<double>::max(), 2 };
+    CHECK(!m::SolveLinearSystem(small, huge, x, floor));
+    CHECK(x[0] == 3 && x[1] == -1);
+}
+
 void Wave1MathExtensions()
 {
     CHECK(m::Abs(0) == 0 && m::Abs(42) == 42 && m::Abs(-42) == 42);
@@ -2298,6 +2361,7 @@ int main()
     UlpBounds();
     BesselI0AndComplex();
     MatrixInverse();
+    LinearSystem();
     Wave1MathExtensions();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }

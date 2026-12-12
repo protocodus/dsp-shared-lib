@@ -1,13 +1,15 @@
 #pragma once
 
-// First- and second-order Thiran maximally-flat fractional-delay allpass
-// filters in difference form so H(1) = 1 (exact DC preservation) holds even
-// in single-precision float and across live delay retuning. Supports scalar
-// (float, double) and packed SIMD (Float2, Double2) lanes at alignof <= 8.
+// First- and second-order Thiran maximally-flat fractional-delay allpasses.
+// Thiran1 and Thiran2 use difference form to preserve exact DC across live
+// retuning. The fixed taps below keep direct-form feedback in double.
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Simd.h"
+
+#include <array>
+#include <limits>
 
 namespace protocodus::dsp::filters {
 
@@ -197,6 +199,105 @@ struct Thiran2
         y1 = math::FlushDenormal(y);
         return y;
     }
+};
+
+// Split a fixed delay into a whole-sample offset and a causal allpass.
+// The external delay line or arrival queue has capacity samples. Reserve
+// room for the current sample and two predecessors at the longest tap.
+struct ThiranDelayTap
+{
+    int whole = 0, order = 0;
+    double a1 = 0.0, a2 = 0.0;
+    double y1 = 0.0, y2 = 0.0;
+
+    void Reset(double delay, int capacity) noexcept
+    {
+        *this = {};
+        if (capacity <= 3 || !(delay > 1.0e-8))
+            return;
+        delay = math::Min(delay, static_cast<double>(capacity - 3));
+        if (delay >= 1.1)
+        {
+            whole = Thiran2DelayAnchor(delay);
+            order = 2;
+            Thiran2Coefficients(delay - whole, a1, a2);
+        }
+        else
+        {
+            order = 1;
+            a1 = Thiran1Coefficient(delay);
+        }
+    }
+
+    // Apply the integer offset either before reading x0, x1, x2 or when
+    // queueing the returned sample. Preserve the direct-form rounding.
+    float Process(double x0, double x1, double x2) noexcept
+    {
+        double value = x0;
+        if (order == 2)
+            value = a2 * value + a1 * x1 + x2 - a1 * y1 - a2 * y2;
+        else if (order == 1)
+            value = a1 * value + x1 - a1 * y1;
+        y2 = y1;
+        y1 = value;
+        return static_cast<float>(value);
+    }
+};
+
+// Two paths share an input. Run only the fractional sections here and
+// queue each output at taps[i].whole. Only two previous inputs are needed
+// regardless of how far into the future the two outputs will arrive.
+struct ThiranFractionalPair
+{
+    std::array<ThiranDelayTap, 2> taps {};
+    bool active = false;
+
+    void Reset(float first, float second, int capacity) noexcept
+    {
+        taps[0].Reset(first, capacity);
+        taps[1].Reset(second, capacity);
+        active = false;
+        remaining_ = 0;
+        x1_ = x2_ = 0.0f;
+    }
+
+    bool Quiet(double bound) const noexcept
+    {
+        if (remaining_ != 0)
+            return false;
+        for (const auto& tap : taps)
+            if (!(math::Abs(tap.y1) <= bound && math::Abs(tap.y2) <= bound))
+                return false;
+        return true;
+    }
+
+    std::array<float, 2> Process(float source) noexcept
+    {
+        if (source != 0.0f)
+        {
+            active = true;
+            remaining_ = 3;
+        }
+        if (!active)
+            return {};
+        const std::array<float, 2> paths { taps[0].Process(source, x1_, x2_),
+                                           taps[1].Process(source, x1_, x2_) };
+        x2_ = x1_;
+        x1_ = source;
+        if (remaining_ > 0)
+            --remaining_;
+        // Once the last input has passed, the absolute feedback sum is
+        // below one in both operating bands. Neither state can grow back
+        // into a nonzero float after the pair has crossed this bound.
+        constexpr double silent = 0.25 * std::numeric_limits<float>::denorm_min();
+        if (Quiet(silent))
+            active = false;
+        return paths;
+    }
+
+private:
+    int remaining_ = 0;
+    float x1_ = 0.0f, x2_ = 0.0f;
 };
 
 } // namespace protocodus::dsp::filters
