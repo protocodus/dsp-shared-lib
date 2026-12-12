@@ -1869,6 +1869,19 @@ void CheckMaximumOutputLevelT27()
 // steps and a NaN; the machine holds an infinity and a NaN at its input.
 void CheckOverdriveT28()
 {
+    // Subdivision must reach the requested field even when the
+    // unbounded step count would overflow int. The quiet lane must
+    // finish exactly as it would without the overload next door.
+    auto pair = MakePair(TapeFormulation::Flux250, HysteresisSolver::Nr4);
+    auto reference = pair;
+    for (double input : {1.0e12, -1.0e12, 0.0})
+    {
+        const auto output = pair.Process(Double2::Of(input, 0.125));
+        const auto clean = reference.Process(Double2::Of(0.0, 0.125));
+        CHECK(pair.hPrev[0] == input * pair.driveScale);
+        CHECK(std::isfinite(output[0]) && output[1] == clean[1]);
+    }
+
     math::Random random(5);
     for (TapeFormulation formulation : { TapeFormulation::Flux185, TapeFormulation::Flux510 })
         for (double bias : { -1.0, 0.0, 1.0 })

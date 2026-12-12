@@ -430,8 +430,13 @@ struct HysteresisPair
 private:
     static int PartsFor(double span) noexcept
     {
-        const int parts = static_cast<int>(span / kMaxFieldStep) + 1;
-        return parts < kMaxParts ? parts : kMaxParts;
+        // A finite overload can span trillions of field steps (T28).
+        // Bound the count before converting it to an integer.
+        if (!(span > 0.0))
+            return 1;
+        if (span >= (kMaxParts - 1) * kMaxFieldStep)
+            return kMaxParts;
+        return static_cast<int>(span / kMaxFieldStep) + 1;
     }
 
     // One step of the field to h.
