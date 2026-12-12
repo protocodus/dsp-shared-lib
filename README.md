@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (78 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (79 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -132,6 +132,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Filters/SecondOrderAllpass.h` | Difference-form 2nd-order dispersion allpass `SecondOrderAllpass<T>` (`float`, `double`, `Float2`, `Double2`) with exact `H(1) = 1` across retuning, `MulAdd`-safe `Double2` `ProcessPair`, plus `SecondOrderAllpassCoefficients`, `SecondOrderAllpassBasis` and `SecondOrderAllpassPhase` | Aculele `SecondOrderAllpass` | `SpringReverb` · Aculele, Aculyre, Acustra |
 | `Filters/WaveguideLine.h` | `WaveguideLineTuning` holds fixed phase terms while solving a Thiran delay. `WaveguideLineTap` selects the same tap at setup and playback. `WaveguideHistory` handles pending plucks, energy windows and bounded clears on caller-owned rings. |
 | `Filters/WaveguideSplit.h` | Moving split between integer and fractional string rails | Basstra, Electry | Basstra, Electry |
+| `Filters/WaveguideStorage.h` | Rate-sized delay history and two-plane contact packets | Acustra, Aculele | Acustra, Aculele |
 | `Filters/WaveguideDesign.h` | Fit a loop filter to three decay times and winding loss. Fit the dispersion allpasses against the partials at the operating rate. | Electry and Basstra | Electry and Basstra (instrument repositories) |
 | `Filters/WaveguideFret.h` | Two-plane fret loss, winding memory and dispersion | Basstra, Electry | Basstra, Electry |
 | `Filters/WaveguideDamper.h` | Resistive point and distributed string contacts, damped-pole phase compensation, gain ramps and two-plane scattering | BassString and StratString | Basstra, Electry |
@@ -309,6 +310,7 @@ C library on this machine.
 | 0.50.0 | Shared the sliding fingertip excitation from Basstra and Electry. `StringRub` preserves winding phase through the Nyquist fade and keeps skin texture on the same timeline at different sample rates. |
 | 0.51.0 | Paired the two transverse planes of the string in `WaveguideFret`. The termination and phase calculation use the same loss and dispersion parameters. State refits preserve steady velocity on large pitch changes. |
 | 0.52.0 | Shared `WaveguideSplit` for two-rail retuning, including read bounds, bend reversals, exact ramp endpoints and writes to skipped cells on growth. |
+| 0.53.0 | Shared active string histories and pending arrival queues. A voice handoff copies only pending packets, including when a shorter active ring wraps. |
 
 ## References
 
