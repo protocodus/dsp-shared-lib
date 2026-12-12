@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (81 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (82 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -139,6 +139,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Filters/WaveguideFret.h` | Two-plane fret loss, winding memory and dispersion | Basstra, Electry | Basstra, Electry |
 | `Filters/WaveguideDamper.h` | Resistive point and distributed string contacts, damped-pole phase compensation, gain ramps and two-plane scattering | BassString and StratString | Basstra, Electry |
 | `Filters/WaveguideBridge.h` | Bridge reflection, running period means, DC removal and energy-driven string stretch on two planes | BassString and StratString | Basstra, Electry |
+| `Filters/WaveguideContact.h` | Fractional hand placement and relaxing velocity contact | Acustra, Aculele | Acustra, Aculele |
 | `Filters/WaveguideTap.h` | Four- and eight-sample spatial taps on counter-propagating rails, paired pickup reads and collocated injection | BassString and StratString | Basstra, Electry |
 | `Filters/StringDispersion.h` | `DesignStringDispersion` chooses the stage count and extends the fit with up to four pole pairs. `SearchFirstOrderDispersion` bounds the coarse and fine coefficient search. `StringDispersionErrors` evaluates tuning errors in cents. `FitStringDispersion` refines a caller-seeded cascade and reuses derivatives on damping retries. `StringDispersionCollocation` matches a fractional read and one allpass at three frequencies. | Aculyre, Acukoto, Acustra, Aculele | Acukoto, Aculele, Aculyre, Acustra |
 | `Filters/StringLoss.h` | Waveguide string HF loss sections: `DesignBendingLoss` (20/160 dB/s collocation), `DesignConstantLoss` (two-relaxation passive fit + `airRoot` + optional `viscous`), `UnitDcSection<T>` (`float`, `double`, `Float2`, `Double2`) with exact `H(1) = 1`, and `MulAdd`/`MulSub`-safe `Double2` `ProcessPair` | Aculele & Aculyre `bendingLossSection` / `constantLossSection` / `UnitDcSection`, Acukoto `viscous` loss | `StringDispersion` · Acukoto, Aculele, Aculyre, Acustra |
@@ -315,6 +316,7 @@ C library on this machine.
 | 0.53.0 | Shared active string histories and pending arrival queues. A voice handoff copies only pending packets, including when a shorter active ring wraps. |
 | 0.54.0 | Shared the contact projection, aligned release and energy bound for a replucked string. The sparse contact solver accumulates coincident weights in one pass. |
 | 0.55.0 | Shared longitudinal string waves, two-mode loss with stored-coefficient checks and host-rate saddle force. |
+| 0.56.0 | Shared fractional hand contact with power-normalized taps, passive velocity scattering and smooth withdrawal. |
 
 ## References
 
