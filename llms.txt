@@ -1,6 +1,6 @@
-# Protocodus DSP (`v0.54.0`)
+# Protocodus DSP (`v0.55.0`)
 
-> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 80 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
+> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 81 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
 Before writing custom math, filters, limiters, circuit solvers, tubes, amps, speakers, mics, rooms, or tape models, check this index and `Docs/CATALOG.md`.
 
@@ -61,6 +61,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Math/Simd.h`: `Double2`, `Float2`, `Float2Fast` (no width barrier), `Float4`, `Int4`, `UInt4`, comparisons + `Select`, `ToInt4`/`ToFloat4`, scalar-broadcast ops, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `Copysign`, `FlushDenormal`, NaN-zeroing `FlushTiny`, `AnyMagBitsExceed`, `Sanitize`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `SwapPairs`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom`, `TanhFast`, `Tanh`, `TanhEstrin`, `Exp2`, `Exp`, `Log`, `Log2`, `Log2Fast`, `Atan`, `DecibelsToGain`, `GainToDecibels`.
 - **`Filters/`** (`protocodus::dsp::filters`)
   - `Filters/AnalogFilter.h`: `AnalogFilter<MaxOrder>` (continuous `b(s)/a(s)` bilinear discretizer for orders up to 3 with `matchHz` prewarp, configurable `maxNormalizedHz`, `Follow`, `Settled()`, denormal flush).
+  - `Filters/AxialWave.h`: `AxialWave` designs a passive longitudinal string ring from `AxialString` and processes stretch increments. `AxialTuning` selects the phase fit near Nyquist.
   - `Filters/Biquad.h`: `Biquad`, `BiquadPair`, `BiquadCascade2` (`Double2` serial 2x), `BiquadCascade4` (`Float4` serial 4x) with zero-latency in-place `ProcessBlock` (~2x speedup over scalar chains), `Shape` (`HighPass`, `LowPass`, `BandPass`, `BandPassConstSkirt`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `DesignResonator`.
   - `Filters/DelayLine.h`: `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `Lagrange7TapPair`, `DelayInterpolation`, `DelayLine<T, Capacity>` (`float`, `double`, `Double2`), `KaiserSincTable<Taps, Phases>`, `CrossfadeTap`.
   - `Filters/FixedDerivative.h` computes a fractional-delay difference in `FixedDerivative<MaxDelaySamples>`. Supply a rate ratio to `Process`, `ProcessAcrossRelease` or `ProcessAcrossStep`.

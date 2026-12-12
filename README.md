@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (80 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (81 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -123,6 +123,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Amps/PowerAmp.h` | a push-pull power amp from its phase inverter to the speaker, solved as one circuit with its feedback, presence and grid blocking, the output transformer and a speaker or resistive load (including Helmholtz bass-reflex ports), on a supply that sags by the rectifier's own law, biased as a technician biases it; `HotRodDeluxe()`, `British50()` (2x EL34), `California100()` (4x 6L6GC), `BassTubeStudioDesign()`, and `BassRockStackDesign()` | new | `BassAmp`, `AmpRig` |
 | `Amps/BassAmp.h` | `BassAmplifier`: `TubeStudio` (6SL7 octal preamp + 2x 6L6GC `PushPullAmp`), `RockStack` (12AX7 + 12AU7 driver + 6x 6550 `PushPullAmp`), and `SolidPunch` (ADAA1 algebraic JFET + RMS optical/VCA compressor) with `LinearCircuit` passive James Bass/Treble tone stack, state-preserving EQ/Contour (`SetCoefficients`), phase-aligned 125 Hz Linkwitz-Riley sub blend, separate idle snapshots, and ported loudspeaker coupling | Basstra's `BassAmp` | `AmpRig` |
 | `Filters/AnalogFilter.h` | `AnalogFilter<MaxOrder>`: continuous `b(s)/a(s)` bilinear discretizer for orders up to 3 with `matchHz` prewarp (configurable `maxNormalizedHz`), `Follow` wire-tracking, settled-tail detection, and denormal flush | Press78 `AnalogFilter.h`, Ceres `ExpressionNetwork` | Press78, Remit |
+| `Filters/AxialWave.h` | Longitudinal string resonance, passive loss and filtered force | Acustra, Aculele | Acustra, Aculele |
 | `Filters/Biquad.h` | `Biquad`, `BiquadPair` (`Double2`), and staggered-wavefront serial cascades `BiquadCascade2` (`Double2`) & `BiquadCascade4` (`Float4`) with zero added latency, in-place block processing, denormal-safe tails, and prewarped cookbook designs (`Shape::BandPassConstSkirt`, `DesignResonator`). `SetCoefficients`/`SetBoth` preserve delay state; `DesignPeakFromAmplitude`/`DesignShelfFromAmplitude` retain poles at 0 dB | Keyra's `PianoModel.cpp`, Respira, Maremba | `BassAmp`, `Microphone`, `SpringReverb`, `Radiation`, `TapeLoss`, `TapeMachine`, `TapeTransport` · Aculele, Acustra, Basstra, Electry, Keyra, Maremba, Reform, Remit, Respira, Retra |
 | `Filters/DelayLine.h` | Paired float-ring reader (`Lagrange7TapPair`), fixed-storage power-of-two delay line (`DelayLine<T, Capacity>`) supporting `float`, `double`, and `Double2`, free fractional polynomial interpolators (`InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, plus `Lagrange3Weights`/`Lagrange7Weights`), `KaiserSincTable<Taps, Phases>`, and smoothstep integer `CrossfadeTap` | Retra, Binaurel, Basstra, Electry, Oregana, YouKnow | `FixedDerivative`, `TapeTransport` · Basstra, Binaurel, Churech, Electry, Oregana, Respira, Retra, YouKnow |
 | `Filters/FixedDerivative.h` | Finite difference over a fixed reference period, with fractional delay and separate history corrections for releases and steps. | Acustra, Aculele | Acustra, Aculele |
@@ -313,6 +314,7 @@ C library on this machine.
 | 0.52.0 | Shared `WaveguideSplit` for two-rail retuning, including read bounds, bend reversals, exact ramp endpoints and writes to skipped cells on growth. |
 | 0.53.0 | Shared active string histories and pending arrival queues. A voice handoff copies only pending packets, including when a shorter active ring wraps. |
 | 0.54.0 | Shared the contact projection, aligned release and energy bound for a replucked string. The sparse contact solver accumulates coincident weights in one pass. |
+| 0.55.0 | Shared longitudinal string waves, two-mode loss with stored-coefficient checks and host-rate saddle force. |
 
 ## References
 
