@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.50.0`)
+# Protocodus DSP Catalog (`v0.51.0`)
 
-Reference guide for choosing, placing, and integrating the 76 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 77 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -40,6 +40,7 @@ Reference guide for choosing, placing, and integrating the 76 headers across 19 
 | Tune one round trip with a variable Thiran delay | `Filters/WaveguideLine.h` | `WaveguideLineTuning` keeps filter lag and bridge reflection fixed during bisection. Use `WaveguideLineTap` with the same crossover in the reader. |
 | Add a pluck and clear only reachable wave history | `Filters/WaveguideLine.h` | `WaveguideHistory<Capacity>` uses the logical power-of-two capacity, excluding padding. `AddFirstTrip` takes the original double wave and an energy function. Each `Consume` clears one arrival. On reset `Clear` discards pending slots at the old cursor before rewinding. |
 | Three measured decay times plus winding loss and stiff-string partial spacing | `Filters/WaveguideDesign.h` | `DesignWaveguideLoss`, `FitWaveguideDispersion` |
+| Matched fret termination and tuning, including state transfer on refits | `Filters/WaveguideFret.h` | `WaveguideFret<Sections, Bypass>`, `WrapBypass` |
 | Two-plane waveguide mute with fractional contact and tuning correction | `Filters/WaveguideDamper.h` | `WaveguideDamper` |
 | Period-energy measurement and feedback at a rigid saddle | `Filters/WaveguideBridge.h` | `WaveguideBridge<ControlPeriod>` |
 | Point forces and magnetic pickup apertures on two circular rails per plane | `Filters/WaveguideTap.h` | `WaveguideTap<4>`, `WaveguideTap<8>` |

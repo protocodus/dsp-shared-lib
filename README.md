@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (76 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (77 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -132,6 +132,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Filters/SecondOrderAllpass.h` | Difference-form 2nd-order dispersion allpass `SecondOrderAllpass<T>` (`float`, `double`, `Float2`, `Double2`) with exact `H(1) = 1` across retuning, `MulAdd`-safe `Double2` `ProcessPair`, plus `SecondOrderAllpassCoefficients`, `SecondOrderAllpassBasis` and `SecondOrderAllpassPhase` | Aculele `SecondOrderAllpass` | `SpringReverb` · Aculele, Aculyre, Acustra |
 | `Filters/WaveguideLine.h` | `WaveguideLineTuning` holds fixed phase terms while solving a Thiran delay. `WaveguideLineTap` selects the same tap at setup and playback. `WaveguideHistory` handles pending plucks, energy windows and bounded clears on caller-owned rings. |
 | `Filters/WaveguideDesign.h` | Fit a loop filter to three decay times and winding loss. Fit the dispersion allpasses against the partials at the operating rate. | Electry and Basstra | Electry and Basstra (instrument repositories) |
+| `Filters/WaveguideFret.h` | Two-plane fret loss, winding memory and dispersion | Basstra, Electry | Basstra, Electry |
 | `Filters/WaveguideDamper.h` | Resistive point and distributed string contacts, damped-pole phase compensation, gain ramps and two-plane scattering | BassString and StratString | Basstra, Electry |
 | `Filters/WaveguideBridge.h` | Bridge reflection, running period means, DC removal and energy-driven string stretch on two planes | BassString and StratString | Basstra, Electry |
 | `Filters/WaveguideTap.h` | Four- and eight-sample spatial taps on counter-propagating rails, paired pickup reads and collocated injection | BassString and StratString | Basstra, Electry |
@@ -303,6 +304,7 @@ C library on this machine.
 | 0.48.0 | Shared four- and eight-sample spatial taps. Paired pickup reads transpose four contiguous rails while preserving accumulation order. Circular boundaries use masked indices. |
 | 0.49.0 | Added `LinearRampT<float>` for single-precision controls and `AimNext` for one-sample retargets. `LinearRamp` retains double precision and the existing snap behavior. |
 | 0.50.0 | Shared the sliding fingertip excitation from Basstra and Electry. `StringRub` preserves winding phase through the Nyquist fade and keeps skin texture on the same timeline at different sample rates. |
+| 0.51.0 | Paired the two transverse planes of the string in `WaveguideFret`. The termination and phase calculation use the same loss and dispersion parameters. State refits preserve steady velocity on large pitch changes. |
 
 ## References
 

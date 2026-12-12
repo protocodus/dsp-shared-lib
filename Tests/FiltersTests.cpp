@@ -20,6 +20,7 @@
 #include "ProtocodusDSP/Filters/WaveguideBridge.h"
 #include "ProtocodusDSP/Filters/WaveguideDamper.h"
 #include "ProtocodusDSP/Filters/WaveguideDesign.h"
+#include "ProtocodusDSP/Filters/WaveguideFret.h"
 #include "ProtocodusDSP/Filters/WaveguideLine.h"
 #include "ProtocodusDSP/Filters/WaveguideTap.h"
 #include "ProtocodusDSP/Math/Builtins.h"
@@ -101,6 +102,63 @@ void WaveguideTapReadAndInjection()
             CHECK(std::fabs(tap.ReadLeft(lb, l) - bl) < 2e-7);
         }
     }
+}
+
+void WaveguideFretMatchesItsTuning()
+{
+    using Pair = math::Float2Fast;
+    using Fret = filters::WaveguideFret<4, filters::WrapBypass::Track>;
+    static_assert(alignof(Fret) <= 8 && sizeof(Fret) == 14 * sizeof(float));
+    Fret fret;
+    constexpr double omega = 0.075;
+    const auto z = std::polar(1.0, -omega);
+    constexpr float a = -0.5f;
+    for (float wrap : { 0.0f, 0.75f })
+    {
+        const filters::WaveguideLoss loss { 0.625f, 0.125f, -0.25f, wrap };
+        fret.Reset();
+        std::complex<double> measured {};
+        for (int n = 0; n < 512; ++n)
+        {
+            const float x = n == 0 ? 1.0f : 0.0f;
+            const auto y = fret.Process(Pair::Of(x, -0.5f * x), loss, a);
+            CHECK(std::fabs(y[1] + 0.5f * y[0]) < 1.0e-7f);
+            measured += static_cast<double>(y[0]) * std::polar(1.0, -omega * n);
+        }
+        const auto expected = 0.625 * (1.0 + 0.125 * z) / (1.0 - 0.25 * z)
+                            * (1.0 - wrap) / (1.0 - static_cast<double>(wrap) * z)
+                            * std::pow((z - 0.5) / (1.0 - 0.5 * z), 4);
+        CHECK(std::abs(measured - expected) < 1.0e-6);
+        CHECK(std::abs(Fret::PhaseDelay(omega, std::sin(omega), std::cos(omega), loss, a)
+                     + std::arg(expected) / omega) < 1.0e-10);
+    }
+
+    // An impulse during bypass distinguishes a live winding pole from
+    // retained history. One section at zero is exactly one sample of delay.
+    const filters::WaveguideLoss plain { 1.0f, 0.0f, 0.0f, 0.0f };
+    const filters::WaveguideLoss wound { 1.0f, 0.0f, 0.0f, 0.5f };
+    const auto zero = Pair::Splat(0.0f), excitation = Pair::Of(1.0f, -0.25f);
+    filters::WaveguideFret<1, filters::WrapBypass::Track> track;
+    filters::WaveguideFret<1, filters::WrapBypass::Hold> hold;
+    track.Process(excitation, plain, 0.0f);
+    hold.Process(excitation, plain, 0.0f);
+    track.Scale(0.5f);
+    CHECK(track.Process(zero, wound, 0.0f)[0] == 0.5f);
+    CHECK(hold.Process(zero, wound, 0.0f)[0] == 1.0f);
+    CHECK(track.Process(zero, wound, 0.0f)[1] == -0.0625f);
+    CHECK(hold.Process(zero, wound, 0.0f)[1] == 0.0f);
+
+    for (float next : { -0.75f, -0.49f, -0.46875f, 0.0f })
+    {
+        track.Reset();
+        track.Process(excitation, plain, -0.5f);
+        track.Refit(-0.5f, next, 0.03125);
+        const auto y = track.Process(zero, plain, next);
+        const float carry = next == 0.0f ? 0.5f : 1.0f;
+        CHECK(std::fabs(y[0] - (1.0f - next * next) * carry) < 1.0e-6f);
+    }
+    track.Reset();
+    CHECK(track.Process(zero, wound, -0.5f)[0] == 0.0f);
 }
 
 void WaveguideBridgeTracksOnePeriod()
@@ -3426,6 +3484,7 @@ int main()
 {
     WaveguideTapReadAndInjection<4>();
     WaveguideTapReadAndInjection<8>();
+    WaveguideFretMatchesItsTuning();
     WaveguideBridgeTracksOnePeriod();
     WaveguideBridgeRejectsStaticDeflection();
     WaveguideDamperPlacementAndTuning();
