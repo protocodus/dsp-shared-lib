@@ -1,4 +1,4 @@
-# Protocodus DSP Catalog (`v0.57.0`)
+# Protocodus DSP Catalog (`v0.58.0`)
 
 Reference guide for choosing, placing, and integrating the 83 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
@@ -42,7 +42,7 @@ Reference guide for choosing, placing, and integrating the 83 headers across 19 
 | Difference-form 2nd-order dispersion allpass with exact `H(1) = 1` across retuning | `Filters/SecondOrderAllpass.h` | `SecondOrderAllpass<T>`, `ProcessPair`, `SecondOrderAllpassCoefficients`, `SecondOrderAllpassBasis`, `SecondOrderAllpassPhase` |
 | Tune one round trip with a variable Thiran delay | `Filters/WaveguideLine.h` | `WaveguideLineTuning` keeps filter lag and bridge reflection fixed during bisection. Use `WaveguideLineTap` with the same crossover in the reader. |
 | Retune two-rail strings without holes or stale bend targets | `Filters/WaveguideSplit.h` | `WaveguideSplit<Capacity, LeftOffset>` |
-| Ring storage and pending wave transfers for repeated plucks | `Filters/WaveguideStorage.h` | `ActiveDelayHistory`, `WaveguideArrivals` |
+| Ring storage and pending wave transfers for repeated plucks | `Filters/WaveguideStorage.h` | `ActiveDelayHistory`, `WaveguideTravel`, `WaveguideArrivals` |
 | Add a pluck and clear only reachable wave history | `Filters/WaveguideLine.h` | `WaveguideHistory<Capacity>` uses the logical power-of-two capacity, excluding padding. `AddFirstTrip` takes the original double wave and an energy function. Each `Consume` clears one arrival. On reset `Clear` discards pending slots at the old cursor before rewinding. |
 | Three measured decay times plus winding loss and stiff-string partial spacing | `Filters/WaveguideDesign.h` | `DesignWaveguideLoss`, `FitWaveguideDispersion` |
 | Matched fret termination and tuning, including state transfer on refits | `Filters/WaveguideFret.h` | `WaveguideFret<Sections, Bypass>`, `WrapBypass` |

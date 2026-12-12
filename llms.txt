@@ -1,4 +1,4 @@
-# Protocodus DSP (`v0.57.0`)
+# Protocodus DSP (`v0.58.0`)
 
 > Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 83 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
@@ -73,7 +73,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Filters/SecondOrderAllpass.h`: `SecondOrderAllpass<T>` (`float`, `double`, `Float2`, `Double2`, exact `H(1) = 1`), `ProcessPair` (`MulAdd` `Double2`), `SecondOrderAllpassCoefficients`, `SecondOrderAllpassBasis`, `SecondOrderAllpassPhase`.
   - `Filters/WaveguideLine.h` solves a fixed-frequency line delay (`WaveguideLineTuning`, `WaveguideLineTap`) and handles first-trip waves and bounded clears in caller-owned rings (`WaveguideHistory`).
   - `Filters/WaveguideSplit.h`: `WaveguideSplit<Capacity, LeftOffset>` steers the integer and fractional delays of a two-rail string through bends and glides. Advance once per sample and reflect once per plane.
-  - `Filters/WaveguideStorage.h`: `ActiveDelayHistory` stores a rate-sized power-of-two prefix. `WaveguideArrivals` copies, clears or hands off pending contact packets in at most two spans per plane.
+  - `Filters/WaveguideStorage.h`: `ActiveDelayHistory` stores a rate-sized power-of-two prefix. `WaveguideTravel` shares a circular input between fixed direct and reflected Thiran taps. `WaveguideArrivals` copies, clears or hands off pending contact packets in at most two spans per plane.
   - `Filters/WaveguideDesign.h` fits three decay times and winding loss (`DesignWaveguideLoss`) and stiff-string partials (`FitWaveguideDispersion`).
   - `Filters/WaveguideFret.h`: `WaveguideFret<Sections, Bypass>` applies paired loss, winding and allpass sections. `PhaseDelay` gives their delay in samples. `WrapBypass` tracks or holds the winding state.
   - `Filters/WaveguideDamper.h`: `WaveguideDamper::Place` returns the absorption for a physical contact. Choose `SetTarget` and `Advance` timing in the model. `PhaseDelay` takes the live or target amount. `Scatter` updates both planes of four circular rails in place.
