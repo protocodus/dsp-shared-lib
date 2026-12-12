@@ -2198,6 +2198,42 @@ void Lagrange3AndLagrange7Interpolation()
         }
     }
 
+    // A modulating pair, including repeated positions, one moving side,
+    // unrelated ring wraps and exact integer taps. Use the independent
+    // Lagrange basis product rather than the paired coefficient builder.
+    {
+        filters::Lagrange7TapPair tap;
+        static_assert(alignof(decltype(tap)) <= 8, "tap alignment exceeds 8 bytes");
+        std::array<float, 32> a {}, b {};
+        for (std::size_t k = 0; k < a.size(); ++k)
+        {
+            a[k] = static_cast<float>(std::sin(0.39 * k));
+            b[k] = static_cast<float>(std::cos(1.7 * k));
+        }
+        for (int n = 0; n < 128; ++n)
+        {
+            const double x = 3.0 + (n / 2 % 23) * 1.07, y = 27.0 - (n / 7 % 17) * 1.4;
+            const auto reference = [n](const auto& data, double delay) {
+                const int base = static_cast<int>(delay) - 3;
+                double sum = 0.0;
+                for (int k = 0; k < 8; ++k)
+                {
+                    double w = 1.0;
+                    for (int j = 0; j < 8; ++j)
+                        if (j != k)
+                            w *= (delay - base - j) / (k - j);
+                    sum += w * data[static_cast<std::size_t>((n - base - k) & 31)];
+                }
+                return sum;
+            };
+            const auto v = tap.Read(a, b, n, x, y);
+            CHECK(std::fabs(v[0] - reference(a, x)) < 4e-7);
+            CHECK(std::fabs(v[1] - reference(b, y)) < 4e-7);
+        }
+        const auto ends = tap.Read(a, b, 0, std::numeric_limits<double>::quiet_NaN(), 1e30);
+        CHECK(ends[0] == a[29] && ends[1] == b[5]);
+    }
+
     // 3. DelayLine ReadLagrange3 / ReadLagrange7 scalar & Double2 parity.
     filters::DelayLine<double, 32> lineD;
     filters::DelayLine<math::Double2, 32> lineD2;

@@ -107,27 +107,9 @@ inline T InterpolateLagrange5(T ym2, T ym1, T y0, T y1, T y2, T y3, T t) noexcep
 
 // Seventh-order (8-point) Lagrange interpolation weights for t in [0, 1] inside
 // the middle interval [y3, y4] (equivalent to u = 3 + t over indices 0..7).
-inline void Lagrange7Weights(double t, double (&w)[8]) noexcept
-{
-    constexpr double kInvFact[8] {
-        -1.0 / 5040.0, 1.0 / 720.0, -1.0 / 240.0, 1.0 / 144.0,
-        -1.0 / 144.0,  1.0 / 240.0, -1.0 / 720.0,  1.0 / 5040.0
-    };
-    const double u = 3.0 + t;
-    double left[8] {};
-    double right[8] {};
-    left[0] = 1.0;
-    for (int k = 1; k < 8; ++k)
-        left[k] = left[k - 1] * (u - static_cast<double>(k - 1));
-    right[7] = 1.0;
-    for (int k = 6; k >= 0; --k)
-        right[k] = right[k + 1] * (u - static_cast<double>(k + 1));
-    for (int k = 0; k < 8; ++k)
-        w[k] = left[k] * right[k] * kInvFact[k];
-}
-
+namespace detail {
 template <typename T>
-inline T InterpolateLagrange7(T y0, T y1, T y2, T y3, T y4, T y5, T y6, T y7, T t) noexcept
+inline void Lagrange7Coefficients(T t, T (&w)[8]) noexcept
 {
     constexpr double kInvFact[8] {
         -1.0 / 5040.0, 1.0 / 720.0, -1.0 / 240.0, 1.0 / 144.0,
@@ -142,15 +124,78 @@ inline T InterpolateLagrange7(T y0, T y1, T y2, T y3, T y4, T y5, T y6, T y7, T 
     right[7] = math::detail::Splat<T>(1.0);
     for (int k = 6; k >= 0; --k)
         right[k] = right[k + 1] * (u - math::detail::Splat<T>(static_cast<double>(k + 1)));
-    return (left[0] * right[0] * math::detail::Splat<T>(kInvFact[0])) * y0
-         + (left[1] * right[1] * math::detail::Splat<T>(kInvFact[1])) * y1
-         + (left[2] * right[2] * math::detail::Splat<T>(kInvFact[2])) * y2
-         + (left[3] * right[3] * math::detail::Splat<T>(kInvFact[3])) * y3
-         + (left[4] * right[4] * math::detail::Splat<T>(kInvFact[4])) * y4
-         + (left[5] * right[5] * math::detail::Splat<T>(kInvFact[5])) * y5
-         + (left[6] * right[6] * math::detail::Splat<T>(kInvFact[6])) * y6
-         + (left[7] * right[7] * math::detail::Splat<T>(kInvFact[7])) * y7;
+    for (int k = 0; k < 8; ++k)
+        w[k] = left[k] * right[k] * math::detail::Splat<T>(kInvFact[k]);
 }
+} // namespace detail
+
+inline void Lagrange7Weights(double t, double (&w)[8]) noexcept
+{
+    detail::Lagrange7Coefficients(t, w);
+}
+
+template <typename T>
+inline T InterpolateLagrange7(T y0, T y1, T y2, T y3, T y4, T y5, T y6, T y7, T t) noexcept
+{
+    T w[8];
+    detail::Lagrange7Coefficients(t, w);
+    return w[0] * y0 + w[1] * y1 + w[2] * y2 + w[3] * y3
+         + w[4] * y4 + w[5] * y5 + w[6] * y6 + w[7] * y7;
+}
+
+// Two independent fractional delays from separate float rings with a common
+// write cursor. Design a pair of seventh-order stencils in double precision
+// and keep each pair of weights together all the way through the read.
+// Delay 0 denotes the just-written sample. Delays are bounded to [3, N - 5] so all
+// eight neighbours are in the history. No ring padding is needed.
+class Lagrange7TapPair
+{
+public:
+    template <std::size_t N>
+    math::Float2Fast Read(const std::array<float, N>& a, const std::array<float, N>& b,
+                          int write, double delayA, double delayB) noexcept
+    {
+        static_assert(N >= 8 && (N & (N - 1)) == 0, "power-of-two ring required");
+        using Pair = math::Float2Fast;
+        constexpr int mask = static_cast<int>(N - 1);
+        const auto bound = [](double d) {
+            return d >= 3.0 ? math::Min(d, static_cast<double>(N - 5)) : 3.0;
+        };
+        delayA = bound(delayA);
+        delayB = bound(delayB);
+        if (delayA != previousA || delayB != previousB)
+        {
+            previousA = delayA;
+            previousB = delayB;
+            const int wholeA = static_cast<int>(delayA);
+            const int wholeB = static_cast<int>(delayB);
+            baseA = wholeA - 3;
+            baseB = wholeB - 3;
+            math::Double2 w[8];
+            detail::Lagrange7Coefficients(math::Double2::Of(delayA - wholeA, delayB - wholeB), w);
+            for (int k = 0; k < 8; ++k)
+                weights[k] = Pair::Of(static_cast<float>(w[k][0]), static_cast<float>(w[k][1]));
+        }
+        write &= mask;
+        const int i = (write - baseA) & mask, j = (write - baseB) & mask;
+        // Start with tap 1, then multiply-add 0 and 2..7. The order and
+        // float rounding matter in long recirculating delays.
+        const auto sample = [&](int k) {
+            return Pair::Of(a[static_cast<std::size_t>((i - k) & mask)],
+                            b[static_cast<std::size_t>((j - k) & mask)]);
+        };
+        Pair sum = weights[1] * sample(1);
+        sum = math::MulAdd(sum, weights[0], sample(0));
+        for (int k = 2; k < 8; ++k)
+            sum = math::MulAdd(sum, weights[k], sample(k));
+        return sum;
+    }
+
+private:
+    double previousA = -1.0, previousB = -1.0;
+    int baseA = 0, baseB = 0;
+    math::Float2Fast weights[8] {};
+};
 
 enum class DelayInterpolation
 {
