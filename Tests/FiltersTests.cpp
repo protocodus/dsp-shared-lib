@@ -1923,6 +1923,27 @@ void StringDispersionSearchAndFit()
     }
     CHECK(std::abs(worst - first.worstCents) < 1.0e-8);
 
+    // A non-power-of-two order exposes rounding the lag before the
+    // delay subtraction. Re-evaluate the selected grid point with the
+    // original first-order expression under the same compiler FP mode.
+    constexpr double low = 2.0 * kPi * 65.42683500860625 / 22050.0;
+    constexpr double stiffness = 0.00017166352386288337;
+    const auto grid = SearchFirstOrderDispersion(low, stiffness, 12, 8.0, 1, 8, 1.0);
+    CHECK(grid.stages == 5);
+    const double a = grid.coefficient;
+    const double d = (2.0 * kPi - grid.stages * filters::FirstOrderAllpassLag(a, low)) / low;
+    double peak = 0.0;
+    for (int n = 2; n <= 12; ++n)
+    {
+        const double target = low * filters::StretchedPartial(n, stiffness);
+        double omega = target;
+        for (int i = 0; i < 4; ++i)
+            omega -= (omega * d + grid.stages * filters::FirstOrderAllpassLag(a, omega) - 2.0 * kPi * n)
+                   / (d + grid.stages * filters::FirstOrderAllpassGroupDelay(a, omega));
+        peak = std::max(peak, math::Abs(1200.0 * math::Log2(omega / target)));
+    }
+    CHECK(peak == grid.worstCents);
+
     // Test that adding a pair of conjugate sections improves the model
     // and that each reported resonance closes the actual complex loop.
     std::array<double, 5> fit {first.coefficient, 0.9, 0.16, 0.9, 0.33};

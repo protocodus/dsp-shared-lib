@@ -43,7 +43,7 @@ namespace detail {
 
 // Both the bounded first-order search and the mixed-order fit use the
 // same loop equation. A visitor can stop at the first uncompetitive error.
-template <std::size_t Parameters, class Visit>
+template <bool FirstOrderSearch, std::size_t Parameters, class Visit>
 inline bool VisitDispersionErrors(const std::array<double, Parameters>& fit,
                                   int stages, int pairs, double omega1, double inharmonicity,
                                   int partials, double minimumDelay, Visit visit) noexcept
@@ -95,7 +95,13 @@ inline bool VisitDispersionErrors(const std::array<double, Parameters>& fit,
         return total;
     };
 
-    const double delay = (2.0 * pi - lag(omega1, math::ExpI(omega1))) / omega1;
+    // The original grid search contracts the multiply and subtraction
+    // where supported. The mixed-order solver rounds the complete lag
+    // first, including its initial trial with zero pole pairs.
+    static_assert(!FirstOrderSearch || Parameters == 1);
+    const double delay = FirstOrderSearch
+        ? (2.0 * pi - stages * FirstOrderAllpassLag(fit[0], omega1)) / omega1
+        : (2.0 * pi - lag(omega1, math::ExpI(omega1))) / omega1;
     if (!(delay >= minimumDelay) || !math::IsFinite(delay))
         return false;
     for (int n = 2; n <= partials; ++n)
@@ -138,7 +144,7 @@ inline bool StringDispersionErrors(const std::array<double, Parameters>& fit,
 {
     if (partials < 2 || static_cast<std::size_t>(partials - 1) > Errors)
         return false;
-    return detail::VisitDispersionErrors(fit, stages, pairs, omega1, inharmonicity, partials,
+    return detail::VisitDispersionErrors<false>(fit, stages, pairs, omega1, inharmonicity, partials,
                                          minimumDelay, [&] (int n, double error) {
         cents[static_cast<std::size_t>(n - 2)] = error;
         return true;
@@ -175,7 +181,7 @@ inline FirstOrderDispersion SearchFirstOrderDispersion(double omega1, double inh
         const auto tryStep = [&] (int step) {
             const std::array<double, 1> fit {-0.0025 * step};
             double worst = 0.0;
-            const bool valid = detail::VisitDispersionErrors(fit, stages, 0, omega1,
+            const bool valid = detail::VisitDispersionErrors<true>(fit, stages, 0, omega1,
                 inharmonicity, partials, minimumDelay, [&] (int, double error) {
                     worst = std::max(worst, math::Abs(error));
                     return worst < found.worstCents;

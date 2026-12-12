@@ -281,6 +281,7 @@ C library on this machine.
 | 0.36.0 | Shared the stiff-string pick profile and the fixed-period derivative (2026-12-12). The instruments retain their own pluck scaling, reference rate and transition policy. |
 | 0.37.0 | Shared the allpass phase, group delay and mixed-order dispersion residuals from Aculyre (2026-12-12). The instruments keep their parameter search and acceptance thresholds. |
 | 0.38.0 | Added the bounded first-order dispersion search, mixed-order string fitter and fixed-size pivoted matrix inverse (2026-12-12). Callers choose the stage range, error thresholds, pole seeds and handling of positive first-order proposals. |
+| 0.38.1 | Preserved the original first-order search delay expression on targets that fuse multiplication and subtraction. Mixed-order fitting keeps its existing lag rounding. |
 
 ## References
 
