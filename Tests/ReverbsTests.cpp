@@ -1712,6 +1712,45 @@ void HighRateReverbTailsAndReset()
         CHECK(l == first[n].left && r == first[n].right);
         CHECK(tank->Process(x) == first[n].spring);
     }
+
+    // The longitudinal path and shortest coil both exceed the smaller rings.
+    // Mute the shimmer on a second impulse to expose the first coil arrival.
+    std::size_t shimmer = 0;
+    while (shimmer < first.size() && first[shimmer].spring == 0.0)
+        ++shimmer;
+    CHECK(shimmer == static_cast<std::size_t>(std::lround(0.0117 * tankCfg.tankScale * rate)));
+    tankCfg.shimmer = 0.0;
+    tank->Prepare(tankCfg, rate);
+    int coil = 0;
+    while (coil < rate / 8 && tank->Process(coil == 0 ? 1.0 : 0.0) == 0.0)
+        ++coil;
+    CHECK(coil == std::lround(0.0331 * tankCfg.tankScale * rate));
+
+    // With no allpass feedback the four diffusers are pure delays. This
+    // isolates the last early reflection, then the first and ninth lines.
+    // Line nine exceeds 16384 samples and precedes any second trip.
+    roomCfg.diffuserGain = 0.0;
+    room->Prepare(roomCfg, rate);
+    int sample = 0;
+    auto arrivalAfter = [&](int start) {
+        while (sample < rate / 8)
+        {
+            const int n = sample++;
+            const double x = n == 0 ? 1.0 : 0.0;
+            double l = 0.0, r = 0.0;
+            room->Process(x, x, l, r);
+            if (n >= start && std::fabs(l) > 1.0e-8)
+                return n;
+        }
+        return -1;
+    };
+    CHECK(arrivalAfter(7000) == static_cast<int>(0.02343 * rate));
+    int diffusion = 0;
+    for (double seconds : {0.00153, 0.00271, 0.00419, 0.00587})
+        diffusion += static_cast<int>(seconds * rate);
+    constexpr int drift = static_cast<int>(0.000125 * rate);
+    CHECK(std::abs(arrivalAfter(11000) - diffusion - static_cast<int>(0.023396 * rate)) <= drift);
+    CHECK(std::abs(arrivalAfter(22500) - diffusion - static_cast<int>(0.045896 * rate)) <= drift);
 }
 
 } // namespace
