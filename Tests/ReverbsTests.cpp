@@ -16,6 +16,7 @@
 #include "ProtocodusDSP/Reverbs/SpringReverb.h"
 #include "ProtocodusDSP/Reverbs/StudioRoom.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -493,6 +494,101 @@ void AcousticCaptureRendersTheRoom()
         CHECK(room->currentLeft == 0.0f && room->currentRight == 0.0f);
         CHECK(room->coherentSide(0.0f) == 0.0f && !room->active);
     }
+}
+
+// Reference the two streaming rings against direct, chronological convolution
+// around a separate wet core. Each factor covers every reconstruction phase.
+void MultirateCaptureConversion()
+{
+    using Room = reverbs::MultirateCaptureRoom;
+    static_assert(alignof(Room) <= 8);
+    auto room = std::make_unique<Room>();
+    auto grid = std::make_unique<reverbs::AcousticCaptureRoom>();
+    for (int factor = 1; factor <= 12; ++factor)
+    {
+        const double host = factor * 64000.0;
+        const bool directional = factor % 2 == 0;
+        room->Prepare(host, directional, true);
+        CHECK(room->Decimation() == factor);
+        grid->prepareWet(host, 64000.0, factor > 1 ? 64 : 0, directional, true);
+        const int half = factor > 1 ? 32 * factor : 0;
+        std::vector<double> kernel(2 * half + 1, 1.0);
+        if (half)
+        {
+            double total = 0.0;
+            for (int i = -half; i <= half; ++i)
+            {
+                const double angle = kPi * i / half;
+                const double window = 0.42 + 0.5 * std::cos(angle) + 0.08 * std::cos(2.0 * angle);
+                const double x = kPi * i * 0.875 / factor;
+                kernel[half + i] = window * (i == 0 ? 1.0 : std::sin(x) / x);
+                total += kernel[half + i];
+            }
+            for (auto& h : kernel)
+                h /= total;
+        }
+        constexpr int count = 1024;
+        std::vector<float> input(count * factor);
+        std::vector<double> left(count), right(count);
+        double peak = 0.0, error = 0.0;
+        for (int n = 0; n < count * factor; ++n)
+        {
+            input[n] = static_cast<float>(std::cos(n * 0.17) + 0.25 * std::sin(n * 1.8));
+            const int frame = n / factor;
+            if (n % factor == 0)
+            {
+                double sum = 0.0;
+                for (int lag = 0; lag <= 2 * half && lag <= n; ++lag)
+                    sum += kernel[lag] * input[n - lag];
+                grid->step(grid->filterInput(static_cast<float>(sum)));
+                left[frame] = grid->currentLeft;
+                right[frame] = grid->currentRight;
+            }
+            double l = 0.0, r = 0.0, weight = 0.0;
+            for (int lag = n % factor; lag <= 2 * half; lag += factor)
+            {
+                weight += kernel[lag];
+                if (lag > n) continue;
+                l += kernel[lag] * left[(n - lag) / factor];
+                r += kernel[lag] * right[(n - lag) / factor];
+            }
+            float actualL, actualR;
+            room->Process(input[n], actualL, actualR);
+            CHECK(std::isfinite(actualL) && std::isfinite(actualR));
+            peak = std::max(peak, std::abs(l / weight));
+            error = std::max({error, std::abs(l / weight - actualL), std::abs(r / weight - actualR)});
+        }
+        CHECK(peak > 0.001);
+        CHECK(error < 2.0e-6); // The streaming converter stores rounded float coefficients.
+    }
+
+    // Reprepare a live converter in legacy mode, then reset mid-phase.
+    room->Prepare(96000.0, false, false);
+    grid->prepareWet(96000.0, 48000.0, 0, false, false);
+    float older = 0.0f;
+    for (int frame = 0; frame < 1000; ++frame)
+    {
+        const float input = frame == 0 ? 1.0f : 0.0f;
+        const float previous = grid->currentLeft;
+        float l, r;
+        room->Process(input, l, r);
+        // Even at unit weight the subtract and add round separately.
+        CHECK(l == older + (previous - older));
+        older = previous;
+        const float first = grid->filterInput(input);
+        grid->step(0.5f * (first + grid->filterInput(0.0f)));
+        room->Process(0.0f, l, r);
+        CHECK(l == previous + 0.5f * (grid->currentLeft - previous));
+    }
+    float l, r;
+    room->Process(1.0f, l, r);
+    room->Reset();
+    room->Process(0.0f, l, r);
+    CHECK(!room->active && l == 0.0f && r == 0.0f);
+    room->Prepare(900000.0, true, true);
+    CHECK(room->Decimation() == 12);
+    room->Prepare(std::numeric_limits<double>::quiet_NaN());
+    CHECK(room->Decimation() == 1);
 }
 
 // Each real, prime-length feedback line meets both time/frequency
@@ -1767,6 +1863,7 @@ int main()
     HouseholderTailReachesDigitalSilence();
     AcousticCaptureGeometryAndDecay();
     AcousticCaptureRendersTheRoom();
+    MultirateCaptureConversion();
     LongRoomDecayAndLifecycle();
     HouseholderEarlyReflectionsAndReset();
     HouseholderStereoTail();

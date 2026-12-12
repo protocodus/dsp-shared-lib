@@ -1866,6 +1866,82 @@ void SecondOrderAllpassDispersion()
     }
 }
 
+void ThreePointStringDispersion()
+{
+    using filters::StringDispersionCollocation;
+    using Triple = std::array<double, 3>;
+    static_assert(alignof(StringDispersionCollocation) <= 8);
+
+    // Generate independent loop phases from the complex transfer functions
+    // of the Thiran read and a conjugate pole pair.
+    const Triple omega { 0.057, 0.417, 0.67 };
+    const auto lag = [](double w, double a1, double a2) {
+        const auto z = std::polar(1.0, -w);
+        const auto h = (a2 + a1 * z + z * z) / (1.0 + a1 * z + a2 * z * z);
+        const double phase = -std::arg(h);
+        return phase < 0.0 ? phase + 2.0 * kPi : phase;
+    };
+    const auto phase = [&](double fundamental, double w, const Triple& fit) {
+        const double tap = std::floor(fit[0] - 1.1);
+        const double d = fit[0] - tap;
+        const double read = lag(w, -2.0 * (d - 2.0) / (d + 1.0),
+                                (d - 2.0) * (d - 1.0) / ((d + 1.0) * (d + 2.0)));
+        const double radius = std::exp(-fundamental * fit[1]);
+        const double a1 = -2.0 * radius * std::cos(fundamental * fit[2]);
+        return tap * w + read + lag(w, a1, radius * radius);
+    };
+    const Triple target { 93.66, 8.0, 3.2 };
+    Triple fixedLag {};
+    for (std::size_t i = 0; i < 3; ++i)
+        fixedLag[i] = -phase(omega[0], omega[i], target);
+    const auto error = [&](const Triple& fit) {
+        double worst = 0.0;
+        for (std::size_t i = 0; i < 3; ++i)
+            worst = std::max(worst, std::abs(phase(omega[0], omega[i], fit) + fixedLag[i]));
+        return worst;
+    };
+    const StringDispersionCollocation solve(omega[0], 128.0, omega, fixedLag);
+    // Both sides of the target tap, including a move of several taps.
+    for (double start : { 92.7, 93.75, 94.8, 98.0 })
+    {
+        Triple fit { start, 8.5, 3.8 };
+        const double residual = solve.Refine(fit);
+        CHECK(residual < 1.0e-10);
+        CHECK(std::abs(residual - error(fit)) < 1.0e-12);
+        for (std::size_t i = 0; i < 3; ++i)
+            CHECK(std::abs(fit[i] - target[i]) < 1.0e-8);
+    }
+
+    // An unreachable target still reports the error at the returned tap.
+    const StringDispersionCollocation limited(omega[0], 93.0, omega, fixedLag);
+    Triple fit { 92.7, 8.5, 3.8 };
+    const double residual = limited.Refine(fit);
+    CHECK(fit[0] <= 93.0 && residual > 1.0e-5);
+    CHECK(std::abs(residual - error(fit)) < 1.0e-12);
+
+    // A repeated frequency gives a singular Jacobian. Leave the seed alone.
+    const Triple repeated { omega[0], omega[0], omega[0] };
+    const StringDispersionCollocation singular(omega[0], 128.0, repeated, {});
+    fit = target;
+    CHECK(std::abs(singular.Refine(fit) - phase(omega[0], omega[0], target)) < 1.0e-12);
+    CHECK(fit == target);
+    CHECK(std::isinf(limited.Refine(fit)));
+    CHECK(fit == target);
+    fit[0] = std::numeric_limits<double>::quiet_NaN();
+    CHECK(std::isinf(solve.Refine(fit)));
+    CHECK(std::isnan(fit[0]));
+
+    // At 8 kHz the 2.5th partial of a 1,760 Hz note is above Nyquist.
+    // The tap keeps the full phase, even at the minimum delay.
+    const double high = 2.0 * kPi * 1760.0 / 8000.0;
+    const Triple top { high, 2.0 * high, 2.5 * high };
+    fit = { 3.0, 5.0, 1.0 };
+    for (std::size_t i = 0; i < 3; ++i)
+        fixedLag[i] = -phase(high, top[i], fit);
+    const StringDispersionCollocation treble(high, 8189.0, top, fixedLag);
+    CHECK(treble.Refine(fit) < 1.0e-12);
+}
+
 void StringDispersionMatchesLoopResonances()
 {
     using filters::StringDispersionErrors;
@@ -2954,6 +3030,7 @@ int main()
     ThiranAllpassAndPhaseDelay();
     ThiranFractionalPairPreservesFixedDelays();
     SecondOrderAllpassDispersion();
+    ThreePointStringDispersion();
     StringDispersionMatchesLoopResonances();
     StringDispersionSearchAndFit();
     WaveguideDesignMatchesDecayAndPhase();

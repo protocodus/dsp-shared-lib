@@ -4,6 +4,7 @@
 // Header-only, libm/vector/cstring-free, no load-time globals, alignof <= 8.
 //
 // - LinearRamp: fixed-duration sample ramp with exact endpoint snapping.
+// - Slew and ApplySlewedGain: fixed step per sample, including mid-fade reversals.
 // - OnePoleSmoother: exponential 1-pole parameter smoother (Prepare/SetTarget/
 //   Snap/Next) with denormal flush.
 // - SettlingGlide: float/double 1-pole step that snaps at 1 ULP or tolerance
@@ -21,6 +22,7 @@
 
 #include <array>
 #include <cstddef>
+#include <type_traits>
 
 namespace protocodus::dsp::control {
 
@@ -71,6 +73,38 @@ struct LinearRamp
 
     bool Settled() const noexcept { return remaining <= 0; }
 };
+
+// Move toward target at a fixed rate. Reversing a partial fade takes only
+// the steps back from its current value. Use finite values and a nonnegative
+// maxDelta large enough to advance the control at its working precision.
+template <typename T>
+constexpr T Slew(T value, T target, T maxDelta) noexcept
+{
+    static_assert(std::is_floating_point_v<T>, "Slew requires floating-point values");
+    const T delta = target - value;
+    if (delta > maxDelta)
+        return value + maxDelta;
+    if (delta < -maxDelta)
+        return value - maxDelta;
+    return target;
+}
+
+// Each planar channel has at least frames samples. Advance once before
+// each frame, keeping the final gain for the next block. Even after a fade
+// reaches zero, the rest of the block must still receive the gain.
+template <std::size_t N>
+inline void ApplySlewedGain(float* const (&channels)[N], std::size_t frames,
+                            float& gain, float target, float step) noexcept
+{
+    float current = gain;
+    for (std::size_t i = 0; i < frames; ++i)
+    {
+        current = Slew(current, target, step);
+        for (auto* channel : channels)
+            channel[i] *= current;
+    }
+    gain = current;
+}
 
 // Exponential one-pole parameter smoother.
 struct OnePoleSmoother

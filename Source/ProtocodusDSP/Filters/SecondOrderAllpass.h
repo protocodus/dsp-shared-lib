@@ -32,21 +32,36 @@ inline void SecondOrderAllpassCoefficients(double omega, double decayRatio,
     a2 = radius * radius;
 }
 
-// Phase lag (radians in [0, 2*pi)) of H(z) = (a2 + a1 z^-1 + z^-2) / (1 + a1 z^-1 + a2 z^-2).
+// Cache the unit-circle samples when testing many pole pairs at one frequency.
+class SecondOrderAllpassBasis
+{
+public:
+    explicit SecondOrderAllpassBasis(double omega) noexcept
+    {
+        math::SinCos(omega, s1, c1);
+        math::SinCos(2.0 * omega, s2, c2);
+    }
+
+    // Phase lag in radians in [0, 2*pi).
+    double Phase(double a1, double a2) const noexcept
+    {
+        const double numeratorPhase = math::Atan2(-a1 * s1 - s2, a2 + a1 * c1 + c2);
+        const double denominatorPhase = math::Atan2(-a1 * s1 - a2 * s2, 1.0 + a1 * c1 + a2 * c2);
+        double lag = denominatorPhase - numeratorPhase;
+        while (lag < 0.0)
+            lag += math::kTwoPi;
+        while (lag >= math::kTwoPi)
+            lag -= math::kTwoPi;
+        return lag;
+    }
+
+private:
+    double s1, c1, s2, c2;
+};
+
 inline double SecondOrderAllpassPhase(double a1, double a2, double omega) noexcept
 {
-    double s1 = 0.0, c1 = 1.0;
-    double s2 = 0.0, c2 = 1.0;
-    math::SinCos(omega, s1, c1);
-    math::SinCos(2.0 * omega, s2, c2);
-    const double numeratorPhase = math::Atan2(-a1 * s1 - s2, a2 + a1 * c1 + c2);
-    const double denominatorPhase = math::Atan2(-a1 * s1 - a2 * s2, 1.0 + a1 * c1 + a2 * c2);
-    double lag = denominatorPhase - numeratorPhase;
-    while (lag < 0.0)
-        lag += math::kTwoPi;
-    while (lag >= math::kTwoPi)
-        lag -= math::kTwoPi;
-    return lag;
+    return SecondOrderAllpassBasis(omega).Phase(a1, a2);
 }
 
 template <typename T = float>

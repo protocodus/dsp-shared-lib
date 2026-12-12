@@ -1,9 +1,9 @@
 #pragma once
 
-// The control-rate design of the 5.2 x 4.1 x 2.7 m room shared by Acustra and
+// The 5.2 x 4.1 x 2.7 m room shared by Acustra and
 // Aculele. Ten image paths reach a spaced cardioid pair. Eight prime-length
-// feedback lines and four allpasses describe the diffuse field. The host adapters
-// convert rates around one shared, energy-normalised wet processor.
+// feedback lines and four allpasses describe the diffuse field. MultirateCaptureRoom
+// handles the host conversion around the energy-normalised wet processor.
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Simd.h"
@@ -700,7 +700,210 @@ inline float AcousticCaptureRoomCore<LongDecay>::coherentSide(float side) noexce
     return static_cast<float>(result);
 }
 
-// The guitar/ukulele converter supplies a grid at or below 64 kHz.
+// Wet core for callers that supply their own grid at or below 64 kHz.
 class AcousticCaptureRoom : public AcousticCaptureRoomCore<false> {};
+
+// Mono send, stereo wet return at 8..768 kHz. A whole-number divisor
+// keeps the internal room grid at or below 64 kHz. The caller applies
+// coherentSide() after reconstruction when the stereo path requires it.
+class MultirateCaptureRoom : public AcousticCaptureRoom
+{
+public:
+    // The legacy path averages then interpolates. Corrected conversion
+    // uses a matched FIR pair and compensates its delay in the reflections.
+    void Prepare(double hostRate, bool directionalReflections = false,
+                 bool correctedRateConversion = false) noexcept;
+    void Reset() noexcept;
+    void Process(float input, float& left, float& right) noexcept;
+    int Decimation() const noexcept { return decimation; }
+
+private:
+    friend struct AcousticCaptureRoomTestAccess;
+    void ResetConverter() noexcept;
+
+    // The input and reconstruction FIRs each span 64 internal samples.
+    static constexpr int converterOrder = 64;
+    static constexpr int maximumDecimation = 12; // through 768 kHz
+    static constexpr int converterCapacity = converterOrder * maximumDecimation + 1;
+
+    bool rateConversion { false };
+    int decimation { 1 };
+    float inverseDecimation { 1.0f };
+    int phase { 0 };
+    float accumulator { 0.0f };
+    float previousLeft { 0.0f }, previousRight { 0.0f };
+    int converterLength { 1 };
+    int converterInputHead { 0 }, converterOutputHead { 0 };
+    std::array<float, converterCapacity> converterCoefficients {};
+    // The room's input as doubles, written twice, converterLength apart,
+    // so the newest converterLength samples are one run of memory.
+    std::array<double, 2 * converterCapacity> converterInput {};
+    // Each phase's float coefficients, held as doubles (exactly) to
+    // multiply both outputs' doubles.
+    std::array<std::array<double, converterOrder + 1>, maximumDecimation>
+        converterPhases {};
+    // The room's outputs, left and right side by side, as doubles. The
+    // ring is written twice, a ring's length apart, so its newest
+    // converterOrder + 1 pairs are always one run of memory.
+    std::array<std::array<double, 2>, 2 * (converterOrder + 1)> converterStereo {};
+};
+
+inline void MultirateCaptureRoom::Prepare(double hostRate, bool directionalReflections,
+                                           bool correctedRateConversion) noexcept
+{
+    if (!math::IsFinite(hostRate) || hostRate <= 0.0)
+        hostRate = 48000.0;
+    hostRate = std::clamp(hostRate, 8000.0, maximumDecimation * RoomDesign::kMaximumRate);
+    converterLength = 1;
+    rateConversion = correctedRateConversion;
+    decimation = std::max(1, static_cast<int>(math::Ceil(hostRate / RoomDesign::kMaximumRate)));
+    inverseDecimation = 1.0f / static_cast<float>(decimation);
+    const double rate = hostRate / decimation;
+    const int conversionDelay = rateConversion && decimation > 1 ? converterOrder : 0;
+    if (conversionDelay != 0)
+    {
+        // A passband through 3/8 of the internal rate, and at least 75 dB
+        // rejection from its Nyquist onwards. Each Blackman-windowed FIR
+        // contributes 32 grid samples of delay, offset in the wet design.
+        converterLength = converterOrder * decimation + 1;
+        const int order = converterLength - 1;
+        const double cutoff = 0.4375 / decimation;
+        double sum = 0.0;
+        for (int index = 0; index <= order; ++index)
+        {
+            const double offset = index - 0.5 * order;
+            const double window = 0.42 - 0.5 * math::Cos(2.0 * RoomDesign::kPi * index / order)
+                + 0.08 * math::Cos(4.0 * RoomDesign::kPi * index / order);
+            const double sinc = offset == 0.0 ? 2.0 * cutoff
+                : math::Sin(2.0 * RoomDesign::kPi * cutoff * offset) / (RoomDesign::kPi * offset);
+            const double coefficient = window * sinc;
+            converterCoefficients[static_cast<std::size_t>(index)]
+                = static_cast<float>(coefficient);
+            sum += coefficient;
+        }
+        for (int index = 0; index <= order; ++index)
+            converterCoefficients[static_cast<std::size_t>(index)]
+                = static_cast<float>(converterCoefficients[static_cast<std::size_t>(index)] / sum);
+        for (int part = 0; part < decimation; ++part)
+        {
+            auto& coefficients = converterPhases[static_cast<std::size_t>(part)];
+            coefficients.fill(0.0);
+            double phaseSum = 0.0;
+            for (int index = part; index <= order; index += decimation)
+                phaseSum += converterCoefficients[static_cast<std::size_t>(index)];
+            // Normalize each branch independently for phase-independent DC gain.
+            for (int index = part; index <= order; index += decimation)
+                coefficients[static_cast<std::size_t>(index / decimation)]
+                    = static_cast<float>(converterCoefficients[static_cast<std::size_t>(index)] / phaseSum);
+        }
+    }
+    prepareWet(hostRate, rate, conversionDelay, directionalReflections, rateConversion);
+    ResetConverter();
+}
+
+inline void MultirateCaptureRoom::Reset() noexcept
+{
+    resetWet();
+    ResetConverter();
+}
+
+inline void MultirateCaptureRoom::ResetConverter() noexcept
+{
+    phase = 0;
+    accumulator = 0.0f;
+    previousLeft = previousRight = 0.0f;
+    converterInput.fill(0.0);
+    for (auto& pair : converterStereo)
+        pair = { 0.0, 0.0 };
+    converterInputHead = converterOutputHead = 0;
+}
+
+inline void MultirateCaptureRoom::Process(float input, float& left, float& right) noexcept
+{
+    // A room that has rung out holds exact zeros everywhere, so silence in
+    // is silence out without running it.
+    if (!active && input == 0.0f)
+    {
+        left = right = 0.0f;
+        return;
+    }
+    active = true;
+    if (rateConversion && decimation > 1)
+    {
+        converterInput[static_cast<std::size_t>(converterInputHead)]
+            = converterInput[static_cast<std::size_t>(converterInputHead + converterLength)]
+            = input;
+        if (phase == 0)
+        {
+            // The newest sample first: coefficient k takes the sample k old.
+            const double* samples = converterInput.data() + converterInputHead + converterLength;
+            // Preserve the four-way reduction and the original float
+            // coefficient rounding. The float products are exact in double.
+            const auto tap = [&] (int coefficient)
+            {
+                return static_cast<double>(converterCoefficients[static_cast<std::size_t>(coefficient)])
+                    * samples[-coefficient];
+            };
+            double sum0 = 0.0, sum1 = 0.0, sum2 = 0.0, sum3 = 0.0;
+            int coefficient = 0;
+            for (; coefficient + 3 < converterLength; coefficient += 4)
+            {
+                sum0 += tap(coefficient);
+                sum1 += tap(coefficient + 1);
+                sum2 += tap(coefficient + 2);
+                sum3 += tap(coefficient + 3);
+            }
+            for (; coefficient < converterLength; ++coefficient)
+                sum0 += tap(coefficient);
+            const double filtered = (sum0 + sum1) + (sum2 + sum3);
+            step(filterInput(static_cast<float>(filtered)));
+            converterOutputHead = converterOutputHead == converterOrder
+                ? 0 : converterOutputHead + 1;
+            converterStereo[static_cast<std::size_t>(converterOutputHead)]
+                = converterStereo[static_cast<std::size_t>(converterOutputHead
+                                                           + converterOrder + 1)]
+                = { currentLeft, currentRight };
+        }
+        converterInputHead = converterInputHead + 1 == converterLength
+            ? 0 : converterInputHead + 1;
+        const auto& coefficients = converterPhases[static_cast<std::size_t>(phase)];
+        // Index the outer ring before loading the two channels. Pointer
+        // arithmetic on one inner pair cannot reach an adjacent pair.
+        const auto newest = static_cast<std::size_t>(converterOutputHead + converterOrder + 1);
+        const auto tap = [&] (std::size_t coefficient)
+        {
+            return math::Double2::Splat(coefficients[coefficient])
+                * math::Double2::Load(converterStereo[newest - coefficient].data());
+        };
+        math::Double2 even = math::Double2::Splat(0.0);
+        math::Double2 odd = math::Double2::Splat(0.0);
+        std::size_t coefficient = 0;
+        for (; coefficient + 1 < coefficients.size(); coefficient += 2)
+        {
+            even += tap(coefficient);
+            odd += tap(coefficient + 1);
+        }
+        for (; coefficient < coefficients.size(); ++coefficient)
+            even += tap(coefficient);
+        const math::Double2 sum = even + odd;
+        left = static_cast<float>(sum[0]);
+        right = static_cast<float>(sum[1]);
+        phase = phase + 1 == decimation ? 0 : phase + 1;
+        return;
+    }
+    accumulator += filterInput(input);
+    if (++phase >= decimation)
+    {
+        phase = 0;
+        previousLeft = currentLeft;
+        previousRight = currentRight;
+        step(accumulator * inverseDecimation);
+        accumulator = 0.0f;
+    }
+    // Across a decimated step the output moves linearly to the new sample.
+    const float share = static_cast<float>(phase + 1) * inverseDecimation;
+    left = previousLeft + share * (currentLeft - previousLeft);
+    right = previousRight + share * (currentRight - previousRight);
+}
 
 } // namespace protocodus::dsp::reverbs

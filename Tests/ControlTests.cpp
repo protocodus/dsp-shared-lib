@@ -1,5 +1,5 @@
-// ProtocodusDSP.Control: independent mathematical checks for LinearRamp,
-// OnePoleSmoother, SettlingGlide, BatchGlide, TriangularSmoother, QuinticGlide,
+// ProtocodusDSP.Control: independent mathematical checks for LinearRamp, Slew,
+// ApplySlewedGain, OnePoleSmoother, SettlingGlide, BatchGlide, TriangularSmoother, QuinticGlide,
 // PendingCrossfader, and ControlCurve (Linear/Log/Stepped/Sigmoid).
 
 #include "Check.h"
@@ -7,6 +7,7 @@
 #include "ProtocodusDSP/Control/ControlCurve.h"
 #include "ProtocodusDSP/Control/Smoother.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <vector>
@@ -43,6 +44,64 @@ void CheckLinearRamp()
         prev = v;
     }
     CHECK(ramp.Settled() && ramp.Next() == 1.25);
+}
+
+void CheckSlew()
+{
+    CHECK(control::Slew(0.75, 0.0, 0.125) == 0.625);
+    CHECK(control::Slew(0.75, 1.0, 0.0) == 0.75);
+    CHECK(control::Slew(1.0f, 0.001f, 1.0f) == 0.001f);
+
+    // Three steps down, two back up, then down to silence. Landing on
+    // zero in the last call must silence its remaining frames.
+    float left[15], right[15];
+    std::fill_n(left, 15, 2.0f);
+    std::fill_n(right, 15, -3.0f);
+    float gain = 1.0f;
+    const auto fade = [&](int start, std::size_t count, float target) {
+        float* channels[] { left + start, right + start };
+        control::ApplySlewedGain(channels, count, gain, target, 0.125f);
+    };
+    fade(0, 0, 0.0f);
+    CHECK(gain == 1.0f);
+    fade(0, 3, 0.0f);
+    fade(3, 2, 1.0f);
+    fade(5, 10, 0.0f);
+    CHECK(gain == 0.0f);
+    constexpr int eighths[] { 7, 6, 5, 6, 7, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0 };
+    for (int i = 0; i < 15; ++i)
+    {
+        const float expected = static_cast<float>(eighths[i]) / 8.0f;
+        CHECK(left[i] == 2.0f * expected);
+        CHECK(right[i] == -3.0f * expected);
+    }
+
+    // Compare against the original per-sample gate across irregular host
+    // ranges, including 64-frame switches and 5 ms fades at 44.1 and 192 kHz.
+    for (float step : { 1.0f / 64, 1.0f / 220.5f, 1.0f / 960 })
+    {
+        float actual = 1.0f, reference = 1.0f;
+        for (int batch = 0; batch < 41; ++batch)
+        {
+            const float target = (batch == 1 || batch >= 21) ? 1.0f : 0.0f;
+            for (std::size_t frames : { 1u, 13u, 50u })
+            {
+                float audio[4][50];
+                for (auto& channel : audio)
+                    std::fill_n(channel, frames, 1.0f);
+                float* channels[] { audio[0], audio[1], audio[2], audio[3] };
+                control::ApplySlewedGain(channels, frames, actual, target, step);
+                for (std::size_t i = 0; i < frames; ++i)
+                {
+                    reference += std::clamp(target - reference, -step, step);
+                    for (auto& channel : audio)
+                        CHECK(channel[i] == reference);
+                }
+                CHECK(actual == reference);
+            }
+        }
+        CHECK(actual == 1.0f);
+    }
 }
 
 void CheckOnePoleSmootherAndSettlingGlide()
@@ -320,6 +379,7 @@ int main()
 {
     CheckAlignment();
     CheckLinearRamp();
+    CheckSlew();
     CheckOnePoleSmootherAndSettlingGlide();
     CheckBatchGlide();
     CheckTriangularSmoother();

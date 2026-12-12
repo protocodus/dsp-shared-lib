@@ -1,10 +1,13 @@
 #pragma once
 
 // Setup-time phase, tuning error and fitting for a dispersive string waveguide.
+#include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
+#include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/LinearAlgebra.h"
 
 #include <algorithm>
 #include <array>
@@ -362,5 +365,147 @@ inline bool FitStringDispersion(std::array<double, Parameters>& fit, int stages,
     }
     return true;
 }
+
+// Match the loop phase at three frequencies with a Thiran read and one
+// dispersive allpass. fixedLag is the remaining filter lag less the target
+// phase at each point, in radians. Reuse this setup for different seeds.
+class StringDispersionCollocation
+{
+    using Triple = std::array<double, 3>;
+
+public:
+    StringDispersionCollocation(double omega0, double maximumDelay, const Triple& omega,
+                                const Triple& fixedLag) noexcept
+        : omega0_(omega0), maximumDelay_(maximumDelay), omega_(omega), fixedLag_(fixedLag),
+          basis_ { SecondOrderAllpassBasis(omega[0]), SecondOrderAllpassBasis(omega[1]),
+                   SecondOrderAllpassBasis(omega[2]) } {}
+
+    // Fit { delay in samples, decay ratio, pole ratio } and return the
+    // maximum absolute residual at the final tap. Invalid inputs return
+    // infinity without changing the seed.
+    double Refine(Triple& fit) const noexcept
+    {
+        constexpr double invalid = std::numeric_limits<double>::infinity();
+        if (!(omega0_ > 0.0 && math::IsFinite(omega0_) && maximumDelay_ <= std::numeric_limits<int>::max()
+              && fit[0] >= 3.0 && fit[0] <= maximumDelay_ && fit[1] >= 0.1 && fit[1] <= 30.0
+              && fit[2] >= 0.05 && fit[2] <= 15.0))
+            return invalid;
+        // A stretched upper point can exceed pi at low host rates. Keep
+        // its unwrapped frequency in the integer tap's phase.
+        for (std::size_t i = 0; i < 3; ++i)
+            if (!(omega_[i] > 0.0) || !math::IsFinite(omega_[i]) || !math::IsFinite(fixedLag_[i]))
+                return invalid;
+
+        // A fixed integer tap keeps the residual smooth during Newton
+        // steps. If the delay moves to another tap, fit again there.
+        int tap = Thiran2DelayAnchor(fit[0]);
+        for (int round = 0; round < 4; ++round)
+        {
+            const double error = RefineAtTap(fit, tap);
+            const int next = Thiran2DelayAnchor(fit[0]);
+            if (next == tap)
+                return error;
+            tap = next;
+        }
+        return Worst(Residual(Read(fit[0], tap), Section(fit)));
+    }
+
+private:
+    Triple Read(double delay, int tap) const noexcept
+    {
+        double a1, a2;
+        Thiran2Coefficients(delay - tap, a1, a2);
+        Triple lag;
+        for (std::size_t i = 0; i < 3; ++i)
+            lag[i] = tap * omega_[i] + basis_[i].Phase(a1, a2);
+        return lag;
+    }
+
+    Triple Section(const Triple& fit) const noexcept
+    {
+        double a1, a2;
+        SecondOrderAllpassCoefficients(omega0_, fit[1], fit[2], a1, a2);
+        Triple lag;
+        for (std::size_t i = 0; i < 3; ++i)
+            lag[i] = basis_[i].Phase(a1, a2);
+        return lag;
+    }
+
+    Triple Residual(const Triple& read, const Triple& section) const noexcept
+    {
+        Triple r;
+        for (std::size_t i = 0; i < 3; ++i)
+            r[i] = read[i] + section[i] + fixedLag_[i];
+        return r;
+    }
+
+    static double Worst(const Triple& r) noexcept
+    {
+        return std::max({ math::Abs(r[0]), math::Abs(r[1]), math::Abs(r[2]) });
+    }
+
+    double RefineAtTap(Triple& fit, int tap) const noexcept
+    {
+        constexpr Triple step { 0.02, 0.01, 0.01 };
+        auto read = Read(fit[0], tap);
+        auto section = Section(fit);
+        auto residual = Residual(read, section);
+        double error = Worst(residual);
+        for (int iteration = 0; iteration < 9 && error >= 1.0e-10; ++iteration)
+        {
+            // Delay changes only the read, either ratio only the section.
+            // Difference complete residuals to preserve rounding.
+            double jacobian[3][3];
+            for (std::size_t j = 0; j < 3; ++j)
+            {
+                const auto moved = [&](double delta) {
+                    if (j == 0)
+                        return Residual(Read(fit[0] + delta, tap), section);
+                    auto trial = fit;
+                    trial[j] += delta;
+                    return Residual(read, Section(trial));
+                };
+                const auto high = moved(step[j]);
+                const auto low = moved(-step[j]);
+                for (std::size_t i = 0; i < 3; ++i)
+                    jacobian[i][j] = (high[i] - low[i]) / (2.0 * step[j]);
+            }
+            const double rhs[] { -residual[0], -residual[1], -residual[2] };
+            double update[3];
+            if (!math::SolveLinearSystem(jacobian, rhs, update, 1.0e-13))
+                break;
+
+            const double previous = error;
+            for (double amount = 1.0; amount >= 0.03125; amount *= 0.5)
+            {
+                const Triple trial {
+                    std::clamp(fit[0] + amount * update[0], 3.0, maximumDelay_),
+                    std::clamp(fit[1] + amount * update[1], 0.1, 30.0),
+                    std::clamp(fit[2] + amount * update[2], 0.05, 15.0)
+                };
+                const auto nextRead = Read(trial[0], tap);
+                const auto nextSection = Section(trial);
+                const auto next = Residual(nextRead, nextSection);
+                const double norm = Worst(next);
+                if (norm < previous)
+                {
+                    fit = trial;
+                    read = nextRead;
+                    section = nextSection;
+                    residual = next;
+                    error = norm;
+                    break;
+                }
+            }
+            if (error == previous)
+                break;
+        }
+        return error;
+    }
+
+    double omega0_, maximumDelay_;
+    Triple omega_, fixedLag_;
+    SecondOrderAllpassBasis basis_[3];
+};
 
 } // namespace protocodus::dsp::filters
