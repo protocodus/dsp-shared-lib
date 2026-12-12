@@ -365,11 +365,12 @@ public:
                 double l = 0.0, r = 0.0;
                 const double roomSend = rig.ProcessWithRoomSend(velocity, l, r);
                 const double micGain = NextSingleMicGain();
-                const double scale = NextCabScale() * outScale * micGain;
+                const double cabScale = NextCabScale() * outScale;
+                const double scale = cabScale * micGain;
                 wetL = scale * l;
                 wetR = scale * r;
                 if (config.useCaptureRoom)
-                    ApplySingleCaptureRoom(scale * roomSend, wetL, wetR, micGain);
+                    ApplySingleCaptureRoom(cabScale * roomSend, wetL, wetR, micGain);
             }
 
             if (cabShare >= 1.0 && ampShare >= 1.0)
@@ -952,10 +953,11 @@ private:
         StepRoomEnvelope();
         if (roomAmount <= 0.0 && roomReturnMix <= 0.0)
             return;
-        // Average the two pre-fader captures. With one auto-centred mic the
-        // two sqrt(2) factors (one in pressure) recover its full pressure.
-        // Volume, pan and polarity belong only on the return.
-        const double mono = 0.5 * pressure * micGain;
+        // Average active capsules independently of the mixer's optional
+        // centre compensation. Below one capsule keep the last mute fade.
+        const auto a = rig.MicOutputGains(0);
+        const auto b = rig.MicOutputGains(1);
+        const double mono = pressure / math::Max(1.0, a.fade + b.fade);
         const double send = roomSendHpf.High(roomSendGain * mono);
         double revL = 0.0, revR = 0.0;
         captureRoom.Process(send, send, revL, revR);
@@ -964,8 +966,6 @@ private:
         // Identical coincident capsules share the stereo field: equal
         // and opposite mixer gains must cancel its return too. Fade
         // between these routings when a capsule moves or changes type.
-        const auto a = rig.MicOutputGains(0);
-        const auto b = rig.MicOutputGains(1);
         if (sharedCapture != sharedTarget)
             sharedCapture = Toward(sharedCapture, sharedTarget, mixStep);
         const double share = sharedCapture * a.fade * b.fade;

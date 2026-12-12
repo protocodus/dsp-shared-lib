@@ -202,15 +202,14 @@ public:
         hold = 0;
 
         // An oversampling switch changes only the amp rate. Keep the
-        // fixed room's impulse calibration and discard all delay history.
-        // PrepareRoom below always updates mic separation and paths.
-        if (sameRoomRate)
-            field.Clear();
-        else
+        // fixed room's impulse calibration; always rebuild separation
+        // and paths, and discard the old cabinet's filter histories.
+        if (!sameRoomRate)
             field.Prepare(reverbs::kLivingRoom, roomRate);
         for (int side = 0; side < 2; ++side)
             microphones[side].Prepare(*kMicrophoneList[placements[side].type], roomRate);
         PrepareRoom();
+        ClearRoom();
         micStep = 1.0 / (kFadeSeconds * roomRate);
         SnapMicrophones();
         roomGain = room;

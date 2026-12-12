@@ -208,7 +208,6 @@ void RoomReprepareMatchesFresh()
             rig->SetMicrophone(0, moved);
             rig->SetRoom(0.7);
             rig->Prepare(rate, rate);
-            rig->Reset();
         }
         double error = 0.0;
         for (int n = 0; n < 12000; ++n)
@@ -1992,12 +1991,37 @@ void CaptureRoomFollowsMicFaders()
             s.mics[0].pan = 0.0;
             s.mics[1] = {true, 6, 0.05, 0.25, 0.0, 1.0, 0.0, false};
             render(l, r);
-            float remaining = 0.0f;
+            s.mics[0].phaseInvert = false;
+            render(refL, refR);
+            double opposite = 0.0, same = 0.0;
             for (int n = 9600; n < frames; ++n)
-                remaining = std::max(remaining, std::fabs(l[n]));
-            CHECK(remaining > 1e-4f);
+            {
+                opposite += double(l[n]) * l[n];
+                same += double(refL[n]) * refL[n];
+            }
+            CHECK(same > 1e-4 && opposite > 1e-4);
+            std::printf("Distinct mics: inverted vs normal room tail %.2f dB\n",
+                        10.0 * std::log10(opposite / same));
         }
     }
+
+    // Without automatic centring, removing one of two identical
+    // hard-panned microphones leaves the other's full room send intact.
+    config.monoSingleMic = false;
+    stage->Prepare(kRoomRate, config);
+    rigs::AmpStageSettings pair;
+    pair.cabinetOn = true;
+    pair.mics[0] = {true, 5, 0.0, 0.03, 0.0, 1.0, -1.0, false};
+    pair.mics[1] = {true, 5, 0.0, 0.03, 0.0, 1.0, 1.0, false};
+    stage->SetSettings(pair);
+    stage->Reset();
+    stage->Process(x.data(), refL.data(), refR.data(), frames);
+    pair.mics[1].on = false;
+    stage->SetSettings(pair);
+    stage->Reset();
+    stage->Process(x.data(), l.data(), r.data(), frames);
+    CHECK(l == refL);
+    CHECK(std::all_of(r.begin() + 600, r.end(), [](float v) { return v == 0.0f; }));
 }
 
 // Compare the first room and spring arrivals to the same dry cabinet

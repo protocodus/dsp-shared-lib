@@ -146,14 +146,15 @@ inline T InterpolateLagrange7(T y0, T y1, T y2, T y3, T y4, T y5, T y6, T y7, T 
 // Two independent fractional delays from separate float rings with a common
 // write cursor. Design a pair of seventh-order stencils in double precision
 // and keep each pair of weights together all the way through the read.
-// Delay 0 denotes the just-written sample. Delays are bounded to [3, N - 5] so all
+// The newest index is the just-written sample, unlike DelayLine's next-free
+// cursor. Delays are bounded to [3, N - 5] so all
 // eight neighbours are in the history. No ring padding is needed.
 class Lagrange7TapPair
 {
 public:
     template <std::size_t N>
     math::Float2Fast Read(const std::array<float, N>& a, const std::array<float, N>& b,
-                          int write, double delayA, double delayB) noexcept
+                          int newest, double delayA, double delayB) noexcept
     {
         static_assert(N >= 8 && (N & (N - 1)) == 0, "power-of-two ring required");
         using Pair = math::Float2Fast;
@@ -176,8 +177,8 @@ public:
             for (int k = 0; k < 8; ++k)
                 weights[k] = Pair::Of(static_cast<float>(w[k][0]), static_cast<float>(w[k][1]));
         }
-        write &= mask;
-        const int i = (write - baseA) & mask, j = (write - baseB) & mask;
+        newest &= mask;
+        const int i = (newest - baseA) & mask, j = (newest - baseB) & mask;
         // Start with tap 1, then multiply-add 0 and 2..7. The order and
         // float rounding matter in long recirculating delays.
         const auto sample = [&](int k) {
