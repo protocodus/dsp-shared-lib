@@ -1,4 +1,4 @@
-# Protocodus DSP (`v0.43.0`)
+# Protocodus DSP (`v0.44.0`)
 
 > Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 71 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
@@ -79,7 +79,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Control/Smoother.h`: `Slew`, `ApplySlewedGain`, `LinearRamp`, `OnePoleSmoother`, `SettlingGlide`, `BatchGlide`, `TriangularSmoother<MaxHalfLength>`, `QuinticStep`, `QuinticDerivative`, `QuinticGlide`, `PendingCrossfader<Settings>`.
 - **`Oversampling/`** (`protocodus::dsp::oversampling`)
   - `Oversampling/LinearPhaseHalfband.h`: `LinearPhaseOversampler8x<T>`, `LinearPhaseDownsampler8x<T>`, `KaiserHalfband2x`, `KaiserHalfband2xN`, `KaiserHalfbandUpsampler2xN`, `IntegerFactorDecimator` (`PrepareSymmetric` odd-tap `Double2` mode), `Kaiser31` (20 kHz passband from 44.1 kHz, 31 samples at 2× and 4×), `kKaiser127Taps`, `StereoFirOversampler` (`Double2`, `0/31/37/39` latency for `1x/2x/4x/8x`, `ProcessDualIn`).
-  - `Oversampling/PolyphaseHalfband.h`: `Fast2Halfband2x`, `PolyphaseDecimator` (1x..16x, `KeepStages`, `FlushTiny`), `Elliptic12Halfband2x`, `AdaptivePolyphaseOversampler`, `Hiir19Halfband2x` (`Double2`), `PolyphaseHalfband2x::ClearLane`.
+  - `Oversampling/PolyphaseHalfband.h`: compact float `Fast2Decimator2x` and `Hiir19Decimator2x`, `Fast2Halfband2x`, `PolyphaseDecimator` (1x..16x, `KeepStages`, `FlushTiny`), `Elliptic12Halfband2x`, `AdaptivePolyphaseOversampler`, `Hiir19Halfband2x` (`Double2`), `PolyphaseHalfband2x::ClearLane`.
   - `Oversampling/RateBridge.h`: `GridPosition`, `ComputeGridPosition`, `ExactLatencySamples`, `RateBridge<Outputs, EngineRate, Taps, MinHostRate>`, `WindowedSincResampler<Taps, Phases>`.
 - **`Dynamics/`** (`protocodus::dsp::dynamics`; `OutputStage.h` re-exported in `protocodus`)
   - `Dynamics/OutputStage.h`: `OutputStage<Channels>` (exact `<= ceiling` enforcement, configurable ceiling, `SetLinkMasks`/`SetGroupCeiling`/`ResetGroup`/`ResetChannel`, `<cmath>`-free), `CompressorSettings`, `kVuGuard`, `LimiterSettings`, `kTruePeakLimiter`.

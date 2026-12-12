@@ -14,6 +14,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -129,6 +130,85 @@ void CheckAlignment()
     static_assert(alignof(oversampling::StereoFirOversampler) <= 8, "alignment > 8");
     static_assert(alignof(oversampling::RateBridge<2>) <= 8, "alignment > 8");
     static_assert(alignof(oversampling::WindowedSincResampler<64, 256>) <= 8, "alignment > 8");
+}
+
+// Exercise phase, rounding order and tail handling against the original
+// two-register allpasses, including host-rate history on factor changes.
+void CheckCompactDecimators()
+{
+    using namespace oversampling;
+    static_assert(sizeof(Fast2Decimator2x) <= 6 * sizeof(float));
+    static_assert(sizeof(Hiir19Decimator2x) == 12 * sizeof(float));
+
+    PolyphaseDecimator<float, 4, Fast2Decimator2x> fast;
+    PolyphaseDecimator<float, 4> reference;
+    for (int stages : { 0, 4, 1, 3, 2, 0, 1, 4 })
+    {
+        fast.KeepStages(stages);
+        reference.KeepStages(stages);
+        for (int frame = 0; frame < 128; ++frame)
+        {
+            std::array<float, 16> a {};
+            if (frame < 32)
+                for (std::size_t i = 0; i < a.size(); ++i)
+                    a[i] = static_cast<float>(std::sin(17.0 * frame + i));
+            auto b = a;
+            CHECK(fast.Process(a.data(), stages) == reference.Process(b.data(), stages));
+            CHECK(a == b);
+            if (frame == 64)
+            {
+                fast.FlushTiny();
+                reference.FlushTiny();
+            }
+        }
+    }
+
+    struct Allpass
+    {
+        float x1 = 0.0f, y1 = 0.0f;
+        float Process(float x, float a)
+        {
+            y1 = a * x + x1 - a * y1;
+            x1 = x;
+            return y1;
+        }
+    };
+    Hiir19Decimator2x dec;
+    for (int phase = 0; phase <= 1; ++phase)
+    {
+        dec.Reset();
+        Allpass even[5] {}, odd[4] {};
+        float delay = 0.0f;
+        for (int i = 0; i < 2048; ++i)
+        {
+            const float x = i == 0 ? 1.0f : (i < 128 ? static_cast<float>(std::cos(i)) : 0.0f);
+            float a = phase == 0 ? x : 0.0f;
+            float b = delay;
+            delay = phase == 1 ? x : 0.0f;
+            const float actual = dec.Decimate(a, delay);
+            for (std::size_t j = 0; j < 5; ++j)
+                a = even[j].Process(a, static_cast<float>(Hiir19Halfband2x<float>::kCoeffsA[j]));
+            for (std::size_t j = 0; j < 4; ++j)
+                b = odd[j].Process(b, static_cast<float>(Hiir19Halfband2x<float>::kCoeffsB[j]));
+            CHECK(actual == 0.5f * (a + b));
+        }
+        dec.FlushTiny();
+        CHECK(dec.HasNoSubnormalState());
+        CHECK(dec.Decimate(0.0f, 0.0f) == 0.0f);
+    }
+
+    const auto checkFlush = [](auto stage) {
+        stage.Decimate(0.0f, std::numeric_limits<float>::denorm_min());
+        CHECK(!stage.HasNoSubnormalState());
+        stage.FlushTiny();
+        CHECK(stage.HasNoSubnormalState());
+        CHECK(stage.Decimate(0.0f, 0.0f) == 0.0f);
+        stage.Decimate(0.25f, 0.5f);
+        stage.Reset();
+        CHECK(stage.Decimate(0.0f, 0.0f) == 0.0f);
+    };
+    checkFlush(Fast2Decimator2x{});
+    checkFlush(Hiir19Decimator2x{});
 }
 
 void CheckPolyphaseHalfband()
@@ -1106,6 +1186,7 @@ int main()
     CheckAlignment();
     CheckKaiser31();
     CheckPolyphaseHalfband();
+    CheckCompactDecimators();
     CheckLinearPhaseHalfband();
     CheckRateBridgeAndResampler();
     CheckGeneralKaiserDecimators();
