@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (72 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (73 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -132,6 +132,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Filters/SecondOrderAllpass.h` | Difference-form 2nd-order dispersion allpass `SecondOrderAllpass<T>` (`float`, `double`, `Float2`, `Double2`) with exact `H(1) = 1` across retuning, `MulAdd`-safe `Double2` `ProcessPair`, plus `SecondOrderAllpassCoefficients`, `SecondOrderAllpassBasis` and `SecondOrderAllpassPhase` | Aculele `SecondOrderAllpass` | `SpringReverb` · Aculele, Aculyre, Acustra |
 | `Filters/WaveguideLine.h` | `WaveguideLineTuning` holds fixed phase terms while solving a Thiran delay. `WaveguideLineTap` selects the same tap at setup and playback. `WaveguideHistory` handles pending plucks, energy windows and bounded clears on caller-owned rings. |
 | `Filters/WaveguideDesign.h` | Fit a loop filter to three decay times and winding loss. Fit the dispersion allpasses against the partials at the operating rate. | Electry and Basstra | Electry and Basstra (instrument repositories) |
+| `Filters/WaveguideDamper.h` | Resistive point and distributed string contacts, damped-pole phase compensation, gain ramps and two-plane scattering | BassString and StratString | Basstra, Electry |
 | `Filters/StringDispersion.h` | `DesignStringDispersion` chooses the stage count and extends the fit with up to four pole pairs. `SearchFirstOrderDispersion` bounds the coarse and fine coefficient search. `StringDispersionErrors` evaluates tuning errors in cents. `FitStringDispersion` refines a caller-seeded cascade and reuses derivatives on damping retries. `StringDispersionCollocation` matches a fractional read and one allpass at three frequencies. | Aculyre, Acukoto, Acustra, Aculele | Acukoto, Aculele, Aculyre, Acustra |
 | `Filters/StringLoss.h` | Waveguide string HF loss sections: `DesignBendingLoss` (20/160 dB/s collocation), `DesignConstantLoss` (two-relaxation passive fit + `airRoot` + optional `viscous`), `UnitDcSection<T>` (`float`, `double`, `Float2`, `Double2`) with exact `H(1) = 1`, and `MulAdd`/`MulSub`-safe `Double2` `ProcessPair` | Aculele & Aculyre `bendingLossSection` / `constantLossSection` / `UnitDcSection`, Acukoto `viscous` loss | `StringDispersion` · Acukoto, Aculele, Aculyre, Acustra |
 | `Filters/Thiran.h` | Difference-form 1st- and 2nd-order Thiran fractional-delay allpasses `Thiran1<T>` and `Thiran2<T>` (`float`, `double`, `Float2`, `Double2` via `MulAdd`) with exact `H(1) = 1`, `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, and `Thiran2PhaseLag`. `ThiranDelayTap` and `ThiranFractionalPair` handle fixed fractional delays with external whole-sample offsets. | Aculele (`H(1)=1` difference form), Aculyre, Remit `MovingReadPair` | Acukoto, Aculele, Aculyre, Acustra, Maremba, Remit |
@@ -296,6 +297,7 @@ C library on this machine.
 | 0.43.0 | Added float Cayley rotations with double-precision timing. Grouped angle and clock values by field for the six-pair and eight-pair feedback networks (2026-12-12). |
 | 0.44.0 | Added compact float-only Fast2 and Hiir19 decimation stages. Each allpass cascade shares adjacent input and output history while preserving its original arithmetic and flush cadence. |
 | 0.45.0 | Shared scalar and paired quadrature rotation for modulation. DiffuseRoomSized keeps its original paired arithmetic by default and can match the scalar drift expression at compile time. |
+| 0.46.0 | Shared resistive contacts for two-plane string waveguides, including distributed damping, fractional touches and tuning correction. |
 
 ## References
 
