@@ -156,13 +156,14 @@ public:
     // How far apart the two microphones stand, m.
     void SetSeparation(double metres) noexcept
     {
+        previous = current;
         const double hertz = metres > 0.0 ? 1.8955 * speakers::kSoundSpeed / (math::kTwoPi * metres) : rate;
-        shared = hertz >= 0.45 * rate;
-        if (shared)
+        current.shared = hertz >= 0.45 * rate;
+        if (current.shared)
             return;
         const double k = math::Tan(math::kPi * hertz / rate);
-        shareGain = k / (1.0 + k);
-        sharePole = (1.0 - k) / (1.0 + k);
+        current.gain = k / (1.0 + k);
+        current.pole = (1.0 - k) / (1.0 + k);
     }
 
     // Strictly O(1) reset using valid-horizon tracking.
@@ -173,12 +174,20 @@ public:
             state[m] = zero;
         head = 0;
         samplesWritten = 0;
-        shareIn = shareOut = 0.0;
+        current.in = current.out = 0.0;
+        previous = current;
     }
 
     // `input`: the pressure an omni of the source's power gives 1 m away,
     // from when the later reflections start.
     void Process(double input, double& first, double& second) noexcept
+    {
+        ProcessWithSeparation(input, first, second, 1.0);
+    }
+
+    // When moving the microphones, ramp separationWeight from zero to
+    // one after SetSeparation before requesting another new separation.
+    void ProcessWithSeparation(double input, double& first, double& second, double separationWeight) noexcept
     {
         head = (head + 1) & (kLength - 1);
         for (int m = 0; m < 4; ++m)
@@ -194,20 +203,29 @@ public:
         Mix(state, input * inputGain, first, second);
         if (samplesWritten < kLength)
             ++samplesWritten;
-        if (shared)
-        {
-            second = first;
-            return;
-        }
-        // second + low-pass(first - second): the first's field below the
-        // corner, its own above.
-        const double d = first - second;
-        shareOut = math::FlushDenormal(shareGain * (d + shareIn) + sharePole * shareOut);
-        shareIn = d;
-        second += shareOut;
+        const double next = current.Apply(first, second);
+        second = separationWeight >= 1.0 ? next
+            : (1.0 - separationWeight) * previous.Apply(first, second) + separationWeight * next;
     }
 
 private:
+    struct Coupling
+    {
+        bool shared = true;
+        double gain = 0.0, pole = 0.0, in = 0.0, out = 0.0;
+
+        double Apply(double first, double second) noexcept
+        {
+            if (shared)
+                return first;
+            // Keep the first field below the corner and the second above.
+            const double d = first - second;
+            out = math::FlushDenormal(gain * (d + in) + pole * out);
+            in = d;
+            return second + out;
+        }
+    };
+
     static int NextPrime(int n) noexcept
     {
         for (n = math::Max(n, 2);; ++n)
@@ -278,8 +296,7 @@ private:
     int head = 0;
     int samplesWritten = 0;
     double inputGain = 1.0;
-    bool shared = true;
-    double shareGain = 0.0, sharePole = 0.0, shareIn = 0.0, shareOut = 0.0;
+    Coupling current, previous;
 };
 
 } // namespace protocodus::dsp::reverbs

@@ -219,6 +219,7 @@ public:
             dual->Reset();
         lastPreampFactor = EffectivePreampFactor(rig.ActiveAmp());
         ampMix = 0.0;
+        coneMix = {};
         cabMix = 0.0;
         coneWake = 1.0;
         ampBlendNow = current.ampBlend;
@@ -245,6 +246,8 @@ public:
         const bool ampWaking = clean.on && !current.on && ampMix == 0.0;
         const bool cabWaking = clean.cabinetOn && !current.cabinetOn && cabMix == 0.0;
         const bool doubleWaking = clean.doubleMode && !current.doubleMode;
+        if (clean.on != current.on && ampMix > 0.0 && ampMix < 1.0 && cabMix > 0.0)
+            coneMix.Turn(clean.on ? 1.0 - ampMix : ampMix, mixStep);
         current = clean;
         if (factorChanged)
         {
@@ -856,6 +859,7 @@ private:
             --warm;
         else
             ampMix = Toward(ampMix, targetAmp, mixStep);
+        coneMix.Advance(ampMix);
         cabMix = Toward(cabMix, targetCab, mixStep);
         ampBlendNow = Toward(ampBlendNow, current.ampBlend, mixStep);
         cabBlendNow = Toward(cabBlendNow, current.cabBlend, mixStep);
@@ -879,12 +883,45 @@ private:
         return ampDrySign * (AmpShare() >= 1.0 ? dry : aligned);
     }
 
+    // Reversing a live bypass fade creates a corner in the cone velocity.
+    // Blend the outgoing tangent into the returning ramp over its remaining
+    // travel. The return still reaches its endpoint at the original time.
+    // Keep the instantaneous slope for a second reversal during this turn.
+    struct ConeMix
+    {
+        double value = 0.0, slope = 0.0;
+        double tangent = 0.0, delta = 0.0, progress = 1.0, step = 0.0;
+
+        void Turn(double remaining, double mixStep) noexcept
+        {
+            tangent = value;
+            delta = slope;
+            progress = 0.0;
+            step = mixStep / math::Max(mixStep, remaining);
+        }
+
+        void Advance(double target) noexcept
+        {
+            double next = target;
+            if (progress < 1.0)
+            {
+                progress = (target == 0.0 || target == 1.0) ? 1.0 : math::Min(1.0, progress + step);
+                tangent += delta;
+                const double w = progress * progress * (3.0 - 2.0 * progress);
+                next = math::Clamp(w * target + (1.0 - w) * tangent, 0.0, 1.0);
+            }
+            slope = next - value;
+            value = next;
+        }
+    };
+
     // The microphones hear acceleration. Ease both the amp share at
     // the cone and its level compensation to zero slope at each end of
     // bypass. The blend knob and direct output keep their linear fades.
     double CabinetAmpMix() const noexcept
     {
-        return ampMix * ampMix * (3.0 - 2.0 * ampMix);
+        const double mix = coneMix.value;
+        return mix * mix * (3.0 - 2.0 * mix);
     }
 
     // When the amp is already sounding, a cleared cone sees a velocity
@@ -1364,6 +1401,7 @@ private:
     int controlCountdown = 0;
     double controlCoeff1 = 1.0, controlCoeff16 = 1.0;
     double ampMix = 0.0, cabMix = 0.0, mixStep = 0.0;
+    ConeMix coneMix;
     double coneWake = 1.0;
     double ampBlendNow = 1.0, cabBlendNow = 1.0;
     double ampDrySign = 1.0, cabDrySign = 1.0;

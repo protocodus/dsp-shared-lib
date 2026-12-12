@@ -49,6 +49,7 @@
 #include "ProtocodusDSP/Amps/CaliforniaPreamp.h"
 #include "ProtocodusDSP/Amps/HotRodPreamp.h"
 #include "ProtocodusDSP/Amps/PowerAmp.h"
+#include "ProtocodusDSP/Control/Smoother.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
@@ -58,6 +59,8 @@
 #include "ProtocodusDSP/Speakers/Radiation.h"
 #include "ProtocodusDSP/Tubes/Pentode.h"
 #include "ProtocodusDSP/Tubes/Triode.h"
+
+#include <type_traits>
 
 namespace protocodus::dsp::rigs {
 
@@ -207,7 +210,11 @@ public:
         if (!sameRoomRate)
             field.Prepare(reverbs::kLivingRoom, roomRate);
         for (int side = 0; side < 2; ++side)
+        {
+            micPath[side].next = side;
+            micPath[side].Prepare(roomRate, kFadeSeconds);
             microphones[side].Prepare(*kMicrophoneList[placements[side].type], roomRate);
+        }
         PrepareRoom();
         ClearRoom();
         micStep = 1.0 / (kFadeSeconds * roomRate);
@@ -245,9 +252,8 @@ public:
     {
         directLoad.Reset();
         cone.Clear();
-        front.Clear();
-        rear.Clear();
-        field.Clear();
+        hasHistory = false;
+        ClearField();
         Wake(0);
         Wake(1);
     }
@@ -369,12 +375,20 @@ public:
     // Control rate: the room's share, 0 to 1, reached over kFadeSeconds.
     void SetRoom(double share) noexcept { room = math::Clamp(share, 0.0, 1.0); }
 
-    // Snaps microphone mute, level, pan, and polarity smoothing to targets.
+    // Snaps the microphone paths and mixer smoothing to their targets.
     void SnapMicrophones() noexcept
     {
+        if (!fieldPath.Settled())
+        {
+            fieldPath.next = fieldPath.To();
+            fieldPath.Settle();
+            AimField(fieldPath.To());
+        }
         for (int side = 0; side < 2; ++side)
         {
             const MicPlacement& p = placements[side];
+            if (!micPath[side].Settled())
+                Wake(side);
             micGain[side] = p.on ? 1.0 : 0.0;
             micLevel[side] = p.volume * (p.phaseInvert ? -1.0 : 1.0);
             micPan[side] = p.pan;
@@ -395,15 +409,32 @@ public:
 
         const MicPlacement& prev = placements[side];
         const bool retype = clean.type != prev.type;
-        const bool reaim = retype || clean.position != prev.position || clean.distance != prev.distance
-            || clean.angle != prev.angle;
+        const bool moved = clean.position != prev.position || clean.distance != prev.distance;
+        const bool reaim = retype || moved || clean.angle != prev.angle;
         placements[side] = clean;
-        if (retype)
-            microphones[side].Prepare(*kMicrophoneList[clean.type], roomRateHz);
-        if (reaim)
+        if (reaim && built)
         {
-            AimMicrophone(side);
-            field.SetSeparation(Separation());
+            auto& path = micPath[side];
+            if (hasHistory && micGain[side] > 0.0)
+            {
+                // Slots 0/2 belong to the left mic, 1/3 to the right.
+                // Coalesce automation while the preceding move finishes.
+                path.next = path.To() ^ 2;
+                path.Request();
+            }
+            else
+            {
+                path.Settle();
+                PrepareCapture(path.To());
+            }
+            if (moved && roomGain > 0.0 && hasHistory)
+            {
+                // Both mics share this field even when one is muted.
+                fieldPath.next = 1 - fieldPath.To();
+                fieldPath.Request();
+            }
+            else if (moved && !hasHistory)
+                AimField(fieldPath.To());
         }
     }
 
@@ -536,25 +567,31 @@ public:
             PrepareRoom();
         }
         cone.Process(velocity);
+        hasHistory = hasHistory || velocity != 0.0;
         double diffuse[2] {0.0, 0.0};
         const bool roomWaking = roomGain == 0.0 && room > 0.0;
         roomGain = room > roomGain ? math::Min(roomGain + micStep, room) : math::Max(roomGain - micStep, room);
         if (roomWaking)
         {
-            front.Clear();
-            rear.Clear();
-            field.Clear();
-            for (int side = 0; side < 2; ++side)
-                for (int n = 0; n < count[side]; ++n)
-                    if (arrivals[side][n].reflection)
-                        arrivals[side][n].path.Clear();
+            ClearField();
+            for (int slot = 0; slot < kCaptures; ++slot)
+                for (int n = 0; n < count[slot]; ++n)
+                    if (arrivals[slot][n].reflection)
+                        arrivals[slot][n].path.Clear();
         }
         if (roomGain > 0.0)
         {
-            double power = front.Process(cone);
-            if (Geometry().openBack)
-                power -= rear.Process(cone);
-            field.Process(power, diffuse[0], diffuse[1]);
+            if (fieldPath.Tick() && fieldPath.Started())
+            {
+                front[fieldPath.To()] = front[fieldPath.From()];
+                rear[fieldPath.To()] = rear[fieldPath.From()];
+                AimField(fieldPath.To());
+            }
+            double power = FieldPower(fieldPath.To());
+            const double weight = fieldPath.Weight();
+            if (fieldPath.Fading())
+                power = (1.0 - weight) * FieldPower(fieldPath.From()) + weight * power;
+            field.ProcessWithSeparation(power, diffuse[0], diffuse[1], weight);
         }
         left = 0.0;
         right = 0.0;
@@ -582,7 +619,7 @@ public:
                 Wake(side);
             if (micGain[side] > 0.0)
             {
-                const double pressure = Hear(side, diffuse[side]);
+                const double pressure = Capture(side, diffuse[side]);
                 roomSend += micGain[side] * pressure;
                 const double signal = micGain[side] * micLevel[side] * pressure;
                 left += panL[side] * signal;
@@ -830,9 +867,19 @@ private:
     void PrepareRoom() noexcept
     {
         cone.Prepare(ConeOf(roomCabinet), Driver(roomCabinet), roomRateHz);
+        hasHistory = false;
         for (int side = 0; side < 2; ++side)
-            AimMicrophone(side);
-        field.SetSeparation(Separation());
+        {
+            if (!micPath[side].Settled())
+                Wake(side);
+            else
+                AimMicrophone(micPath[side].To());
+        }
+        // Preserve the active slot. Its partner may hold history from
+        // before the most recent reset and is only safe after copying.
+        fieldPath.next = fieldPath.To();
+        fieldPath.Prepare(roomRateHz, kFadeSeconds);
+        AimField(fieldPath.To());
     }
 
     Point3 MicrophonePoint(int side) const noexcept
@@ -853,8 +900,9 @@ private:
     static double Length(const Point3& v) noexcept { return math::Sqrt(v.x * v.x + v.y * v.y + v.z * v.z); }
     static double Dot(const Point3& a, const Point3& b) noexcept { return a.x * b.x + a.y * b.y + a.z * b.z; }
 
-    void AimMicrophone(int side) noexcept
+    void AimMicrophone(int slot) noexcept
     {
+        const int side = slot & 1;
         const CabinetGeometry& g = Geometry();
         const MicPlacement& p = placements[side];
         const Point3 m = MicrophonePoint(side);
@@ -864,21 +912,22 @@ private:
         math::SinCos(turn, sinTurn, cosTurn);
         const Point3 axis {-outwards * sinTurn, -cosTurn, 0.0};
         const double gradient = kMicrophoneList[p.type]->gradient;
-        auto& mic = microphones[side];
+        capsuleType[slot] = p.type;
+        auto& mic = microphones[slot];
         const double reflection = reverbs::Reflection(reverbs::kLivingRoom);
-        count[side] = 0;
-        directCount[side] = 0;
-        reflCount[side] = 0;
+        count[slot] = 0;
+        directCount[slot] = 0;
+        reflCount[slot] = 0;
         // The cone it is aimed at.
         {
             const Point3 c = g.cone[0];
             const Point3 to {c.x - m.x, c.y - m.y, c.z - m.z};
             const double r = Length(to);
             const double lateral = math::Sqrt(to.x * to.x + to.z * to.z);
-            direct[side].Aim(cone, r, lateral / r, g.coneGain[0]);
+            direct[slot].Aim(cone, r, lateral / r, g.coneGain[0]);
             mic.SetAngle(Dot(axis, to) / r);
             mic.SetNearField(math::Sqrt(r * r + cone.Radius() * cone.Radius()), speakers::kSoundSpeed);
-            makeup[side] = 1.0 / speakers::PistonLevel(r, cone.Radius());
+            makeup[slot] = 1.0 / speakers::PistonLevel(r, cone.Radius());
         }
         const auto addArrival = [&](const reverbs::Point& source, const reverbs::Point& facing, double extraPath,
                                     double gain, bool isReflection) {
@@ -889,17 +938,17 @@ private:
             // (estimate: no plot shows a cone's back).
             const double along = (facing.x * out.x + facing.y * out.y + facing.z * out.z) / straight;
             const double sine = along > 0.0 ? math::Sqrt(math::Max(1.0 - along * along, 0.0)) : 1.0;
-            const int idx = count[side]++;
-            Arrival& a = arrivals[side][idx];
+            const int idx = count[slot]++;
+            Arrival& a = arrivals[slot][idx];
             a.path.Aim(cone, r, sine, gain);
             const double cosine = -Dot(axis, out) / straight;
             a.pattern = microphones::Microphone::Pattern(gradient, cosine);
             a.near = cosine * speakers::kSoundSpeed / r;
             a.reflection = isReflection;
             if (!isReflection)
-                directIndices[side][directCount[side]++] = idx;
+                directIndices[slot][directCount[slot]++] = idx;
             else
-                reflIndices[side][reflCount[side]++] = idx;
+                reflIndices[slot][reflCount[slot]++] = idx;
         };
         const double rearPath = 2.0 * g.depth;
         if (g.centroidReflections)
@@ -934,32 +983,107 @@ private:
                         addArrival(s, facing, rearSide == 1 ? rearPath : 0.0, gain, surface >= 0);
                     }
         }
-        diffuseShare[side] = microphones::Microphone::Diffuse(gradient);
+        diffuseShare[slot] = microphones::Microphone::Diffuse(gradient);
+    }
+
+    void ClearField() noexcept
+    {
+        fieldPath.Settle();
+        AimField(fieldPath.To());
+        front[fieldPath.To()].Clear();
+        rear[fieldPath.To()].Clear();
+        field.Clear();
+    }
+
+    double FieldPower(int slot) noexcept
+    {
+        double power = front[slot].Process(cone);
+        if (Geometry().openBack)
+            power -= rear[slot].Process(cone);
+        return power;
+    }
+
+    void AimField(int slot) noexcept
+    {
+        const auto& g = Geometry();
+        const Point3 m = MicrophonePoint(0);
+        const double rearPath = 2.0 * g.depth;
         // The later field starts a mean free path after the direct sound.
         const double delay = (Length({g.cone[0].x - m.x, g.cone[0].y - m.y, g.cone[0].z - m.z}) +
                               reverbs::kLivingRoom.MeanFreePath()) /
                              speakers::kSoundSpeed * roomRateHz;
-        if (side == 0)
-        {
-            front.Aim(cone, delay, g.totalCones);
-            rear.Aim(cone, delay + rearPath / speakers::kSoundSpeed * roomRateHz, g.totalCones);
-        }
+        front[slot].Aim(cone, delay, g.totalCones);
+        rear[slot].Aim(cone, delay + rearPath / speakers::kSoundSpeed * roomRateHz, g.totalCones);
+        field.SetSeparation(Separation());
     }
 
     // A microphone turned back on starts from silence, not from where it
     // stopped.
     void Wake(int side) noexcept
     {
-        microphones[side].Clear();
-        direct[side].Clear();
-        for (int n = 0; n < count[side]; ++n)
-            arrivals[side][n].path.Clear();
+        auto& path = micPath[side];
+        if (!path.Settled())
+        {
+            path.Settle();
+            PrepareCapture(path.To());
+        }
+        else
+            ClearCapture(path.To());
+    }
+
+    void PrepareCapture(int slot) noexcept
+    {
+        // Coefficients only, no allocation or table builds. A live retype
+        // does this and at most kMaxArrivals aims once per 10 ms fade.
+        microphones[slot].Prepare(*kMicrophoneList[placements[slot & 1].type], roomRateHz);
+        AimMicrophone(slot);
+        ClearCapture(slot);
+    }
+
+    void ClearCapture(int slot) noexcept
+    {
+        microphones[slot].Clear();
+        direct[slot].Clear();
+        for (int n = 0; n < count[slot]; ++n)
+            arrivals[slot][n].path.Clear();
+    }
+
+    // Changing the cone delay or resetting a capsule on a live signal
+    // produces a step. Keep the old path running while the new one starts,
+    // crossfading pressure before the mixer and the room send.
+    double Capture(int side, double diffuse) noexcept
+    {
+        auto& path = micPath[side];
+        if (path.Settled())
+            return Hear(path.To(), diffuse);
+        path.Tick();
+        if (path.Started())
+        {
+            const int from = path.From(), to = path.To();
+            if (capsuleType[from] != placements[side].type)
+                PrepareCapture(to);
+            else
+            {
+                // A moving capsule keeps its filter history. Starting it
+                // cold every fade would pump the bass even for tiny moves.
+                static_assert(std::is_trivially_copyable_v<microphones::Microphone>
+                              && std::is_trivially_copyable_v<speakers::ConePath>
+                              && std::is_trivially_copyable_v<Arrival>);
+                math::MemCopy(&microphones[to], &microphones[from], sizeof(microphones[to]));
+                math::MemCopy(&direct[to], &direct[from], sizeof(direct[to]));
+                math::MemCopy(arrivals[to], arrivals[from], sizeof(arrivals[to]));
+                AimMicrophone(to);
+            }
+        }
+        const double a = Hear(path.From(), diffuse);
+        const double b = Hear(path.To(), diffuse);
+        return (1.0 - path.Weight()) * a + path.Weight() * b;
     }
 
     // The room's share multiplies its terms' weights, so at a share of one
     // every sum is what it was without it, bit for bit.
     template <int RoomMode, bool Full>
-    double HearMode(int side, double diffuse) noexcept
+    double HearMode(int slot, double diffuse) noexcept
     {
         const double rg = roomGain;
         const auto evalPath = [this](speakers::ConePath& path) noexcept {
@@ -968,22 +1092,22 @@ private:
             else
                 return path.Process(cone);
         };
-        double around = (rg * diffuseShare[side]) * diffuse, aroundNear = 0.0;
-        const int dCount = directCount[side];
+        double around = (rg * diffuseShare[slot]) * diffuse, aroundNear = 0.0;
+        const int dCount = directCount[slot];
         for (int i = 0; i < dCount; ++i)
         {
-            Arrival& a = arrivals[side][directIndices[side][i]];
+            Arrival& a = arrivals[slot][directIndices[slot][i]];
             const double p = evalPath(a.path);
             around += a.pattern * p;
             aroundNear += a.near * p;
         }
         if constexpr (RoomMode != 0)
         {
-            const int rCount = reflCount[side];
+            const int rCount = reflCount[slot];
             double reflAround = 0.0, reflNear = 0.0;
             for (int i = 0; i < rCount; ++i)
             {
-                Arrival& a = arrivals[side][reflIndices[side][i]];
+                Arrival& a = arrivals[slot][reflIndices[slot][i]];
                 const double p = evalPath(a.path);
                 reflAround += a.pattern * p;
                 reflNear += a.near * p;
@@ -999,24 +1123,24 @@ private:
                 aroundNear += rg * reflNear;
             }
         }
-        return makeup[side] * microphones[side].Process(evalPath(direct[side]), around, aroundNear);
+        return makeup[slot] * microphones[slot].Process(evalPath(direct[slot]), around, aroundNear);
     }
 
-    double Hear(int side, double diffuse) noexcept
+    double Hear(int slot, double diffuse) noexcept
     {
         if (cone.IsFull())
         {
             if (roomGain == 0.0)
-                return HearMode<0, true>(side, diffuse);
+                return HearMode<0, true>(slot, diffuse);
             if (roomGain == 1.0)
-                return HearMode<1, true>(side, diffuse);
-            return HearMode<2, true>(side, diffuse);
+                return HearMode<1, true>(slot, diffuse);
+            return HearMode<2, true>(slot, diffuse);
         }
         if (roomGain == 0.0)
-            return HearMode<0, false>(side, diffuse);
+            return HearMode<0, false>(slot, diffuse);
         if (roomGain == 1.0)
-            return HearMode<1, false>(side, diffuse);
-        return HearMode<2, false>(side, diffuse);
+            return HearMode<1, false>(slot, diffuse);
+        return HearMode<2, false>(slot, diffuse);
     }
 
     // The amp: shared tube curve tables deduplicated across heads.
@@ -1070,17 +1194,23 @@ private:
     speakers::LoudspeakerParts directParts {};
     double directVelocityPerVolt = 0.0;
     speakers::Cone cone;
-    speakers::ConePower front, rear;
+    speakers::ConePower front[2], rear[2];
+    control::PendingCrossfader<int> fieldPath;
     reverbs::DiffuseField field;
     MicPlacement placements[2] {{true, 5, 0.03, 0.03, 0.0, 1.0, -1.0, false},
                                   {true, 6, 0.0, 0.15, 0.0, 1.0, 1.0, false}};
-    microphones::Microphone microphones[2];
-    speakers::ConePath direct[2];
-    Arrival arrivals[2][kMaxArrivals];
-    int directIndices[2][kMaxArrivals] {};
-    int reflIndices[2][kMaxArrivals] {};
-    int count[2] {}, directCount[2] {}, reflCount[2] {};
-    double makeup[2] {1.0, 1.0}, diffuseShare[2] {1.0, 1.0}, micGain[2] {1.0, 1.0}, micStep = 0.0;
+    static constexpr int kCaptures = 4;
+    control::PendingCrossfader<int> micPath[2];
+    bool hasHistory = false;
+    int capsuleType[kCaptures] {};
+    microphones::Microphone microphones[kCaptures];
+    speakers::ConePath direct[kCaptures];
+    Arrival arrivals[kCaptures][kMaxArrivals];
+    int directIndices[kCaptures][kMaxArrivals] {};
+    int reflIndices[kCaptures][kMaxArrivals] {};
+    int count[kCaptures] {}, directCount[kCaptures] {}, reflCount[kCaptures] {};
+    double makeup[kCaptures] {}, diffuseShare[kCaptures] {};
+    double micGain[2] {1.0, 1.0}, micStep = 0.0;
     double micLevel[2] {1.0, 1.0}, micPan[2] {-1.0, 1.0}, panL[2] {1.0, 0.0}, panR[2] {0.0, 1.0};
     double room = 1.0, roomGain = 1.0;
 };
