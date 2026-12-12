@@ -13,6 +13,7 @@
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Filters/OtaSvf.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
+#include "ProtocodusDSP/Filters/StringDispersion.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Filters/TptStateVariable.h"
@@ -1796,6 +1797,94 @@ void SecondOrderAllpassDispersion()
     }
 }
 
+void StringDispersionMatchesLoopResonances()
+{
+    using filters::StringDispersionErrors;
+    // The negative phase of H and its derivative (logarithmic derivative
+    // of numerator minus that of denominator) give lag and group delay.
+    for (double a : {-0.94, -0.5, 0.0, 0.7})
+        for (double w : {0.0, 0.02, 0.5, 2.9})
+        {
+            const auto z = std::polar(1.0, -w);
+            const auto h = (a + z) / (1.0 + a * z);
+            const double delay = std::real(z / (a + z) - a * z / (1.0 + a * z));
+            CHECK(std::abs(filters::FirstOrderAllpassLag(a, w) + std::arg(h)) < 1.0e-13);
+            // Near DC at a = -0.94 the denominator is about 0.004. Without
+            // FMA its rounding alone can move a 29-sample delay by 1e-12.
+            // Check the residual scaled back to the numerator's units.
+            const double error = filters::FirstOrderAllpassGroupDelay(a, w) - delay;
+            CHECK(std::abs(error) * std::norm(1.0 + a * z)
+                  <= 8.0 * std::numeric_limits<double>::epsilon() * (1.0 + delay));
+        }
+
+    // Two first-order stages and two pole pairs. Evaluate the cascade
+    // directly on the unit circle. Its lag crosses pi but stays below
+    // one turn throughout the bisection interval.
+    constexpr std::array<double, 5> fit {-0.54, 0.60, 0.18, 0.22, 0.85};
+    const auto lag = [&](double w) {
+        const auto z = std::polar(1.0, -w);
+        const auto first = (fit[0] + z) / (1.0 + fit[0] * z);
+        auto h = first * first;
+        for (std::size_t i : {1u, 3u})
+        {
+            const double a = -2.0 * fit[i] * std::cos(fit[i + 1]);
+            const double b = fit[i] * fit[i];
+            h *= (b + a * z + z * z) / (1.0 + a * z + b * z * z);
+        }
+        const double phase = -std::arg(h);
+        return phase < 0.0 ? phase + 2.0 * kPi : phase;
+    };
+
+    constexpr double fundamental = 0.035, stiffness = 0.00013;
+    const double line = (2.0 * kPi - lag(fundamental)) / fundamental;
+    std::array<double, 9> cents {};
+    CHECK(StringDispersionErrors(fit, 2, 2, fundamental, stiffness, 10, 8.0, cents));
+    for (int n = 2; n <= 10; ++n)
+    {
+        double lo = 0.0, hi = 0.4;
+        for (int i = 0; i < 55; ++i)
+        {
+            const double w = (lo + hi) * 0.5;
+            if (w * line + lag(w) < 2.0 * kPi * n)
+                lo = w;
+            else
+                hi = w;
+        }
+        const double target = n * fundamental * std::sqrt((1.0 + stiffness * n * n) / (1.0 + stiffness));
+        CHECK(std::abs(cents[static_cast<std::size_t>(n - 2)] - 1200.0 * std::log2(hi / target)) < 1.0e-10);
+    }
+
+    // The two unit delays leave exactly 14 samples of a 16-sample loop.
+    constexpr std::array<double, 1> unit {0.0};
+    constexpr double w = kPi / 8.0;
+    CHECK(StringDispersionErrors(unit, 2, 0, w, 0.0, 3, 14.0, cents));
+    CHECK(std::abs(cents[0]) < 1.0e-10 && std::abs(cents[1]) < 1.0e-10);
+    CHECK(!StringDispersionErrors(unit, 2, 0, w, 0.0, 3, 14.01, cents));
+    // A poor trial can put the 44th resonance above Nyquist even though
+    // its target is in band. Preserve that finite error for the fitter.
+    constexpr double low = 2.0 * kPi * 27.5 / 22050.0;
+    constexpr std::array<double, 1> slow {-0.979};
+    std::array<double, 43> misses {};
+    CHECK(StringDispersionErrors(slow, 8, 0, low, 1e-6, 44, 8.0, misses));
+    const double target44 = low * 44 * std::sqrt((1.0 + 1e-6 * 44 * 44) / (1.0 + 1e-6));
+    CHECK(misses[42] > 1200.0 * std::log2(kPi / target44));
+
+    CHECK(!StringDispersionErrors(fit, 2, 3, fundamental, stiffness, 10, 8.0, cents));
+    CHECK(!StringDispersionErrors(fit, 2, 2, fundamental, stiffness, 11, 8.0, cents));
+    CHECK(!StringDispersionErrors(fit, 2, 2, 0.0, stiffness, 10, 8.0, cents));
+    CHECK(!StringDispersionErrors(unit, 2, 0, w, 0.0, 8, 8.0, cents)); // eighth target at Nyquist
+    CHECK(!StringDispersionErrors(fit, 2, 2, fundamental, stiffness, 1, 8.0, cents));
+    CHECK(!StringDispersionErrors(fit, 2, -1, fundamental, stiffness, 2, 8.0, cents));
+    CHECK(!StringDispersionErrors(fit, -1, 2, fundamental, stiffness, 2, 8.0, cents));
+    CHECK(!StringDispersionErrors(fit, 2, 2, fundamental, -stiffness, 2, 8.0, cents));
+    for (std::size_t i : {0u, 1u, 2u})
+    {
+        auto invalid = fit;
+        invalid[i] = i == 2 ? std::numeric_limits<double>::quiet_NaN() : 1.0;
+        CHECK(!StringDispersionErrors(invalid, 2, 2, fundamental, stiffness, 2, 8.0, cents));
+    }
+}
+
 void WaveguideDesignMatchesDecayAndPhase()
 {
     using filters::WaveguideRootLimit;
@@ -2666,6 +2755,7 @@ int main()
     AnalogFilterDiscretizationAndSettling();
     ThiranAllpassAndPhaseDelay();
     SecondOrderAllpassDispersion();
+    StringDispersionMatchesLoopResonances();
     WaveguideDesignMatchesDecayAndPhase();
     StringLossAndUnitDcSections();
     TptSvfDouble2ParityAndIndependentLanes();

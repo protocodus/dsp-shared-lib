@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.36.0`)
+# Protocodus DSP Catalog (`v0.37.0`)
 
-Reference guide for choosing, placing, and integrating the 68 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 69 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -34,6 +34,7 @@ Reference guide for choosing, placing, and integrating the 68 headers across 19 
 | Nonlinear trapezoidal 2-integrator OTA SVF (`tanh` Newton + bracketed fallback, prewarp decramping, `Double2` `ProcessPair` & `TanhEstrin` `ProcessQuad`) | `Filters/OtaSvf.h` | `OtaSvfNetwork`, `OtaSvfOutputs`, `OtaSvf` (`Process`, `ProcessPair`, `ProcessQuad`) |
 | Difference-form 2nd-order dispersion allpass with exact `H(1) = 1` across retuning | `Filters/SecondOrderAllpass.h` | `SecondOrderAllpass<T>`, `ProcessPair`, `SecondOrderAllpassCoefficients`, `SecondOrderAllpassPhase` |
 | Three measured decay times plus winding loss and stiff-string partial spacing | `Filters/WaveguideDesign.h` | `DesignWaveguideLoss`, `FitWaveguideDispersion` |
+| Evaluate a stiff-string trial with first-order allpasses and conjugate pole pairs | `Filters/StringDispersion.h` | `StringDispersionErrors` reports cents for partials 2 through N. Pass the minimum line delay in samples. `FirstOrderAllpassLag` and `FirstOrderAllpassGroupDelay` also work independently. |
 | Waveguide string HF bending & constant-angle/viscous loss sections with exact `H(1) = 1` | `Filters/StringLoss.h` | `LossSectionDesign`, `DesignBendingLoss`, `DesignConstantLoss` (optional `viscous`), `UnitDcSection<T>`, `ProcessPair` |
 | Difference-form 1st/2nd-order Thiran maximally-flat fractional-delay allpass (`H(1) = 1`) | `Filters/Thiran.h` | `Thiran1<T>`, `Thiran2<T>`, `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, `Thiran2PhaseLag` |
 | Zero-delay topology-preserving SVF with core bands and multi-mode trapezoidal EQ sections (`float`, `double`, `Double2`, folded `TptSvfFoldedQuad`) safe for audio-rate sweeps | `Filters/TptStateVariable.h` | `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>`, `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>`, `TptSvfFoldedSection<T>`, `TptSvfFoldedQuad` |
