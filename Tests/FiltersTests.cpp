@@ -16,6 +16,7 @@
 #include "ProtocodusDSP/Filters/Repluck.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StringDispersion.h"
+#include "ProtocodusDSP/Filters/StringLoopTuning.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Filters/TptStateVariable.h"
@@ -2780,6 +2781,78 @@ void SecondOrderAllpassDispersion()
     }
 }
 
+void StringLoopTuningIncludesLossAndDispersion()
+{
+    using filters::StringAllpasses;
+    using filters::StringLoopLoss;
+    using filters::StringLoopTuning;
+    const StringLoopLoss loss { 0.83, 0.41, 0.63, 0.31, -0.084, 0.024,
+                                -0.45, 0.08, -0.25, 0.017 };
+    for (double rate : { 8000., 11025., 44100., 48000., 96000., 192000., 384000., 768000. })
+        for (double f : { 57.4, 110., 349.228, 659.255, 1640. })
+        {
+            const double w = 2.0 * kPi * f / rate;
+            const double warped = 2.0 * std::atan(rate / 48000.0 * std::tan(0.5 * w));
+            CHECK(std::abs(StringLoopLoss::ReferenceOmega(w, rate) - warped) < 1.e-14);
+            const auto z = std::polar(1.0, -w);
+            const auto ref = std::polar(1.0, -warped);
+            const auto low = [&](double a, double mix)
+            {
+                return (1.0 - mix) + mix * (1.0 - a) / (1.0 - a * ref);
+            };
+            const auto bend = 0.94 / (1.0 + loss.bendingA1 * z + loss.bendingA2 * z * z);
+            CHECK(std::abs(std::abs(bend)
+                - StringLoopLoss::BendingMagnitude(0.94, loss.bendingA1, loss.bendingA2, w)) < 1.e-12);
+            const auto gain = 1.0 + loss.constantA1 + loss.constantA2 - loss.constantN1 - loss.constantN2;
+            const double g0 = 1.0f - static_cast<float>(gain);
+            const double g1 = static_cast<float>(loss.constantN2) - static_cast<float>(loss.constantA2);
+            const auto constant = 1.0 - (1.0 - z) * (g0 + g1 * z)
+                / (1.0 + loss.constantA1 * z + loss.constantA2 * z * z);
+            const auto path = low(loss.broadCoefficient, loss.broadMix)
+                            * low(loss.highCoefficient, loss.highMix) * bend * constant;
+            CHECK(std::abs(loss.Phase(w, rate) + std::arg(path)) < 1.e-12);
+
+            const StringLoopTuning tuning(f, rate, 32765, loss);
+            StringAllpasses<4> sections;
+            sections.used.fill(false);
+            const double delay = tuning.Delay(sections);
+            CHECK(delay >= 3 && delay <= 32765);
+            const int tap = filters::Thiran2DelayAnchor(delay);
+            double a1, a2;
+            filters::Thiran2Coefficients(delay - tap, a1, a2);
+            const auto thiran = std::pow(z, tap) * (a2 + a1 * z + z * z)
+                              / (1.0 + a1 * z + a2 * z * z);
+            if (delay > 3 && delay < 32765)
+                CHECK(std::abs(std::arg(path * thiran)) < 1.e-9);
+
+            sections.used[2] = true; // a zero pair contributes a two-sample delay
+            if (delay >= 6.0)
+                CHECK(std::abs(tuning.Delay(sections) + 2.0 - delay) < 1.e-7);
+            const auto fit = tuning.Collocate(0.00008, 3.2, 1.4);
+            CHECK(fit.delay >= 3 && fit.delay <= 32765);
+            CHECK(fit.decayRatio >= 0.1 && fit.decayRatio <= 30.0);
+            CHECK(fit.poleRatio >= 0.05 && fit.poleRatio <= 15.0);
+            CHECK(fit.a2 < 1 && fit.a2 >= 0 && std::isfinite(fit.residual));
+            filters::SecondOrderAllpassCoefficients(w, fit.decayRatio, fit.poleRatio, a1, a2);
+            CHECK(a1 == fit.a1 && a2 == fit.a2);
+        }
+
+    StringAllpasses<3> empty;
+    empty.used.fill(false);
+    CHECK(StringLoopTuning(40, 48000, 256).Delay(empty) == 256);
+    CHECK(StringLoopTuning(480, 48000, 4096).Delay(empty) == 100);
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    for (double hz : { 0., -1., nan, 1.e100 })
+    {
+        const StringLoopTuning invalid(hz, 44100, 256);
+        CHECK(invalid.Delay(empty) == 3.0);
+        CHECK(std::isinf(invalid.Collocate(0, 1, 1).residual));
+    }
+    const StringLoopTuning design(150., 48000., 8192, loss);
+    CHECK(std::isinf(design.Collocate(nan, 1.0, 1.0).residual));
+    CHECK(std::isinf(design.Collocate(0.0, 1.0, nan).residual));
+}
+
 void ThreePointStringDispersion()
 {
     using filters::StringDispersionCollocation;
@@ -3965,6 +4038,7 @@ int main()
     ThiranAllpassAndPhaseDelay();
     ThiranFractionalPairPreservesFixedDelays();
     SecondOrderAllpassDispersion();
+    StringLoopTuningIncludesLossAndDispersion();
     ThreePointStringDispersion();
     StringDispersionMatchesLoopResonances();
     StringDispersionSearchAndFit();
