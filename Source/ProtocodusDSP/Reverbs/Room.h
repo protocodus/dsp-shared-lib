@@ -16,6 +16,7 @@
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/RandomBits.h"
 #include "ProtocodusDSP/Math/Simd.h"
 
 #include <array>
@@ -73,7 +74,7 @@ public:
         {
             Motion& m = motion_[i];
             m = {};
-            m.random = Mix(seed_ + 0x9e3779b9u * static_cast<std::uint32_t>(i + 1));
+            m.random = math::Mix32(seed_ + 0x9e3779b9u * static_cast<std::uint32_t>(i + 1));
             if (m.random == 0)
                 m.random = 0x6d2b79f5u;
             NextSegment(m);
@@ -138,23 +139,10 @@ private:
         std::uint32_t random = 1;
     };
 
-    static std::uint32_t Mix(std::uint32_t value) noexcept
-    {
-        value ^= value >> 16;
-        value *= 0x7feb352du;
-        value ^= value >> 15;
-        value *= 0x846ca68bu;
-        return value ^ (value >> 16);
-    }
-
     static double Uniform(Motion& m) noexcept
     {
-        std::uint32_t v = m.random;
-        v ^= v << 13;
-        v ^= v >> 17;
-        v ^= v << 5;
-        m.random = v;
-        return static_cast<double>(v >> 8) * (1.0 / 16777216.0);
+        m.random = math::XorShift32(m.random);
+        return static_cast<double>(m.random >> 8) * 0x1.0p-24;
     }
 
     void NextSegment(Motion& m) noexcept

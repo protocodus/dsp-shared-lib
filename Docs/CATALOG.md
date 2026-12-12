@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.41.2`)
+# Protocodus DSP Catalog (`v0.42.0`)
 
-Reference guide for choosing, placing, and integrating the 70 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 71 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -17,6 +17,8 @@ Reference guide for choosing, placing, and integrating the 70 headers across 19 
 | High-throughput transcendental math, waveshaping, dB conversion (`double` + `float` overloads) | `Math/FastMath.h` | `Exp2`, `Exp`, `Expm1`, `Log`, `Log2`, `Log2Fast`, `Log1p`, `Log10`, `Exp10`, `Pow`, `Softplus`, `Tanh`, `TanhFast`, `TanhEstrin`, `Sinh`, `Asinh`, `Atanh`, `Asin`, `Acos`, `Atan`, `Atan2`, `Cbrt`, `Hypot`, `Erfc`, `BesselI0`, `Sin`, `Cos`, `SinCos`, `SinTurns`, `CosTurns`, `SinCosTurns`, `SinTurnsFast`, `CosTurnsFast`, `Tan`, `DecibelsToGain`, `GainToDecibels`, `LogParts` |
 | Internal `constexpr` lookup tables backing `FastMath.h` (`math::detail`) | `Math/FastMathTables.h` | `kExp2Table`, `kLogTable`, `kLog2Table`, `kTanhFastFine`, `kTanhFastTail` |
 | Smooth $C^1$ cubic Hermite lookup table evaluated for `{value, slope}` at runtime | `Math/HermiteTable.h` | `HermiteTable<Size>` |
+| Reproduce a seeded noise stream or a counter hash | `Math/RandomBits.h` | `Mix32` mixes one word. Assign the result of `XorShift32` or `Lcg32` back to the state. Only the latter accepts `UInt4`. |
+| Two-word clipped Box–Muller noise or an existing SplitMix64 counter | `Math/Random.h` | `BoxMullerNoise` with `Seed`, `Bipolar`, `ClippedGaussian`. Use `Random::FromState` for a raw counter. |
 | Deterministic SplitMix64 uniform/bipolar PRNG + decoupled ziggurat Gaussian noise with O(1) `Skip(n)` | `Math/Random.h` | `Random`, `BoundedGaussianOf`, `Ziggurat` (`Gaussian`, `Sample`), `ZigguratProposal` |
 | Stack-allocated streaming Givens-QR least-squares solver (`alignof <= 8`) with weights and `AddRidge` | `Math/LinearAlgebra.h` | `GivensQrSolver<MaxCols>` (`Reset`, `AddRow`, `AddRidge`, `Solve`, `ResidualRms`) |
 | Solve a small square real system with partial pivoting | `Math/LinearAlgebra.h` | `math::SolveLinearSystem(matrix, rhs, result, minPivot)` uses fixed-size double arrays and an absolute pivot floor. Failure leaves the output untouched. |
