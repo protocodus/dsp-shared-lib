@@ -160,7 +160,12 @@ public:
         const double hertz = metres > 0.0 ? 1.8955 * speakers::kSoundSpeed / (math::kTwoPi * metres) : rate;
         current.shared = hertz >= 0.45 * rate;
         if (current.shared)
+        {
+            // The coupling filter is dormant for coincident microphones.
+            // Keep its outgoing history in previous only.
+            current.in = current.out = 0.0;
             return;
+        }
         const double k = math::Tan(math::kPi * hertz / rate);
         current.gain = k / (1.0 + k);
         current.pole = (1.0 - k) / (1.0 + k);

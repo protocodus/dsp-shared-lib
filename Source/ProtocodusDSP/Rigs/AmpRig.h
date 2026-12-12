@@ -215,6 +215,8 @@ public:
             micPath[side].Prepare(roomRate, kFadeSeconds);
             microphones[side].Prepare(*kMicrophoneList[placements[side].type], roomRate);
         }
+        fieldPath.next = 0;
+        fieldPath.Prepare(roomRateHz, kFadeSeconds);
         PrepareRoom();
         ClearRoom();
         micStep = 1.0 / (kFadeSeconds * roomRate);
@@ -867,19 +869,27 @@ private:
     void PrepareRoom() noexcept
     {
         cone.Prepare(ConeOf(roomCabinet), Driver(roomCabinet), roomRateHz);
-        hasHistory = false;
-        for (int side = 0; side < 2; ++side)
+        // A cabinet swap clears the cone, but the microphones and diffuse
+        // tail may still be sounding. Only ClearRoom discards that history.
+        for (auto& path : micPath)
         {
-            if (!micPath[side].Settled())
-                Wake(side);
+            if (path.Settled())
+                AimMicrophone(path.To());
             else
-                AimMicrophone(micPath[side].To());
+            {
+                // Let an active move run to completion. The next fade
+                // targets the latest placement against the new cabinet.
+                path.next = path.To() ^ 2;
+                path.Request();
+            }
         }
-        // Preserve the active slot. Its partner may hold history from
-        // before the most recent reset and is only safe after copying.
-        fieldPath.next = fieldPath.To();
-        fieldPath.Prepare(roomRateHz, kFadeSeconds);
-        AimField(fieldPath.To());
+        if (fieldPath.Settled())
+            AimField(fieldPath.To());
+        else
+        {
+            fieldPath.next = 1 - fieldPath.To();
+            fieldPath.Request();
+        }
     }
 
     Point3 MicrophonePoint(int side) const noexcept

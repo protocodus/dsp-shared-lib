@@ -261,6 +261,56 @@ void LiveRoomMoves()
     }
 }
 
+// The cabinet's cone stops when swapped. The room and microphone
+// filters still ring even when the new cone receives exact silence.
+void CabinetTailMoves()
+{
+    auto rig = MakeRig();
+    auto control = MakeRig();
+    // A nearly stationary move is in progress or still pending at
+    // the swap. A large move starts one silent block after the swap.
+    for (int offset : {-100, 0, 64})
+    {
+        const MicPlacement a {true, 5, 0.0, 0.03, 0.0, 1.0, -1.0, false};
+        for (auto* p : {rig.get(), control.get()})
+        {
+            p->SnapState(rigs::Amp::HotRod, {}, rigs::Cabinet::OpenCombo);
+            p->SetRoom(1.0);
+            p->SetMicrophone(0, a);
+            p->SetMicrophone(1, {true, 5, 0.0, 0.03, 0.0, 1.0, 1.0, false});
+            p->Reset();
+        }
+        constexpr int swap = 16000;
+        double peak = 0.0, error = 0.0;
+        for (int i = 0; i < swap + 512; ++i)
+        {
+            if (i == swap + offset)
+            {
+                auto p = a;
+                p.distance += offset <= 0 ? 1.0e-9 : 0.47;
+                rig->SetMicrophone(0, p);
+            }
+            if (i == swap)
+                for (auto* p : {rig.get(), control.get()})
+                    p->SnapState(rigs::Amp::HotRod, {}, rigs::Cabinet::Modern412);
+            const double v = i < swap - 2400 ? Velocity(i, 220.0) : 0.0;
+            double l, r, cl, cr;
+            rig->Process(v, l, r);
+            control->Process(v, cl, cr);
+            if (i >= swap)
+            {
+                peak = std::max({peak, std::fabs(cl), std::fabs(cr)});
+                // Tiny moves must track the control. For the large move
+                // only the first eight samples should still match it.
+                if (offset <= 0 || (i >= swap + offset && i < swap + offset + 8))
+                    error = std::max({error, std::fabs(l - cl), std::fabs(r - cr)});
+            }
+        }
+        std::printf("Cabinet swap, mic offset %d: error %.6g, tail %.6g\n", offset, error, peak);
+        CHECK(peak > 0.0 && error < 0.005 * peak);
+    }
+}
+
 // A 2 ms burst of the cone's motion heard by the left microphone at 30 cm,
 // with the room at its full share and with none: the same for its first
 // millisecond, before the floor's reflection arrives (1.9 ms on), and with
@@ -458,7 +508,8 @@ void OversampledAmpFoldsLittle()
     CHECK(folded < -25.0);
 }
 
-// Development-machine figure, never a pass or fail: room + 2 mics cost.
+// Verify the cabinet selection. The timings for the room and both
+// microphones are informational, with no machine-specific threshold.
 void RigRoomCost()
 {
     for (auto cab : {rigs::Cabinet::OpenCombo, rigs::Cabinet::Modern412, rigs::Cabinet::Bass810})
@@ -2559,6 +2610,7 @@ int main()
     MovingAMicrophoneKeepsItsLevel();
     LiveMicrophoneMoves();
     LiveRoomMoves();
+    CabinetTailMoves();
     RoomScalesItsShare();
     RoomReprepareMatchesFresh();
     SwitchingCabinetsIsQuiet();
