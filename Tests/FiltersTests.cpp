@@ -21,6 +21,7 @@
 #include "ProtocodusDSP/Filters/WaveguideDamper.h"
 #include "ProtocodusDSP/Filters/WaveguideDesign.h"
 #include "ProtocodusDSP/Filters/WaveguideLine.h"
+#include "ProtocodusDSP/Filters/WaveguideTap.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Random.h"
 
@@ -41,6 +42,66 @@ namespace {
 
 constexpr double kRate = 48000.0;
 constexpr double kPi = 3.14159265358979323846;
+
+template <int Width>
+void WaveguideTapReadAndInjection()
+{
+    using Tap = filters::WaveguideTap<Width>;
+    using Rail = std::array<float, 32>;
+    static_assert(alignof(Tap) <= 8);
+    static_assert(sizeof(Tap) == sizeof(int) + Width * sizeof(float));
+    Rail ra {}, la {}, rb {}, lb {};
+    for (std::size_t i = 0; i < ra.size(); ++i)
+    {
+        ra[i] = static_cast<float>(std::sin(0.457 * i));
+        rb[i] = static_cast<float>(std::cos(0.315 * i));
+        la[i] = static_cast<float>(std::sin(0.287 * i));
+        lb[i] = static_cast<float>(std::cos(0.913 * i));
+    }
+    Tap tap;
+    if constexpr (Width == 4)
+    {
+        tap = Tap::Lagrange3(5.5);
+        CHECK(tap.base == 4);
+        CHECK(tap.weight[0] == -0.0625f && tap.weight[1] == 0.5625f);
+        CHECK(tap.weight[2] == 0.5625f && tap.weight[3] == -0.0625f);
+    }
+    else
+    {
+        tap.base = 11;
+        for (int j = 0; j < Width; ++j)
+            tap.weight[j] = static_cast<float>(std::cos(j + 0.25)) * 0.25f;
+    }
+
+    // Every combination of left and right wraps, including the first and
+    // last fully contiguous footprints. The injection is the transpose of
+    // the scalar readout, with the same weights in the opposite directions.
+    for (int r = 0; r < 32; ++r)
+    for (int l = 0; l < 32; ++l)
+    {
+        Rail injectedR {}, injectedL {};
+        tap.Inject(injectedR, injectedL, r, l, 1.0f);
+        double ar = 0.0, al = 0.0, br = 0.0, bl = 0.0;
+        for (int j = 0; j < Width; ++j)
+        {
+            const auto ri = static_cast<std::size_t>((r - tap.base - j) & 31);
+            const auto li = static_cast<std::size_t>((l + tap.base + j) & 31);
+            CHECK(injectedR[ri] == tap.weight[j] && injectedL[li] == tap.weight[j]);
+            ar += static_cast<double>(injectedR[ri]) * ra[ri];
+            br += static_cast<double>(injectedR[ri]) * rb[ri];
+            al += static_cast<double>(injectedL[li]) * la[li];
+            bl += static_cast<double>(injectedL[li]) * lb[li];
+        }
+        const auto read = tap.ReadPair(r, l, ra, la, rb, lb);
+        CHECK(std::fabs(read[0] - (ar + al)) < 4e-7);
+        CHECK(std::fabs(read[1] - (br + bl)) < 4e-7);
+        if constexpr (Width == 4)
+        {
+            CHECK(std::fabs(tap.ReadRight(ra, r) - ar) < 2e-7);
+            CHECK(std::fabs(tap.ReadLeft(lb, l) - bl) < 2e-7);
+        }
+    }
+}
 
 void WaveguideBridgeTracksOnePeriod()
 {
@@ -3363,6 +3424,8 @@ void Wave1FilterExtensions()
 
 int main()
 {
+    WaveguideTapReadAndInjection<4>();
+    WaveguideTapReadAndInjection<8>();
     WaveguideBridgeTracksOnePeriod();
     WaveguideBridgeRejectsStaticDeflection();
     WaveguideDamperPlacementAndTuning();
