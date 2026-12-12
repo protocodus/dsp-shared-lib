@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (79 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (80 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -129,6 +129,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Filters/Hilbert.h` | 17th-order elliptic halfband polyphase allpass network (`HilbertTransformer`) packed in `Double2` lanes for wideband 90-degree quadrature `AnalyticSample` pairs and ripple-free `Envelope` detection | new | Remix |
 | `Filters/OnePole.h` | `OnePole` & `OnePolePair` (FP64 TPT low/high/allpass/shelf), `OnePoleFoh` (ramp-invariant FOH low-pass via `-Expm1(-step)`), `OnePoleSection` (bilinear shelves/emphasis/reciprocal), `MatchedPole` & `MatchedPolePair` & `MatchedPoleZero` (Nyquist-matched), `VicanekOnePole` & `VicanekOnePolePair` (difference-form), `DcBlocker`, `BilinearPoleRemap`, `RestoreOnePoleState`, `DesignZeroFreeMatchedPole`, `PoleAtRate`, `SmootherAtRate`, and `CascadeVariance` | Retra `Filters.h`, YouKnow `YouKnowEngine.h` & `YouKnowOutputJack.h`, Electry `TeleCoils`, Acustra/Aculele `OnePoleCoefficients`, Convretor, Maremba/Respira `DspMath.h`, and `Tape/TapeMachine.h` | `Room`, `SpringReverb`, `StudioRoom`, `AmpRig`, `AmpStage`, `TapeHysteresis`, `TapeLoss`, `TapeMachine`, `TapeTransport` · Aculele, Acustra, Binaurel, Churech, Electry, Keyra, Maremba, Press78, Reboot, Recut, Remit, Remix, Respira, Retra, Unrest, YouKnow |
 | `Filters/OtaSvf.h` | Nonlinear trapezoidal 2-integrator OTA SVF (`OtaSvf`, `OtaSvfNetwork`) with per-stage `tanh` Newton solver + monotone bracketed fallback, prewarp knee/decramping, `Double2` `ProcessPair`, and `TanhEstrin`-accelerated 4-voice `ProcessQuad` | Ceres `ceres.cpp` | Ceres, Remix |
+| `Filters/Repluck.h` | Repeated pluck contact, phase alignment and work bound | Acustra, Aculele | Acustra, Aculele |
 | `Filters/SecondOrderAllpass.h` | Difference-form 2nd-order dispersion allpass `SecondOrderAllpass<T>` (`float`, `double`, `Float2`, `Double2`) with exact `H(1) = 1` across retuning, `MulAdd`-safe `Double2` `ProcessPair`, plus `SecondOrderAllpassCoefficients`, `SecondOrderAllpassBasis` and `SecondOrderAllpassPhase` | Aculele `SecondOrderAllpass` | `SpringReverb` · Aculele, Aculyre, Acustra |
 | `Filters/WaveguideLine.h` | `WaveguideLineTuning` holds fixed phase terms while solving a Thiran delay. `WaveguideLineTap` selects the same tap at setup and playback. `WaveguideHistory` handles pending plucks, energy windows and bounded clears on caller-owned rings. |
 | `Filters/WaveguideSplit.h` | Moving split between integer and fractional string rails | Basstra, Electry | Basstra, Electry |
@@ -311,6 +312,7 @@ C library on this machine.
 | 0.51.0 | Paired the two transverse planes of the string in `WaveguideFret`. The termination and phase calculation use the same loss and dispersion parameters. State refits preserve steady velocity on large pitch changes. |
 | 0.52.0 | Shared `WaveguideSplit` for two-rail retuning, including read bounds, bend reversals, exact ramp endpoints and writes to skipped cells on growth. |
 | 0.53.0 | Shared active string histories and pending arrival queues. A voice handoff copies only pending packets, including when a shorter active ring wraps. |
+| 0.54.0 | Shared the contact projection, aligned release and energy bound for a replucked string. The sparse contact solver accumulates coincident weights in one pass. |
 
 ## References
 
