@@ -6,6 +6,7 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Modal/ModalBank.h"
+#include "ProtocodusDSP/Modal/StringBody.h"
 
 #include <array>
 #include <cmath>
@@ -18,6 +19,81 @@ using namespace protocodus::dsp::modal;
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+
+void StringBodyGeometryAndPlayerLoss()
+{
+    struct Mode
+    {
+        float frequency;
+        float leftReal, leftImaginary, rightReal, rightImaginary, upperReal, upperImaginary;
+    };
+    constexpr BodyGeometry guitar { 0.397f, 0.508f, 0.111f, 0.1016f, 0.75f };
+    constexpr BodyGeometry small { 0.177f, 0.238f, 0.060f, 0.048f, 0.72f };
+    std::array<Mode, 6> modes {{
+        { 90, 0, 0, 0, 0, 1, 0 }, { 107, 3, 4, 0, 0, 0, 0 },
+        { 120, 0, 0, 1, 1, 2, 0 }, { 175, 0, 0, 0, 0, 1, 1 },
+        { 200, 0, 0, 1, 1, 0, 2 }, { 310, 4, 0, 0, 3, 0, 0 }
+    }};
+    const auto tune = [](float frequency, bool) { return frequency; };
+    const auto identity = MorphStringBody<float>(modes, tune, guitar, guitar);
+    CHECK(identity.a0Index == 1 && identity.t1Index == 4);
+    CHECK(identity.t1UpperHz == std::sqrt(200.0f * 310.0f));
+    CHECK(identity.a0Frequency == 1 && identity.t1Frequency == 1);
+    CHECK(identity.a0Level == 1 && identity.t1Level == 1 && identity.plateLevel == 1);
+    CHECK(identity.a0BridgeLevel == 1 && identity.t1BridgeLevel == 1);
+
+    auto mixed = modes;
+    std::swap(mixed[5], mixed[0]);
+    mixed[3].frequency = 229.0f;
+    const auto unsorted = MorphStringBody<double>(mixed, tune, guitar, guitar);
+    CHECK(unsorted.a0Index == 1 && unsorted.t1Index == 4);
+    CHECK(unsorted.t1UpperHz == std::sqrt(200.0f * 229.0f));
+    mixed[3].frequency = 320.0f;
+    CHECK(MorphStringBody<double>(mixed, tune, guitar, guitar).t1UpperHz == identity.t1UpperHz);
+
+    // Independent eigenvalue check from the sum and product identities.
+    const double hole = guitar.Helmholtz();
+    const double plate = 107.0 * 200.0 / hole;
+    const double spring2 = 107.0 * 107.0 + 200.0 * 200.0 - hole * hole - plate * plate;
+    CHECK(spring2 > 0.0 && small.Helmholtz() > hole);
+    for (const auto& box : { guitar, small })
+        for (float scale : { 0.73f, 1.0f, 1.23f })
+            for (float mass : { 0.8f, 1.0f, 1.5f })
+            {
+                const auto shape = MorphStringBody<double>(modes, tune, guitar, box, scale, mass);
+                const double a = 107.0 * shape.a0Frequency, t = 200.0 * shape.t1Frequency;
+                const double p = plate * guitar.topArea() / box.topArea() * scale;
+                const double h = box.Helmholtz();
+                const double sum = p * p + h * h + spring2 * guitar.depth / (box.depth * mass);
+                CHECK(a > 0 && t > a);
+                CHECK(std::abs((a * a + t * t) / sum - 1.0) < 1.e-6);
+                CHECK(std::abs(a * t / (p * h) - 1.0) < 1.e-6);
+                CHECK(shape.a0Level > 0 && shape.t1Level > 0);
+                CHECK(shape.a0BridgeLevel > 0 && shape.t1BridgeLevel > 0);
+                CHECK(std::abs(shape.plateLevel * box.topArea() / guitar.topArea() - 1) < 2.e-7);
+            }
+
+    const std::array<Mode, 0> empty {};
+    CHECK(MorphStringBody<float>(empty, tune, guitar, small).t1Index == -1);
+    CHECK(NearestModeDetune(empty, 100.0f, 0.1f) == 1.0f);
+    CHECK(NearestModeDetune(modes, 107.0f, 0.1f) < 1.0f);
+    CHECK(NearestModeDetune(modes, 79.0f, 0.1f) == 1.1f);
+    CHECK(NearestModeDetune(modes, 400.0f, 0.1f) < 1.0f);
+    BodyGeometry invalid = small;
+    invalid.depth = 0.0f;
+    CHECK(invalid.Helmholtz() == 0.0f);
+    CHECK(MorphStringBody<float>(modes, tune, guitar, invalid).t1Frequency == 1);
+    for (float frequency : { 45.0f, 150.0f, 550.0f, 4500.0f })
+    {
+        const float q = 75.0f;
+        const float held = PlayerLoadedQ(frequency, q, true);
+        const float half = PlayerLoadedQ(frequency, q, true, 0.5f);
+        CHECK(held > 0.0f && held < half && half < q);
+        CHECK(PlayerLoadedQ(frequency, q, false) == q);
+        CHECK(PlayerLoadedQ(frequency, q, true, 0) == q);
+        CHECK(std::abs(2.0 / half - 1.0 / q - 1.0 / held) < 5.e-9);
+    }
+}
 
 // A mode's float excitation, shape . force. The AVX2/FMA3 kernel fuses each product into the running
 // sum (one rounding), the portable kernel rounds the product first, so on a host that runs the fused
@@ -486,6 +562,7 @@ int main()
     ModalBankMatchesScalarReference<8>();
     RunModesPreciseEliminatesPreloadDeadband();
     RestingGroupKeepsStateWhileUnheardGroupSkips();
+    StringBodyGeometryAndPlayerLoss();
     PhasePreservingRetuneAndRateInvariance();
     QuadratureAndAvx2DispatchParity();
     StrikeDriveExcitationAndAvx2Parity();

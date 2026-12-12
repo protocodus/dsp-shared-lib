@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (84 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (85 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -182,6 +182,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Oscillators/Quadrature.h` | Unit-circle rotation with one Newton correction, scalar and paired double precision | Tremulant, church and diffuse room drift, tape transport | Oregana, Churech, Respira, Reelism, Electry, Basstra |
 | `Oscillators/StringRub.h` | Band-limited winding ridges and fixed-rate fingertip noise | Basstra, Electry | Basstra, Electry |
 | `Modal/ModalBank.h` | SoA `lanes=4/8` SIMD modal resonator bank (`ModalBank<MaxModes, Lanes, MaxCoordinates, Outputs>`) with `Float4`/`Double2` execution, optional `strikeShape`/`strikeForce` excitation, x86-64 AVX2/FMA3 runtime dispatch (`HasAvx2Fma`), optional 4-channel quadrature radiation (`Process4`, `RunModesPrecise4`, `SetModeQuadrature`), `RunModesPrecise` Nyquist-tail precision mode, `GroupKind` run-skipping, phase-preserving retune, and `RateInvariantResonatorGain` | Aculyre `ModeBank.h`, Acukoto `ModeBank`, Aculele `AculeleEngine.cpp`, Maremba `DspMath.h` | Maremba |
+| `Modal/StringBody.h` | Coupled plate and air resonance with bridge, radiation and player loading | Acustra, Aculele | Acustra, Aculele |
 
 ## Planned
 
@@ -320,6 +321,7 @@ C library on this machine.
 | 0.57.0 | Seekable noise curves with bounded monotone interpolation and independent axes. |
 | 0.58.0 | Paired contact travel with bounded reset work and exact retirement after both Thiran paths decay. |
 | 0.59.0 | Shared loop tuning with reference-rate loss, host-rate dispersion, cached phase and bounded fit restarts. |
+| 0.60.0 | Shared plate and air mode calculation with a single eigenvector solve for each body configuration. |
 
 ## References
 
