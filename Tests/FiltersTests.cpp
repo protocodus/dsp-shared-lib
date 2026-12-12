@@ -23,6 +23,7 @@
 #include "ProtocodusDSP/Filters/WaveguideFret.h"
 #include "ProtocodusDSP/Filters/WaveguideLine.h"
 #include "ProtocodusDSP/Filters/WaveguideSplit.h"
+#include "ProtocodusDSP/Filters/WaveguideStorage.h"
 #include "ProtocodusDSP/Filters/WaveguideTap.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Random.h"
@@ -214,6 +215,86 @@ void WaveguideSplitMovesWithoutLeavingHoles()
     split.Snap(40.0);
     split.Reflect(rail, 0, 1.0f);
     CHECK(rail[28] == 1.0f && rail[37] == -0.5f);
+}
+
+void ActiveDelayHistoryCopiesOnlyLiveSamples()
+{
+    using History = filters::ActiveDelayHistory<64>;
+    History line;
+    CHECK(line.size() == 16);
+    line[static_cast<std::size_t>(-1)] = 1.0f;
+    CHECK(line[15] == 1.0f && line[63] == 1.0f);
+    CHECK(!line.prepareSize(0) && !line.prepareSize(7) && !line.prepareSize(128));
+    CHECK(line[15] == 1.0f && line.size() == 16);
+    History other;
+    CHECK(other.prepareSize(64));
+    other.fill(-0.75f);
+    other = line;
+    CHECK(other.size() == 16 && other[15] == 1.0f);
+    CHECK(other.data()[16] == -0.75f);
+    const auto copy = other;
+    CHECK(copy.size() == 16 && copy[15] == 1.0f && copy.end() - copy.begin() == 16);
+    CHECK(other.prepareSize(64));
+    CHECK(std::all_of(other.begin(), other.end(), [](float x) { return x == 0.0f; }));
+}
+
+template <bool RateSized, int Capacity>
+void WaveguideArrivalsKeepOnlyPendingPackets()
+{
+    using Queue = filters::WaveguideArrivals<Capacity, RateSized>;
+    static_assert(alignof(Queue) <= 8);
+    Queue active, retained;
+    const int size = RateSized ? Capacity / 2 : Capacity;
+    CHECK(active.prepareSize(size));
+    const auto empty = [](const Queue& q) {
+        for (const auto& plane : q.wave)
+            for (float v : plane)
+                if (v != 0.0f)
+                    return false;
+        return q.remaining == 0;
+    };
+    for (int origin = 0; origin < Capacity; ++origin)
+    {
+        active.clear();
+        // Advance the read cursor through both active and physical wraps.
+        for (int i = 0; i < origin; ++i)
+        {
+            active.add(0, 0.25f, 0.0f);
+            CHECK(active.process()[0] == 0.25f);
+        }
+        active.add(0, 1.0f, 2.0f);
+        active.add(size - 1, 0.25f, -0.5f);
+        active.add(size - 1, 0.5f, 0.125f);
+        CHECK(active.remaining == size && active.readIndex == origin);
+        active.add(-1, 1.0f, 1.0f);
+        CHECK(active.overflow && active.remaining == size);
+        CHECK(!active.prepareSize(7));
+        const auto copy = active;
+        Queue queued;
+        queued = copy;
+        retained.add(1, -3.0f, -4.0f);
+        active.moveTo(retained);
+        CHECK(empty(active) && !active.overflow && active.readIndex == 0);
+        retained.moveTo(retained);
+        CHECK(retained.overflow && retained.readIndex == origin && retained.remaining == size);
+        CHECK(retained.wave[0].size() == static_cast<std::size_t>(size));
+        for (int i = 0; i < size; ++i)
+        {
+            const auto v = retained.process();
+            CHECK(v == queued.process());
+            CHECK(v[0] == (i == 0 ? 1.0f : i == size - 1 ? 0.75f : 0.0f));
+            CHECK(v[1] == (i == 0 ? 2.0f : i == size - 1 ? -0.375f : 0.0f));
+        }
+        CHECK(empty(retained) && empty(queued));
+        active = copy;
+        active.clear();
+        CHECK(empty(active));
+    }
+    active.add(size, 0.5f, 1.0f);
+    CHECK(active.overflow && empty(active));
+    active.add(size - 1, 0.5f, 1.0f);
+    CHECK(active.prepareSize(RateSized ? 8 : size));
+    CHECK(empty(active) && !active.overflow);
 }
 
 void WaveguideBridgeTracksOnePeriod()
@@ -3541,6 +3622,11 @@ int main()
     WaveguideTapReadAndInjection<8>();
     WaveguideFretMatchesItsTuning();
     WaveguideSplitMovesWithoutLeavingHoles();
+    ActiveDelayHistoryCopiesOnlyLiveSamples();
+    WaveguideArrivalsKeepOnlyPendingPackets<false, 64>();
+    WaveguideArrivalsKeepOnlyPendingPackets<false, 256>();
+    WaveguideArrivalsKeepOnlyPendingPackets<true, 64>();
+    WaveguideArrivalsKeepOnlyPendingPackets<true, 256>();
     WaveguideBridgeTracksOnePeriod();
     WaveguideBridgeRejectsStaticDeflection();
     WaveguideDamperPlacementAndTuning();
