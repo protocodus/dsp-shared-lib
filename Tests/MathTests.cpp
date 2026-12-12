@@ -2192,6 +2192,32 @@ void MatrixInverse()
     CHECK(z[0][0] == m::Complex(0.0, 0.5) && z[0][1] == m::Complex(0.0, -0.5));
     CHECK(z[1][0] == 1.0 && z[1][1] == 0.0);
 
+    // Permuting the rows of an upper bidiagonal matrix permutes the
+    // columns of its inverse. Cover every pivot order, including cycles
+    // that would fail if the final permutation were applied backwards.
+    std::array<std::size_t, 4> rows { 0, 1, 2, 3 };
+    do
+    {
+        std::array<std::array<double, 4>, 4> a {};
+        for (std::size_t i = 0; i < rows.size(); ++i)
+        {
+            a[rows[i]][i] = 1.0;
+            if (i + 1 < rows.size())
+                a[rows[i]][i + 1] = 2.0;
+        }
+        const auto inverse = m::Inverse(a);
+        for (std::size_t i = 0; i < rows.size(); ++i)
+        {
+            double entry = 1.0;
+            for (std::size_t j = 0; j < rows.size(); ++j)
+            {
+                CHECK(inverse[i][rows[j]] == (j < i ? 0.0 : entry));
+                if (j >= i)
+                    entry *= -2.0;
+            }
+        }
+    } while (std::next_permutation(rows.begin(), rows.end()));
+
     // Real junctions and complex mobility systems at both setup sizes.
     CheckInverseResidual<10>(1.0);
     CheckInverseResidual<26>(1.0);
