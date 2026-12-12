@@ -15,6 +15,7 @@
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Filters/TptStateVariable.h"
+#include "ProtocodusDSP/Filters/WaveguideDesign.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Random.h"
 
@@ -1729,6 +1730,91 @@ void SecondOrderAllpassDispersion()
     }
 }
 
+void WaveguideDesignMatchesDecayAndPhase()
+{
+    using filters::WaveguideRootLimit;
+    // A low shelf forces the two root limits apart at high sample rates.
+    constexpr filters::WaveguideLossTargets spec {41.2034447, 52.0, 4.0, 2240.0, 2.2, 2800.0, 1.5};
+    for (double rate : {48000.0, 192000.0, 384000.0})
+    {
+        const auto loss = filters::DesignWaveguideLoss(spec, 1.0, rate, WaveguideRootLimit::Root);
+        const auto limited = filters::DesignWaveguideLoss(spec, 1.0, rate, WaveguideRootLimit::Ratio);
+        CHECK(std::abs(loss.pole) < 1.0 && std::abs(loss.zero) < 1.0);
+        const double a = filters::FitWaveguideDispersion<-995>(rate, spec.openHz, 7.8e-5, loss, 4);
+        const double shortFit = filters::FitWaveguideDispersion<-950>(rate, spec.openHz, 7.8e-5, loss, 4);
+        if (rate == 48000.0)
+        {
+            CHECK(std::abs(a + 0.88504) < 1.0e-4);
+            CHECK(std::abs(a - shortFit) < 1.0e-6);
+            CHECK(loss.pole == limited.pole);
+        }
+        else
+        {
+            CHECK(std::abs(shortFit + 0.95) < 1.0e-6 && a < -0.96 && a > -0.995);
+            CHECK(std::abs(limited.pole + 0.985957) < 1.0e-5 && loss.pole < limited.pole);
+        }
+
+        const auto checkLoss = [&](double hz, double t60) {
+            const double w = 2.0 * kPi * hz / rate;
+            const auto z = std::polar(1.0, -w);
+            const auto h = static_cast<double>(loss.gain) * (1.0 + static_cast<double>(loss.zero) * z)
+                / (1.0 + static_cast<double>(loss.pole) * z);
+            CHECK(std::abs(-20.0 * spec.openHz * std::log10(std::abs(h)) - 60.0 / t60) < 0.01);
+            const auto ap = (a + z) / (1.0 + a * z);
+            const double sn = std::sin(w), cs = std::cos(w);
+            CHECK(std::abs(filters::WaveguideAllpassDelay(w, sn, cs, a) * w + std::arg(ap)) < 1.0e-10);
+            CHECK(std::abs(filters::WaveguideLossDelay(w, sn, cs, loss.zero, loss.pole) * w
+                           + std::arg(h)) < 1.0e-10);
+        };
+        checkLoss(spec.openHz, spec.t60Fundamental);
+        checkLoss(8.0 * spec.openHz, spec.t60EighthHarmonic);
+        checkLoss(spec.highHz, spec.t60High);
+        const double w = 2.0 * kPi * spec.wrapHz / rate;
+        const auto wrap = filters::WaveguideWrapResponse(std::sin(w), std::cos(w), loss.wrapPole);
+        CHECK(std::abs(-20.0 * spec.openHz * std::log10(math::Abs(wrap)) - spec.wrapLoss) < 1.0e-5);
+    }
+    // A negative-angle polar call and the cached trig pair must agree
+    // exactly at each positive frequency. DC has no phase delay here.
+    for (int i = 1; i <= 65536; ++i)
+    {
+        const double w = (0.9 * kPi / 65536.0) * i;
+        double sn = 0.0, cs = 0.0;
+        math::SinCos(w, sn, cs);
+        const auto z = math::Polar(1.0, -w);
+        CHECK(math::BitsOf(z.re) == math::BitsOf(cs));
+        CHECK(math::BitsOf(z.im) == math::BitsOf(-sn));
+    }
+
+    const auto silent = [](const filters::WaveguideLossTargets& t, double share) {
+        const auto loss = filters::DesignWaveguideLoss(t, share, kRate, WaveguideRootLimit::Root);
+        CHECK(loss.gain == 0.0f && loss.pole == 0.0f && loss.zero == 0.0f && loss.wrapPole == 0.0f);
+    };
+    silent(spec, 0.0);
+    auto invalid = spec;
+    invalid.t60High = std::numeric_limits<double>::quiet_NaN();
+    silent(invalid, 1.0);
+    invalid = spec;
+    invalid.openHz = kRate / 16.0;
+    silent(invalid, 1.0);
+    invalid = spec;
+    invalid.wrapHz = 0.0;
+    silent(invalid, 1.0);
+    invalid = spec;
+    invalid.highHz = spec.openHz;
+    silent(invalid, 1.0);
+    invalid = spec;
+    invalid.t60EighthHarmonic = std::numeric_limits<double>::infinity();
+    silent(invalid, 1.0);
+    for (double bad : {-1.0, 0.0, std::numeric_limits<double>::quiet_NaN()})
+    {
+        CHECK(filters::FitWaveguideDispersion<-950>(bad, 110.0, 1.0e-4, {}, 4) == 0.0f);
+    }
+    CHECK(filters::FitWaveguideDispersion<-950>(kRate, 110.0, 0.0, {}, 0) == 0.0f);
+    CHECK(filters::FitWaveguideDispersion<-950>(kRate, 110.0, -0.01, {}, 4) == 0.0f);
+    for (double f : {0.0, -1.0, 2100.0, std::numeric_limits<double>::quiet_NaN()})
+        CHECK(filters::FitWaveguideDispersion<-950>(kRate, f, 1.0e-4, {}, 4) == 0.0f);
+}
+
 void StringLossAndUnitDcSections()
 {
     static_assert(alignof(filters::UnitDcSection<float>) <= 8, "UnitDcSection<float> alignment > 8");
@@ -2512,6 +2598,7 @@ int main()
     AnalogFilterDiscretizationAndSettling();
     ThiranAllpassAndPhaseDelay();
     SecondOrderAllpassDispersion();
+    WaveguideDesignMatchesDecayAndPhase();
     StringLossAndUnitDcSections();
     TptSvfDouble2ParityAndIndependentLanes();
     BiquadConstSkirtAndResonatorDesigns();

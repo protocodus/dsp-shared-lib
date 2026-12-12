@@ -1,6 +1,6 @@
-# Protocodus DSP (`v0.34.0`)
+# Protocodus DSP (`v0.35.0`)
 
-> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 64 headers across 18 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
+> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 66 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
 Before writing custom math, filters, limiters, circuit solvers, tubes, amps, speakers, mics, rooms, or tape models, check this index and `Docs/CATALOG.md`.
 
@@ -43,7 +43,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 - **Room / hall reverberation (7 acoustic topologies)**: `Reverbs/Room.h` (`DiffuseRoom`), `Reverbs/StudioRoom.h`, `Reverbs/HouseholderRoom.h`, `Reverbs/AcousticCaptureRoom.h`, `Reverbs/LongCaptureRoom.h`, `Reverbs/Church.h`, `Reverbs/ConcertHall.h`
 - **Analog magnetic tape machine** (mastering to full degradation; 5 machines, 4 speeds, 4 formulations, Eco/Studio/Master tiers): `Tape/TapeMachine.h` (includes `TapeSpecs.h`, `TapeLoss.h`, `TapeHysteresis.h`, `TapeTransport.h`); specification in `Docs/TAPE_MODEL.md`
 
-## Complete 56-Header Index (by Folder)
+## Complete 66-Header Index (by Folder)
 
 - **`Math/`** (`protocodus::dsp::math`)
   - `Math/Builtins.h`: `Sqrt`, `Abs`, `Copysign`, `IsFinite`, `IsSubnormal`, `NextAfter`, `MemCopy`, `MemMove`, `MemSet`, `MemCmp`, `NarrowAbove`, `Sanitize`, bit casts (`BitsOf`, `DoubleFromBits`, `FloatFromBits`), rounding (`FloorToInt`, `CeilToInt`, `RoundToInt`, `RoundToInt64`, `Lround`, `Trunc`, `Floor`, `Ceil`, `Round`), `FlushDenormal`, `FlushTiny`, `PowerOfTwo`, `Min`, `Max`, `Clamp`, `kPi`, `kTwoPi`, `kHalfPi`, `kLn2`, `kLog2e`, `kSqrt2`.
@@ -64,6 +64,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Filters/OnePole.h`: `OnePole`, `OnePolePair`, `OnePoleFoh`, `OnePoleSection`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `VicanekOnePolePair`, `DcBlocker`, `BilinearPoleRemap`, `RestoreOnePoleState`, `DesignZeroFreeMatchedPole`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance`.
   - `Filters/OtaSvf.h`: `OtaSvfNetwork`, `OtaSvfOutputs`, `OtaSvf` (nonlinear trapezoidal 2-integrator OTA SVF with `tanh` Newton solver, `SolveBracketed` fallback, prewarp decramping, `Double2` `ProcessPair`, and `TanhEstrin` `ProcessQuad`).
   - `Filters/SecondOrderAllpass.h`: `SecondOrderAllpass<T>` (`float`, `double`, `Float2`, `Double2`, exact `H(1) = 1`), `ProcessPair` (`MulAdd` `Double2`), `SecondOrderAllpassCoefficients`, `SecondOrderAllpassPhase`.
+  - `Filters/WaveguideDesign.h` fits three decay times and winding loss (`DesignWaveguideLoss`) and stiff-string partials (`FitWaveguideDispersion`).
   - `Filters/StringLoss.h`: `LossSectionDesign`, `StretchedPartial`, `BendingLossRate`, `DesignBendingLoss`, `DesignConstantLoss` (optional `viscous`), `UnitDcSection<T>`, `ProcessPair` (`MulAdd`/`MulSub` `Double2`).
   - `Filters/Thiran.h`: `Thiran1<T>`, `Thiran2<T>` (`float`, `double`, `Float2`, `Double2` `MulAdd`, exact `H(1) = 1`), `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, `Thiran2PhaseLag`.
   - `Filters/TptStateVariable.h`: `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>` (`float`, `double`, `Double2`), `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>`, `TptSvfFoldedSection<T>`, `TptSvfFoldedQuad`.
@@ -98,6 +99,8 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 - **`Speakers/`** (`protocodus::dsp::speakers`)
   - `Speakers/Loudspeaker.h`: `DriverParameters`, `Cabinet` (with `portHz`/`portQ` Helmholtz tuning), `LoadElements`, `LoudspeakerParts`, `Load`, `AddLoudspeaker` (`portNode`), `SetLoudspeaker`, `kCelestionAType`, `kCelestionG12T75`, `kCelestionVintage30`, `kCelestionF12X200`, `kBass15Driver`, `kBass10SealedDriver`, `kBass10StudioDriver`, `kAirDensity`, `kSoundSpeed`.
   - `Speakers/Radiation.h`: `ConeParameters`, `Cone` (O(1) `Clear()`), `ConePath`, `ConePower`, `PistonLevel`, `kATypeCone`, `kG12T75Cone`, `kVintage30Cone`, `kBass115Cone`, `kBass810Cone`, `kBass410Cone`, `kBreakupHz`, `kInnerRadius`.
+- **`Pickups/`** (`protocodus::dsp::pickups`)
+  - `Pickups/MagneticPickup.h` shares a prepared flux table across sensing points. Keep separate displacement histories per string and coil.
 - **`Microphones/`** (`protocodus::dsp::microphones`)
   - `Microphones/Microphone.h`: `MicrophoneParameters`, `Microphone`, `kDpa4006A`, `kSchoepsMk4`, `kSchoepsMk2S`, `kNeumannM150`, `kTelefunkenElaM251E`, `kShureSm57`, `kRoyerR121`, `kNeumannU87Ai`, `kLargeBassDynamic`, `kHighSplFetCondenser`.
 - **`Reverbs/`** (`protocodus::dsp::reverbs`)
@@ -130,6 +133,6 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 
 ## Documentation Map
 
-- `Docs/CATALOG.md`: Decision matrices for all 15 folders, 7-reverb comparison, latency/placement/RT contracts, CMake & code recipes.
+- `Docs/CATALOG.md`: Decision matrices for all 19 folders, 7-reverb comparison, latency/placement/RT contracts, CMake & code recipes.
 - `README.md`: Overview, scope rules, indexed header table (`Tests/check_index.py`), planned components, build/test commands, version history.
 - `CLAUDE.md`: Contributor rules, Rack toolchain & constexpr constraints, test conventions.
