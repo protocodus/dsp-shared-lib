@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (87 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (88 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -159,6 +159,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Pickups/GaussianApertureData.h` | Generated unit Gaussian corner values and slopes | Acustra, Aculele | Gaussian pluck and release |
 | `Pickups/GaussianAperture.h` | Periodic Gaussian pluck with harmonic projection and bounded image sums | Acustra, Aculele | String initial displacement |
 | `Pickups/PickBendingProfile.h` | Periodic Gaussian contact correction for a stiff string. The caller supplies contact width and bending length in round-trip units. | Acustra, with Acukoto’s Gaussian tail cutoff | Acukoto, Aculele, Acustra |
+| `Pickups/PickRelease.h` | Gaussian displacement and velocity waves with circular slope energies | Acustra, Aculele | Pick release on host and reference grids |
 | `Microphones/Microphone.h` | a microphone after its capsule: the first-order pattern, the gradient's lift near a source (`proximityScale`), its loss off axis, its maker's on-axis curve, bounded monotonic 2nd harmonic, and $C^2$ high-SPL transformer/core saturation ($> 10\text{ Pa}$); 10 presets (`kDpa4006A`, `kSchoepsMk4`, `kSchoepsMk2S`, `kNeumannM150`, `kTelefunkenElaM251E`, `kShureSm57`, `kRoyerR121`, `kNeumannU87Ai`, `kLargeBassDynamic`, `kHighSplFetCondenser`) | Keyra's microphones in `PianoModel.cpp`, with the lift's leak made trapezoidal | `AmpRig` · Keyra |
 | `Reverbs/AcousticCaptureRoom.h` | `AcousticCaptureRoom` renders the 5.2 × 4.1 × 2.7 m stereo room, including fractional image paths, four input diffusers, eight damped feedback lines, weighted-energy calibration and the host-rate wet-side high-pass. `MultirateCaptureRoom` wraps it for 8–768 kHz hosts. `AcousticCaptureRoomDesign` exposes the underlying acoustic coefficients. | Acustra and Aculele | `LongCaptureRoom` · Aculele, Acustra |
 | `Reverbs/Church.h` | `Church` (up to 192 kHz) and compact `Church48k`: stereo early reflections, four source positions and coupled 16-line nave and transept feedback networks, with independent architecture, modulation and freeze controls | Oregana and Churech’s two-volume church | Churech, Oregana |
@@ -325,6 +326,7 @@ C library on this machine.
 | 0.59.0 | Shared loop tuning with reference-rate loss, host-rate dispersion, cached phase and bounded fit restarts. |
 | 0.60.0 | Shared plate and air mode calculation with a single eigenvector solve for each body configuration. |
 | 0.61.0 | Share Gaussian aperture data, its generator and the periodic harmonic pluck profile. |
+| 0.62.0 | Evaluate Gaussian pick release waves together and omit saturated periodic images. |
 
 ## References
 

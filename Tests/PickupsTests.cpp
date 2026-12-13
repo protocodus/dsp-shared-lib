@@ -4,6 +4,7 @@
 #include "ProtocodusDSP/Pickups/GaussianAperture.h"
 #include "ProtocodusDSP/Pickups/MagneticPickup.h"
 #include "ProtocodusDSP/Pickups/PickBendingProfile.h"
+#include "ProtocodusDSP/Pickups/PickRelease.h"
 
 #include <array>
 #include <cmath>
@@ -83,6 +84,72 @@ void Aperture()
     GaussianPluck(0.5f, 0.03125f).Write(delay, 8, 1.0f, 2);
     for (float v : delay)
         CHECK(std::fabs(v) < 1.0e-7f);
+}
+
+// Independent Fourier series for the folded wave and the velocity box.
+// The two corners contribute opposite slope jumps to the displacement
+// and opposite height jumps to the velocity.
+void Release()
+{
+    using protocodus::dsp::pickups::PickRelease;
+    constexpr int grid = 101;
+    std::array<float, grid> d {}, v {};
+    for (float sigma : {0.005f, 0.02499f, 0.02501f, 0.03125f, 0.032f, 0.14f})
+        for (int modes : {1, 3})
+        {
+            PickRelease profile(0.5f, sigma, modes);
+            for (float p : {0.01f, 0.243f, 0.95f})
+            {
+                profile.SetApex(p);
+                CHECK(profile.Position() == p);
+                const auto e = profile.EnergiesOn(grid, d, v);
+                CHECK(e.retained);
+                double dd = 0.0, vv = 0.0, dv = 0.0;
+                for (int i = 0; i < grid; ++i)
+                {
+                    const auto sample = profile.At(grid, i + 1);
+                    CHECK(sample.displacement == d[i] && sample.velocity == v[i]);
+                    const double phase = static_cast<float>(i) / grid - 0.5f * p;
+                    double wave = 0.0, pulse = 1.0 - p;
+                    for (int n = modes; n <= 384; n += modes)
+                    {
+                        const double k = 6.28318530717958647693 * n;
+                        const double a = k * (phase - 0.5 * p);
+                        const double b = k * (phase - (1.0 - 0.5 * p));
+                        const double weight = 2.0 * std::exp(-0.5 * k * k * sigma * sigma);
+                        wave += weight * (std::cos(b) - std::cos(a)) / (k * k * p * (1.0 - p));
+                        pulse += weight * (std::sin(a) - std::sin(b)) / k;
+                    }
+                    CHECK(std::fabs(d[i] - wave) < 1.0e-7);
+                    CHECK(std::fabs(v[i] - pulse) < 1.0e-7);
+                    const int prev = (i + grid - 1) % grid;
+                    const double ds = d[i] - d[prev], vs = v[i] - v[prev];
+                    dd += ds * ds;
+                    vv += vs * vs;
+                    dv += ds * vs;
+                }
+                CHECK(e.displacement == dd && e.velocity == vv && e.cross == dv);
+                std::array<float, 1> shortD {7.0f}, shortV {3.0f};
+                const auto fallback = profile.EnergiesOn(grid, shortD, shortV);
+                CHECK(!fallback.retained && shortD[0] == 7.0f && shortV[0] == 3.0f);
+                CHECK(fallback.displacement == dd && fallback.velocity == vv && fallback.cross == dv);
+            }
+        }
+
+    // Slipped lines retain double precision across the bridge wrap.
+    const std::array<double, 3> line {1.0, 1.0 + 1.0e-10, 1.0};
+    const auto slipped = PickRelease::SlippedOn(3, [&](int i) { return line[i - 1]; },
+                                                    [](int i) { return i == 2 ? 0.5f : 0.0f; });
+    const double delta = line[1] - line[0];
+    CHECK(slipped.displacement == 2.0 * delta * delta);
+    CHECK(slipped.cross == delta && slipped.velocity == 0.0);
+    PickRelease narrow(0.0f, 0.0f, 0);
+    CHECK(narrow.Position() == 0.01f);
+    CHECK(narrow.At(1, 0).displacement == 0.0f && narrow.At(1, 2).velocity == 0.0f);
+    CHECK(!narrow.EnergiesOn(0, d, v).retained);
+    const auto single = narrow.EnergiesOn(1, d, v);
+    CHECK(single.retained && single.displacement == 0.0 && single.velocity == 0.0);
+    CHECK(std::isfinite(d[0]) && std::isfinite(v[0]));
 }
 
 // Evaluate the periodic solution independently in the frequency domain.
@@ -235,6 +302,7 @@ void TwoPlaneMotion()
 int main()
 {
     Aperture();
+    Release();
     BendingCorners();
     SensitivityAndBounds();
     TwoPlaneMotion();
