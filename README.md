@@ -367,6 +367,7 @@ C library on this machine.
 | 0.81.0 | Shared finger release with peak-normalized envelopes, continuous filter history and a single silence check when flushing the fractional paths. |
 | 0.82.0 | Build bridge playback and tuning responses together, sharing the measured pole calculation and preserving independent prewarp precision. |
 | 0.83.0 | Specialize bridge setup for playback and diagnostic passes while preserving joint preparation. |
+| 0.84.0 | Share pick slip time, reference grid and release energy calculation. |
 
 ## References
 

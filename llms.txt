@@ -1,4 +1,4 @@
-# Protocodus DSP (`v0.83.0`)
+# Protocodus DSP (`v0.84.0`)
 
 > Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 101 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
@@ -128,7 +128,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Pickups/GaussianApertureData.h`: `detail::kGaussianCorner` stores the value and derivative at 641 evenly spaced points. Check it with `Tools/generate_gaussian_aperture.py --check`.
   - `Pickups/GaussianAperture.h`: `GaussianPluck(position, aperture).Write(delay, length, height, modes)` writes the endpoint-subtracted wave backwards from a cleared ring’s last slot. `GaussianUnitCorner(z)` is the smoothed ramp correction at nonnegative distance z.
   - `Pickups/PickBendingProfile.h` provides `PickBendingProfile(sigma, width).Corner(phase)` for a Gaussian contact on a stiff string. Use round-trip units.
-  - `Pickups/PickRelease.h`: `PickRelease(position, aperture, modes).EnergiesOn(grid, displacement, velocity)` retains both waves when the supplied buffers fit. `SetApex` moves the point on a second grid and `SlippedOn` measures a slipped rest line.
+  - `Pickups/PickRelease.h`: `PickRelease(position, aperture, modes).EnergiesOn(grid, displacement, velocity)` retains both waves when the supplied buffers fit. `SetApex` moves the point on a second grid and `SlippedOn` measures a slipped rest line. `SlipPole` maps tip radius to a time constant, `ReferenceAt48k` maps the kink and pole onto a tuned reference grid and `VelocityRatio` solves for the velocity pulse using the caller’s polarity and energy convention.
 - **`Microphones/`** (`protocodus::dsp::microphones`)
   - `Microphones/Microphone.h`: `MicrophoneParameters`, `Microphone`, `kDpa4006A`, `kSchoepsMk4`, `kSchoepsMk2S`, `kNeumannM150`, `kTelefunkenElaM251E`, `kShureSm57`, `kRoyerR121`, `kNeumannU87Ai`, `kLargeBassDynamic`, `kHighSplFetCondenser`.
 - **`Reverbs/`** (`protocodus::dsp::reverbs`)

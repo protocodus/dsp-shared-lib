@@ -89,6 +89,47 @@ void Aperture()
 // Independent Fourier series for the folded wave and the velocity box.
 // The two corners contribute opposite slope jumps to the displacement
 // and opposite height jumps to the velocity.
+void Contact()
+{
+    using Pick = protocodus::dsp::pickups::PickRelease;
+    using Law = Pick::VelocityLaw;
+    const auto slip = [](float y, float at, float radius) {
+        return Pick::SlipPole(48000.0, 256.0f, y, at, 0.5f, radius);
+    };
+    // A centred displacement of 1/1024 m gives 1 m/s at the edge.
+    const float y = 1.0f / 1024.0f;
+    const double pole = slip(y, 0.25f, y);
+    CHECK(std::fabs(pole - std::exp(-1024.0 / 48000.0)) < 1.0e-14);
+    CHECK(pole == slip(-y, 0.25f, y));
+    CHECK(slip(y, 0.125f, y) == slip(y, 0.375f, y));
+    CHECK(slip(y, 0.125f, y) < pole && slip(y + y, 0.25f, y) < pole);
+    CHECK(slip(y, -0.5f, y) == slip(y, 0.001f, y));
+    CHECK(!slip(0, 0.25f, y) && !slip(y, 0.25f, 0));
+    CHECK(!slip(y, 0.25f, std::numeric_limits<float>::infinity()));
+    CHECK(!Pick::SlipPole(48000.0, 256.f, y, 0.25f, 0.f, y));
+
+    Pick pick(0.25f, 0.001f);
+    const auto tuned = pick.ReferenceAt48k(96000, 202, 0.5, 202.f, 100.25f, 128);
+    CHECK(tuned.length == 100 && tuned.position == 0.2525f);
+    CHECK(std::fabs(tuned.pole - 0.25) < 1.0e-14 && pick.Position() == 0.25f);
+    const auto scaled = pick.ReferenceAt48k(96000, 202, 0.0, 202.f, 0.f, 128);
+    CHECK(scaled.length == 101 && scaled.position == 0.25f && scaled.pole == 0.0);
+    CHECK(pick.ReferenceAt48k(8000, 200, 0, 500, 0, 64).length == 64);
+    CHECK(pick.ReferenceAt48k(768000, 32, 0, 32, 0, 64).length == 8);
+    CHECK(!pick.ReferenceAt48k(48000, 32, 0, 32, 0, 7).length);
+    CHECK(!pick.ReferenceAt48k(0, 32, 0, 32, 0, 64).length);
+    CHECK(!pick.ReferenceAt48k(48000, 32, 0, 32, std::numeric_limits<float>::infinity(), 64).length);
+    for (double x : { -1.0e8, -0.25, 0.0, 0.25, 1.0e8 })
+    {
+        const double h = Pick::VelocityRatio(0.5, x, 2.0, Law::FollowCross);
+        CHECK(std::fabs(h * (h * 2.0 + 2.0 * x) - 0.5) < 1e-14);
+        CHECK(Pick::VelocityRatio(0.5, x, 2.0, Law::FixedPolarity) == std::fabs(h));
+        CHECK(Pick::VelocityRatio(0.5, x, 2.0, Law::Kinetic) == 0.5);
+    }
+    CHECK(!Pick::VelocityRatio(0, 0, 2, Law::FollowCross));
+    CHECK(!Pick::VelocityRatio(1, 0, 0, Law::Kinetic));
+}
+
 void Release()
 {
     using protocodus::dsp::pickups::PickRelease;
@@ -302,6 +343,7 @@ void TwoPlaneMotion()
 int main()
 {
     Aperture();
+    Contact();
     Release();
     BendingCorners();
     SensitivityAndBounds();
