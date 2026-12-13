@@ -173,10 +173,17 @@ private:
         static_assert(Delay >= 0 && Delay < int(Taps) && offset >= 0
                       && offset + int(Taps) <= Output::taps);
         constexpr bool direct = Output::latencySamples == 0;
-        using Solver = std::conditional_t<direct, NormalFit<last>, math::GivensQrSolver<last>>;
-        Solver solver;
+        // A single QR workspace covers the full delayed fit and its short
+        // fallback. Initialize all storage and check the active column count
+        // before passing a row to the streaming solver.
+        using Solver = std::conditional_t<direct, NormalFit<last>,
+                                           math::GivensQrSolver<Output::taps - 1>>;
+        Solver solver {};
         if constexpr (!direct)
-            solver.Reset(last);
+        {
+            if (!solver.Reset(last))
+                return false;
+        }
 
         // Fit H(jw) A(z) z^-Delay on a log grid. Eliminating the last
         // coefficient enforces sum(b) == A(1) before float storage. Both

@@ -355,6 +355,7 @@ C library on this machine.
 | 0.74.0 | Evaluate saddle mobility at a string contact with exact pole ordering and independent blend and projection precision. |
 | 0.75.0 | Share conjugate-pole microphone response and deterministic top-octave continuation for measured soundboxes. |
 | 0.76.0 | Shared mechanical piezo saddle design. Retains the direct short fit and the seven-sample delayed QR fit, reuses the fitted phase basis and evaluates only the lower triangle for the direct solve. |
+| 0.76.1 | Initialize a full-width QR workspace for all delayed piezo fits and check its active columns. This retains the calibrated short fits and resolves a GCC warning during optimized builds. |
 
 ## References
 
