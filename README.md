@@ -105,7 +105,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Math/ConstexprMath.h` | `ConstexprSqrt` (correctly rounded), `ConstexprExp` and `ConstexprLog` for tables built at compile time, the same on every platform | YouKnow's OTA noise and Retra's `RetraMath.h` each carried their own | `Random` · Retra |
 | `Math/FastMathTables.h` | the tables `FastMath.h` reads, written by `Tools/generate_math_tables.py` from exact arithmetic; `ProtocodusDSP.MathTables` fails when they differ | new | `ConstexprMath`, `FastMath` |
 | `Math/HermiteTable.h` | a smooth function of one variable as a table of cubic pieces, built at setup from the function and its slope, read per sample for both | new | `PowerAmp`, `Diode`, `Pentode`, `Triode` |
-| `Math/RandomBits.h` | Stateless 32-bit word operations for reproducible noise. `Mix32` permutes seeds and counters, `XorShift32` and scalar or four-lane `Lcg32` return the next state. | Room scattering, stroke variation, wind and dither | `Room` · Maremba, Oregana, YouKnow, Acustra, Aculele, Basstra, Electry, Respira, Trancera, Keyra, Binaurel, Remit, Reform, Retra |
+| `Math/RandomBits.h` | `XorShift32Noise` for one-word seeded streams with full-precision bipolar draws and three-draw sums. `Mix32` permutes seeds and counters, `XorShift32` and scalar or four-lane `Lcg32` return the next state. | Room scattering, stroke variation, wind and dither | `Room` · Maremba, Oregana, YouKnow, Acustra, Aculele, Basstra, Electry, Respira, Trancera, Keyra, Binaurel, Remit, Reform, Retra |
 | `Math/Random.h` | `BoxMullerNoise` for two-word, three-sigma clipped draws. `Random::FromState` resumes a raw counter. `Random`: SplitMix64 noise with `Uniform` and `Bipolar` on open ranges, a ziggurat `Gaussian` and clamped `BoundedGaussian` from one draw (`GaussianOf`/`BoundedGaussianOf` on one word of a product's own stream), `Skip(n)` that jumps n draws exactly in one addition, and decoupled `Ziggurat::Gaussian` accepting any 64-bit uniform bit generator | Ceres's SplitMix64 with skip, YouKnow's ziggurat; the xorshift and LCG noise of Acukoto, Aculyre, Aculele, Acustra, Electry, Keyra, Oregana, Respira, Binaurel, Remit and Retra | `TapeMachine`, `TapeTransport` · Ceres, Churech, Electry, Keyra, Oregana, Respira, Trancera, YouKnow |
 | `Math/LinearAlgebra.h` | `GivensQrSolver<MaxCols>` solves weighted streaming least squares with optional ridge regularization. `SolveLinearSystem` solves fixed-size real systems with a configurable pivot floor. `Inverse` uses partial pivoting for fixed-size nonsingular real or complex matrices at setup. | Aculele, Acukoto | Aculele, Acukoto, Aculyre, Acustra |
 | `Math/NoiseCurve.h` | Seeded noise with monotone cubic interpolation between knots | Acustra, Aculele | Acustra, Aculele |
@@ -336,6 +336,7 @@ C library on this machine.
 | 0.65.0 | Reuse frequency rotations when fitting the string delay across a bend grid. |
 | 0.66.0 | Shared Bernoulli flow for changing gaps, fixed vents and impedance-loaded scalar or four-lane ports. |
 | 0.66.1 | Keep the highest SplitMix64 midpoint inside the open interval for uniform and bipolar noise. |
+| 0.67.0 | Shared one-word xorshift noise with exact double scaling and three-draw sums. |
 
 ## References
 

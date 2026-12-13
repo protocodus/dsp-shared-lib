@@ -1,7 +1,7 @@
 #pragma once
 
-// Pure word operations for repeatable noise. Callers own the stream state,
-// seed policy, number of draws, and choice of bits to turn into a sample.
+// Word operations for repeatable noise. Use the raw functions for
+// caller-managed state or XorShift32Noise for a seeded stream.
 #include <cstdint>
 #include <type_traits>
 
@@ -26,6 +26,33 @@ namespace protocodus::dsp::math {
     state ^= state >> 17;
     return state ^ (state << 5);
 }
+
+// Calibrated one-word streams. Unlike the raw transition, the stream
+// remaps a zero seed to one. Keep all 32 bits for the double-precision
+// samples so adjacent words remain distinguishable.
+class XorShift32Noise
+{
+public:
+    constexpr explicit XorShift32Noise(std::uint32_t seed = 1u) noexcept { Seed(seed); }
+
+    constexpr void Seed(std::uint32_t seed) noexcept { state_ = seed ? seed : 1u; }
+
+    constexpr std::uint32_t Next() noexcept { return state_ = XorShift32(state_); }
+    constexpr double Unit() noexcept { return static_cast<double>(Next()) * 0x1.0p-32; }
+    constexpr double Bipolar() noexcept { return static_cast<double>(Next()) * 0x1.0p-31 - 1.0; }
+
+    // Sum three consecutive draws. The theoretical variance for three
+    // independent uniform draws is one. Callers set their own scale.
+    constexpr double BipolarSum3() noexcept
+    {
+        const double a = Bipolar();
+        const double b = Bipolar();
+        return (a + b) + Bipolar();
+    }
+
+private:
+    std::uint32_t state_ = 1u;
+};
 
 struct UInt4;
 
