@@ -120,39 +120,31 @@ public:
     {
         if (grid <= 0 || sample <= 0 || sample > grid)
             return {};
-        return Sample(grid, sample);
+        return Sample<true>(grid, sample);
     }
 
-    // Save the waves for the write pass if both histories fit. Otherwise
-    // return exactly the same energies and leave both histories alone.
+    // A continuous slip model can supply its own rest line. In that case
+    // leave the displacement buffer alone and compute only the pulse.
+    enum class RestLine { Folded, Supplied };
+
+    // Save the requested waves for the write pass if the histories fit.
+    // Otherwise measure the same energies and leave the histories alone.
     template <class History>
-    Energies EnergiesOn(int grid, History& displacement, History& velocity) const noexcept
+    Energies EnergiesOn(int grid, History& displacement, History& velocity,
+                        RestLine line = RestLine::Folded) const noexcept
     {
-        Energies energies;
-        if (grid <= 0 || grid == std::numeric_limits<int>::max())
-            return energies;
-        energies.retained = static_cast<std::size_t>(grid) <= displacement.size()
-                         && static_cast<std::size_t>(grid) <= velocity.size();
-        const Wave last = Sample(grid, grid);
-        Wave previous = last;
-        for (int sample = 1; sample <= grid; ++sample)
-        {
-            const Wave current = sample == grid ? last : Sample(grid, sample);
-            if (energies.retained)
-            {
-                const auto index = static_cast<std::size_t>(sample - 1);
-                displacement[index] = current.displacement;
-                velocity[index] = current.velocity;
-            }
-            // Difference the stored float waves before widening the steps.
-            const double d = current.displacement - previous.displacement;
-            const double v = current.velocity - previous.velocity;
-            energies.displacement += d * d;
-            energies.velocity += v * v;
-            energies.cross += d * v;
-            previous = current;
-        }
-        return energies;
+        return line == RestLine::Folded ? Render<true, true>(grid, displacement, velocity)
+                                        : Render<false, true>(grid, displacement, velocity);
+    }
+
+    // When the level is already solved on the reference grid, write the
+    // host waves without a second reduction. A short buffer is untouched.
+    template <class History>
+    bool WriteOn(int grid, History& displacement, History& velocity,
+                 RestLine line = RestLine::Folded) const noexcept
+    {
+        return line == RestLine::Folded ? Render<true, false>(grid, displacement, velocity).retained
+                                        : Render<false, false>(grid, displacement, velocity).retained;
     }
 
     // Slip changes the rest line only. Use its double-precision steps for
@@ -179,7 +171,63 @@ public:
         return energies;
     }
 
+    // The shifted line is now in the retained reference buffer. Widen
+    // before differencing and keep the original pulse energy.
+    template <class History>
+    static Energies SlippedOn(int grid, const History& displacement,
+                              const History& velocity, double pulseEnergy) noexcept
+    {
+        if (grid <= 0 || static_cast<std::size_t>(grid) > displacement.size()
+            || static_cast<std::size_t>(grid) > velocity.size())
+            return {};
+        auto result = SlippedOn(grid,
+            [&](int i) { return static_cast<double>(displacement[static_cast<std::size_t>(i - 1)]); },
+            [&](int i) { return velocity[static_cast<std::size_t>(i - 1)]; });
+        result.velocity = pulseEnergy;
+        result.retained = true;
+        return result;
+    }
+
 private:
+    template <bool Folded, bool Measure, class History>
+    Energies Render(int grid, History& displacement, History& velocity) const noexcept
+    {
+        Energies energies;
+        if (grid <= 0 || grid == std::numeric_limits<int>::max())
+            return energies;
+        energies.retained = (!Folded || static_cast<std::size_t>(grid) <= displacement.size())
+                         && static_cast<std::size_t>(grid) <= velocity.size();
+        if (!Measure && !energies.retained)
+            return energies;
+        const Wave last = Sample<Folded>(grid, grid);
+        Wave previous = last;
+        for (int sample = 1; sample <= grid; ++sample)
+        {
+            const Wave current = sample == grid ? last : Sample<Folded>(grid, sample);
+            if (energies.retained)
+            {
+                const auto index = static_cast<std::size_t>(sample - 1);
+                if constexpr (Folded)
+                    displacement[index] = current.displacement;
+                velocity[index] = current.velocity;
+            }
+            if constexpr (Measure)
+            {
+                // Difference the stored float waves before widening the steps.
+                const double v = current.velocity - previous.velocity;
+                energies.velocity += v * v;
+                if constexpr (Folded)
+                {
+                    const double d = current.displacement - previous.displacement;
+                    energies.displacement += d * d;
+                    energies.cross += d * v;
+                }
+                previous = current;
+            }
+        }
+        return energies;
+    }
+
     struct Components
     {
         double displacement, velocity;
@@ -226,9 +274,12 @@ private:
         return sum;
     }
 
+    template <bool Folded>
     Components Smoothed(double phase) const noexcept
     {
         const double wrapped = phase - math::Floor(phase);
+        if constexpr (!Folded)
+            return {0.0, Pulse(wrapped - a_, wrapped - b_)};
         const double fraction = wrapped < 0.5 ? 2.0 * wrapped : 2.0 * (1.0 - wrapped);
         const double triangle = fraction < position_ ? fraction / position_
                                                      : (1.0 - fraction) / (1.0 - position_);
@@ -237,16 +288,17 @@ private:
                 Pulse(wrapped - a_, wrapped - b_)};
     }
 
+    template <bool Folded>
     Wave Sample(int grid, int sample) const noexcept
     {
         const float phase = static_cast<float>(sample - 1) / static_cast<float>(grid)
                           - 0.5f * position_;
-        auto sum = Smoothed(phase);
+        auto sum = Smoothed<Folded>(phase);
         if (modes_ > 1)
         {
             for (int i = 1; i < modes_; ++i)
             {
-                const auto next = Smoothed(static_cast<double>(phase) + static_cast<double>(i) / modes_);
+                const auto next = Smoothed<Folded>(static_cast<double>(phase) + static_cast<double>(i) / modes_);
                 sum.displacement += next.displacement;
                 sum.velocity += next.velocity;
             }

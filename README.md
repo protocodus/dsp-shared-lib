@@ -366,6 +366,7 @@ C library on this machine.
 | 0.82.0 | Build bridge playback and tuning responses together, sharing the measured pole calculation and preserving independent prewarp precision. |
 | 0.83.0 | Specialize bridge setup for playback and diagnostic passes while preserving joint preparation. |
 | 0.84.0 | Share pick slip time, reference grid and release energy calculation. |
+| 0.85.0 | Skip unused energy reductions and folded waves for calibrated pick releases. |
 
 ## References
 
