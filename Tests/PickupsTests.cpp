@@ -170,7 +170,32 @@ void Release()
                     dv += ds * vs;
                 }
                 CHECK(e.displacement == dd && e.velocity == vv && e.cross == dv);
+                using Line = PickRelease::RestLine;
+                std::array<float, grid> savedD {}, savedV {};
+                CHECK(profile.WriteOn(grid, savedD, savedV));
+                CHECK(savedD == d && savedV == v);
+                savedD.fill(7.f);
+                savedV.fill(0.f);
+                const auto untouched = savedD;
+                CHECK(profile.WriteOn(grid, savedD, savedV, Line::Supplied));
+                CHECK(savedD == untouched && savedV == v);
+                savedV.fill(0.f);
+                const auto pulse = profile.EnergiesOn(grid, savedD, savedV, Line::Supplied);
+                CHECK(pulse.retained && pulse.velocity == e.velocity);
+                CHECK(pulse.displacement == 0.0 && pulse.cross == 0.0);
+                CHECK(savedD == untouched && savedV == v);
+                const auto shifted = PickRelease::SlippedOn(grid, d, v, pulse.velocity);
+                const auto independent = PickRelease::SlippedOn(grid,
+                    [&](int j) { return static_cast<double>(d[static_cast<std::size_t>(j - 1)]); },
+                    [&](int j) { return v[static_cast<std::size_t>(j - 1)]; });
+                CHECK(shifted.retained && shifted.velocity == vv);
+                CHECK(shifted.displacement == independent.displacement && shifted.cross == independent.cross);
                 std::array<float, 1> shortD {7.0f}, shortV {3.0f};
+                CHECK(!profile.WriteOn(grid, shortD, shortV));
+                CHECK(!profile.WriteOn(grid, shortD, shortV, Line::Supplied));
+                CHECK(!PickRelease::SlippedOn(grid, shortD, shortV, vv).retained);
+                const auto shortPulse = profile.EnergiesOn(grid, shortD, shortV, Line::Supplied);
+                CHECK(!shortPulse.retained && shortPulse.velocity == vv);
                 const auto fallback = profile.EnergiesOn(grid, shortD, shortV);
                 CHECK(!fallback.retained && shortD[0] == 7.0f && shortV[0] == 3.0f);
                 CHECK(fallback.displacement == dd && fallback.velocity == vv && fallback.cross == dv);
