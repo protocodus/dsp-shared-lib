@@ -2722,7 +2722,20 @@ void ParallelAmpOutputs()
             cabEnergy += cab[i] * cab[i];
         }
         CHECK(ampEnergy > 1e-6 && cabEnergy > 1e-6);
+        // The last active stage, with unity trims, is the serial rig.
+        for (bool head : {true, false})
+        for (bool speaker : {true, false})
+        {
+            s.on = head;
+            s.cabinetOn = speaker;
+            const auto normal = render({});
+            const auto chain = render({true, 1, 1, 1, true});
+            for (int i = 0; i < 2 * n; ++i)
+                if (i % n > 512 || !head || factor == 1)
+                    CHECK(std::abs(normal[i] - chain[i]) < 1e-6);
+        }
         s.on = false;
+        s.cabinetOn = true;
         const auto cleanCab = render({true, 0, 1, 1});
         const auto directCab = render({});
         for (int i = 512; i < n; ++i)

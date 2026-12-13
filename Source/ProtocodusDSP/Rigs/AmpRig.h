@@ -186,6 +186,7 @@ public:
         PrepareHeads(ampRate, roomRate, options);
         directLoad.Prepare(roomRate);
         directLoad.Update();
+        sendLoad = directLoad;
         roomRateHz = roomRate;
         ApplyControls();
         roomFadeStep = 1.0 / (kFadeSeconds * roomRate);
@@ -240,6 +241,8 @@ public:
     void ClearRoom() noexcept
     {
         directLoad.Reset();
+        sendLoad.Reset();
+        sendTail = 0;
         cone.Clear();
         hasHistory = false;
         ClearField();
@@ -531,6 +534,25 @@ public:
         directLoad.Advance(&inputVolts);
         if (advanceFade)
             Fade(true);
+        return fade * vMotional * directVelocityPerVolt;
+    }
+
+    // A second linear drive into the same cabinet. Its cone history must
+    // stay separate from the bypass feed during amp switching.
+    double ProcessCabinetSend(double inputVolts) noexcept
+    {
+        if (inputVolts != 0.0)
+            sendTail = static_cast<int>(roomRateHz * 0.25);
+        else if (sendTail == 0)
+            return 0.0;
+        else if (--sendTail == 0)
+        {
+            sendLoad.Reset();
+            return 0.0;
+        }
+        sendLoad.Ready();
+        const double vMotional = sendLoad.Output(directParts.motional, &inputVolts);
+        sendLoad.Advance(&inputVolts);
         return fade * vMotional * directVelocityPerVolt;
     }
 
@@ -868,6 +890,8 @@ private:
         directVelocityPerVolt = load.velocityPerVolt;
         speakers::SetLoudspeaker(directLoad, directParts, load);
         directLoad.Update();
+        speakers::SetLoudspeaker(sendLoad, directParts, load);
+        sendLoad.Update();
     }
 
     // The speakers' fade, and the switch while they are silent: whatever
@@ -1282,8 +1306,9 @@ private:
     // The room.
     Cabinet roomCabinet = Cabinet::OpenCombo;
     double roomRateHz = 48000.0;
-    circuits::LinearCircuit<5, 5, 1, 1> directLoad {};
+    circuits::LinearCircuit<5, 5, 1, 1> directLoad {}, sendLoad {};
     speakers::LoudspeakerParts directParts {};
+    int sendTail = 0;
     double directVelocityPerVolt = 0.0;
     speakers::Cone cone;
     speakers::ConePower front[2], rear[2];

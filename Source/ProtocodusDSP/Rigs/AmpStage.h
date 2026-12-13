@@ -65,11 +65,24 @@ struct AmpOutputMixer
     double di = 1.0;
     double amp = 1.0;
     double cab = 1.0;
+    bool followChain = false;
 
     bool operator==(const AmpOutputMixer& o) const noexcept
     {
-        return enabled == o.enabled && di == o.di && amp == o.amp && cab == o.cab;
+        return enabled == o.enabled && di == o.di && amp == o.amp && cab == o.cab
+            && followChain == o.followChain;
     }
+};
+
+// Optional input taps, in the same units as the DI. The caller aligns
+// the post-amp cabinet send with DelaySamples().
+struct AmpSends
+{
+    const float* amp = nullptr;
+    const float* cab = nullptr;
+
+    double Amp(int i) const noexcept { return amp && math::IsFinite(amp[i]) ? amp[i] : 0.0; }
+    double Cab(int i) const noexcept { return cab && math::IsFinite(cab[i]) ? cab[i] : 0.0; }
 };
 
 struct AmpStageSettings
@@ -149,6 +162,21 @@ public:
         return 0;
     }
 
+    static reverbs::DiffuseRoomConfig StudioRoom() noexcept
+    {
+        reverbs::DiffuseRoomConfig roomCfg;
+        roomCfg.rt60 = 0.825;
+        roomCfg.trebleShare = 0.250;
+        roomCfg.width = 0.72;
+        roomCfg.earlyCornerHz = 2000.0;
+        roomCfg.lateCornerHz = 3000.0;
+        roomCfg.diffuserGain = 0.7;
+        roomCfg.earCoherenceHz = 220.0;
+        roomCfg.useMultiAnchor = false;
+        roomCfg.scatterDepth = 0.0;
+        return roomCfg;
+    }
+
     void Prepare(double hostRate, const AmpStageConfig& cfg = {}) noexcept
     {
         config = cfg;
@@ -159,17 +187,7 @@ public:
 
         if (config.useCaptureRoom)
         {
-            reverbs::DiffuseRoomConfig roomCfg;
-            roomCfg.rt60 = 0.825;
-            roomCfg.trebleShare = 0.250;
-            roomCfg.width = 0.72;
-            roomCfg.earlyCornerHz = 2000.0;
-            roomCfg.lateCornerHz = 3000.0;
-            roomCfg.diffuserGain = 0.7;
-            roomCfg.earCoherenceHz = 220.0;
-            roomCfg.useMultiAnchor = false;
-            roomCfg.scatterDepth = 0.0;
-            captureRoom.Prepare(rate, roomCfg);
+            captureRoom.Prepare(rate, StudioRoom());
         }
         else
         {
@@ -251,6 +269,7 @@ public:
         coneWake = 1.0;
         mixerNow = current.mixer;
         parallel = current.mixer.enabled ? 1.0 : 0.0;
+        follow = current.mixer.followChain ? 1.0 : 0.0;
         ampBlendNow = current.ampBlend;
         cabBlendNow = current.cabBlend;
         ampDrySign = TargetAmpDrySign();
@@ -344,7 +363,7 @@ public:
     const AmpRig& Rig() const noexcept { return rig; }
 
     // `input` may alias `left`. Non-finite inputs are sanitized to 0.
-    void Process(const float* input, float* left, float* right, int samples) noexcept
+    void Process(const float* input, float* left, float* right, int samples, AmpSends sends = {}) noexcept
     {
         if (!input || !left || !right || samples <= 0)
             return;
@@ -374,7 +393,7 @@ public:
             double ampVelocity = 0.0;
             double ampDirect = 0.0;
             if (runAmp)
-                ProcessMonoAmpSample(rig, *this, dry, CabShare(), AmpShare(), ampVelocity, ampDirect);
+                ProcessMonoAmpSample(rig, *this, dry + sends.Amp(i), CabShare(), AmpShare(), ampVelocity, ampDirect);
 
             AdvanceMixes();
             AdvanceSpring();
@@ -401,6 +420,7 @@ public:
                         rig.ProcessDirectCabinet(config.directCabinetVoltsPerInput * ampDry, !runAmp) / dryScale;
                     velocity = directVel + coneShare * (ampVelocity - directVel);
                 }
+                velocity += CabinetSend(rig, sends.Cab(i), levelMix);
                 if (config.useSpringReverb)
                 {
                     springRev = StepSpringVelocity(springReverb, velocity);
@@ -444,13 +464,14 @@ public:
     // independent mono amp rigs and two opposite-side cabinets (Left Cab -> Left Mic,
     // Right Cab -> Right Mic) sharing the studio DiffuseRoom and cross-room bleed.
     // Falls back cleanly to Process(inL, outL, outR, samples) when dual is disabled.
-    void ProcessDual(const float* inL, const float* inR, float* outL, float* outR, int samples) noexcept
+    void ProcessDual(const float* inL, const float* inR, float* outL, float* outR, int samples,
+                     AmpSends left = {}, AmpSends right = {}) noexcept
     {
         if (!inL || !inR || !outL || !outR || samples <= 0)
             return;
         if (!dual)
         {
-            Process(inL, outL, outR, samples);
+            Process(inL, outL, outR, samples, left);
             return;
         }
         if (!Engaged())
@@ -482,8 +503,8 @@ public:
             double ampVelR = 0.0, ampDirR = 0.0;
             if (runAmp)
             {
-                ProcessMonoAmpSample(rig, *this, dryL, CabShare(), AmpShare(), ampVelL, ampDirL);
-                ProcessMonoAmpSample(dual->rig, *dual, dryR, CabShare(), AmpShare(), ampVelR, ampDirR);
+                ProcessMonoAmpSample(rig, *this, dryL + left.Amp(i), CabShare(), AmpShare(), ampVelL, ampDirL);
+                ProcessMonoAmpSample(dual->rig, *dual, dryR + right.Amp(i), CabShare(), AmpShare(), ampVelR, ampDirR);
             }
 
             AdvanceMixes();
@@ -516,6 +537,8 @@ public:
                     velL = dirVelL + coneShare * (ampVelL - dirVelL);
                     velR = dirVelR + coneShare * (ampVelR - dirVelR);
                 }
+                velL += CabinetSend(rig, left.Cab(i), levelMix);
+                velR += CabinetSend(dual->rig, right.Cab(i), levelMix);
                 if (config.useSpringReverb)
                 {
                     springRevL = StepSpringVelocity(springReverb, velL);
@@ -688,6 +711,55 @@ private:
         }
     };
     using Spring = HostReverb<reverbs::SpringReverbSized>;
+    template <int Capacity>
+    using CaptureRoom = reverbs::DiffuseRoomSized<Capacity>;
+
+public:
+    // The same room model with its own stereo return. A source in the
+    // studio remains audible when both cabinet microphones are switched off.
+    class RoomSend
+    {
+    public:
+        void Prepare(double sampleRate)
+        {
+            room.Prepare(sampleRate, StudioRoom());
+            hpfL.Set(160.0, sampleRate);
+            hpfR.Set(160.0, sampleRate);
+            tailLength = static_cast<int>(sampleRate * 1.5);
+            Reset();
+        }
+
+        void Reset() noexcept
+        {
+            room.Reset();
+            hpfL.Reset();
+            hpfR.Reset();
+            tail = 0;
+        }
+
+        bool Active() const noexcept { return tail > 0; }
+
+        void Process(double sendL, double sendR, double& outL, double& outR) noexcept
+        {
+            if (sendL != 0.0 || sendR != 0.0)
+                tail = tailLength;
+            else if (tail == 0)
+                return;
+            else
+                --tail;
+            double l = 0.0, r = 0.0;
+            room.Process(hpfL.High(sendL), hpfR.High(sendR), l, r);
+            outL += kCaptureRoomTrim * l;
+            outR += kCaptureRoomTrim * r;
+        }
+
+    private:
+        HostReverb<CaptureRoom> room;
+        filters::OnePole hpfL, hpfR;
+        int tail = 0, tailLength = 0;
+    };
+
+private:
 
     struct DualChannel
     {
@@ -862,6 +934,14 @@ private:
     double TargetAmpDrySign() const noexcept { return current.on && current.ampDryInvert ? -1.0 : 1.0; }
     double TargetCabDrySign() const noexcept { return current.cabinetOn && current.cabDryInvert ? -1.0 : 1.0; }
 
+    double CabinetSend(AmpRig& target, double input, double levelMix) noexcept
+    {
+        const double v = target.ProcessCabinetSend(config.directCabinetVoltsPerInput * input);
+        if (v == 0.0)
+            return 0.0;
+        return v / (target.DryBlendScale() * levelMix + (1.0 - levelMix));
+    }
+
     bool WetOnly(double cab, double amp) const noexcept
     {
         return cab >= 1.0 && amp >= 1.0 && !current.mixer.enabled && parallel == 0.0;
@@ -870,6 +950,7 @@ private:
     void AdvanceOutputs() noexcept
     {
         const auto& target = current.mixer;
+        follow = Toward(follow, target.followChain ? 1.0 : 0.0, mixStep);
         parallel = Toward(parallel, target.enabled ? 1.0 : 0.0, mixStep);
         mixerNow.di = Toward(mixerNow.di, target.di, mixStep);
         mixerNow.amp = Toward(mixerNow.amp, target.amp, mixStep);
@@ -888,8 +969,14 @@ private:
     {
         // The stage fades also gate the corresponding tap. Muting DI never
         // changes what drives the amp or the direct-to-cabinet path.
-        const double mixed = aligned * mixerNow.di + amp * (ampMix * mixerNow.amp)
-            + cab * (cabMix * mixerNow.cab);
+        // In chain mode the final enabled stage wins. Follow the actual
+        // bypass fades, including the amp's warm-up, without dipping to zero.
+        const double di = aligned * mixerNow.di;
+        const double head = amp * (ampMix * mixerNow.amp);
+        const double speaker = cab * (cabMix * mixerNow.cab);
+        const double chain = (di * (1.0 - ampMix) + head) * (1.0 - cabMix) + speaker;
+        const double sum = di + head + speaker;
+        const double mixed = follow == 1.0 ? chain : sum + follow * (chain - sum);
         if (parallel >= 1.0)
             return static_cast<float>(mixed);
         const double direct = cabDrySign * (dry + AmpShare() * (amp - dry));
@@ -1456,8 +1543,6 @@ private:
     double rate = 48000.0;
     AmpRig rig;
     std::unique_ptr<DualChannel> dual;
-    template <int Capacity>
-    using CaptureRoom = reverbs::DiffuseRoomSized<Capacity>;
     HostReverb<CaptureRoom> captureRoom;
     Spring springReverb;
     filters::OnePole roomSendHpf;
@@ -1480,7 +1565,7 @@ private:
     ConeMix coneMix;
     double coneWake = 1.0;
     AmpOutputMixer mixerNow {};
-    double parallel = 0.0;
+    double parallel = 0.0, follow = 0.0;
     double ampBlendNow = 1.0, cabBlendNow = 1.0;
     double ampDrySign = 1.0, cabDrySign = 1.0;
     DryAlign dryAlign;
