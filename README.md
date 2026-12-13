@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (88 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (89 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -125,6 +125,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Amps/BassAmp.h` | `BassAmplifier`: `TubeStudio` (6SL7 octal preamp + 2x 6L6GC `PushPullAmp`), `RockStack` (12AX7 + 12AU7 driver + 6x 6550 `PushPullAmp`), and `SolidPunch` (ADAA1 algebraic JFET + RMS optical/VCA compressor) with `LinearCircuit` passive James Bass/Treble tone stack, state-preserving EQ/Contour (`SetCoefficients`), phase-aligned 125 Hz Linkwitz-Riley sub blend, separate idle snapshots, and ported loudspeaker coupling | Basstra's `BassAmp` | `AmpRig` |
 | `Filters/AnalogFilter.h` | `AnalogFilter<MaxOrder>`: continuous `b(s)/a(s)` bilinear discretizer for orders up to 3 with `matchHz` prewarp (configurable `maxNormalizedHz`), `Follow` wire-tracking, settled-tail detection, and denormal flush | Press78 `AnalogFilter.h`, Ceres `ExpressionNetwork` | Press78, Remit |
 | `Filters/AxialWave.h` | Longitudinal string resonance, passive loss and filtered force | Acustra, Aculele | Acustra, Aculele |
+| `Filters/AxialStretch.h` | Folded-string stretch with rate-sized rings, release limits and cached returning taps | Acustra, Aculele | Axial force at the bridge |
 | `Filters/Biquad.h` | `Biquad`, `BiquadPair` (`Double2`), and staggered-wavefront serial cascades `BiquadCascade2` (`Double2`) & `BiquadCascade4` (`Float4`) with zero added latency, in-place block processing, denormal-safe tails, and prewarped cookbook designs (`Shape::BandPassConstSkirt`, `DesignResonator`). `SetCoefficients`/`SetBoth` preserve delay state; `DesignPeakFromAmplitude`/`DesignShelfFromAmplitude` retain poles at 0 dB | Keyra's `PianoModel.cpp`, Respira, Maremba | `BassAmp`, `Microphone`, `SpringReverb`, `Radiation`, `TapeLoss`, `TapeMachine`, `TapeTransport` · Aculele, Acustra, Basstra, Electry, Keyra, Maremba, Reform, Remit, Respira, Retra |
 | `Filters/DelayLine.h` | Paired float-ring reader (`Lagrange7TapPair`), fixed-storage power-of-two delay line (`DelayLine<T, Capacity>`) supporting `float`, `double`, and `Double2`, free fractional polynomial interpolators (`InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, plus `Lagrange3Weights`/`Lagrange7Weights`), `KaiserSincTable<Taps, Phases>`, and smoothstep integer `CrossfadeTap` | Retra, Binaurel, Basstra, Electry, Oregana, YouKnow | `FixedDerivative`, `TapeTransport` · Basstra, Binaurel, Churech, Electry, Oregana, Respira, Retra, YouKnow |
 | `Filters/FixedDerivative.h` | Finite difference over a fixed reference period, with fractional delay and separate history corrections for releases and steps. | Acustra, Aculele | Acustra, Aculele |
@@ -327,6 +328,7 @@ C library on this machine.
 | 0.60.0 | Shared plate and air mode calculation with a single eigenvector solve for each body configuration. |
 | 0.61.0 | Share Gaussian aperture data, its generator and the periodic harmonic pluck profile. |
 | 0.62.0 | Evaluate Gaussian pick release waves together and omit saturated periodic images. |
+| 0.63.0 | Share folded-string stretch integration and interpolation caches with both calibrated reduction orders. |
 
 ## References
 

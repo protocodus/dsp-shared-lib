@@ -6,6 +6,7 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Filters/AnalogFilter.h"
+#include "ProtocodusDSP/Filters/AxialStretch.h"
 #include "ProtocodusDSP/Filters/AxialWave.h"
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Filters/DelayLine.h"
@@ -123,6 +124,77 @@ void WaveguideContactEnergyAndRelease()
     contact.Begin(64, nan, nan, nan, -1);
     CHECK(!contact.active && contact.withdrawalSamples == 1);
     CHECK(contact.firstAge == 1 && contact.secondAge == 7);
+}
+
+// Integrate a piecewise-linear displacement directly. The returning and
+// outgoing ages have the same retardation, capped at the release and the
+// end of the available ring. Deliberately use no cell table or vector sum.
+double SlopeReference(const std::array<float, 512>& line, int write, double period,
+                      double trip, int stride, int valid)
+{
+    const auto sample = [&](int age) { return line[(write - 1 - age) & 511]; };
+    const auto tap = [&](double age)
+    {
+        const int whole = static_cast<int>(age);
+        return (whole + 1 - age) * sample(whole) + (age - whole) * sample(whole + 1);
+    };
+    const double shear = std::min(trip / period, 0.5);
+    const double width = stride / (1.0 + shear);
+    const int count = std::max(1, static_cast<int>(period / width));
+    const double reach = std::max(0.0, std::min({trip, 0.5 * period, 508.0 - period,
+                                                 static_cast<double>(valid)}));
+    double sum = 0.0, previous = 0.0, out = 0.0, in = period;
+    for (int i = 1; i <= count; ++i)
+    {
+        const double u = i == count ? period : i * width;
+        const double lag = std::min(shear * u, reach);
+        const double nextOut = u + lag, nextIn = period - u + lag;
+        const double slope = (tap(nextOut) - tap(out)) / (out - nextOut)
+                           + (tap(nextIn) - tap(in)) / (in - nextIn);
+        sum += (u - previous) * slope * slope;
+        previous = u;
+        out = nextOut;
+        in = nextIn;
+    }
+    return sum;
+}
+
+template <filters::AxialReduction Order>
+void AxialStretchCells()
+{
+    std::array<float, 512> line {};
+    for (int i = 0; i < 512; ++i)
+        line[i] = static_cast<float>(std::sin(0.093 * i) - 0.42 * std::cos(0.271 * i));
+    filters::AxialStretch shape;
+    filters::AxialCellTable<64> table;
+    for (float period : {8.375f, 35.25f, 131.625f, 507.25f})
+        for (float trip : {0.0f, 5.125f, 16.25f})
+            for (int stride : {1, 2, 3, 5, 14})
+                for (int age : {0, 3, 1000})
+                    for (int write : {0, 1, 10, 300, 2047, 0})
+                    {
+                        const double reference = SlopeReference(line, write, period, trip, stride, age);
+                        filters::AxialCellTable<64> fresh;
+                        const float value = shape.SlopeIntegral<Order>(line, write, period, trip, stride, age, table);
+                        CHECK(std::fabs(value - reference) < 0.00006 * (1.0 + reference));
+                        CHECK(value == filters::AxialStretch {}.SlopeIntegral<Order>(
+                            line, write, period, trip, stride, age, fresh));
+                    }
+    // Same geometry, changing ring values and head. A cache entry can
+    // contain interpolation weights and offsets only.
+    for (int i = 0; i < 12; ++i)
+    {
+        line[475 + i] = 1.0f - 0.02f * i;
+        filters::AxialCellTable<64> fresh;
+        const float held = shape.SlopeIntegral<Order>(line, 500 + i, 51.5f, 3.75f, 2, 100, table);
+        CHECK(held == filters::AxialStretch {}.SlopeIntegral<Order>(line, 500 + i, 51.5f, 3.75f, 2, 100, fresh));
+    }
+    CHECK(table.Filled() > 0);
+    CHECK(shape.SlopeIntegral<Order>(line, 10, 0.0f, 3.0f, 1, 0, table) == 0.0f);
+    CHECK(shape.SlopeIntegral<Order>(line, 10, 8.0f, 3.0f, 0, 0, table) == 0.0f);
+    CHECK(shape.SlopeIntegral<Order>(line, 10, std::numeric_limits<float>::quiet_NaN(), 3.0f, 1, 0, table) == 0.0f);
+    line.fill(1.0f);
+    CHECK(shape.SlopeIntegral<Order>(line, 0, 15.375f, 1.125f, 2, 1000, table) == 0.0f);
 }
 
 void AxialWaveResonanceAndPassivity()
@@ -4000,6 +4072,8 @@ void Wave1FilterExtensions()
 int main()
 {
     WaveguideContactEnergyAndRelease();
+    AxialStretchCells<filters::AxialReduction::Single>();
+    AxialStretchCells<filters::AxialReduction::Alternating>();
     AxialWaveResonanceAndPassivity();
     WaveguideTapReadAndInjection<4>();
     WaveguideTapReadAndInjection<8>();
