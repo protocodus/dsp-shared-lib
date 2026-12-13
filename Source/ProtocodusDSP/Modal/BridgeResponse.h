@@ -210,10 +210,15 @@ private:
     }
 };
 
+// When one bank is only used for diagnostics, keep its work and branches
+// out of the other bank's inner loop. Select accepts either pointer or both.
+enum class BridgeTarget { Select, Playback, Observer };
+
 // Build the sounding bank, its tuning response, or both in one traversal
 // of the measured modes. Shared digital poles are resolved only once.
 // Unpaired modes retain the distinct prewarp precision of each path.
-template <std::size_t Capacity, class Blend = double, class Port = double>
+template <std::size_t Capacity, class Blend = double, class Port = double,
+          BridgeTarget Target = BridgeTarget::Select>
 class BridgeDesign
 {
 public:
@@ -226,10 +231,12 @@ public:
         float heave, cross, rock;
     };
 
-    BridgeDesign(double rate, float scale, Load* load, Response* response) noexcept
+    BridgeDesign(double rate, float scale,
+                 std::conditional_t<Target == BridgeTarget::Observer, std::nullptr_t, Load*> load,
+                 std::conditional_t<Target == BridgeTarget::Playback, std::nullptr_t, Response*> response) noexcept
         : rate_(rate), scale_(scale), load_(load), response_(response)
     {
-        if (response_)
+        if (HasResponse())
             response_->Begin(scale);
     }
 
@@ -240,26 +247,26 @@ public:
     bool Add(Resonance mode, float level, bool primary, bool shared,
              RadiationPole&& radiation) noexcept
     {
-        if (slot_ >= Capacity || (!load_ && !response_))
+        if (slot_ >= Capacity || (!HasLoad() && !HasResponse()))
             return false;
         const auto index = slot_++;
         const float rate = static_cast<float>(rate_);
         if (!(mode.frequency > 0.0f && mode.q > 0.0f && math::IsFinite(mode.q)
               && math::IsFinite(rate) && mode.frequency < (shared ? 0.46f : 0.45f) * rate))
         {
-            if (load_)
+            if (HasLoad())
                 load_->modes[index] = {};
             return true;
         }
 
         const auto pole = shared ? radiation(mode.frequency, mode.q, rate) : MobilityPrototype {};
-        if (load_)
+        if (HasLoad())
         {
             const auto live = shared ? pole : Prewarp(mode.frequency, mode.q, rate_);
             load_->modes[index].Set(live, rate_, mode.heave * scale_ * level,
                 mode.cross * scale_ * level, mode.rock * scale_ * level);
         }
-        if (!response_)
+        if (!HasResponse())
             return true;
         const auto observed = shared ? pole : Response::Prewarp(mode.frequency, mode.q, rate);
         return response_->Add(observed, mode.heave * level, mode.cross * level,
@@ -270,7 +277,7 @@ public:
     // to the host rate only when discretizing the time-domain bank.
     void Finish(float frequency, float q, float weight, bool keepHistory = false) noexcept
     {
-        if (load_)
+        if (HasLoad())
         {
             for (std::size_t i = slot_; i < Capacity; ++i)
                 load_->modes[i] = {};
@@ -282,11 +289,14 @@ public:
                 plate = {};
             load_->UpdateModes(keepHistory);
         }
-        if (response_ && weight > 0.0f)
+        if (HasResponse() && weight > 0.0f)
             response_->SetPlate(Response::Prewarp(frequency, q, 48000.0f), weight, weight);
     }
 
 private:
+    bool HasLoad() const noexcept { return Target != BridgeTarget::Observer && load_; }
+    bool HasResponse() const noexcept { return Target != BridgeTarget::Playback && response_; }
+
     static MobilityPrototype Prewarp(float frequency, float q, double rate) noexcept
     {
         if (!(frequency > 0.0f && frequency < 0.5 * rate && q > 0.0f))
