@@ -39,6 +39,53 @@ std::unique_ptr<AmpRig> MakeRig()
 // A cone moving at 1 cm/s, `hertz`, straight into the room.
 double Velocity(int n, double hertz) { return 0.01 * std::sin(2.0 * kPi * hertz * n / kRoomRate); }
 
+// Measure the cabinet independently of the preamp. With a fixed close
+// microphone a sustained power chord needs body below cone breakup, a
+// recess in the upper mids and enough presence above it to hear the pick.
+void ClosedGuitarCabinets()
+{
+    auto rig = MakeRig();
+    MicPlacement near;
+    near.type = 0;
+    near.position = 0.0;
+    near.distance = 0.03;
+    near.pan = -1.0;
+    MicPlacement off;
+    off.on = false;
+    rig->SetMicrophone(0, near);
+    rig->SetMicrophone(1, off);
+    rig->SetRoom(0.0);
+    for (const auto cab : {rigs::Cabinet::Classic412, rigs::Cabinet::Modern412})
+    {
+        rig->SnapState(rigs::Amp::CaliforniaLead, {}, cab);
+        rig->Reset();
+        const auto level = [&](double hz) {
+            double sum = 0.0;
+            for (int n = 0; n < 9600; ++n)
+            {
+                double left, right;
+                const double motion = rig->ProcessDirectCabinet(std::sin(2.0 * kPi * hz * n / kRoomRate));
+                rig->Process(motion, left, right);
+                if (n >= 4800)
+                    sum += left * left;
+            }
+            return 10.0 * std::log10(sum / 4800.0);
+        };
+        const double body = level(210.0), mid = level(1600.0), edge = level(2700.0);
+        std::printf("Closed cabinet %d at 210, 1600 and 2700 Hz: %.2f %.2f %.2f dB\n",
+                    static_cast<int>(cab), body, mid, edge);
+        CHECK(body - mid > 3.0 && body - mid < 8.0);
+        CHECK(edge - mid > 4.0 && edge - mid < 9.0);
+        rig->ClearRoom();
+        for (int i = 0; i < 512; ++i)
+        {
+            double l, r;
+            rig->Process(0.0, l, r);
+            CHECK(l == 0.0 && r == 0.0);
+        }
+    }
+}
+
 // A single microphone respects its stereo pan: centered feeds both sides equally,
 // hard-left/hard-right isolate to one channel, and with both off, nothing.
 void OneMicrophoneFeedsBothSides()
@@ -2923,6 +2970,7 @@ void ParallelAmpOutputs()
 
 int main()
 {
+    ClosedGuitarCabinets();
     OneMicrophoneFeedsBothSides();
     MovingAMicrophoneKeepsItsLevel();
     LiveMicrophoneMoves();

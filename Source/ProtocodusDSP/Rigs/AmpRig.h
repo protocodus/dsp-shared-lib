@@ -50,6 +50,7 @@
 #include "ProtocodusDSP/Amps/HotRodPreamp.h"
 #include "ProtocodusDSP/Amps/PowerAmp.h"
 #include "ProtocodusDSP/Control/Smoother.h"
+#include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
@@ -245,6 +246,8 @@ public:
         sendLoad.Reset();
         sendTail = 0;
         cone.Clear();
+        baffle.Clear();
+        boxBody.Clear();
         hasHistory = false;
         ClearField();
         Wake(0);
@@ -578,6 +581,10 @@ public:
             roomCabinet = ampCabinet;
             PrepareRoom();
         }
+        // This is the radiated sound only. Leave the amplifier's electrical
+        // load, line out and the cone used in the driver tests unchanged.
+        if (ClosedGuitarCabinet())
+            velocity = boxBody.Process(baffle.Process(velocity));
         cone.Process(velocity);
         hasHistory = hasHistory || velocity != 0.0;
         double diffuse[2] {0.0, 0.0};
@@ -1024,10 +1031,25 @@ private:
     }
 
     // The cone, the diffuse field's sources and both microphones' paths for
+    bool ClosedGuitarCabinet() const noexcept
+    {
+        return roomCabinet == Cabinet::Modern412 || roomCabinet == Cabinet::Classic412;
+    }
+
     // the cabinet in the room now.
     void PrepareRoom() noexcept
     {
         cone.Prepare(ConeOf(roomCabinet), Driver(roomCabinet), roomRateHz);
+        // The isolated drivers have strong upper-mid breakup. Approximate
+        // the additional closed-box response with two damped sections, a
+        // shallow body resonance and a broader baffle antiresonance. These
+        // are voicing estimates. Both mics and the room hear the same source.
+        if (ClosedGuitarCabinet())
+        {
+            const bool modern = roomCabinet == Cabinet::Modern412;
+            baffle = filters::Design(filters::Shape::Peak, 1600.0, 0.91, modern ? -6.8 : -4.5, roomRateHz);
+            boxBody = filters::Design(filters::Shape::Peak, 210.0, 0.9, modern ? 1.8 : 1.2, roomRateHz);
+        }
         // A cabinet swap clears the cone, but the microphones and diffuse
         // tail may still be sounding. Only ClearRoom discards that history.
         for (auto& path : micPath)
@@ -1361,6 +1383,7 @@ private:
     int sendTail = 0;
     double directVelocityPerVolt = 0.0;
     speakers::Cone cone;
+    filters::Biquad baffle, boxBody;
     speakers::ConePower front[2], rear[2];
     control::PendingCrossfader<int> fieldPath;
     reverbs::DiffuseField field;
