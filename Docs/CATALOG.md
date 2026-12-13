@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.61.0`)
+# Protocodus DSP Catalog (`v0.62.0`)
 
-Reference guide for choosing, placing, and integrating the 87 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 88 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -121,6 +121,7 @@ Reference guide for choosing, placing, and integrating the 87 headers across 19 
 | Regenerate the common 641-point aperture table | `Pickups/GaussianApertureData.h` | `detail::kGaussianCorner`, `Tools/generate_gaussian_aperture.py` |
 | Write a finite-width pluck into a cleared string history | `Pickups/GaussianAperture.h` | `GaussianPluck`, `GaussianUnitCorner` |
 | Stiff-string compliance under a Gaussian pick | `Pickups/PickBendingProfile.h` | `PickBendingProfile(sigma, width).Corner(phase)` gives one periodic corner. Use round-trip units and combine mirrored corners in the instrument. |
+| Measure pick displacement, velocity and their cross term | `Pickups/PickRelease.h` | `PickRelease` |
 | Measured studio microphone capsule (polar pattern, proximity lift, off-axis tilt, bounded 2nd harmonic, >10 Pa high-SPL transformer saturation) | `Microphones/Microphone.h` | `MicrophoneParameters`, `Microphone`, `kDpa4006A`, `kSchoepsMk4`, `kSchoepsMk2S`, `kNeumannM150`, `kTelefunkenElaM251E`, `kShureSm57`, `kRoyerR121`, `kNeumannU87Ai`, `kLargeBassDynamic`, `kHighSplFetCondenser` |
 | Integrated amp + cabinet (open/closed/ported) + dual-mic + living-room processor | `Rigs/AmpRig.h` | `Amp` (`HotRod`, `BritishCrunch`, `CaliforniaLead`, `Bass*`), `Cabinet`, `AmpControls`, `kMicrophoneTypes` (`10`), `kMicrophoneList`, `MicPlacement`, `AmpRig`. `AmpRig::ProcessWithRoomSend` returns the summed capsule pressure after on/off fades and before mixing. `AmpRig::MicOutputGains` includes signed volume, pan and fade. Legacy `MicRoutingGains` excludes volume magnitude. |
 | Turnkey stereo host-rate amp/cab stage with auto 2x Kaiser oversampling (`DelaySamples()`), 16-sample circuit slew, delay-aligned bypass, amp and cabinet dry/wet mix (`ampBlend`, `cabBlend`) with dry polarity switches | `Rigs/AmpStage.h` | `AmpStageConfig`, `AmpStageSettings`, `AmpStage` (`DelaySamples`) |
