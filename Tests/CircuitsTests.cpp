@@ -5,6 +5,7 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Circuits/LinearCircuit.h"
+#include "ProtocodusDSP/Circuits/PiezoSaddle.h"
 #include "ProtocodusDSP/Circuits/StateSpaceCircuit.h"
 #include "PiezoPreampTestAccess.h"
 
@@ -261,6 +262,90 @@ void ReactanceChanges()
     const double k = 1.0 / (2.0 * kRate * 1000.0 * 2e-6);
     CHECK(std::fabs(first[0] - 1.0 / (1.0 + k)) < 1e-12);
     CHECK(std::fabs(second[0] - first[0] * (1.0 - k) / (1.0 + k)) < 1e-12);
+}
+
+// Compare the fitted transfer to the series/parallel mechanical impedances.
+// This reference uses neither the polynomial coefficients nor the fit grid.
+using Saddle = protocodus::dsp::circuits::PiezoSaddle;
+template <class Filter>
+void CheckSaddleResponse(const Saddle& parts, const Filter& filter, double rate, double load)
+{
+    constexpr double pi = 3.14159265358979323846;
+    const double omega = 2.0 * pi * parts.elementHz;
+    const double spring = parts.saddleMass * omega * omega;
+    const double top = std::min(20000.0, 0.45 * rate);
+    for (int i = 0; i <= 192; ++i)
+    {
+        const double hz = 20.0 * std::pow(top / 20.0, i / 192.0);
+        const std::complex<double> s(0.0, 2.0 * pi * hz);
+        const auto element = spring / s + parts.elementLoss * spring / omega;
+        const auto mobility = parts.bridgeConductance + 1.0 / (load + s * parts.saddleMass);
+        const auto reference = element / (element + 1.0 / mobility);
+        const auto z = std::exp(-s / rate);
+        std::complex<double> numerator {};
+        for (auto tap = filter.b.rbegin(); tap != filter.b.rend(); ++tap)
+            numerator = numerator * z + double(*tap);
+        const auto digital = numerator / (1.0 + z * (double(filter.a1) + z * double(filter.a2)));
+        const auto ratio = digital / (reference * std::pow(z, Filter::latencySamples));
+        const bool lowBand = rate >= 88200.0 || hz <= 12000.0;
+        CHECK(std::abs(20.0 * std::log10(std::abs(ratio))) < (lowBand ? 0.35 : 0.6));
+        if (lowBand || Filter::latencySamples > 0)
+            CHECK(std::abs(std::arg(ratio)) < 2.0 * pi / 180.0);
+    }
+}
+
+template <class Filter>
+void CheckSaddleBounds(const Filter& filter, double rate)
+{
+    CHECK(1.0 + filter.a1 + filter.a2 > 0.0);
+    CHECK(1.0 - filter.a1 + filter.a2 > 0.0);
+    CHECK(1.0 - filter.a2 > 0.0);
+    double sum = 0.0;
+    for (float coefficient : filter.b)
+        sum += coefficient;
+    CHECK(std::abs(sum - (1.0 + filter.a1 + filter.a2)) < 1e-6);
+    if (rate < 16000.0)
+        CHECK(filter.a1 == 0.0f && filter.a2 == 0.0f);
+    if (rate < 16000.0 || rate >= 88200.0 || Filter::latencySamples == 0)
+    {
+        const int first = Filter::latencySamples;
+        const int end = first + (rate >= 88200.0 ? 5 : 4);
+        for (int i = 0; i < Filter::taps; ++i)
+            if (i < first || i >= end)
+                CHECK(filter.b[std::size_t(i)] == 0.0f);
+    }
+}
+
+void PiezoSaddleTransmission()
+{
+    constexpr Saddle steel { 0.0038, 6000.0, 1.0 / 18.0, 0.00159 };
+    constexpr Saddle light { 0.0038, 6000.0, 1.0 / 18.0, 0.009 };
+    static_assert(Saddle::Direct::latencySamples == 0 && Saddle::Delayed::latencySamples == 7);
+    for (double rate : { 8000., 15999., 16000., 32000., 44100., 48000., 88199., 88200.,
+                         96000., 192000., 384000., 768000. })
+    {
+        const auto direct = steel.DesignDirect(rate, 4.0);
+        const auto delayed = light.DesignDelayed(rate, 1.0);
+        CheckSaddleBounds(direct, rate);
+        CheckSaddleBounds(delayed, rate);
+        if (rate >= 44100.0 && rate <= 192000.0)
+            CheckSaddleResponse(steel, direct, rate, 4.0);
+        if (rate >= 16000.0 && rate <= 192000.0)
+            CheckSaddleResponse(light, delayed, rate, 1.0);
+
+        const auto a = light.DesignDelayed(rate, 0.0);
+        const auto b = light.DesignDelayed(rate, 3.0);
+        for (float t : { 0.0f, 0.25f, 0.75f, 1.0f })
+        {
+            Saddle::Delayed mixed;
+            mixed.Interpolate(a, b, t);
+            CheckSaddleBounds(mixed, rate);
+            for (std::size_t k = 0; k < mixed.b.size(); ++k)
+                CHECK(std::abs(mixed.b[k] - ((1.0 - t) * a.b[k] + t * b.b[k])) < 2e-7);
+            CHECK(std::abs(mixed.a1 - ((1.0 - t) * a.a1 + t * b.a1)) < 2e-7);
+            CHECK(std::abs(mixed.a2 - ((1.0 - t) * a.a2 + t * b.a2)) < 2e-7);
+        }
+    }
 }
 
 void PiezoLoadedFrequencyResponse()
@@ -622,6 +707,7 @@ int main()
     TransformerReflectsItsLoad();
     SteadyGainsAreDc();
     ReactanceChanges();
+    PiezoSaddleTransmission();
     PiezoLoadedFrequencyResponse();
     PiezoOverloadAndRecovery();
     MatrixExpPade13Identities();

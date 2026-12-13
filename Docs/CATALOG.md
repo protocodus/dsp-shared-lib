@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.75.0`)
+# Protocodus DSP Catalog (`v0.76.0`)
 
-Reference guide for choosing, placing, and integrating the 98 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 99 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -94,6 +94,7 @@ Reference guide for choosing, placing, and integrating the 98 headers across 19 
 | Exact bilinear (trapezoidal) state-space solver for any RLC + transformer + pot network with charge preservation and O(1) DC steady state | `Circuits/LinearCircuit.h` | `Taper` (`Linear`, `Audio`, `ReverseAudio`), `TaperFraction`, `PairedRows<Rows, Columns>`, `LinearCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs>` |
 | Ramp-invariant continuous-to-discrete solver (`expm` Padé-13) for stiff pickup/switch/cable networks with zero Nyquist ringing | `Circuits/StateSpaceCircuit.h` | `MatrixExpPade13<MaxN>`, `StateSpaceCircuit<MaxStates, MaxInputs, MaxOutputs>` |
 | Open-circuit piezo transducer + cable + bootstrapped OPA2134 DI preamp with 7-sample BLAMP rail clipping (`GatedPiezoPreamp` quiet gate) | `Circuits/PiezoPreamp.h` | `PiezoPreamp`, `GatedPiezoPreamp` (`latencySamples = 7`) |
+| Prepare a piezo saddle bank from mass, resonance, loss and bridge conductance | `Circuits/PiezoSaddle.h` | `PiezoSaddle::DesignDirect`, `DesignDelayed`, `Filter::Interpolate` |
 | Internal 129-position 12-sample integrated-sinc BLAMP correction table (`circuits::detail`) | `Circuits/PiezoBlampTable.h` | Internal table consumed by `PiezoPreamp` |
 
 ### Semiconductors & Tubes (`protocodus::dsp::semiconductors`, `protocodus::dsp::tubes`)
@@ -195,6 +196,7 @@ For a mechanical tank, use `Reverbs/SpringReverb.h`. Its three coupled springs m
   - `Oversampling/LinearPhaseHalfband.h`: `StereoFirOversampler` adds exact `0 / 31 / 37 / 39` base-rate samples (`1x / 2x / 4x / 8x`).
   - `Oversampling/RateBridge.h`: `ExactLatencySamples(hostRate, engineRate, nominalEngineTicks)` tracks exact rational group delay.
   - `Circuits/PiezoPreamp.h`: `PiezoPreamp::latencySamples` (`7` samples).
+  - `Circuits/PiezoSaddle.h` adds 0 samples for `Direct` and 7 for `Delayed`, independent of the electrical preamp.
   - `Dynamics/OutputStage.h`: `OutputStage::DelaySamples()` = `DelayFor(sampleRate)` (`2 ms` rounded down to a multiple of 4 samples, clamped `[4, 1536]`). Same lookahead budget covers `kTruePeakLimiter` mode when active.
   - `Rigs/AmpStage.h`: Introduces halfband upsampler/decimator group delay when `hostRate < 88200` Hz (1x bypass at `>= 88200` Hz).
 - **Real-Time Call Rules**:

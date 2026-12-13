@@ -1,6 +1,6 @@
-# Protocodus DSP (`v0.75.0`)
+# Protocodus DSP (`v0.76.0`)
 
-> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 98 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
+> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 99 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
 Before writing custom math, filters, limiters, circuit solvers, tubes, amps, speakers, mics, rooms, or tape models, check this index and `Docs/CATALOG.md`.
 
@@ -103,6 +103,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 - **`Circuits/`** (`protocodus::dsp::circuits`; BLAMP table in `detail`)
   - `Circuits/LinearCircuit.h`: `Taper` (`Linear`, `Audio`, `ReverseAudio`), `TaperFraction`, `PairedRows<Rows, Columns>`, `LinearCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs>`.
   - `Circuits/PiezoPreamp.h`: `PiezoPreamp`, `GatedPiezoPreamp` (bootstrapped piezo DI + rail clipping + quiet gate).
+  - `Circuits/PiezoSaddle.h`: `PiezoSaddle` fits direct or seven-sample delayed mechanical responses at setup. Interpolate the resulting coefficients when string loads change.
   - `Circuits/PiezoBlampTable.h` (`detail`): 129-position 12-sample integrated-sinc BLAMP table for `PiezoPreamp`.
   - `Circuits/StateSpaceCircuit.h`: `MatrixExpPade13<MaxN>` (degree-13 Padé `expm`), `StateSpaceCircuit<MaxStates, MaxInputs, MaxOutputs>` (ramp-invariant `Double2` active-subspace solver).
 - **`Semiconductors/`** (`protocodus::dsp::semiconductors`)

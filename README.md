@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (98 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (99 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -112,6 +112,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Math/Simd.h` | `Double2`, `Float2`, `Float2Fast` (omits `KeepFloat2Width` barriers for FMA/throughput in dependent chains, trading cross-target rounding identity and x86 upper-lane scrubbing), `Float4`, `Int4` and `UInt4` at lane alignment (`<= 8`) for the Rack's heap; scalar-broadcast ops, comparison masks + `Select`, lane-wise `SelectGreater` for `Double2`, `ToInt4`/`ToFloat4`, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `FlushDenormal`, NaN-zeroing `FlushTiny`, `AnyMagBitsExceed`, `Sanitize`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `SwapPairs`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom`, and vectorized `TanhFast`/`Tanh`/`TanhEstrin`/`Exp2`/`Exp`/`Log2`/`Log2Fast`/`DecibelsToGain`/`GainToDecibels` | Keyra's `Four.h`, Maremba's `SimdLanes.h`, Aculyre's `Pair.h`, Oregana's `DspMath.h`, YouKnow's `Double2`, Basstra/Electry's `Float2`, Binaurel's, Remit's and Unrest's `Simd.h` | 31 library headers · All devices except Lamer, Press78, Reelism |
 | `Circuits/LinearCircuit.h` | any circuit of resistors, capacitors, inductors and pots, driven by voltage and current inputs, as a discrete state space (trapezoidal, the bilinear transform); `PairedRows` for parallel vector accumulation; re-discretised when a pot moves, keeping its charge; the steady state for constant inputs | new | `BassAmp`, `PowerAmp`, `TubeCircuit` · Basstra, Electry |
 | `Circuits/PiezoPreamp.h` | physical DI voltage from an open-circuit piezo element, including the loaded cable, diode protection, bootstrapped preamp and seven-sample band-limited rail clipping, plus `GatedPiezoPreamp` quiet-gate wrapper | Acustra, Aculele, Aculyre | Aculele, Aculyre, Acustra |
+| `Circuits/PiezoSaddle.h` | matched mechanical poles and unit-DC numerator fits for short and delayed piezo saddle responses, with load interpolation | Acustra, Aculele | Acustra, Aculele |
 | `Circuits/StateSpaceCircuit.h` | Template-bounded `MatrixExpPade13<MaxN>` (degree-13 Padé scaling-and-squaring `expm`) and `StateSpaceCircuit<MaxStates, MaxInputs, MaxOutputs>` ramp-invariant active-subspace solver for stiff passive/pickup/pot networks | Electry `StratCircuit.cpp`, Basstra `BassCircuit.cpp` | Basstra, Electry, YouKnow |
 | `Circuits/PiezoBlampTable.h` | 129 fractional positions of the twelve-sample integrated sinc correction for the preamp’s rail crossings | the three instruments’ identical generated tables | `PiezoPreamp` |
 | `Semiconductors/Diode.h` | a junction diode's current and its slope for a Newton solver: Shockley's law behind the bulk's series resistance, tabulated (`HermiteTable<4096>`), continuing as straight lines beyond the table; `kR3000` and `k1N4148` | new | `TubeCircuit`, `HotRodPreamp`, `PowerAmp`, `Pentode` |
@@ -353,6 +354,7 @@ C library on this machine.
 | 0.73.0 | Share FP64 modal feedback and FP32 coupling updates across dense and sparse soundboxes. |
 | 0.74.0 | Evaluate saddle mobility at a string contact with exact pole ordering and independent blend and projection precision. |
 | 0.75.0 | Share conjugate-pole microphone response and deterministic top-octave continuation for measured soundboxes. |
+| 0.76.0 | Shared mechanical piezo saddle design. Retains the direct short fit and the seven-sample delayed QR fit, reuses the fitted phase basis and evaluates only the lower triangle for the direct solve. |
 
 ## References
 
