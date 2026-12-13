@@ -19,6 +19,97 @@ struct BridgeDrive
     float impedance0 = 0.0f, impedance1 = 0.0f, impedance2 = 0.0f; // sums of Z, uZ and u^2 Z
 };
 
+// Per-sample junction and pickup sums. Each retained string tail receives
+// its own bridge return, so it must also contribute its captured impedance.
+struct SaddleDrive
+{
+    struct Port
+    {
+        float impedance, incident;
+    };
+
+    struct Tail
+    {
+        bool active;
+        Port port;
+    };
+
+    // Preserve the last load while the body rings after all strings go
+    // quiet. No incident waves or hand forces carry over to another sample.
+    struct Load
+    {
+        float sum = 0.0f, moment = 0.0f, inertia = 0.0f;
+        float piezoSum = 0.0f, piezoMoment = 0.0f;
+    };
+
+    BridgeDrive bridge {};
+    float piezoIncident = 0.0f, piezoSum = 0.0f, piezoMoment = 0.0f;
+
+    // Arm and height use the saddle half-width as the unit of length.
+    // Include a tail on this same string only while it has its own return.
+    void AddNormal(float arm, float sensitivity, Port string, Tail tail = {}) noexcept
+    {
+        float impedance = string.impedance;
+        float incident = 2.0f * string.impedance * string.incident;
+        if (tail.active)
+        {
+            const Port& retained = tail.port;
+            impedance += retained.impedance;
+            // Preserve a single rounded sum for equal branches. A bend
+            // after the pluck changes only the live string's impedance.
+            incident = retained.impedance == string.impedance
+                ? 2.0f * string.impedance * (string.incident + retained.incident)
+                : 2.0f * string.impedance * string.incident
+                    + 2.0f * retained.impedance * retained.incident;
+        }
+
+        bridge.impedance0 += impedance;
+        bridge.impedance1 += arm * impedance;
+        bridge.impedance2 += arm * arm * impedance;
+        AddForce(arm, sensitivity, incident);
+        const float weighted = sensitivity * impedance;
+        piezoSum += weighted;
+        piezoMoment += arm * weighted;
+    }
+
+    // A hand releasing a held force adds no impedance.
+    void AddForce(float arm, float sensitivity, float force) noexcept
+    {
+        bridge.incidentHeave += force;
+        bridge.incidentRock += arm * force;
+        piezoIncident += sensitivity * force;
+    }
+
+    // A parallel wave contributes only a moment at the saddle top.
+    void AddParallel(float height, Port string) noexcept
+    {
+        bridge.impedance2 += height * height * string.impedance;
+        bridge.incidentRock -= height * 2.0f * string.impedance * string.incident;
+    }
+
+    // Call once after accumulating the ports. Returns whether the saddle is loaded.
+    bool HoldLoad(Load& last, float minimum = 1.0e-6f) noexcept
+    {
+        if (bridge.impedance0 > minimum)
+            last = Load { bridge.impedance0, bridge.impedance1, bridge.impedance2,
+                          piezoSum, piezoMoment };
+        else if (last.sum > minimum)
+        {
+            bridge.impedance0 = last.sum;
+            bridge.impedance1 = last.moment;
+            bridge.impedance2 = last.inertia;
+            piezoSum = last.piezoSum;
+            piezoMoment = last.piezoMoment;
+        }
+        return bridge.impedance0 > minimum;
+    }
+
+    float PiezoWave(float displacement, float rotation) const noexcept
+    {
+        return piezoIncident - piezoSum * displacement - piezoMoment * rotation;
+    }
+};
+
 struct MobilityPrototype
 {
     double omega = 0.0, damping = 0.0;
