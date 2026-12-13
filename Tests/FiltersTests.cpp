@@ -3133,6 +3133,97 @@ void StringLoopTuningIncludesLossAndDispersion()
     CHECK(std::isinf(design.Collocate(0.0, 1.0, nan).residual));
 }
 
+// An identity Jacobian gives a closed-form minimum for the relative penalty.
+// Moving the delay across the tap boundary requires a second anchored fit.
+template <int Order, filters::DispersionPull Pull>
+void CheckThiranDispersionFit()
+{
+    using Pass = filters::DispersionFitPass;
+    double x[Order + 2] {};
+    x[0] = 15.75;
+    for (int j = 1; j < Order; ++j)
+        x[j] = 1.0 + 0.1 * j;
+    x[Order] = 8.5;
+    x[Order + 1] = 3.25;
+    int anchors = 0, accepted = 0, trials = 0;
+    int tap = -1;
+    const auto model = [&](const double* values, int anchor, double* errors,
+                           double (*jacobian)[Order], Pass pass)
+    {
+        if (pass == Pass::Initial)
+        {
+            tap = anchor;
+            ++anchors;
+            CHECK(tap == filters::Thiran2DelayAnchor(values[0]));
+        }
+        else
+            CHECK(anchor == tap);
+        CHECK(values[Order] == 8.5 && values[Order + 1] == 3.25);
+        if (pass == Pass::Trial)
+            ++trials;
+        if (pass == Pass::Accepted)
+            ++accepted;
+        CHECK((pass == Pass::Trial) == (jacobian == nullptr));
+        for (int j = 0; j < Order; ++j)
+        {
+            const double error = values[j] - (j == 0 ? 17.5 : 2.0 + 0.2 * j);
+            if (pass == Pass::Accepted)
+                CHECK(errors[j] == error);
+            else
+                errors[j] = error;
+            if (jacobian != nullptr)
+                for (int k = 0; k < Order; ++k)
+                    jacobian[j][k] = j == k ? 1.0 : 0.0;
+        }
+    };
+    constexpr double pull = 0.125;
+    filters::RefineThiranDispersion<Order, 24, Pull>(x, Order, 0.08, 128, pull, model);
+    CHECK(anchors == 2 && accepted > 0 && trials > accepted);
+    CHECK(std::abs(x[0] - 17.5) < 1.0e-8);
+    for (int j = 1; j < Order; ++j)
+    {
+        const double seed = 1.0 + 0.1 * j;
+        const double weight = (pull / seed) * (pull / seed);
+        const double expected = (2.0 * seed + weight * seed) / (1.0 + weight);
+        CHECK(std::abs(x[j] - expected) < 1.0e-8);
+    }
+    CHECK(x[Order] == 8.5 && x[Order + 1] == 3.25);
+}
+
+void ThiranDispersionRefinement()
+{
+    CheckThiranDispersionFit<3, filters::DispersionPull::DivideLast>();
+    CheckThiranDispersionFit<3, filters::DispersionPull::PreScaled>();
+    CheckThiranDispersionFit<9, filters::DispersionPull::PreScaled>();
+
+    // A model that never improves must finish without moving the seed.
+    double x[] { 15.0, 0.8, 1.2 };
+    int calls = 0;
+    const auto stalled = [&](const double*, int, double* errors, double (*jacobian)[3],
+                             filters::DispersionFitPass)
+    {
+        ++calls;
+        for (int i = 0; i < 3; ++i)
+        {
+            errors[i] = 1.0;
+            if (jacobian != nullptr)
+                jacobian[i][i] = 1.0;
+        }
+    };
+    filters::RefineThiranDispersion<3, 3>(x, 0, 0.1, 128, 0.0, stalled);
+    filters::RefineThiranDispersion<3, 3>(x, 4, 0.1, 128, 0.0, stalled);
+    filters::RefineThiranDispersion<3, 3>(x, 3, 0.0, 128, 0.0, stalled);
+    filters::RefineThiranDispersion<3, 3>(x, 3, 0.1, 4, 0.0, stalled);
+    filters::RefineThiranDispersion<3, 3>(x, 3, 0.1, 128, -1.0, stalled);
+    x[1] = 0.0;
+    filters::RefineThiranDispersion<3, 3>(x, 3, 0.1, 128, 0.0, stalled);
+    CHECK(calls == 0);
+    x[1] = 0.8;
+    filters::RefineThiranDispersion<3, 3>(x, 3, 0.1, 128, 0.0, stalled);
+    CHECK(calls == 11);
+    CHECK(x[0] == 15.0 && x[1] == 0.8 && x[2] == 1.2);
+}
+
 void ThreePointStringDispersion()
 {
     using filters::StringDispersionCollocation;
@@ -4371,6 +4462,7 @@ int main()
     ThiranFractionalPairPreservesFixedDelays();
     SecondOrderAllpassDispersion();
     StringLoopTuningIncludesLossAndDispersion();
+    ThiranDispersionRefinement();
     ThreePointStringDispersion();
     StringDispersionMatchesLoopResonances();
     StringDispersionSearchAndFit();
