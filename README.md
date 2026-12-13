@@ -144,7 +144,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Filters/WaveguideFret.h` | Two-plane fret loss, winding memory and dispersion | Basstra, Electry | Basstra, Electry |
 | `Filters/WaveguideDamper.h` | Resistive point and distributed string contacts, damped-pole phase compensation, gain ramps and two-plane scattering | BassString and StratString | Basstra, Electry |
 | `Filters/WaveguideBridge.h` | Bridge reflection, running period means, DC removal and energy-driven string stretch on two planes | BassString and StratString | Basstra, Electry |
-| `Filters/WaveguideContact.h` | Fractional hand placement and relaxing velocity contact | Acustra, Aculele | Acustra, Aculele |
+| `Filters/WaveguideContact.h` | Fractional hand placement, relaxing velocity contact and legato pulses with bounded friction | Acustra, Aculele | Acustra, Aculele |
 | `Filters/WaveguideTap.h` | Four- and eight-sample spatial taps on counter-propagating rails, paired pickup reads and collocated injection | BassString and StratString | Basstra, Electry |
 | `Filters/StringDispersion.h` | `DesignStringDispersion` chooses the stage count and extends the fit with up to four pole pairs. `SearchFirstOrderDispersion` bounds the coarse and fine coefficient search. `StringDispersionErrors` evaluates tuning errors in cents. `FitStringDispersion` refines a caller-seeded cascade and reuses derivatives on damping retries. `StringDispersionCollocation` matches a fractional read and one allpass at three frequencies. `RefineThiranDispersion` optimizes the delay and active pole pairs against a weighted partial model. | Aculyre, Acukoto, Acustra, Aculele | Acukoto, Aculele, Aculyre, Acustra |
 | `Filters/StringFilterResponse.h` | String loss gain and allpass phase with shared rotations | Acukoto, Aculyre | Bend grid and line delay setup |
@@ -358,6 +358,7 @@ C library on this machine.
 | 0.76.1 | Initialize a full-width QR workspace for all delayed piezo fits and check its active columns. This retains the calibrated short fits and resolves a GCC warning during optimized builds. |
 | 0.77.0 | Shared bounded refinement of coupled string delay and dispersion. The solver holds a fixed Thiran tap during each solve, reuses accepted trial errors and forms one triangle of the normal matrix. |
 | 0.78.0 | Shared signed-word float noise for contact and gesture models, including explicit zero recovery and a sequenced three-draw sum. |
+| 0.79.0 | Shared hammer-on and pull-off pulses with orthogonal friction, slope energy and bounded playback. Reflect the rising curve to avoid repeated sine evaluations. |
 
 ## References
 

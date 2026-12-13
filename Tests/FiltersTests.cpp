@@ -146,6 +146,91 @@ void OrificePressureAndFlow()
     }
 }
 
+void LegatoContactWorkAndPlayback()
+{
+    // One period of differences includes the sample at the write head.
+    // The logical ring can be shorter than the physical cursor's range.
+    filters::ActiveDelayHistory<64> history;
+    CHECK(history.prepareSize(32));
+    for (int i = 0; i < 32; ++i)
+        history[static_cast<std::size_t>(i)] = static_cast<float>((7 * i) % 17);
+    for (int write = 0; write < 64; ++write)
+        for (float period : { 0.0f, 9.5f, 18.25f, 31.0f, 1000.0f })
+        {
+            double expected = 0.25;
+            const int length = std::clamp(static_cast<int>(std::round(period)), 8, 29);
+            for (int i = write - length; i < write; ++i)
+            {
+                const double slope = history.data()[(i + 33) % 32] - history.data()[(i + 32) % 32];
+                expected += slope * slope;
+            }
+            CHECK(filters::AddContactSlopeEnergy(history, write, period, 0.25) == expected);
+        }
+    CHECK(filters::AddContactSlopeEnergy(std::array<float, 13>{}, 1, 8.f, 3.0) == 3.0);
+    CHECK(filters::AddContactSlopeEnergy(history, 0,
+        std::numeric_limits<float>::quiet_NaN(), 1.0) == 1.0);
+
+    std::array<float, 2305> samples;
+    int age = 0, last = 0;
+    filters::LegatoPulse contact(samples, age, last);
+    CHECK(contact.Next(1.f) == 0.f);
+    for (bool pull : { false, true })
+        for (int count : { 1, 5, 95, 96, 145, 2305 })
+            for (double share : { 0.0, 0.05, 0.12 })
+            {
+                samples.fill(-3.f);
+                std::uint32_t state = 0;
+                const double norm = contact.Prepare(count < 90 ? 8000.0 : 768000.0,
+                    count, pull, share, state);
+                const int n = std::clamp(count, 4, 2304);
+                CHECK(last == n && age == 0);
+                CHECK(samples[0] == 0.f && samples[static_cast<std::size_t>(n)] == 0.f);
+                if (n < 2304)
+                    CHECK(samples[static_cast<std::size_t>(n + 1)] == -3.f);
+                // Recover the friction from the authored envelope. Compare
+                // slopes against a direct two-sided sine, including odd lengths.
+                std::uint32_t expected = 0x6d2b79f5u;
+                double smoothNorm = 0, power = 0, cross = 0, friction = 0;
+                double prior = 0, priorSmooth = 0;
+                for (int i = 0; i <= n; ++i)
+                {
+                    if (i > 1)
+                        expected = math::XorShift32(expected);
+                    const double time = static_cast<double>(i) / n;
+                    const double phase = pull ? (time < 2.0 / 3.0 ? 0.75 * time : 1.5 * time - 0.5) : time;
+                    const double sine = i == n ? 0.0 : std::sin(math::kPi * phase);
+                    const double smooth = static_cast<float>(sine * sine);
+                    const double ds = smooth - priorSmooth;
+                    const auto value = samples[static_cast<std::size_t>(i)];
+                    const double slope = value - prior;
+                    const double noise = slope - ds;
+                    smoothNorm += ds * ds;
+                    cross += ds * noise;
+                    friction += noise * noise;
+                    power += slope * slope;
+                    prior = value;
+                    priorSmooth = smooth;
+                    CHECK(contact.Next(-0.75f) == -0.75f * value);
+                    CHECK(last == (i == n ? 0 : n));
+                }
+                CHECK(state == expected && age == n + 1 && contact.Next(1.f) == 0.f);
+                CHECK(power > 0 && std::abs(norm - power) < 1.e-12 * power);
+                CHECK(std::abs(cross) < 1.e-5 * smoothNorm);
+                CHECK(std::abs(friction / power - share) < 1.e-5);
+            }
+
+    std::uint32_t seed = 41;
+    CHECK(contact.Prepare(48000, 96, false, 1.0, seed) == 0);
+    CHECK(contact.Prepare(2200, 96, true, 0.04, seed) == 0);
+    CHECK(seed == 41 && age == 0 && last == 0);
+    age = -1;
+    last = 2;
+    CHECK(contact.Next(0.5f) == 0.f && last == 0);
+    age = 0;
+    last = static_cast<int>(samples.size());
+    CHECK(contact.Next(0.5f) == 0.f && last == 0);
+}
+
 void WaveguideContactEnergyAndRelease()
 {
     using filters::WaveguideContact;
@@ -4419,6 +4504,7 @@ int main()
     BiquadPairCustomStateFloor();
     StereoContourRetunesAndFloatBoundaries();
     OrificePressureAndFlow();
+    LegatoContactWorkAndPlayback();
     WaveguideContactEnergyAndRelease();
     AxialStretchCells<filters::AxialReduction::Single>();
     AxialStretchCells<filters::AxialReduction::Alternating>();
