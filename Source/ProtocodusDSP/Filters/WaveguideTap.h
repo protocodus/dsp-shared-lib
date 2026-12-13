@@ -60,10 +60,16 @@ struct WaveguideTap
         {
             float* const pr = right.data() + r;
             float* const pl = left.data() + l;
-            for (int j = 0; j < Width; ++j)
+            // The same impulse enters the two disjoint rails in opposite
+            // directions. Load and add four adjacent samples at a time.
+            using Four = math::Float4;
+            for (int j = 0; j < Width; j += 4)
             {
-                pr[-j] += weight[j] * velocity;
-                pl[j] += weight[j] * velocity;
+                const auto w = Four::Load(weight + j);
+                const auto reverse = Four::Of(w[3], w[2], w[1], w[0]);
+                const auto v = Four::Splat(velocity);
+                math::MulAdd(Four::Load(pr - j - 3), reverse, v).Store(pr - j - 3);
+                math::MulAdd(Four::Load(pl + j), w, v).Store(pl + j);
             }
             return;
         }

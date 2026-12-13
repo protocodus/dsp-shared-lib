@@ -1,4 +1,4 @@
-# Protocodus DSP Catalog (`v0.94.0`)
+# Protocodus DSP Catalog (`v0.94.1`)
 
 Reference guide for choosing, placing, and integrating the 101 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
@@ -55,7 +55,7 @@ Reference guide for choosing, placing, and integrating the 101 headers across 19
 | Two-plane waveguide mute with fractional contact and tuning correction | `Filters/WaveguideDamper.h` | `WaveguideDamper` |
 | Period-energy measurement and feedback at a rigid saddle | `Filters/WaveguideBridge.h` | `WaveguideBridge<ControlPeriod>` |
 | Hand contact, hammer-ons and pull-offs on a folded delay line | `Filters/WaveguideContact.h` | `WaveguideContact`, `AddContactSlopeEnergy`, `LegatoPulse`, `RetainRepluckArrivals` |
-| Point forces and magnetic pickup apertures on two circular rails per plane | `Filters/WaveguideTap.h` | `WaveguideTap<4>`, `WaveguideTap<8>` |
+| Four-lane point force injection and magnetic pickup apertures on two circular rails per plane | `Filters/WaveguideTap.h` | `WaveguideTap<4>`, `WaveguideTap<8>` |
 | Evaluate a stiff-string trial with first-order allpasses and conjugate pole pairs | `Filters/StringDispersion.h` | `StringDispersionErrors` reports cents for partials 2 through N. Pass the minimum line delay in samples. `FirstOrderAllpassLag` and `FirstOrderAllpassGroupDelay` also work independently. |
 | Evaluate string loss and dispersion on a tuning grid | `Filters/StringFilterResponse.h` | `StringFilterResponse`, `StringAllpassPhase` |
 | Keep pitch through loss, read and dispersion changes | `Filters/StringLoopTuning.h` | `StringDamping`, `StringLoopLoss`, `StringAllpasses`, `StringLoopTuning` |
@@ -113,7 +113,7 @@ Reference guide for choosing, placing, and integrating the 101 headers across 19
 
 | When to choose | Header | Key symbols |
 |---|---|---|
-| Generalized Armijo-damped Newton solver embedding triodes, pentodes, and diodes inside `LinearCircuit` | `Amps/TubeCircuit.h` | `TubeCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs, MaxCurrents=2>` (`AddTriode`, `AddPentode`, `AddDiode`, `Settle`, `SaveIdle`, `RestoreIdle`, `MarkRuntimeOutputs`) |
+| Armijo-damped Newton solver with fixed bounds for full 3–5 current stages, embedding triodes, pentodes, and diodes inside `LinearCircuit` | `Amps/TubeCircuit.h` | `TubeCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs, MaxCurrents=2>` (`AddTriode`, `AddPentode`, `AddDiode`, `Settle`, `SaveIdle`, `RestoreIdle`, `MarkRuntimeOutputs`) |
 | Complete Fender Hot Rod Deluxe preamp (4x 12AX7, Normal/Drive/MoreDrive, tone stack, zeners) | `Amps/HotRodPreamp.h` | `AudioTaper`, `HotRodPreamp` (`Channel::{Normal, Drive, MoreDrive}`) |
 | British 50 W master-volume tube guitar preamp (2x `TubeCircuit`, cathode follower, FMV TMB) | `Amps/BritishPreamp.h` | `BritishPreamp` (`Channel::{Normal, Drive, MoreDrive}`) |
 | California 100 W high-gain tube guitar preamp (2x `TubeCircuit`, 39k cold clipper, CF, FMV TMB) | `Amps/CaliforniaPreamp.h` | `CaliforniaPreamp` (`Channel::{Normal, Drive, MoreDrive}`) |

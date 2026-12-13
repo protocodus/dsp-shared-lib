@@ -729,6 +729,16 @@ void WaveguideTapReadAndInjection()
             al += static_cast<double>(injectedL[li]) * la[li];
             bl += static_cast<double>(injectedL[li]) * lb[li];
         }
+        // Repeat on non-empty rails. Check untouched neighbours as well
+        // as the reversed right span and forward left span.
+        auto right = ra, left = la, expectedR = ra, expectedL = la;
+        tap.Inject(right, left, r, l, -0.5f);
+        for (int j = 0; j < Width; ++j)
+        {
+            expectedR[static_cast<std::size_t>((r - tap.base - j) & 31)] -= 0.5f * tap.weight[j];
+            expectedL[static_cast<std::size_t>((l + tap.base + j) & 31)] -= 0.5f * tap.weight[j];
+        }
+        CHECK(right == expectedR && left == expectedL);
         const auto read = tap.ReadPair(r, l, ra, la, rb, lb);
         CHECK(std::fabs(read[0] - (ar + al)) < 4e-7);
         CHECK(std::fabs(read[1] - (br + bl)) < 4e-7);
@@ -1204,7 +1214,7 @@ void WaveguideDamperScattering()
     // Compare the paired paths (including both wraps) with an independent
     // collocated double-precision dashpot on each plane.
     using Rails = std::array<std::array<float, 16>, 4>;
-    for (int count : { 1, 2, 5, 16 })
+    for (int count : { 1, 2, 4, 5, 6, 7, 8, 9, 16 })
     for (float next : { 0.0f, 0.25f, 0.5f, 0.875f })
     {
         if (count != 1 && next != 0.0f) continue;
@@ -1227,7 +1237,9 @@ void WaveguideDamperScattering()
                     before += static_cast<double>(v) * v;
                 }
             auto expected = rails;
-            const int origin = write + 5;
+            // Include contiguous spans of two and four vector widths,
+            // plus each possible tail length and both wrapping directions.
+            const int origin = count >= 8 ? 15 - write : write + 5;
             for (int i = 0; i < count; ++i)
             {
                 const auto r = static_cast<std::size_t>((write - d.position - i) & 15);

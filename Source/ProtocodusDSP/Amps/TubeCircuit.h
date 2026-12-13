@@ -624,10 +624,13 @@ private:
         {
             const Device& device = devices[owner[k]];
             const int first = device.firstSensed, end = first + device.sensedPairs;
-            bool coupled = false;
-            for (int s = first; s < end && !coupled; ++s)
-                coupled = math::Abs(slope[k][s]) * reach[s] >= kNegligible;
-            if (!coupled)
+            // The first significant slope establishes both the active
+            // row and its first term. Do not scan the sensed pairs twice.
+            int firstCoupled = first;
+            while (firstCoupled < end
+                   && !(math::Abs(slope[k][firstCoupled]) * reach[firstCoupled] >= kNegligible))
+                ++firstCoupled;
+            if (firstCoupled == end)
             {
                 passive[passiveCount++] = k;
                 continue;
@@ -635,21 +638,19 @@ private:
             const int rowIdx = activeCount;
             active[activeCount++] = k;
             double* row = jacobian[rowIdx].data();
-            bool firstTerm = true;
-            for (int s = first; s < end; ++s)
+            for (int s = firstCoupled; s < end; ++s)
             {
                 const double by = slope[k][s];
-                if (math::Abs(by) * reach[s] < kNegligible)
+                if (s != firstCoupled && math::Abs(by) * reach[s] < kNegligible)
                     continue;
                 // row - by D, two columns to an instruction.
                 const math::Double2 minus = math::Double2::Splat(-by);
                 const double* d = gainRows[s].data();
-                if (firstTerm)
+                if (s == firstCoupled)
                 {
                     for (int j = 0; j < currentCount; j += 2)
                         (minus * math::Double2::Load(d + j)).Store(row + j);
                     row[k] += 1.0;
-                    firstTerm = false;
                 }
                 else
                 {
@@ -798,13 +799,9 @@ private:
     }
 
     template <int FixedN>
-    void SubstituteLU(double* bInit, std::array<double, kMaxCurrents>& rhs) const noexcept
+    void SubstituteLU(double* b, std::array<double, kMaxCurrents>& rhs) const noexcept
     {
         const int n = FixedN > 0 ? FixedN : activeCount;
-        static constexpr int kBuf = FixedN > 0 ? FixedN : kMaxCurrents;
-        double b[kBuf];
-        for (int r = 0; r < n; ++r)
-            b[r] = bInit[r];
         for (int col = 0; col < n; ++col)
         {
             const int pivot = pivots[col];
@@ -907,56 +904,38 @@ private:
             return;
         }
         double b[kMaxCurrents];
-        std::array<double, kMaxCurrents> rp;
-        for (int p = 0; p < passiveCount; ++p)
-            rp[p] = rhs[passive[p]];
-        for (int r = 0; r < n; ++r)
+        if (passiveCount == 0)
         {
-            const auto& row = jacobian[r];
-            double sum = rhs[active[r]];
+            // Active currents are appended in circuit order.
+            for (int r = 0; r < n; ++r)
+                b[r] = rhs[r];
+        }
+        else
+        {
+            std::array<double, kMaxCurrents> rp;
             for (int p = 0; p < passiveCount; ++p)
-                sum -= row[passive[p]] * rp[p];
-            b[r] = sum;
-        }
-        if (n >= 5 && n <= 8)
-        {
-            switch (n)
+                rp[p] = rhs[passive[p]];
+            for (int r = 0; r < n; ++r)
             {
-            case 5: if constexpr (kMaxCurrents >= 5) { SubstituteLU<5>(b, rhs); return; } break;
-            case 6: if constexpr (kMaxCurrents >= 6) { SubstituteLU<6>(b, rhs); return; } break;
-            case 7: if constexpr (kMaxCurrents >= 7) { SubstituteLU<7>(b, rhs); return; } break;
-            case 8: if constexpr (kMaxCurrents >= 8) { SubstituteLU<8>(b, rhs); return; } break;
-            default: break;
+                const auto& row = jacobian[r];
+                double sum = rhs[active[r]];
+                for (int p = 0; p < passiveCount; ++p)
+                    sum -= row[passive[p]] * rp[p];
+                b[r] = sum;
             }
         }
-        for (int col = 0; col < n; ++col)
+        switch (n)
         {
-            const int pivot = pivots[col];
-            if (pivot != col)
-            {
-                const double t = b[col];
-                b[col] = b[pivot];
-                b[pivot] = t;
-            }
-            const double bc = b[col];
-            const double* lcol = lowerCols[col].data();
-            const math::Double2 bcVec = math::Double2::Splat(bc);
-            int r = col + 1;
-            for (; r + 2 <= n; r += 2)
-                math::MulSub(math::Double2::Load(&b[r]), bcVec, math::Double2::Load(&lcol[r])).Store(&b[r]);
-            if (r < n)
-                b[r] -= lcol[r] * bc;
+        case 3: if constexpr (kMaxCurrents >= 3) { SubstituteLU<3>(b, rhs); return; } break;
+        case 4: if constexpr (kMaxCurrents >= 4) { SubstituteLU<4>(b, rhs); return; } break;
+        case 5: if constexpr (kMaxCurrents >= 5) { SubstituteLU<5>(b, rhs); return; } break;
+        case 6: if constexpr (kMaxCurrents >= 6) { SubstituteLU<6>(b, rhs); return; } break;
+        case 7: if constexpr (kMaxCurrents >= 7) { SubstituteLU<7>(b, rhs); return; } break;
+        case 8: if constexpr (kMaxCurrents >= 8) { SubstituteLU<8>(b, rhs); return; } break;
+        default: break;
         }
-        for (int r = n - 1; r >= 0; --r)
-        {
-            double sum = b[r];
-            const double* lrow = lu[r].data();
-            for (int k = r + 1; k < n; ++k)
-                sum -= lrow[k] * b[k];
-            b[r] = sum * invDiag[r];
-        }
-        for (int r = 0; r < n; ++r)
-            rhs[active[r]] = b[r];
+        if constexpr (kMaxCurrents > 8)
+            SubstituteLU<0>(b, rhs);
     }
 
     // Newton's method on x = f(base + gain x) from the current x. A step
@@ -1204,12 +1183,30 @@ private:
             worst = 0.0;
             return;
         }
-        double squares = Residual();
+        // A preamp usually fills its current slots. Fix the inner loop
+        // bounds once per solve, keeping partial circuits on the same algorithm.
+        // Limit specialization to small stages to bound generated code.
+        if constexpr (kMaxCurrents >= 3 && kMaxCurrents <= 5)
+        {
+            if (currentCount == kMaxCurrents && sensedCount == kMaxCurrents)
+            {
+                SolveCurrents<true>(iterations, sample);
+                return;
+            }
+        }
+        SolveCurrents<false>(iterations, sample);
+    }
+
+    template <bool Full>
+    void SolveCurrents(int iterations, bool sample) noexcept
+    {
+        const int count = Full ? kMaxCurrents : currentCount;
+        double squares = Residual<Full>();
         bool chord = false;
         for (int n = 0; n < iterations && worst > kTolerance; ++n)
         {
             std::array<double, kMaxCurrents> step;
-            for (int k = 0; k < currentCount; ++k)
+            for (int k = 0; k < count; ++k)
                 step[k] = model[k] - x[k];
             if (!chord)
             {
@@ -1217,18 +1214,16 @@ private:
                 Factor();
             }
             Substitute(step);
-            std::array<double, kMaxCurrents> start;
-            for (int k = 0; k < currentCount; ++k)
-                start[k] = x[k];
+            const auto start = x;
             double size = 0.0, scale = 0.0;
-            for (int k = 0; k < currentCount; ++k)
+            for (int k = 0; k < count; ++k)
             {
                 size = math::Max(size, math::Abs(step[k]));
                 scale = math::Max(scale, math::Abs(start[k]));
             }
             if (sample && size < kTolerance + kQuadraticTolerance * scale)
             {
-                for (int k = 0; k < currentCount; ++k)
+                for (int k = 0; k < count; ++k)
                     x[k] += step[k];
                 break;
             }
@@ -1236,9 +1231,9 @@ private:
             bool accepted = false;
             for (int halving = 0; halving < 30; ++halving, fraction *= 0.5)
             {
-                for (int k = 0; k < currentCount; ++k)
+                for (int k = 0; k < count; ++k)
                     x[k] = start[k] + fraction * step[k];
-                const double next = Residual();
+                const double next = Residual<Full>();
                 if (next <= (1.0 - 2.0 * kArmijo * fraction) * squares || worst <= kTolerance)
                 {
                     squares = next;
@@ -1251,7 +1246,7 @@ private:
             if (chord && !accepted)
             {
                 x = start;
-                squares = Residual();
+                squares = Residual<Full>();
                 chord = false;
                 continue;
             }
@@ -1260,7 +1255,7 @@ private:
             const double chordLim = sample ? kSampleChordStep : kChordStep;
             chord = !chord && sample && fraction == 1.0 && size < chordLim * scale;
         }
-        for (int k = 0; k < currentCount; ++k)
+        for (int k = 0; k < count; ++k)
             if (!math::IsFinite(x[k]))
             {
                 x = before;
@@ -1471,12 +1466,20 @@ private:
 
     // The sum of the residuals' squares at x, and the largest in worst,
     // leaving the model and slopes at x.
+    template <bool Full>
     double Residual() noexcept
     {
-        Linearise();
+        if constexpr (Full)
+        {
+            gain.MultiplyAdd(base.data(), x.data(), kMaxCurrents, voltage.data(), (kMaxCurrents + 1) / 2);
+            Evaluate();
+        }
+        else
+            Linearise();
         double squares = 0.0;
         worst = 0.0;
-        for (int k = 0; k < currentCount; ++k)
+        const int count = Full ? kMaxCurrents : currentCount;
+        for (int k = 0; k < count; ++k)
         {
             const double r = x[k] - model[k];
             squares += r * r;

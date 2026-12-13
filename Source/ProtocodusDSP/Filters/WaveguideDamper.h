@@ -247,8 +247,23 @@ private:
                      float* __restrict rightB, float* __restrict leftB,
                      int length, float gain) noexcept
     {
+        using Four = math::Float4;
+        const auto reverse = [](Four x) { return Four::Of(x[3], x[2], x[1], x[0]); };
+        const auto scatterFour = [&](float* right, float* left) {
+            const auto r = reverse(Four::Load(right - 3));
+            const auto l = Four::Load(left);
+            const auto force = Four::Splat(gain) * (r + l);
+            reverse(r - force).Store(right - 3);
+            (l - force).Store(left);
+        };
+        int i = 0;
+        for (; i <= length - 4; i += 4)
+        {
+            scatterFour(rightA - i, leftA + i);
+            scatterFour(rightB - i, leftB + i);
+        }
         const auto scale = Pair::Splat(gain);
-        for (int i = 0; i < length; ++i)
+        for (; i < length; ++i)
         {
             const auto v = Pair::Of(rightA[-i], rightB[-i]) + Pair::Of(leftA[i], leftB[i]);
             Apply(rightA[-i], leftA[i], rightB[-i], leftB[i], scale * v);

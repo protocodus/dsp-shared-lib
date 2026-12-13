@@ -221,13 +221,14 @@ void GridClipsIntoItsStopper()
 // through a 1.5 k stopper from -40 V and a 60 V, 440 Hz sine, so the tube
 // cuts off, the inductance flies the plate far above the supply, and the
 // grid conducts.
-struct SingleEnded
+template <int Capacity>
+struct SingleEndedStage
 {
     static constexpr double kRate = 96000.0, kSupply = 400.0, kBias = -40.0, kSwing = 60.0, kHz = 440.0;
-    amps::TubeCircuit<6, 1, 2, 1, 3> circuit;
+    amps::TubeCircuit<6, 1, 2, 1, Capacity> circuit;
     int supply = 0, drive = 0, plateOut = 0;
 
-    SingleEnded(const tubes::PentodeModel& tube, bool forVoltages)
+    SingleEndedStage(const tubes::PentodeModel& tube, bool forVoltages)
     {
         auto& c = circuit.Circuit();
         supply = c.AddVoltageInput(1);
@@ -258,12 +259,17 @@ void VoltagesSolveAsCurrents()
 {
     tubes::PentodeModel tube;
     tube.Prepare(tubes::k6L6GC);
+    using SingleEnded = SingleEndedStage<3>;
     SingleEnded currents(tube, false), voltages(tube, true);
+    // One unused current slot forces the general solver on the identical
+    // circuit. Compare throughout conduction, cutoff and grid clipping.
+    SingleEndedStage<4> spare(tube, false);
     double worst = 0.0, low = 1e9, high = -1e9;
     const int samples = static_cast<int>(0.1 * SingleEnded::kRate);
     for (int n = 0; n < samples; ++n)
     {
         const double a = currents.Process(n), b = voltages.Process(n);
+        CHECK(a == spare.Process(n));
         worst = std::fmax(worst, std::fabs(a - b));
         low = std::fmin(low, a);
         high = std::fmax(high, a);
