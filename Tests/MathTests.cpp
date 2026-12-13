@@ -477,6 +477,37 @@ void ReproducibleNoise()
     static_assert(m::XorShift32(0xffffffffu) == 0x3e01fu && m::XorShift32(0x80000000u) == 0x80084000u);
     static_assert(m::Lcg32(std::uint32_t{0xffffffffu}) == 0x3c558d52u);
 
+    // Signed contact noise uses all the bits of the word, a post-step
+    // zero repair, and a distinct rounding convention from Bipolar().
+    constexpr auto signedDraw = [](std::uint32_t word) { return m::SignedXorShift32(word); };
+    static_assert(signedDraw(0x88004000u) == -1.0f);
+    static_assert(signedDraw(0xd66cbce7u) == 1.0f);
+    static_assert(signedDraw(0x5e6cfce7u) == -0x1p-31f);
+    static_assert(signedDraw(0xf2b58529u) == 0x1p-31f);
+    for (std::uint32_t seed : { 0u, 1u, 0x80000000u, 0xffffffffu, 0xd1b54a35u })
+    {
+        std::uint32_t state = seed;
+        const auto next = [&seed] {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            if (seed == 0)
+                seed = 0x6d2b79f5u;
+            const double signedWord = seed > 0x7fffffffu ? double(seed) - 4294967296.0 : double(seed);
+            return static_cast<float>(signedWord / 2147483648.0);
+        };
+        for (int i = 0; i < 4096; ++i)
+        {
+            CHECK(m::SignedXorShift32(state) == next());
+            CHECK(state == seed);
+            const float a = next();
+            const float b = next();
+            const float c = next();
+            CHECK(m::SignedXorShift32Sum3(state) == (a + b) + c);
+            CHECK(state == seed);
+        }
+    }
+
     // Compare interleaved draws with the original integer recurrence and
     // scaling, including reseeding and the three draws consumed per sum.
     static_assert(sizeof(m::XorShift32Noise) == sizeof(std::uint32_t));
