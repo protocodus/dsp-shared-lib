@@ -1000,6 +1000,16 @@ inline float Sum(Float2 x) noexcept
 inline float Sum(Float4 x) noexcept { return (x.v[0] + x.v[1]) + (x.v[2] + x.v[3]); }
 inline float Sum(Float2Fast x) noexcept { return x.v[0] + x.v[1]; }
 
+// Keep lane order when crossing a float table / double feedback boundary.
+// Load and Store on the packed types also work at scalar-aligned addresses.
+inline Double2 WidenLow(Float4 x) noexcept { return Double2::Of(x[0], x[1]); }
+inline Double2 WidenHigh(Float4 x) noexcept { return Double2::Of(x[2], x[3]); }
+inline Float4 ToFloat4(Double2 low, Double2 high) noexcept
+{
+    return Float4::Of(static_cast<float>(low[0]), static_cast<float>(low[1]),
+                      static_cast<float>(high[0]), static_cast<float>(high[1]));
+}
+
 // Lane 0 of each, and lane 1 of each: two two-lane results gathered for a
 // store or a further step.
 inline Double2 Low(Double2 a, Double2 b) noexcept { return Double2::Of(a.v[0], b.v[0]); }

@@ -346,6 +346,7 @@ C library on this machine.
 | 0.70.0 | Shared unity-DC loss history for moving waveguide coefficients and partial first traversals. |
 | 0.70.1 | Initialize both biquad coefficient lanes in one write per vector to avoid a GCC partial-write diagnostic. |
 | 0.71.0 | Two-coordinate saddle mobility with paired histories, one coefficient set per mode and a passive crossfade solve. |
+| 0.72.0 | Convert four floats to two double pairs and back with portable lane order and scalar-aligned storage. |
 
 ## References
 

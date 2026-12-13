@@ -921,6 +921,27 @@ void Lanes()
     const double doubles[] = {0.0, -0.0, 1.0, -1.0, inf, -inf, nan, -nan, 4.9e-324, 1.0e300};
     const float floats[] = {0.0f, -0.0f, 1.0f, -1.0f, static_cast<float>(inf), static_cast<float>(-inf),
                             static_cast<float>(nan), static_cast<float>(-nan), 1.4e-45f, 3.0e38f};
+    for (int i = 0; i <= 6; ++i)
+    {
+        const auto v = m::Float4::Load(floats + i);
+        const auto lo = m::WidenLow(v), hi = m::WidenHigh(v);
+        alignas(16) float out[5] {};
+        m::ToFloat4(lo, hi).Store(out + 1);
+        for (int j = 0; j < 4; ++j)
+        {
+            const double x = j < 2 ? lo[j] : hi[j - 2];
+            if (std::isnan(v[j]))
+                CHECK(std::isnan(x) && std::isnan(out[j + 1]));
+            else
+            {
+                CHECK(x == static_cast<double>(v[j]));
+                CHECK(m::BitsOf(out[j + 1]) == m::BitsOf(v[j]));
+            }
+        }
+        CHECK(out[0] == 0.0f);
+    }
+    const auto rounded = m::ToFloat4(m::Double2::Of(0.1, -0.1), m::Double2::Of(3.14, 1.01));
+    CHECK(rounded[0] == 0.1f && rounded[1] == -0.1f && rounded[2] == 3.14f && rounded[3] == 1.01f);
     m::Random random(11);
     CHECK((LaneOperations<m::Double2, double, 2>(random, doubles, 10)));
     CHECK((LaneOperations<m::Float4, float, 4>(random, floats, 10)));
