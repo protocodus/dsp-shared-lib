@@ -2664,6 +2664,87 @@ void CommercialReleaseFixesTests()
     }
 }
 
+void ParallelAmpOutputs()
+{
+    rigs::AmpStageConfig config;
+    config.ampVoltsPerInput = 0.248;
+    config.outputVoltsPerPascal = 0.0252;
+    config.directOutPerSpeakerVolt = 0.0293;
+    config.directCabinetVoltsPerInput = 44.6;
+    config.enableDualMono = true;
+    config.useCaptureRoom = true;
+    config.buildBassAmps = false;
+    config.warmSeconds = 0.0;
+    config.fadeSeconds = 0.005;
+    auto stage = std::make_unique<rigs::AmpStage>();
+    stage->Prepare(48000.0, config);
+    constexpr int n = 4096;
+    std::vector<float> x(n), y(n);
+    for (int i = 0; i < n; ++i)
+    {
+        x[i] = static_cast<float>(0.2 * std::sin(i * 0.041));
+        y[i] = static_cast<float>(0.15 * std::cos(i * 0.057));
+    }
+    for (bool dual : {false, true})
+    for (int factor : {1, 2, 4})
+    {
+        rigs::AmpStageSettings s;
+        s.doubleMode = dual;
+        s.oversampling = factor;
+        s.on = s.cabinetOn = true;
+        const auto render = [&](rigs::AmpOutputMixer mixer) {
+            s.mixer = mixer;
+            stage->SetSettings(s);
+            stage->Reset();
+            std::vector<float> v(2 * n);
+            if (dual)
+                stage->ProcessDual(x.data(), y.data(), v.data(), v.data() + n, n);
+            else
+                stage->Process(x.data(), v.data(), v.data() + n, n);
+            return v;
+        };
+        const auto di = render({true, 1, 0, 0});
+        const auto amp = render({true, 0, 1, 0});
+        const auto cab = render({true, 0, 0, 1});
+        const auto mix = render({true, 0.5, 0.25, 0.75});
+        const auto serial = render({});
+        const int delay = stage->DelaySamples();
+        double ampEnergy = 0.0, cabEnergy = 0.0;
+        for (int i = 0; i < 2 * n; ++i)
+        {
+            CHECK(std::abs(mix[i] - (0.5 * di[i] + 0.25 * amp[i] + 0.75 * cab[i])) < 1e-6);
+            if (i % n > 512)
+            {
+                CHECK(di[i] == ((dual && i >= n) ? y : x)[i % n - delay]);
+                CHECK(cab[i] == serial[i]);
+            }
+            ampEnergy += amp[i] * amp[i];
+            cabEnergy += cab[i] * cab[i];
+        }
+        CHECK(ampEnergy > 1e-6 && cabEnergy > 1e-6);
+        s.on = false;
+        const auto cleanCab = render({true, 0, 1, 1});
+        const auto directCab = render({});
+        for (int i = 512; i < n; ++i)
+            CHECK(cleanCab[i] == directCab[i] && cleanCab[n + i] == directCab[n + i]);
+        s.cabinetOn = false;
+        const auto silent = render({true, 0, 1, 1});
+        for (float value : silent)
+            CHECK(value == 0.0f);
+        // A bypassed DI switch must ramp once per frame, even in-place.
+        std::vector<float> a(n, 1.0f), b(n, 1.0f);
+        s.mixer.di = 1.0;
+        stage->SetSettings(s);
+        if (dual)
+            stage->ProcessDual(a.data(), b.data(), a.data(), b.data(), n);
+        else
+            stage->Process(a.data(), a.data(), b.data(), n);
+        CHECK(a == b && a.front() < 0.005f && a.back() == 1.0f);
+        for (int i = 1; i < n; ++i)
+            CHECK(a[i] >= a[i - 1] && a[i] - a[i - 1] < 0.005f);
+    }
+}
+
 } // namespace
 
 int main()
@@ -2690,6 +2771,7 @@ int main()
     CaptureArrivalTimes();
     CommercialReleaseFixesTests();
     AmpAndCabinetMix();
+    ParallelAmpOutputs();
     for (int factor : {1, 2, 4})
         CabinetBypassPreservesAmpBlend(factor);
     AmpBypassReversesDryAlignment();

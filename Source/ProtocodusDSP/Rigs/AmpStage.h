@@ -57,6 +57,21 @@ struct AmpStageConfig
     bool buildBassAmps = true;
 };
 
+// Output gains are independent of drive. The amp power switch selects the
+// cabinet source, so a zero direct level can still feed a driven cabinet.
+struct AmpOutputMixer
+{
+    bool enabled = false;
+    double di = 1.0;
+    double amp = 1.0;
+    double cab = 1.0;
+
+    bool operator==(const AmpOutputMixer& o) const noexcept
+    {
+        return enabled == o.enabled && di == o.di && amp == o.amp && cab == o.cab;
+    }
+};
+
 struct AmpStageSettings
 {
     bool on = false;
@@ -88,6 +103,7 @@ struct AmpStageSettings
     // whose two parts cancel.
     bool ampDryInvert = false;
     bool cabDryInvert = false;
+    AmpOutputMixer mixer {};
 
     bool operator==(const AmpStageSettings& o) const noexcept
     {
@@ -102,7 +118,7 @@ struct AmpStageSettings
             && cabinet == o.cabinet && sameMic(mics[0], o.mics[0]) && sameMic(mics[1], o.mics[1]) && room == o.room
             && oversampling == o.oversampling && spring == o.spring && doubleMode == o.doubleMode
             && ampBlend == o.ampBlend && cabBlend == o.cabBlend && ampDryInvert == o.ampDryInvert
-            && cabDryInvert == o.cabDryInvert;
+            && cabDryInvert == o.cabDryInvert && mixer == o.mixer;
     }
 };
 
@@ -233,6 +249,8 @@ public:
         coneMix = {};
         cabMix = 0.0;
         coneWake = 1.0;
+        mixerNow = current.mixer;
+        parallel = current.mixer.enabled ? 1.0 : 0.0;
         ampBlendNow = current.ampBlend;
         cabBlendNow = current.cabBlend;
         ampDrySign = TargetAmpDrySign();
@@ -339,7 +357,7 @@ public:
                 const float v = math::IsFinite(input[i]) ? input[i] : 0.0f;
                 // A short on/off gesture can end warm-up before the dry
                 // tap has finished returning to zero delay.
-                left[i] = right[i] = static_cast<float>(dryAlign.Process(v, mixStep));
+                left[i] = right[i] = static_cast<float>(BypassGain() * dryAlign.Process(v, mixStep));
             }
             return;
         }
@@ -401,7 +419,7 @@ public:
                     ApplySingleCaptureRoom(cabScale * roomSend, wetL, wetR, micGain);
             }
 
-            if (cabShare >= 1.0 && ampShare >= 1.0)
+            if (WetOnly(cabShare, ampShare))
             {
                 left[i] = static_cast<float>(wetL);
                 right[i] = static_cast<float>(wetR);
@@ -416,17 +434,8 @@ public:
                     else
                         directAmpOut += springMixGain * kSpringDirectScale * springRev;
                 }
-                const double directSig = cabDrySign * (ampDry + ampShare * (directAmpOut - ampDry));
-                if (!runCab)
-                {
-                    left[i] = static_cast<float>(directSig);
-                    right[i] = static_cast<float>(directSig);
-                }
-                else
-                {
-                    left[i] = static_cast<float>(directSig + cabShare * (wetL - directSig));
-                    right[i] = static_cast<float>(directSig + cabShare * (wetR - directSig));
-                }
+                left[i] = Output(aligned, ampDry, directAmpOut, wetL);
+                right[i] = Output(aligned, ampDry, directAmpOut, wetR);
             }
         }
     }
@@ -452,8 +461,9 @@ public:
             {
                 const float l = math::IsFinite(inL[i]) ? inL[i] : 0.0f;
                 const float r = math::IsFinite(inR[i]) ? inR[i] : 0.0f;
-                outL[i] = static_cast<float>(dryAlign.Process(l, mixStep));
-                outR[i] = static_cast<float>(dual->dryAlign.Process(r, mixStep));
+                const double gain = BypassGain();
+                outL[i] = static_cast<float>(gain * dryAlign.Process(l, mixStep));
+                outR[i] = static_cast<float>(gain * dual->dryAlign.Process(r, mixStep));
             }
             return;
         }
@@ -537,7 +547,7 @@ public:
                 }
             }
 
-            if (cabShare >= 1.0 && ampShare >= 1.0)
+            if (WetOnly(cabShare, ampShare))
             {
                 outL[i] = static_cast<float>(wetL);
                 outR[i] = static_cast<float>(wetR);
@@ -559,18 +569,8 @@ public:
                         dirAmpR += springMixGain * kSpringDirectScale * springRevR;
                     }
                 }
-                const double directSigL = cabDrySign * (ampDryL + ampShare * (dirAmpL - ampDryL));
-                const double directSigR = cabDrySign * (ampDryR + ampShare * (dirAmpR - ampDryR));
-                if (!runCab)
-                {
-                    outL[i] = static_cast<float>(directSigL);
-                    outR[i] = static_cast<float>(directSigR);
-                }
-                else
-                {
-                    outL[i] = static_cast<float>(directSigL + cabShare * (wetL - directSigL));
-                    outR[i] = static_cast<float>(directSigR + cabShare * (wetR - directSigR));
-                }
+                outL[i] = Output(alignedL, ampDryL, dirAmpL, wetL);
+                outR[i] = Output(alignedR, ampDryR, dirAmpR, wetR);
             }
         }
     }
@@ -817,7 +817,7 @@ private:
             res.delay2xVel = s1;
             const double ds0 = res.downDirect2.Decimate(d0, d1);
             const double ds1 = res.downDirect2.Decimate(d2, d3);
-            if (curCabMix >= 1.0 && curAmpMix >= 1.0)
+            if (WetOnly(curCabMix, curAmpMix))
             {
                 res.downDirect.Push(res.delay2xDirect);
                 res.downDirect.Push(ds0);
@@ -836,7 +836,7 @@ private:
             const double v0 = targetRig.ProcessAmp(first, &d0);
             const double v1 = targetRig.ProcessAmp(second, &d1);
             ampVelocity = res.down.Decimate(v0, v1);
-            if (curCabMix >= 1.0 && curAmpMix >= 1.0)
+            if (WetOnly(curCabMix, curAmpMix))
             {
                 res.downDirect.Push(d0);
                 res.downDirect.Push(d1);
@@ -852,7 +852,7 @@ private:
         }
     }
 
-    int DryDelaySamples() const noexcept { return current.ampBlend < 1.0 ? DelaySamples() : 0; }
+    int DryDelaySamples() const noexcept { return (current.mixer.enabled || current.ampBlend < 1.0) ? DelaySamples() : 0; }
 
     static double Toward(double value, double target, double step) noexcept
     {
@@ -862,8 +862,47 @@ private:
     double TargetAmpDrySign() const noexcept { return current.on && current.ampDryInvert ? -1.0 : 1.0; }
     double TargetCabDrySign() const noexcept { return current.cabinetOn && current.cabDryInvert ? -1.0 : 1.0; }
 
+    bool WetOnly(double cab, double amp) const noexcept
+    {
+        return cab >= 1.0 && amp >= 1.0 && !current.mixer.enabled && parallel == 0.0;
+    }
+
+    void AdvanceOutputs() noexcept
+    {
+        const auto& target = current.mixer;
+        parallel = Toward(parallel, target.enabled ? 1.0 : 0.0, mixStep);
+        mixerNow.di = Toward(mixerNow.di, target.di, mixStep);
+        mixerNow.amp = Toward(mixerNow.amp, target.amp, mixStep);
+        mixerNow.cab = Toward(mixerNow.cab, target.cab, mixStep);
+    }
+
+    double BypassGain() noexcept
+    {
+        if (!current.mixer.enabled && parallel == 0.0)
+            return 1.0;
+        AdvanceOutputs();
+        return 1.0 + parallel * (mixerNow.di - 1.0);
+    }
+
+    float Output(double aligned, double dry, double amp, double cab) const noexcept
+    {
+        // The stage fades also gate the corresponding tap. Muting DI never
+        // changes what drives the amp or the direct-to-cabinet path.
+        const double mixed = aligned * mixerNow.di + amp * (ampMix * mixerNow.amp)
+            + cab * (cabMix * mixerNow.cab);
+        if (parallel >= 1.0)
+            return static_cast<float>(mixed);
+        const double direct = cabDrySign * (dry + AmpShare() * (amp - dry));
+        const double serial = direct + CabShare() * (cab - direct);
+        if (parallel == 0.0)
+            return static_cast<float>(serial);
+        return static_cast<float>(serial + parallel * (mixed - serial));
+    }
+
     void AdvanceMixes() noexcept
     {
+        if (current.mixer.enabled || parallel > 0.0)
+            AdvanceOutputs();
         const double targetAmp = current.on ? 1.0 : 0.0;
         const double targetCab = current.cabinetOn ? 1.0 : 0.0;
         const double targetAmpSign = TargetAmpDrySign();
@@ -896,7 +935,10 @@ private:
     // it was before the mix existed.
     double AmpDry(double dry, double aligned) const noexcept
     {
-        return ampDrySign * (AmpShare() >= 1.0 ? dry : aligned);
+        // A parallel DI tap needs alignment at the output only. Keep the
+        // original undelayed drive during amp wake and bypass fades.
+        return ampDrySign * (AmpShare() >= 1.0 || (current.mixer.enabled && ampBlendNow == 1.0)
+                                ? dry : aligned);
     }
 
     // Reversing a live bypass fade creates a corner in the cone velocity.
@@ -1250,6 +1292,9 @@ private:
                          : (s.oversampling == 1 ? 1
                          : (s.oversampling == 2 ? 2 : 4));
         out.spring = CleanUnit(s.spring, 0.0);
+        out.mixer.di = CleanUnit(s.mixer.di, 1.0);
+        out.mixer.amp = CleanUnit(s.mixer.amp, 1.0);
+        out.mixer.cab = CleanUnit(s.mixer.cab, 1.0);
         out.ampBlend = CleanUnit(s.ampBlend, 1.0);
         out.cabBlend = CleanUnit(s.cabBlend, 1.0);
         for (std::size_t side = 0; side < 2; ++side)
@@ -1434,6 +1479,8 @@ private:
     double ampMix = 0.0, cabMix = 0.0, mixStep = 0.0;
     ConeMix coneMix;
     double coneWake = 1.0;
+    AmpOutputMixer mixerNow {};
+    double parallel = 0.0;
     double ampBlendNow = 1.0, cabBlendNow = 1.0;
     double ampDrySign = 1.0, cabDrySign = 1.0;
     DryAlign dryAlign;
