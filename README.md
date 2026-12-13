@@ -195,7 +195,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Modal/ResonatorBlock.h` | Two- and four-mode transposed DF-II feedback with FP32 pull state and FP64 radiation | ModalBank, Aculyre, Acukoto | Aculyre, Acukoto, ModalBank |
 | `Modal/BridgeMatrix.h` | Loaded bridge junction inverse and paired column products | Acukoto, Aculyre | Body mobility and string impedance coupling |
 | `Modal/BridgeMobility.h` | Heave and rock mobility, paired pole histories, ordered residue sums and a common loaded junction during crossfades | Aculele and Acustra saddle models | Aculele, Acustra |
-| `Modal/BridgeResponse.h` | Frequency-domain saddle response with independent blend and port precision | Acustra and Aculele saddle observers | Acustra, Aculele |
+| `Modal/BridgeResponse.h` | Shared pole design for playback and tuning, with independent blend and port precision | Acustra and Aculele saddle observers | Acustra, Aculele |
 | `Modal/ForceMomentBank.h` | Stereo force and moment resonator bank with rest-state tracking, partial groups and scalar, four-lane or AVX2 rendering | Aculele, Acustra | Body radiation |
 | `Modal/Radiation.h` | Stereo force and moment response and measured-band continuation | Aculele and Acustra soundbox calibration | Aculele, Acustra |
 | `Modal/StringBody.h` | Coupled plate and air resonance with bridge, radiation and player loading | Acustra, Aculele | Acustra, Aculele |
@@ -363,6 +363,7 @@ C library on this machine.
 | 0.79.0 | Shared hammer-on and pull-off pulses with orthogonal friction, slope energy and bounded playback. Reflect the rising curve to avoid repeated sine evaluations. |
 | 0.80.0 | Shared sliding contact with prepared pressure dynamics, a reduced expression for discrete filter energy and two fractional arrivals. |
 | 0.81.0 | Shared finger release with peak-normalized envelopes, continuous filter history and a single silence check when flushing the fractional paths. |
+| 0.82.0 | Build bridge playback and tuning responses together, sharing the measured pole calculation and preserving independent prewarp precision. |
 
 ## References
 

@@ -69,6 +69,73 @@ void ResonatorBlocks()
 }
 
 template <class Blend, class Port>
+void SharedBridgePreparation()
+{
+    using Design = BridgeDesign<4, Blend, Port>;
+    using Load = typename Design::Load;
+    using Response = typename Design::Response;
+    constexpr float rate = 32000.f;
+    Load combined, separate;
+    Response table, independent;
+    combined.modes[1].input1[1] = -0.25;
+    combined.modes[2].input1[1] = 0.125;
+    combined.modes[3].input1[1] = 0.75;
+    separate = combined;
+    int evaluations = 0;
+    const auto radiation = [&](float f, float q, float fs) {
+        ++evaluations;
+        CHECK(fs == rate && f == 14500.0f && q == 15.f);
+        return MobilityPrototype { 97125.5, 3250.0 };
+    };
+    const auto prepare = [&](Load* bank, Response* observer) {
+        Design build(rate, 0.5f, bank, observer);
+        // Both passes need the first pole. The next mode is beyond the
+        // natural-frequency cutoff. Keep the third in its original slot.
+        CHECK(build.Add({ 14500.f, 15.f, 2.f, -0.125f, 1.f }, 0.25f, true, true, radiation));
+        CHECK(build.Add({ 14500.f, 15.f, 2.f, 0.f, 1.f }, 1.f, true, false, radiation));
+        CHECK(build.Add({ 555.f, 35.f, 3.f, 0.f, 0.f }, 0.5f, false, false, radiation));
+        build.Finish(1350.f, 0.5f, 0.25f, true);
+    };
+    prepare(&combined, &table);
+    CHECK(evaluations == 1);
+    prepare(&separate, nullptr);
+    prepare(nullptr, &independent);
+    CHECK(evaluations == 3);
+    CHECK(combined.activeModeCount == 3 && combined.activeModes[0] == 0
+          && combined.activeModes[1] == 2 && combined.activeModes[2] == 4);
+    CHECK(combined.modes[1].input1[1] == 0 && combined.modes[2].input1[1] == 0.125
+          && combined.modes[3].input1[1] == 0);
+    CHECK(combined.modes[0].residueHeave == 0.25 && combined.modes[0].residueCross == -0.015625);
+    CHECK(combined.modes[4].residueHeave == 0.125 && combined.modes[4].residueRock == 0.125);
+    CHECK(table.count == 2 && table.ordered == 1 && table.plate && table.plateWeight == 0.125f);
+    CHECK(table.modes[0].heave == 0.5f && table.modes[1].heave == 1.5f);
+    CHECK(table.plateOmega == static_cast<float>(Response::Prewarp(1350.f, 0.5f, 48000.f).omega));
+    for (std::size_t i = 0; i < combined.modes.size(); ++i)
+    {
+        const auto& a = combined.modes[i];
+        const auto& b = separate.modes[i];
+        CHECK(a.denominator1 == b.denominator1 && a.denominator2 == b.denominator2
+              && a.numerator1 == b.numerator1 && a.numerator2 == b.numerator2);
+    }
+    for (float f : { 50.0f, 555.0f, 6500.f, 14500.f })
+    {
+        const auto a = table.Evaluate(f, rate, 0.11f, 0.28f);
+        const auto b = independent.Evaluate(f, rate, 0.11f, 0.28f);
+        CHECK(a.valid && b.valid);
+        CHECK(a.normal.Real() == b.normal.Real() && a.normal.Imag() == b.normal.Imag());
+        CHECK(a.transfer.Real() == b.transfer.Real() && a.transfer.Imag() == b.transfer.Imag());
+        CHECK(a.parallel.Real() == b.parallel.Real() && a.parallel.Imag() == b.parallel.Imag());
+    }
+    Design clear(rate, 1.f, &combined, &table);
+    for (int i = 0; i < 4; ++i)
+        CHECK(clear.Add({ 16000.f, 10.f, 2.f, 0.f, 0.f }, 1.f, true, true, radiation));
+    CHECK(!clear.Add({ 555.f, 35.f, 3.f, 0.f, 0.f }, 1.f, true, false, radiation));
+    clear.Finish(1000.f, 2.f, 0.f);
+    CHECK(combined.activeModeCount == 0 && combined.modes[2].input1[1] == 0);
+    CHECK(!table.count && !table.plate && evaluations == 3);
+}
+
+template <class Blend, class Port>
 void BridgeContactResponse()
 {
     using Table = BridgeResponse<9, Blend, Port>;
@@ -1030,6 +1097,8 @@ int main()
     ConjugatePoleResponses();
     UpperOctaveRadiation<float, double>();
     UpperOctaveRadiation<double, float>();
+    SharedBridgePreparation<float, double>();
+    SharedBridgePreparation<double, float>();
     BridgeContactResponse<float, double>();
     BridgeContactResponse<double, float>();
     BridgeContactResponse<double, double>();
