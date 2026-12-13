@@ -87,8 +87,7 @@ void SharedBridgePreparation()
         CHECK(fs == rate && f == 14500.0f && q == 15.f);
         return MobilityPrototype { 97125.5, 3250.0 };
     };
-    const auto prepare = [&](Load* bank, Response* observer) {
-        Design build(rate, 0.5f, bank, observer);
+    const auto prepare = [&](auto build) {
         // Both passes need the first pole. The next mode is beyond the
         // natural-frequency cutoff. Keep the third in its original slot.
         CHECK(build.Add({ 14500.f, 15.f, 2.f, -0.125f, 1.f }, 0.25f, true, true, radiation));
@@ -96,10 +95,14 @@ void SharedBridgePreparation()
         CHECK(build.Add({ 555.f, 35.f, 3.f, 0.f, 0.f }, 0.5f, false, false, radiation));
         build.Finish(1350.f, 0.5f, 0.25f, true);
     };
-    prepare(&combined, &table);
+    prepare(Design(rate, 0.5f, &combined, &table));
     CHECK(evaluations == 1);
-    prepare(&separate, nullptr);
-    prepare(nullptr, &independent);
+    using Playback = BridgeDesign<4, Blend, Port, BridgeTarget::Playback>;
+    using Observer = BridgeDesign<4, Blend, Port, BridgeTarget::Observer>;
+    static_assert(!std::is_constructible_v<Playback, double, float, Load*, Response*>);
+    static_assert(!std::is_constructible_v<Observer, double, float, Load*, Response*>);
+    prepare(Playback(rate, 0.5f, &separate, nullptr));
+    prepare(Observer(rate, 0.5f, nullptr, &independent));
     CHECK(evaluations == 3);
     CHECK(combined.activeModeCount == 3 && combined.activeModes[0] == 0
           && combined.activeModes[1] == 2 && combined.activeModes[2] == 4);
@@ -126,13 +129,19 @@ void SharedBridgePreparation()
         CHECK(a.transfer.Real() == b.transfer.Real() && a.transfer.Imag() == b.transfer.Imag());
         CHECK(a.parallel.Real() == b.parallel.Real() && a.parallel.Imag() == b.parallel.Imag());
     }
+    prepare(Design(rate, 0.5f, &separate, nullptr));
+    prepare(Design(rate, 0.5f, nullptr, &independent));
+    CHECK(evaluations == 5 && independent.count == 2 && separate.activeModeCount == 3);
+    Design disconnected(rate, 1.f, nullptr, nullptr);
+    CHECK(!disconnected.Add({ 14500.f, 15.f, 2.f, -0.125f, 1.f }, 0.25f, true, true, radiation));
+    disconnected.Finish(1350.f, 0.5f, 0.25f);
     Design clear(rate, 1.f, &combined, &table);
     for (int i = 0; i < 4; ++i)
         CHECK(clear.Add({ 16000.f, 10.f, 2.f, 0.f, 0.f }, 1.f, true, true, radiation));
     CHECK(!clear.Add({ 555.f, 35.f, 3.f, 0.f, 0.f }, 1.f, true, false, radiation));
     clear.Finish(1000.f, 2.f, 0.f);
     CHECK(combined.activeModeCount == 0 && combined.modes[2].input1[1] == 0);
-    CHECK(!table.count && !table.plate && evaluations == 3);
+    CHECK(!table.count && !table.plate && evaluations == 5);
 }
 
 template <class Blend, class Port>
