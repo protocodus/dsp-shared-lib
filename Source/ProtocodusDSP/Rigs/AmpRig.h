@@ -343,19 +343,18 @@ public:
     double DryBlendScale() const noexcept { return dryScale.value; }
 
     // Per-cabinet calibration multiplier: bass cabinets to nominal DI
-    // (-11 VU), guitar cabinets to the open combo. Through the same guitar
-    // amp the closed 4x12s read 4.54 dB (Classic) and 3.88 dB (Modern) under
-    // the open 1x12, the median over the three guitar amps' three channels of
-    // typical playing at Electry's default microphones (measured,
-    // ElectryStratLevels, 2026-12-10; the spread is 0.7 dB).
+    // (-11 VU), guitar cabinets to the open combo. With the closed-box
+    // response the California head has more power in the Modern recess.
+    // The correction follows the head and cabinet, independent of patch,
+    // microphone and gain. Raw speaker voltages are unchanged.
     static constexpr double NominalCabinetScale(Amp a, Cabinet c) noexcept
     {
         if (a == Amp::HotRod || a == Amp::BritishCrunch || a == Amp::CaliforniaLead)
         {
             switch (c)
             {
-                case Cabinet::Classic412: return 1.6866; // +4.54 dB
-                case Cabinet::Modern412: return 1.5631;  // +3.88 dB
+                case Cabinet::Classic412: return 1.78;
+                case Cabinet::Modern412: return a == Amp::CaliforniaLead ? 2.29 : 1.81;
                 default: return 1.0;
             }
         }
@@ -1047,8 +1046,8 @@ private:
         if (ClosedGuitarCabinet())
         {
             const bool modern = roomCabinet == Cabinet::Modern412;
-            baffle = filters::Design(filters::Shape::Peak, 1600.0, 0.91, modern ? -6.8 : -4.5, roomRateHz);
-            boxBody = filters::Design(filters::Shape::Peak, 210.0, 0.9, modern ? 1.8 : 1.2, roomRateHz);
+            baffle = filters::Design(filters::Shape::Peak, 1600.0, modern ? 0.91 : 3.0, modern ? -6.8 : -4.5, roomRateHz);
+            boxBody = filters::Design(filters::Shape::Peak, 210.0, 0.9, modern ? 1.8 : 0.9, roomRateHz);
         }
         // A cabinet swap clears the cone, but the microphones and diffuse
         // tail may still be sounding. Only ClearRoom discards that history.
