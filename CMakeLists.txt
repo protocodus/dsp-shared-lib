@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 # The library's version. A change that moves any product's output bumps it;
 # products pin a commit, so nothing reaches them until they advance the pin.
-project(ProtocodusDSP VERSION 0.60.0 LANGUAGES CXX)
+project(ProtocodusDSP VERSION 0.61.0 LANGUAGES CXX)
 
 # Header-only: a product links this target (CMake) or adds Source/ to its
 # include path (the Rack's build45.py), and includes
@@ -137,4 +137,8 @@ if(BUILD_TESTING AND Python3_FOUND)
              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Tools/generate_blep_table.py"
                      --check "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(ProtocodusDSP.BlepTable PROPERTIES LABELS unit)
+    add_test(NAME ProtocodusDSP.GaussianAperture
+             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Tools/generate_gaussian_aperture.py"
+                     --check)
+    set_tests_properties(ProtocodusDSP.GaussianAperture PROPERTIES LABELS unit)
 endif()

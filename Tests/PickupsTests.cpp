@@ -1,9 +1,11 @@
 // ProtocodusDSP.Pickups: magnetic sensing and Gaussian pick contact.
 
 #include "Check.h"
+#include "ProtocodusDSP/Pickups/GaussianAperture.h"
 #include "ProtocodusDSP/Pickups/MagneticPickup.h"
 #include "ProtocodusDSP/Pickups/PickBendingProfile.h"
 
+#include <array>
 #include <cmath>
 #include <limits>
 
@@ -15,6 +17,73 @@ static_assert(alignof(MagneticPickup) <= 8, "Rack heap alignment");
 static_assert(alignof(PickBendingProfile) <= 8, "Rack heap alignment");
 constexpr double referenceGap = 0.003175;
 constexpr double step = 0.00005;
+
+// A periodic triangle has two slope jumps of opposite sign. Integrate
+// each nonzero Fourier mode twice and apply the Gaussian in frequency.
+// Subtract the endpoint and keep only multiples of the node count.
+double PluckSeries(double phase, double p, double sigma, int modes)
+{
+    double sum = 0.0;
+    for (int n = modes; n <= 512; n += modes)
+    {
+        const double k = 6.28318530717958647693 * n;
+        sum += (std::cos(k * (phase - p)) - std::cos(k * phase)
+                - std::cos(k * p) + 1.0)
+             * std::exp(-0.5 * k * k * sigma * sigma) / (k * k);
+    }
+    return 2.0 * sum / (p * (1.0 - p));
+}
+
+void Aperture()
+{
+    using namespace protocodus::dsp::pickups;
+    for (int i = 0; i <= 40960; ++i)
+    {
+        const double z = i / 4096.0;
+        const double expected = std::exp(-0.5 * z * z) / std::sqrt(6.28318530717958647693)
+                              - 0.5 * z * std::erfc(z / std::sqrt(2.0));
+        CHECK(std::fabs(GaussianUnitCorner(z) - expected) < 6.20e-11);
+    }
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    CHECK(GaussianUnitCorner(nan) == 0.0);
+    CHECK(GaussianUnitCorner(-0.5) == 0.0);
+    CHECK(GaussianUnitCorner(10.0) == 0.0);
+    CHECK(GaussianPluck(nan, 0.1f).Uniform());
+    CHECK(GaussianPluck(0.5f, nan).Uniform());
+    CHECK(GaussianPluck(1.0f, 0.1f).Uniform());
+    CHECK(GaussianPluck(0.5f, -0.1f).Uniform());
+    CHECK(GaussianPluck(0.5f, 2.0f).Uniform());
+    for (float p : {0.01f, 0.375f, 0.95f})
+        for (float sigma : {0.004f, 0.055f, 0.08f, 0.35f})
+            for (int modes : {1, 2, 4})
+            {
+                const GaussianPluck profile(p, sigma);
+                CHECK(!profile.Uniform());
+                std::array<float, 67> delay {};
+                delay[2] = 3.0f;
+                profile.Write(delay, 64, -0.75f, modes);
+                CHECK(delay[2] == 3.0f && delay.back() == 0.0f);
+                for (int i = 0; i < 64; ++i)
+                {
+                    const double expected = -0.75 * PluckSeries(i / 64.0, p, sigma, modes);
+                    CHECK(std::fabs(delay[66 - i] - expected) < 2.0e-7);
+                }
+            }
+
+    std::array<float, 8> delay {};
+    const GaussianPluck sharp(0.25f, 0.0f);
+    sharp.Write(delay, 0, 1.0f);
+    sharp.Write(delay, 9, 1.0f);
+    GaussianPluck(0.5f, 2.0f).Write(delay, 8, 1.0f);
+    for (float v : delay)
+        CHECK(v == 0.0f);
+    sharp.Write(delay, 8, 0.5f);
+    CHECK(delay[7] == 0.0f && delay[6] == 0.25f && delay[5] == 0.5f);
+    CHECK(delay[2] == 0.25f);
+    GaussianPluck(0.5f, 0.03125f).Write(delay, 8, 1.0f, 2);
+    for (float v : delay)
+        CHECK(std::fabs(v) < 1.0e-7f);
+}
 
 // Evaluate the periodic solution independently in the frequency domain.
 // Each Gaussian mode is attenuated by 1/(1 + B n^2). At sigma >= 0.003
@@ -165,6 +234,7 @@ void TwoPlaneMotion()
 
 int main()
 {
+    Aperture();
     BendingCorners();
     SensitivityAndBounds();
     TwoPlaneMotion();
