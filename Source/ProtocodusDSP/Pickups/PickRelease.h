@@ -47,6 +47,68 @@ public:
 
     float Position() const noexcept { return position_; }
 
+    // Two outgoing waves each take F/(2Z). For the two slopes either
+    // side of the pick, T/Z is the wave speed including any tension bend.
+    // Distances are in metres, speed is in m/s and rate is in Hz.
+    static double SlipPole(double rate, float waveSpeed, float displacement,
+                           float distance, float length, float edgeRadius) noexcept
+    {
+        if (!(edgeRadius > 0.0f && length > 1.0e-3f))
+            return 0.0;
+        const float a = math::IsFinite(distance)
+            ? std::max(1.0e-3f, std::min(0.999f * length, distance)) : 1.0e-3f;
+        const float speed = 0.5f * waveSpeed * math::Abs(displacement)
+            * (1.0f / a + 1.0f / (length - a));
+        if (!(speed > 0.0f))
+            return 0.0;
+        const double samples = static_cast<double>(edgeRadius / speed) * rate;
+        return samples > 1.0e-3 && math::IsFinite(samples) ? math::Exp(-1.0 / samples) : 0.0;
+    }
+
+    struct ReferenceGrid
+    {
+        int length = 0;
+        float position = 0.0f;
+        double pole = 0.0;
+    };
+
+    // Preserve the physical kink and time constant on the 48 kHz grid
+    // used for the energy fit. Prefer a period tuned on that grid because
+    // rounding a rescaled host period can shift the kink by one sample.
+    ReferenceGrid ReferenceAt48k(double rate, int length, double slipPole, float delay,
+                                 float tunedDelay, int capacity) const noexcept
+    {
+        if (!(rate > 0.0) || !math::IsFinite(rate) || length <= 0 || capacity < 8)
+            return {};
+        const double period = tunedDelay > 0.0f ? static_cast<double>(tunedDelay)
+                                                : static_cast<double>(delay) * 48000.0 / rate;
+        if (!math::IsFinite(period))
+            return {};
+        const int grid = static_cast<int>(std::clamp(math::Round(period), 8.0,
+                                                     static_cast<double>(capacity)));
+        const float apex = static_cast<float>(static_cast<double>(position_) * length
+                                             * (48000.0 / rate) / grid);
+        const double pole = slipPole > 0.0 ? math::Pow(slipPole, rate / 48000.0) : 0.0;
+        return { grid, apex, pole };
+    }
+
+    enum class VelocityLaw { FollowCross, FixedPolarity, Kinetic };
+
+    // Solve h^2 V + 2 h X = added without cancellation. FixedPolarity
+    // keeps the magnitude through changes of sign in the sampled X.
+    // Kinetic assigns all of the added energy to h^2 V alone.
+    static double VelocityRatio(double added, double cross, double velocity,
+                                VelocityLaw law) noexcept
+    {
+        if (!(added > 0.0 && velocity > 0.0))
+            return 0.0;
+        if (law == VelocityLaw::Kinetic)
+            return math::Sqrt(added / velocity);
+        const double magnitude = added
+            / (math::Abs(cross) + math::Sqrt(cross * cross + added * velocity));
+        return law == VelocityLaw::FollowCross && cross < 0.0 ? -magnitude : magnitude;
+    }
+
     // Erfc includes the saturated tails on every supported target.
     static double Step(double argument) noexcept
     {
