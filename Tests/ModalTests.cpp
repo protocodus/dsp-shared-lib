@@ -10,6 +10,7 @@
 #include "ProtocodusDSP/Modal/BridgeMobility.h"
 #include "ProtocodusDSP/Modal/ForceMomentBank.h"
 #include "ProtocodusDSP/Modal/ModalBank.h"
+#include "ProtocodusDSP/Modal/ResonatorBlock.h"
 #include "ProtocodusDSP/Modal/StringBody.h"
 
 #include <array>
@@ -23,6 +24,45 @@
 using namespace protocodus::dsp::modal;
 
 namespace {
+
+template <ModeProducts Products>
+void ResonatorBlocks()
+{
+    using protocodus::dsp::math::Double2;
+    static_assert(alignof(ModeOutputs4) <= 8 && alignof(ModePair) <= 8);
+    // Offset by one scalar to exercise ordinary array alignment. Start
+    // with nonzero history and distinct coefficients in every lane.
+    const double a1[6] {0.0, -1.32, 0.15, -0.5, 1.53, 0.0};
+    const double a2[6] {0.0, 0.69, 0.91, 0.83, 0.72, 0.0};
+    double s1[6] {13.0, 0.3, -0.125, -0.7, 0.4, 17.0};
+    double s2[6] {19.0, 0.1, 0.34, 0.3, -0.22, 23.0};
+    float pull[6] {29.0f, 0.0f, 0.0f, 0.0f, 0.0f, 31.0f};
+    double first[4] {}, second[4] {};
+    for (int i = 0; i < 4; ++i)
+    {
+        first[i] = s1[i + 1];
+        second[i] = s2[i + 1];
+    }
+    for (int n = 0; n < 257; ++n)
+    {
+        const double x = n < 91 ? std::sin(0.13 * n) : 0.0;
+        const double drive[4] {x, -0.5 * x, 0.17 * x, 0.001 * x};
+        const auto out = AdvanceModes4<Products>(Double2::Load(drive), Double2::Load(drive + 2),
+                                                 a1 + 1, a2 + 1, s1 + 1, s2 + 1, pull + 1);
+        for (int i = 0; i < 4; ++i)
+        {
+            const double y = drive[i] + first[i];
+            first[i] = second[i] - a1[i + 1] * y;
+            second[i] = -drive[i] - a2[i + 1] * y;
+            CHECK(std::abs((i < 2 ? out.low[i] : out.high[i - 2]) - y) < 1.0e-13);
+            CHECK(std::abs(s1[i + 1] - first[i]) < 1.0e-13);
+            CHECK(std::abs(s2[i + 1] - second[i]) < 1.0e-13);
+            CHECK(pull[i + 1] == static_cast<float>(s1[i + 1]));
+        }
+        CHECK(s1[0] == 13.0 && s1[5] == 17.0 && s2[0] == 19.0 && s2[5] == 23.0);
+        CHECK(pull[0] == 29.0f && pull[5] == 31.0f);
+    }
+}
 
 void SaddleMobilityResponse()
 {
@@ -812,6 +852,8 @@ void StrikeDriveExcitationAndAvx2Parity()
 
 int main()
 {
+    ResonatorBlocks<ModeProducts::MulSub>();
+    ResonatorBlocks<ModeProducts::Separate>();
     ForceMomentTiers();
     ModalBankMatchesScalarReference<4>();
     ModalBankMatchesScalarReference<8>();

@@ -17,6 +17,7 @@
 #include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Modal/ResonatorBlock.h"
 
 #include <array>
 #include <cstddef>
@@ -581,15 +582,11 @@ private:
 
                     for (std::size_t v = 0; v < kDoubleVecs; ++v)
                     {
-                        const math::Double2 s1 = math::Double2::Load(grp.s1.data() + 2 * v);
-                        const math::Double2 s2 = math::Double2::Load(grp.s2.data() + 2 * v);
-                        const math::Double2 a1 = math::Double2::Load(grp.a1.data() + 2 * v);
-                        const math::Double2 a2 = math::Double2::Load(grp.a2.data() + 2 * v);
-
-                        const math::Double2 y = sumD[v] + s1;
-                        const math::Double2 next = math::MulSub(s2, a1, y);
-                        math::MulSub(-sumD[v], a2, y).Store(grp.s2.data() + 2 * v);
-                        next.Store(grp.s1.data() + 2 * v);
+                        const std::size_t offset = 2 * v;
+                        const auto pair = AdvanceModePair(sumD[v], grp.a1.data() + offset,
+                            grp.a2.data() + offset, grp.s1.data() + offset, grp.s2.data() + offset);
+                        const auto y = pair.output;
+                        const auto next = pair.next;
                         grp.s1Float[2 * v] = static_cast<float>(next[0]);
                         grp.s1Float[2 * v + 1] = static_cast<float>(next[1]);
 
@@ -646,36 +643,14 @@ private:
                     for (std::size_t fv = 0; fv < kFloatVecs; ++fv)
                     {
                         const math::Float4 sf = sumF[fv];
-                        const math::Double2 sumLo = math::Double2::Of(static_cast<double>(sf[0]),
-                                                                      static_cast<double>(sf[1]));
-                        const math::Double2 sumHi = math::Double2::Of(static_cast<double>(sf[2]),
-                                                                      static_cast<double>(sf[3]));
-
+                        const std::size_t offset = 4 * fv;
+                        const auto out = AdvanceModes4(math::WidenLow(sf), math::WidenHigh(sf),
+                            grp.a1.data() + offset, grp.a2.data() + offset, grp.s1.data() + offset,
+                            grp.s2.data() + offset, grp.s1Float.data() + offset);
+                        const auto y0 = out.low;
+                        const auto y1 = out.high;
                         const std::size_t dIdx0 = 2 * fv;
                         const std::size_t dIdx1 = dIdx0 + 1;
-
-                        const math::Double2 s1_0 = math::Double2::Load(grp.s1.data() + 2 * dIdx0);
-                        const math::Double2 s1_1 = math::Double2::Load(grp.s1.data() + 2 * dIdx1);
-                        const math::Double2 s2_0 = math::Double2::Load(grp.s2.data() + 2 * dIdx0);
-                        const math::Double2 s2_1 = math::Double2::Load(grp.s2.data() + 2 * dIdx1);
-                        const math::Double2 a1_0 = math::Double2::Load(grp.a1.data() + 2 * dIdx0);
-                        const math::Double2 a1_1 = math::Double2::Load(grp.a1.data() + 2 * dIdx1);
-                        const math::Double2 a2_0 = math::Double2::Load(grp.a2.data() + 2 * dIdx0);
-                        const math::Double2 a2_1 = math::Double2::Load(grp.a2.data() + 2 * dIdx1);
-
-                        const math::Double2 y0 = sumLo + s1_0;
-                        const math::Double2 y1 = sumHi + s1_1;
-                        const math::Double2 n0 = math::MulSub(s2_0, a1_0, y0);
-                        const math::Double2 n1 = math::MulSub(s2_1, a1_1, y1);
-                        math::MulSub(-sumLo, a2_0, y0).Store(grp.s2.data() + 2 * dIdx0);
-                        math::MulSub(-sumHi, a2_1, y1).Store(grp.s2.data() + 2 * dIdx1);
-                        n0.Store(grp.s1.data() + 2 * dIdx0);
-                        n1.Store(grp.s1.data() + 2 * dIdx1);
-
-                        const math::Float4 s1Pack = math::Float4::Of(
-                            static_cast<float>(n0[0]), static_cast<float>(n0[1]),
-                            static_cast<float>(n1[0]), static_cast<float>(n1[1]));
-                        s1Pack.Store(grp.s1Float.data() + 4 * fv);
 
                         if (sounding)
                         {
