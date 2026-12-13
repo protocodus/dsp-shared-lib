@@ -1,4 +1,4 @@
-# Protocodus DSP Catalog (`v0.71.0`)
+# Protocodus DSP Catalog (`v0.72.0`)
 
 Reference guide for choosing, placing, and integrating the 95 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
@@ -24,7 +24,7 @@ Reference guide for choosing, placing, and integrating the 95 headers across 19 
 | Reproduce bounded continuous variation at arbitrary times | `Math/NoiseCurve.h` | `NoiseCurve` and `Sample(axis)` |
 | Solve a small square real system with partial pivoting | `Math/LinearAlgebra.h` | `math::SolveLinearSystem(matrix, rhs, result, minPivot)` uses fixed-size double arrays and an absolute pivot floor. Failure leaves the output untouched. |
 | Invert a finite nonsingular real or complex matrix at setup | `Math/LinearAlgebra.h` | `math::Inverse(matrix)` takes a square nested `std::array`. The caller ensures nonzero pivots and representable intermediate values. |
-| Portable SIMD lanes (`alignof <= 8`), integer masks/select, scalar-broadcast ops, 4x4 transpose, FDN Hadamard, Catmull-Rom, vectorized math | `Math/Simd.h` | `Double2`, `Float2`, `Float2Fast` (no width barrier), `Float4`, `Int4`, `UInt4`, `Select`, `ToInt4`/`ToFloat4`, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `FlushDenormal`, `FlushTiny`, `AnyMagBitsExceed`, `Sanitize`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `SwapPairs`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom`, `TanhFast`, `Tanh`, `TanhEstrin`, `Exp2`, `Exp`, `Log2`, `Log2Fast`, `DecibelsToGain`, `GainToDecibels` |
+| Portable SIMD lanes (`alignof <= 8`), integer masks/select, scalar-broadcast ops, 4x4 transpose, FDN Hadamard, Catmull-Rom, vectorized math | `Math/Simd.h` | `Double2`, `Float2`, `Float2Fast` (no width barrier), `Float4`, `WidenLow`, `WidenHigh`, `ToFloat4(low, high)`, `Int4`, `UInt4`, `Select`, `ToInt4`/`ToFloat4`, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `FlushDenormal`, `FlushTiny`, `AnyMagBitsExceed`, `Sanitize`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `SwapPairs`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom`, `TanhFast`, `Tanh`, `TanhEstrin`, `Exp2`, `Exp`, `Log2`, `Log2Fast`, `DecibelsToGain`, `GainToDecibels` |
 
 ### Filters (`namespace protocodus::dsp::filters`)
 
