@@ -139,12 +139,6 @@ public:
     // runs at, `roomRate` Process's (and ProcessPowerAmp's when powerAmpAtRoomRate is set).
     void Prepare(double ampRate, double roomRate, const AmpRigOptions& options = {})
     {
-        PrepareRates(ampRate, roomRate, options, 1);
-    }
-
-private:
-    void PrepareRates(double ampRate, double roomRate, const AmpRigOptions& options, int maxFactor)
-    {
         const bool sameRoomRate = built && roomRateHz == roomRate;
         heads = &primary;
         if (!built)
@@ -189,11 +183,6 @@ private:
         if (heads->load != ampCabinet)
             SetHeadLoad();
 
-        // Copy the topology before discretising it. The models referenced
-        // by TubeCircuit are immutable and live in this rig or the primary
-        // head set. Reuse those tables instead of fitting the diodes again.
-        PrepareAlternate(twice, maxFactor >= 2, 2.0 * roomRate, roomRate, options);
-        PrepareAlternate(fourTimes, maxFactor >= 4, 4.0 * roomRate, roomRate, options);
         PrepareHeads(ampRate, roomRate, options);
         directLoad.Prepare(roomRate);
         directLoad.Update();
@@ -222,7 +211,6 @@ private:
         roomGain = room;
     }
 
-public:
     // Clears room, microphones, cone history, and amp state without
     // reallocating or upsetting the settled tube operating point.
     void Reset() noexcept
@@ -678,9 +666,15 @@ private:
         heads->step = 1.0 / (kFadeSeconds * powerRate);
     }
 
-    void PrepareAlternate(std::unique_ptr<HeadSet>& slot, bool needed, double ampRate,
-                          double roomRate, AmpRigOptions options)
+    static int RateIndex(int factor) noexcept { return factor == 1 ? 0 : (factor == 2 ? 1 : 2); }
+
+    // Clone the initial circuit after its controls have been applied. This
+    // gives the next clock the same idle bias and Miller capacitance it got
+    // when it was first selected from bypass. The tube and diode tables
+    // referenced by the copies live in the rig and its primary head set.
+    void PrepareAlternate(int factor, bool needed, const AmpRigOptions& options)
     {
+        auto& slot = alternate[RateIndex(factor)];
         if (!needed)
         {
             slot.reset();
@@ -700,8 +694,8 @@ private:
             slot->bassAmp.reset();
         slot->load = primary.load;
         heads = slot.get();
-        options.adaptiveLeadOnlyPreamp = false;
-        PrepareHeads(ampRate, roomRate, options);
+        const int effective = options.adaptiveLeadOnlyPreamp ? 2 : factor;
+        PrepareHeads(effective * roomRateHz, roomRateHz, options);
         heads = &primary;
     }
 
@@ -709,7 +703,8 @@ private:
     // The destination may contain old audio or a different cabinet load.
     void SelectRate(int factor) noexcept
     {
-        heads = factor == 1 ? &primary : (factor == 2 ? twice.get() : fourTimes.get());
+        auto& slot = alternate[RateIndex(factor)];
+        heads = slot ? slot.get() : &primary;
         if (heads->load != ampCabinet)
             SetHeadLoad();
         ResetAmp();
@@ -1250,7 +1245,7 @@ private:
     tubes::TriodeModel inverterTube, preampTube, studioPreampTube, rockDriverTube;
     tubes::PentodeModel powerTubes, powerTubesQuad, powerTubesEL34, powerTubes6550;
     HeadSet primary;
-    std::unique_ptr<HeadSet> twice, fourTimes;
+    std::unique_ptr<HeadSet> alternate[3];
     HeadSet* heads = &primary;
     Amp amp = Amp::HotRod, nextAmp = Amp::HotRod;
     int activeChannel = 0;

@@ -209,6 +209,17 @@ public:
         fresh = true;
         Apply(true);
         Reset();
+        // Pre-settle only the other reachable rates. The adaptive 1x
+        // guitar path needs a distinct circuit even when Lead runs at 2x.
+        const int maximum = ResolveOversampling(4, rate);
+        for (int f = 1; f <= 4; f *= 2)
+        {
+            const bool needed = f != factor && f <= maximum;
+            const auto opts = RigOptions(f);
+            rig.PrepareAlternate(f, needed, opts);
+            if (dual)
+                dual->rig.PrepareAlternate(f, needed, opts);
+        }
     }
 
     void Reset() noexcept
@@ -1161,14 +1172,14 @@ private:
         return a == Amp::HotRod || a == Amp::BritishCrunch || a == Amp::CaliforniaLead;
     }
 
-    bool AdaptiveLeadActive() const noexcept
+    bool AdaptiveLeadActive(int requestedFactor) const noexcept
     {
-        return config.hybridPowerAmpRate && config.adaptiveLeadPreamp && factor == 1 && rate < 88200.0;
+        return config.hybridPowerAmpRate && config.adaptiveLeadPreamp && requestedFactor == 1 && rate < 88200.0;
     }
 
     int EffectivePreampFactor(Amp a) const noexcept
     {
-        if (IsGuitarAmp(a) && AdaptiveLeadActive())
+        if (IsGuitarAmp(a) && AdaptiveLeadActive(factor))
             return (a == Amp::CaliforniaLead) ? 2 : 1;
         return factor;
     }
@@ -1187,23 +1198,24 @@ private:
             dual->ClearResamplers();
     }
 
-    void PrepareRig()
+    AmpRigOptions RigOptions(int requestedFactor) const noexcept
     {
         AmpRigOptions opts;
         opts.guitarPowerAmpMode = config.fastPowerAmp ? amps::PowerAmpMode::FastImplicit
                                                       : amps::PowerAmpMode::FullCircuit;
         opts.powerAmpAtRoomRate = config.hybridPowerAmpRate;
+        opts.adaptiveLeadOnlyPreamp = AdaptiveLeadActive(requestedFactor);
         opts.buildBassAmps = config.buildBassAmps;
-        // Settle each reachable clock once, before the first callback. The
-        // adaptive 1x mode has its own circuit even when Lead runs at 2x.
-        opts.adaptiveLeadOnlyPreamp = config.hybridPowerAmpRate && config.adaptiveLeadPreamp && rate < 88200.0;
-        const double initialRate = opts.adaptiveLeadOnlyPreamp ? 2.0 * rate : rate;
-        const int maxFactor = ResolveOversampling(4, rate);
-        rig.PrepareRates(initialRate, rate, opts, maxFactor);
+        return opts;
+    }
+
+    void PrepareRig()
+    {
+        const auto opts = RigOptions(factor);
+        const double ampRate = (opts.adaptiveLeadOnlyPreamp ? 2 : factor) * rate;
+        rig.Prepare(ampRate, rate, opts);
         if (dual)
-            dual->rig.PrepareRates(initialRate, rate, opts, maxFactor);
-        if (factor != 1)
-            SelectRigRate();
+            dual->rig.Prepare(ampRate, rate, opts);
     }
 
     void SelectRigRate() noexcept
