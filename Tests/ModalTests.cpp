@@ -5,12 +5,15 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Modal/BridgeMatrix.h"
+#include "ProtocodusDSP/Modal/ForceMomentBank.h"
 #include "ProtocodusDSP/Modal/ModalBank.h"
 #include "ProtocodusDSP/Modal/StringBody.h"
 
 #include <array>
 #include <cmath>
+#include <complex>
 #include <cstddef>
 #include <memory>
 #include <vector>
@@ -18,6 +21,120 @@
 using namespace protocodus::dsp::modal;
 
 namespace {
+
+// Compare the packed renderer with independent complex poles. The first
+// bank has a partial tail, followed by padding and a second bank. Switch
+// previously muted residues on without losing the underlying oscillation.
+template <WideResidueOrder Order>
+void ForceMomentModes(ForceMomentTier tier)
+{
+    using Bank = ForceMomentBank<43, Order>;
+    static_assert(alignof(Bank) <= 8 && Bank::capacity == 44);
+    std::array<ForceMomentMode, 43> modes {};
+    std::array<bool, Bank::groups> heard {};
+    heard.fill(true);
+    heard[6] = heard[7] = false;
+    for (std::size_t i = 0; i < modes.size(); ++i)
+    {
+        auto& m = modes[i];
+        m.poleReal = 0.625f;
+        m.poleImaginary = 0.125f + i * 0.0078125f;
+        if ((i >= 16 && i < 21) || !heard[i / 4])
+            continue;
+        m.leftReal = m.rightMomentReal = 0.0625f;
+        m.leftImaginary = -0.25f;
+        m.rightImaginary = 0.125f;
+        m.leftMomentReal = -0.125f;
+        m.leftMomentImaginary = 0.1875f;
+        m.rightReal = 0.03125f;
+        m.rightMomentImaginary = -0.25f;
+    }
+
+    Bank bank;
+    bank.Load(modes, 100, 21, heard);
+    CHECK(bank.IsQuiet() && bank.count == 43 && bank.ordered == 21);
+    CHECK(bank.groupKind[0] == Bank::soundingGroup && bank.runEnd[0] == 4);
+    CHECK(bank.groupKind[4] == Bank::restingGroup && bank.runEnd[4] == 6);
+    CHECK(bank.groupKind[6] == Bank::unheardGroup && bank.runEnd[6] == 8);
+    CHECK(bank.groupKind[8] == Bank::soundingGroup && bank.runEnd[8] == 11);
+
+    using Complex = std::complex<double>;
+    std::array<Complex, 43> forces {}, moments {};
+    for (int step = 0; step < 300; ++step)
+    {
+        if (step == 33)
+        {
+            CHECK(bank.real[16] != 0.0f && bank.momentReal[20] != 0.0f);
+            CHECK(bank.real[24] == 0.0f && bank.momentReal[28] == 0.0f);
+            modes[16].leftReal = 1.0f;
+            modes[20].rightMomentImaginary = 1.0f;
+            bank.Load(modes, 43, 21, heard);
+        }
+        const float force = static_cast<float>(std::sin(0.047 * step));
+        const float moment = static_cast<float>(std::cos(0.13 * step));
+        double left = 0.0, right = 0.0;
+        for (std::size_t i = 0; i < modes.size(); ++i)
+        {
+            if ((i >= 21 && i < 24) || !heard[i / 4])
+                continue;
+            const auto& m = modes[i];
+            const Complex pole(m.poleReal, m.poleImaginary);
+            forces[i] = pole * forces[i] + static_cast<double>(force);
+            moments[i] = pole * moments[i] + static_cast<double>(moment);
+            left += std::real(Complex(m.leftReal, m.leftImaginary) * forces[i]
+                              + Complex(m.leftMomentReal, m.leftMomentImaginary) * moments[i]);
+            right += std::real(Complex(m.rightReal, m.rightImaginary) * forces[i]
+                               + Complex(m.rightMomentReal, m.rightMomentImaginary) * moments[i]);
+        }
+        const auto output = bank.Render(force, moment, tier);
+        CHECK(std::abs(output.left - 2.0 * left) < 1.0e-5);
+        CHECK(std::abs(output.right - 2.0 * right) < 1.0e-5);
+    }
+    CHECK(!bank.IsQuiet());
+    bank.Clear();
+    CHECK(bank.IsQuiet() && bank.flushPhase == 0);
+    for (auto& m : modes)
+        m = {};
+    modes[0].poleReal = 1.0f;
+    modes[0].leftReal = 1.0f;
+    bank.Load(modes, 1, 1, {});
+    bank.Render(0.5e-30f, 1.0e-30f, tier);
+    for (int step = 1; step < Bank::flushPeriod; ++step)
+    {
+        CHECK(bank.real[0] != 0.0f);
+        bank.Render(0.0f, 0.0f, tier);
+    }
+    CHECK(bank.real[0] == 0.0f && bank.momentReal[0] == 1.0e-30f);
+    bank.Load(modes, -1, 20, {});
+    CHECK(bank.count == 0 && bank.ordered == 0 && bank.IsQuiet());
+
+    // Cancellation makes the choice of eight-lane residue order observable.
+    for (auto& m : modes)
+        m.leftImaginary = 1.0f;
+    modes[0].leftReal = 0x1p26f;
+    modes[8].leftReal = -0x1p26f;
+    modes[8].leftMomentReal = 1.0f;
+    bank.Load(modes, 16, 16, {});
+    const auto sample = bank.Render(0.5f, 0.5f, tier);
+    const bool terms = tier != ForceMomentTier::Baseline && Order == WideResidueOrder::Terms;
+    CHECK(sample.left == (terms ? 1.0f : 0.0f));
+}
+
+void ForceMomentTiers()
+{
+    using namespace protocodus::dsp;
+    const auto check = [](ForceMomentTier tier) {
+        ForceMomentModes<WideResidueOrder::Contribution>(tier);
+        ForceMomentModes<WideResidueOrder::Terms>(tier);
+    };
+    check(ForceMomentTier::Baseline);
+#if !defined(PROTOCODUSDSP_SCALAR_LANES)
+    if (math::HasAvx2())
+        check(ForceMomentTier::Avx2);
+    if (math::HasAvx2Fma())
+        check(ForceMomentTier::Avx2Fma);
+#endif
+}
 
 constexpr double kPi = 3.14159265358979323846;
 
@@ -600,6 +717,7 @@ void StrikeDriveExcitationAndAvx2Parity()
 
 int main()
 {
+    ForceMomentTiers();
     ModalBankMatchesScalarReference<4>();
     ModalBankMatchesScalarReference<8>();
     RunModesPreciseEliminatesPreloadDeadband();

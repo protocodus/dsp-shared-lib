@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.67.0`)
+# Protocodus DSP Catalog (`v0.68.0`)
 
-Reference guide for choosing, placing, and integrating the 92 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 93 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -160,6 +160,7 @@ Reference guide for choosing, placing, and integrating the 92 headers across 19 
 | Sliding fingertip excitation for plain or wound strings | `Oscillators/StringRub.h` | `StringRub` |
 | SoA `lanes=4/8` SIMD modal resonator bank with AVX2/FMA3 dispatch, 4-ch quadrature, `RunModesPrecise`, `GroupKind` run-skipping, phase-preserving retune, and rate-invariant gain | `Modal/ModalBank.h` | `ModalBank<MaxModes, Lanes, MaxCoordinates, Outputs>`, `GroupKind`, `ResonatorDenominatorAt`, `RateInvariantResonatorGain`, `ModalResonatorPoles` |
 | Solve a loaded bridge junction and apply its stored columns | `Modal/BridgeMatrix.h` | `BridgeMatrix`, `BridgeProducts` |
+| Project two mechanical drives through complex poles onto stereo outputs | `Modal/ForceMomentBank.h` | `ForceMomentMode`, `ForceMomentBank`, `ForceMomentTier`, `WideResidueOrder` |
 | Retune the A0 and T1 modes from box geometry and top material | `Modal/StringBody.h` | `BodyGeometry`, `MorphStringBody`, `BodyShapeMorph`, `NearestModeDetune`, `PlayerLoadedQ` |
 
 ---
