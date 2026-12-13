@@ -1,4 +1,4 @@
-# Protocodus DSP (`v0.88.0`)
+# Protocodus DSP (`v0.89.0`)
 
 > Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 101 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
@@ -76,7 +76,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Filters/Repluck.h`: `RepluckCycle` projects a moving wave onto displacement and velocity constraints and measures and adds a new release. `RepluckGain` limits positive interference.
   - `Filters/SecondOrderAllpass.h`: `SecondOrderAllpass<T>` (`float`, `double`, `Float2`, `Double2`, exact `H(1) = 1`), `ProcessPair` (`MulAdd` `Double2`), `SecondOrderAllpassCoefficients`, `SecondOrderAllpassBasis`, `SecondOrderAllpassPhase`.
   - `Filters/StereoContour.h`: `StereoContour<N>` cascades EQ sections with double state and float stage boundaries. Write `coefficients` with `DesignContour` (peak or shelf, A = 10^(dB/40)) or `kFlatContour`, then call `UpdateActiveSections`. A flat section with a tail keeps running until a later update. `Clear` resets only the state.
-  - `Filters/WaveguideLine.h` solves a fixed-frequency line delay (`WaveguideLineTuning`, `WaveguideLineTap`) and handles first-trip waves and bounded clears in caller-owned rings (`WaveguideHistory`).
+  - `Filters/WaveguideLine.h` solves a fixed-frequency line delay (`WaveguideLineTuning`, `WaveguideLineTap`) and handles first-trip waves and bounded clears in caller-owned rings (`WaveguideHistory`). Its `EnergySum`, `ResizeEnergyWindow` and `PushEnergy` follow the current string period in an external ring of squared velocities.
   - `Filters/WaveguideSplit.h`: `WaveguideSplit<Capacity, LeftOffset>` steers the integer and fractional delays of a two-rail string through bends and glides. Advance once per sample and reflect once per plane.
   - `Filters/WaveguideStorage.h`: `ActiveDelayHistory` stores a rate-sized power-of-two prefix. `WaveguideTravel` shares a circular input between fixed direct and reflected Thiran taps. `WaveguideArrivals` copies, clears or hands off pending contact packets in at most two spans per plane.
   - `Filters/WaveguideDesign.h` fits three decay times and winding loss (`DesignWaveguideLoss`) and stiff-string partials (`FitWaveguideDispersion`).

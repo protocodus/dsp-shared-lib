@@ -372,6 +372,7 @@ C library on this machine.
 | 0.86.0 | Share hand damping and evaluate string loop gains with common filter rotations. |
 | 0.87.0 | Retain delayed pick and legato arrivals together across repeated plucks. |
 | 0.88.0 | Accumulate bridge and piezo loads from both string planes and preserve the load while the body rings. |
+| 0.89.0 | Track one period of string energy as bends and glides change the pitch. |
 
 ## References
 
