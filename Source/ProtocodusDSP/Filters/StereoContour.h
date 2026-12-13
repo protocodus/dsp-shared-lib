@@ -122,7 +122,7 @@ struct StereoContour
             auto& sl = stateLeft[slot];
             auto& sr = stateRight[slot];
             BiquadPair section;
-            section.SetBoth({ c[0], c[1], c[2], c[3], c[4] });
+            section.SetBoth(c[0], c[1], c[2], c[3], c[4]);
             section.z1 = Double2::Of(sl[0], sr[0]);
             section.z2 = Double2::Of(sl[1], sr[1]);
             const Double2 result = section.ProcessWithFloor(signal, 1.0e-30);

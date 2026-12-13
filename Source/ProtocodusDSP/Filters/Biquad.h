@@ -156,10 +156,20 @@ struct BiquadPair
         a2.v[lane] = f.a2;
     }
 
+    // A compact coefficient bank can load both lanes directly without
+    // materialising a temporary section and its unused delays.
+    void SetBoth(double b0In, double b1In, double b2In, double a1In, double a2In) noexcept
+    {
+        b0 = math::Double2::Splat(b0In);
+        b1 = math::Double2::Splat(b1In);
+        b2 = math::Double2::Splat(b2In);
+        a1 = math::Double2::Splat(a1In);
+        a2 = math::Double2::Splat(a2In);
+    }
+
     void SetBoth(const Biquad& f) noexcept
     {
-        Set(0, f);
-        Set(1, f);
+        SetBoth(f.b0, f.b1, f.b2, f.a1, f.a2);
     }
 
     void Retune(int lane, const Biquad& f) noexcept

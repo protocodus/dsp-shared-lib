@@ -54,6 +54,23 @@ namespace {
 constexpr double kRate = 48000.0;
 constexpr double kPi = 3.14159265358979323846;
 
+void BiquadPairSetBothPreservesHistory()
+{
+    using math::Double2;
+    filters::BiquadPair pair;
+    pair.z1 = Double2::Of(0.25, 0.5);
+    pair.z2 = Double2::Of(-0.2, 0.6);
+    const Biquad c { 1.1, 0.7, -0.5, 0.3, 0.4 };
+    pair.SetBoth(c);
+    for (int lane = 0; lane < 2; ++lane)
+    {
+        CHECK(pair.b0[lane] == c.b0 && pair.b1[lane] == c.b1 && pair.b2[lane] == c.b2);
+        CHECK(pair.a1[lane] == c.a1 && pair.a2[lane] == c.a2);
+    }
+    CHECK(pair.z1[0] == 0.25 && pair.z1[1] == 0.5);
+    CHECK(pair.z2[0] == -0.2 && pair.z2[1] == 0.6);
+}
+
 void BiquadPairCustomStateFloor()
 {
     using math::Double2;
@@ -4307,6 +4324,7 @@ void Wave1FilterExtensions()
 
 int main()
 {
+    BiquadPairSetBothPreservesHistory();
     BiquadPairCustomStateFloor();
     StereoContourRetunesAndFloatBoundaries();
     OrificePressureAndFlow();

@@ -345,6 +345,7 @@ C library on this machine.
 | 0.68.1 | Allow a stereo biquad to flush its two states once at a caller-selected floor. |
 | 0.69.0 | Sparse stereo EQ for fitted contours with float stage boundaries, double state and tail-preserving retunes. |
 | 0.70.0 | Shared unity-DC loss history for moving waveguide coefficients and partial first traversals. |
+| 0.70.1 | Initialize both biquad coefficient lanes in one write per vector to avoid a GCC partial-write diagnostic. |
 
 ## References
 
