@@ -1413,6 +1413,62 @@ void WaveguideLineTuningAndTap()
     }
 }
 
+void WaveguideEnergyWindow()
+{
+    using History = filters::WaveguideHistory<16>;
+    // Compare every change of length at every wrap position with a linear
+    // history. Binary fractions keep the reference sums exact.
+    for (int cursor = 0; cursor < 16; ++cursor)
+    for (int initial = 1; initial <= 16; ++initial)
+    for (int target = 1; target <= 16; ++target)
+    {
+        std::array<float, 18> ring {};
+        ring[16] = ring[17] = -1.0f;
+        std::array<float, 16> recent {};
+        for (int i = 0; i < 16; ++i)
+            ring[(cursor + 15 - i) % 16] = recent[i] = (i + 1) * 0.125f;
+        const auto reference = [&](int count)
+        {
+            double total = 0.0;
+            for (int i = 0; i < count; ++i)
+                total += recent[i];
+            return total;
+        };
+        int write = cursor, window = initial;
+        double sum = History::EnergySum(ring.data(), write, window);
+        CHECK(sum == reference(initial));
+        History::ResizeEnergyWindow(ring.data(), write, target, window, sum);
+        CHECK(window == target && sum == reference(target));
+        for (int i = 0; i < 19; ++i)
+        {
+            const float square = (i % 7) * 0.25f;
+            for (int j = 15; j > 0; --j)
+                recent[j] = recent[j - 1];
+            recent[0] = square;
+            History::PushEnergy(ring.data(), write, window, sum, square);
+            CHECK(write == (cursor + i + 1) % 16 && sum == reference(target));
+        }
+        History::ResizeEnergyWindow(ring.data(), write, initial, window, sum);
+        CHECK(sum == reference(initial) && ring[16] == -1.0f && ring[17] == -1.0f);
+    }
+
+    // Losing a small term beside a large one can leave a negative residue.
+    // Clamp each subtraction and keep add-before-subtract rounding.
+    std::array<float, 16> ring {};
+    int write = 0, window = 2;
+    ring[14] = 1.0f;
+    double sum = 1.0 - 0x1p-53;
+    History::ResizeEnergyWindow(ring.data(), write, 1, window, sum);
+    CHECK(sum == 0.0);
+    ring[15] = 1.0f;
+    sum = 1.0;
+    History::PushEnergy(ring.data(), write, window, sum, 0x1p-54f);
+    CHECK(sum == 0.0 && ring[0] == 0x1p-54f);
+    sum = 0.0;
+    History::PushEnergy(ring.data(), write, window, sum, 0.0f);
+    CHECK(sum == 0.0);
+}
+
 void WaveguideHistoryWrapAndOverlap()
 {
     using History = filters::WaveguideHistory<16>;
@@ -4794,6 +4850,7 @@ int main()
     StringFilterResponse();
     StagedStringDispersion();
     WaveguideLineTuningAndTap();
+    WaveguideEnergyWindow();
     WaveguideHistoryWrapAndOverlap();
     TptCornerAndState<float>();
     TptCornerAndState<double>();

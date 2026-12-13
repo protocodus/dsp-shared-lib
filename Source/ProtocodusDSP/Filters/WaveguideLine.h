@@ -117,6 +117,44 @@ struct WaveguideHistory
         return count > 0 ? wave[0] - mean : 0.0;
     }
 
+    // One period of squared wave velocity, newest sample first. The next
+    // write is in [0, Capacity), both window lengths in [1, Capacity].
+    // Rebuild after a pluck or any other direct edits to the history.
+    static double EnergySum(const float* squares, int write, int window) noexcept
+    {
+        double sum = 0.0;
+        for (int k = 1; k <= window; ++k)
+            sum += squares[(write - k) & (Capacity - 1)];
+        return sum;
+    }
+
+    // Follow pitch changes by updating only the trailing edge. The caller
+    // keeps history valid through the longest period it may request.
+    static void ResizeEnergyWindow(const float* squares, int write, int target,
+                                   int& window, double& sum) noexcept
+    {
+        while (window < target)
+        {
+            ++window;
+            sum += squares[(write - window) & (Capacity - 1)];
+        }
+        while (window > target)
+        {
+            sum = std::max(0.0, sum - squares[(write - window) & (Capacity - 1)]);
+            --window;
+        }
+    }
+
+    // The instrument applies its own silence floor before passing square.
+    // Read before replacing the slot, including at a full-ring period.
+    static void PushEnergy(float* squares, int& write, int window, double& sum, float square) noexcept
+    {
+        const float leaving = squares[(write - window) & (Capacity - 1)];
+        sum = std::max(0.0, sum + static_cast<double>(square) - leaving);
+        squares[write] = square;
+        write = (write + 1) & (Capacity - 1);
+    }
+
     // The line writer advances the shared cursor after both reads.
     static float Consume(float* pending, int write, int& pendingAhead) noexcept
     {
