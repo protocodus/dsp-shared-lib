@@ -341,6 +341,7 @@ C library on this machine.
 | 0.66.1 | Keep the highest SplitMix64 midpoint inside the open interval for uniform and bipolar noise. |
 | 0.67.0 | Shared one-word xorshift noise with exact double scaling and three-draw sums. |
 | 0.68.0 | Shared complex modal bank with force and moment drives, stereo residues, retained muted modes and ordered AVX2 reductions. |
+| 0.68.1 | Allow a stereo biquad to flush its two states once at a caller-selected floor. |
 
 ## References
 
