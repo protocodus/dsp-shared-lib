@@ -1,4 +1,4 @@
-# Protocodus DSP Catalog (`v0.76.1`)
+# Protocodus DSP Catalog (`v0.77.0`)
 
 Reference guide for choosing, placing, and integrating the 99 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
@@ -57,6 +57,7 @@ Reference guide for choosing, placing, and integrating the 99 headers across 19 
 | Evaluate string loss and dispersion on a tuning grid | `Filters/StringFilterResponse.h` | `StringFilterResponse`, `StringAllpassPhase` |
 | Keep pitch through loss, read and dispersion changes | `Filters/StringLoopTuning.h` | `StringLoopLoss`, `StringAllpasses`, `StringLoopTuning` |
 | Fit a Thiran delay and one pole pair at three phase anchors | `Filters/StringDispersion.h` | `StringDispersionCollocation(omega0, maxDelay, omega, fixedLag).Refine(fit)` updates the delay, decay ratio and pole ratio. Frequencies are radians per sample. Keep the unwrapped upper anchor at low rates. |
+| Jointly tune a Thiran delay and selected allpass pairs | `Filters/StringDispersion.h` | `RefineThiranDispersion<Order, Capacity>` fits the delay and `(Order - 1) / 2` pole pairs. Supply a partial evaluator for `DispersionFitPass` and choose the existing calibration’s `DispersionPull` rounding. |
 | Choose dispersion order for a stiff string | `Filters/StringDispersion.h` | `DesignStringDispersion` searches first-order stages, then adds pole pairs for longer strings and retries at maximum order when needed. `StringDispersionOptions` holds product-specific bounds and initial frequencies. |
 | Fit a stiff-string cascade at setup | `Filters/StringDispersion.h` | `SearchFirstOrderDispersion` returns the fewest stages within tolerance, the best feasible alternative or infinite error. Pass `FitStringDispersion` the starting coefficient, radius/angle pairs and a `DispersionBoundary` policy. A false return means the seed was invalid. Check the final cents before accepting a design. |
 | Waveguide string HF bending & constant-angle/viscous loss sections with exact `H(1) = 1` | `Filters/StringLoss.h` | `LossSectionDesign`, `DesignBendingLoss`, `DesignConstantLoss` (optional `viscous`), `UnitDcState` (moving coefficients, `Take` and `TakePair` return the loss), `UnitDcSection<T>`, `ProcessPair` |

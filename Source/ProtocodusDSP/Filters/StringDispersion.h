@@ -486,6 +486,159 @@ inline StringDispersionDesign DesignStringDispersion(double fundamental, double 
     return best;
 }
 
+// Fit a Thiran read and one or more allpass pairs to weighted partial
+// errors. The model owns the partials, lag, weights and phase derivatives.
+// A trial requests only errors (null Jacobian). After acceptance the errors
+// already contain that trial, so a model can update just the Jacobian.
+enum class DispersionFitPass { Initial, Trial, Accepted };
+
+// Equivalent relative penalties can round differently near convergence.
+// Preserve the calibration's order of operations when comparing costs.
+enum class DispersionPull { PreScaled, DivideLast };
+
+namespace detail {
+
+// Keep the reduction independent of the model's buffer capacity. Inlining
+// a small fixed bound into Clang's reduction can switch the combination of
+// vector products and scalar FMAs and change which trial is accepted.
+template <int Order, int Capacity, DispersionPull Pull, int Values, class Evaluate>
+#if defined(__clang__)
+__attribute__((noinline))
+#endif
+inline void FitThiranPartials(double (&x)[Values], int count, double omega0,
+                              int delayCapacity, double pull, Evaluate& evaluate) noexcept
+{
+    double start[Order] {};
+    double scale[Order] {};
+    for (int i = 1; i < Order; ++i)
+    {
+        start[i] = x[i];
+        scale[i] = pull / start[i];
+    }
+
+    const double maxDecay = Order == 3 ? 40.0 : std::min(100.0, 4.0 / omega0);
+    const double maxPole = Order == 3 ? 20.0 : 0.95 * math::kPi / omega0;
+    const auto cost = [&](const double* errors, const double* values) {
+        double sum = 0.0;
+        for (int i = 0; i < count; ++i)
+            sum += errors[i] * errors[i];
+        for (int i = 1; i < Order; ++i)
+        {
+            const double delta = values[i] - start[i];
+            const double offset = Pull == DispersionPull::DivideLast
+                ? pull * delta / start[i] : scale[i] * delta;
+            sum += offset * offset;
+        }
+        return sum;
+    };
+
+    // Hold the integer tap fixed during a damped solve. If the delay moved
+    // across a tap boundary, evaluate the new read before fitting again.
+    constexpr int iterations = Order == 3 ? 60 : 8;
+    for (int round = 0; round < 4; ++round)
+    {
+        const int anchor = Thiran2DelayAnchor(x[0]);
+        double errors[Capacity] {};
+        double jacobian[Capacity][Order] {};
+        evaluate(x, anchor, errors, jacobian, DispersionFitPass::Initial);
+        double current = cost(errors, x);
+        double damping = 1.0e-4;
+        for (int iteration = 0; iteration < iterations; ++iteration)
+        {
+            // Form J^T J once per accepted step, retaining the per-partial
+            // summation order. Retry with different damping on rejection.
+            double normal[Order][Order] {};
+            double gradient[Order] {};
+            for (int row = 0; row < Order; ++row)
+            {
+                for (int column = 0; column <= row; ++column)
+                {
+                    for (int i = 0; i < count; ++i)
+                        normal[row][column] += jacobian[i][row] * jacobian[i][column];
+                    normal[column][row] = normal[row][column];
+                }
+                for (int i = 0; i < count; ++i)
+                    gradient[row] -= jacobian[i][row] * errors[i];
+                normal[row][row] += scale[row] * scale[row];
+                if (row > 0)
+                    gradient[row] -= scale[row] * scale[row] * (x[row] - start[row]);
+            }
+
+            double improvement = 0.0;
+            for (int attempt = 0; attempt < 10; ++attempt)
+            {
+                double damped[Order][Order] {};
+                for (int row = 0; row < Order; ++row)
+                    for (int column = 0; column < Order; ++column)
+                        damped[row][column] = normal[row][column]
+                            + (row == column ? damping * normal[row][row] + 1.0e-15 : 0.0);
+                double step[Order] {};
+                if (!math::SolveLinearSystem(damped, gradient, step, 1.0e-13))
+                {
+                    damping *= 8.0;
+                    continue;
+                }
+                double trial[Values] {};
+                std::copy(x, x + Values, trial);
+                for (int i = 0; i < Order; ++i)
+                    trial[i] += step[i];
+                trial[0] = std::clamp(trial[0], 3.0, static_cast<double>(delayCapacity - 3));
+                for (int i = 1; i < Order; i += 2)
+                {
+                    trial[i] = std::clamp(trial[i], 0.1, maxDecay);
+                    trial[i + 1] = std::clamp(trial[i + 1], 0.05, maxPole);
+                }
+                double next[Capacity] {};
+                evaluate(trial, anchor, next, nullptr, DispersionFitPass::Trial);
+                const double candidate = cost(next, trial);
+                if (candidate < current)
+                {
+                    improvement = (current - candidate) / current;
+                    std::copy(trial, trial + Order, x);
+                    std::copy(next, next + count, errors);
+                    current = candidate;
+                    damping = std::max(damping * 0.2, 1.0e-12);
+                    break;
+                }
+                damping *= 8.0;
+            }
+            if (improvement < 1.0e-10 || iteration + 1 == iterations)
+                break;
+            evaluate(x, anchor, errors, jacobian, DispersionFitPass::Accepted);
+        }
+        if (Thiran2DelayAnchor(x[0]) == anchor)
+            break;
+    }
+}
+
+} // namespace detail
+
+// x = { delay in samples, decay ratio, pole ratio, ... }. Vary the first
+// Order entries and leave the remaining sections fixed. The delay must
+// have room for the Thiran read at both ends of the line. Positive seeds
+// and pull keep the fit close to its starting ratios through bends.
+// Call evaluate(values, tap, errors, jacobian, pass). Initial requests
+// count weighted errors and their derivatives. Trial requests only errors.
+// Accepted reuses those errors and requests derivatives at the new values.
+// Invalid counts, rates, bounds or seeds leave the design unchanged.
+// No dynamic storage. Each solve is bounded even for a rejected trial.
+template <int Order, int Capacity, DispersionPull Pull = DispersionPull::PreScaled,
+          int Values, class Evaluate>
+inline void RefineThiranDispersion(double (&x)[Values], int count, double omega0,
+                                   int delayCapacity, double pull, Evaluate evaluate) noexcept
+{
+    static_assert(Order >= 3 && Order % 2 == 1 && Order <= Values && Capacity > 0);
+    if (count < 1 || count > Capacity || delayCapacity < 6
+        || !(omega0 > 0.0 && omega0 < math::kPi) || !(pull >= 0.0 && math::IsFinite(pull))
+        || !(x[0] >= 3.0 && x[0] <= delayCapacity - 3))
+        return;
+    for (int i = 1; i < Order; ++i)
+        if (!(x[i] > 0.0 && math::IsFinite(x[i])))
+            return;
+    detail::FitThiranPartials<Order, Capacity, Pull>(
+        x, count, omega0, delayCapacity, pull, evaluate);
+}
+
 // Match the loop phase at three frequencies with a Thiran read and one
 // dispersive allpass. fixedLag is the remaining filter lag less the target
 // phase at each point, in radians. Reuse this setup for different seeds.

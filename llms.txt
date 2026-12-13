@@ -1,4 +1,4 @@
-# Protocodus DSP (`v0.76.1`)
+# Protocodus DSP (`v0.77.0`)
 
 > Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 99 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
@@ -83,7 +83,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Filters/WaveguideBridge.h`: `WaveguideBridge` reflects both planes with a DC bleed. Call `Reflect` before moving the fret and `AdvanceStretch` afterwards. `Remeasure` forces a fresh period sum on the next excitation.
   - `Filters/WaveguideContact.h`: `WaveguideContact` gathers a fractional pair, scatters incoming velocity with passive memory and distributes the reaction through the adjoint taps.
   - `Filters/WaveguideTap.h`: `WaveguideTap<4>::Lagrange3` fits a fractional point. `ReadPair` applies a four- or eight-weight aperture to both planes. Supply the right and left origins separately.
-  - `Filters/StringDispersion.h` provides `DesignStringDispersion` for staged order selection and refinement, plus `SearchFirstOrderDispersion`, `StringDispersionErrors` and `FitStringDispersion`. `StringDispersionCollocation` caches three anchor frequencies for a single allpass and a Thiran read. The caller sets the partial count, delay reserve, pole seeds, boundary policy and acceptance criteria.
+  - `Filters/StringDispersion.h` provides `DesignStringDispersion` for staged order selection and refinement, plus `SearchFirstOrderDispersion`, `StringDispersionErrors` and `FitStringDispersion`. `StringDispersionCollocation` caches three anchor frequencies for a single allpass and a Thiran read. `RefineThiranDispersion` fits delay and pole pairs to a caller-supplied partial model with bounded damping retries and tap reselection. The caller sets the partial count, delay reserve, pole seeds, boundary policy and acceptance criteria.
   - `Filters/StringFilterResponse.h`: `StringFilterResponse(omega)` reuses unit-circle values for both loss sections, repeated first-order stages and pole pairs. `Lag` supports denominator and transfer phase conventions.
   - `Filters/StringLoopTuning.h`: `StringLoopTuning` reuses a loss phase and allpass basis for fixed-section `Delay` and three-point `Collocate`. `StringLoopLoss` keeps reference- and host-rate filters distinct.
   - `Filters/StringLoss.h`: `LossSectionDesign`, `StretchedPartial`, `BendingLossRate`, `DesignBendingLoss`, `DesignConstantLoss` (optional `viscous`), `UnitDcState` (moving coefficients, `Take` and `TakePair` return the loss), `UnitDcSection<T>`, `ProcessPair` (`MulAdd`/`MulSub` `Double2`).
