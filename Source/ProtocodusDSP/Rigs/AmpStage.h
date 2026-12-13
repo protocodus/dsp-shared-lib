@@ -267,9 +267,7 @@ public:
         coneMix = {};
         cabMix = 0.0;
         coneWake = 1.0;
-        mixerNow = current.mixer;
-        parallel = current.mixer.enabled ? 1.0 : 0.0;
-        follow = current.mixer.followChain ? 1.0 : 0.0;
+        primeOutputs = true;
         ampBlendNow = current.ampBlend;
         cabBlendNow = current.cabBlend;
         ampDrySign = TargetAmpDrySign();
@@ -367,6 +365,7 @@ public:
     {
         if (!input || !left || !right || samples <= 0)
             return;
+        PrimeOutputs();
         if (!Engaged())
         {
             if (controlsMoving)
@@ -474,6 +473,7 @@ public:
             Process(inL, outL, outR, samples, left);
             return;
         }
+        PrimeOutputs();
         if (!Engaged())
         {
             if (controlsMoving)
@@ -944,14 +944,32 @@ private:
 
     bool WetOnly(double cab, double amp) const noexcept
     {
-        return cab >= 1.0 && amp >= 1.0 && !current.mixer.enabled && parallel == 0.0;
+        return cab >= 1.0 && amp >= 1.0 && !current.mixer.enabled && mixerFade == 0.0;
+    }
+
+    // The host can load the entire patch after Reset and before audio.
+    // Start on that path without fading through an unrelated routing.
+    void PrimeOutputs() noexcept
+    {
+        if (!primeOutputs)
+            return;
+        mixerNow = current.mixer;
+        mixerFade = current.mixer.enabled ? 1.0 : 0.0;
+        follow = current.mixer.followChain ? 1.0 : 0.0;
+        primeOutputs = false;
     }
 
     void AdvanceOutputs() noexcept
     {
         const auto& target = current.mixer;
-        follow = Toward(follow, target.followChain ? 1.0 : 0.0, mixStep);
-        parallel = Toward(parallel, target.enabled ? 1.0 : 0.0, mixStep);
+        // During a legacy transition, fade only between the two audible
+        // routes. Simultaneously moving follow would add a third signal.
+        if (target.enabled)
+        {
+            const double chain = target.followChain ? 1.0 : 0.0;
+            follow = mixerFade == 0.0 ? chain : Toward(follow, chain, mixStep);
+        }
+        mixerFade = Toward(mixerFade, target.enabled ? 1.0 : 0.0, mixStep);
         mixerNow.di = Toward(mixerNow.di, target.di, mixStep);
         mixerNow.amp = Toward(mixerNow.amp, target.amp, mixStep);
         mixerNow.cab = Toward(mixerNow.cab, target.cab, mixStep);
@@ -959,10 +977,10 @@ private:
 
     double BypassGain() noexcept
     {
-        if (!current.mixer.enabled && parallel == 0.0)
+        if (!current.mixer.enabled && mixerFade == 0.0)
             return 1.0;
         AdvanceOutputs();
-        return 1.0 + parallel * (mixerNow.di - 1.0);
+        return 1.0 + mixerFade * (mixerNow.di - 1.0);
     }
 
     float Output(double aligned, double dry, double amp, double cab) const noexcept
@@ -977,18 +995,18 @@ private:
         const double chain = (di * (1.0 - ampMix) + head) * (1.0 - cabMix) + speaker;
         const double sum = di + head + speaker;
         const double mixed = follow == 1.0 ? chain : sum + follow * (chain - sum);
-        if (parallel >= 1.0)
+        if (mixerFade >= 1.0)
             return static_cast<float>(mixed);
         const double direct = cabDrySign * (dry + AmpShare() * (amp - dry));
         const double serial = direct + CabShare() * (cab - direct);
-        if (parallel == 0.0)
+        if (mixerFade == 0.0)
             return static_cast<float>(serial);
-        return static_cast<float>(serial + parallel * (mixed - serial));
+        return static_cast<float>(serial + mixerFade * (mixed - serial));
     }
 
     void AdvanceMixes() noexcept
     {
-        if (current.mixer.enabled || parallel > 0.0)
+        if (current.mixer.enabled || mixerFade > 0.0)
             AdvanceOutputs();
         const double targetAmp = current.on ? 1.0 : 0.0;
         const double targetCab = current.cabinetOn ? 1.0 : 0.0;
@@ -1564,8 +1582,9 @@ private:
     double ampMix = 0.0, cabMix = 0.0, mixStep = 0.0;
     ConeMix coneMix;
     double coneWake = 1.0;
+    bool primeOutputs = true;
     AmpOutputMixer mixerNow {};
-    double parallel = 0.0, follow = 0.0;
+    double mixerFade = 0.0, follow = 0.0;
     double ampBlendNow = 1.0, cabBlendNow = 1.0;
     double ampDrySign = 1.0, cabDrySign = 1.0;
     DryAlign dryAlign;
