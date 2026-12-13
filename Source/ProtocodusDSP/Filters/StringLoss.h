@@ -408,6 +408,83 @@ inline LossSectionDesign DesignConstantLoss(double delta, double inharmonicity,
     return DesignConstantLoss(delta, 0.0, inharmonicity, fundamental, sampleRate);
 }
 
+namespace detail {
+
+// Both forms store the last input, its first difference and two samples
+// of the signal removed from the wave. Keep the coefficients separate so a
+// moving loss law can use the incident wave to initialise a newly live pole.
+template<typename State, typename T>
+inline T TakeUnitDc(State& s, T x, T c0, T c1, T a1, T a2) noexcept
+{
+    const T difference = x - s.previousInput;
+    const T w = c0 * difference + c1 * s.previousDifference;
+    const T u = w - a1 * s.u1 - a2 * s.u2;
+    s.previousInput = x;
+    s.previousDifference = difference;
+    s.u2 = s.u1;
+    s.u1 = u;
+    return u;
+}
+
+// The fixed and travelling sections were fitted with different multiply-add
+// order. Keep the rounded product in each sum even on FMA-capable targets.
+enum class UnitDcPath { Fixed, Travelling };
+
+template<UnitDcPath Path, typename State>
+inline math::Double2 TakeUnitDcPair(State& left, State& right, math::Double2 x,
+                                   math::Double2 c0, math::Double2 c1,
+                                   math::Double2 a1, math::Double2 a2) noexcept
+{
+    using math::Double2;
+    const Double2 diff = x - Double2::Of(left.previousInput, right.previousInput);
+    const Double2 last = Double2::Of(left.previousDifference, right.previousDifference);
+    const Double2 u1 = Double2::Of(left.u1, right.u1);
+    const Double2 u2 = Double2::Of(left.u2, right.u2);
+    const Double2 w = Path == UnitDcPath::Fixed ? math::MulAdd(c1 * last, c0, diff)
+                                                : math::MulAdd(diff * c0, last, c1);
+    const Double2 u = math::MulSub(math::MulSub(w, a1, u1), a2, u2);
+    const Double2 next = Path == UnitDcPath::Fixed ? math::FlushDenormal(u) : u;
+    left.previousInput = x[0];
+    right.previousInput = x[1];
+    left.previousDifference = diff[0];
+    right.previousDifference = diff[1];
+    left.u2 = u1[0];
+    right.u2 = u1[1];
+    left.u1 = next[0];
+    right.u1 = next[1];
+    return u;
+}
+
+} // namespace detail
+
+// Difference-form loss history for per-sample coefficients. A held wave
+// loses exactly zero. Take returns the amount removed so callers can also
+// apply a fractional loss on the first traversal. The caller owns the
+// coefficient transitions and silence policy (no per-sample state floor).
+// For (g + n1 z^-1 + n2 z^-2) / A(z) with unity DC use c0 = 1-g, c1 = n2-a2.
+struct UnitDcState
+{
+    double previousInput = 0.0, previousDifference = 0.0, u1 = 0.0, u2 = 0.0;
+
+    void Reset(double heldInput = 0.0) noexcept
+    {
+        previousInput = heldInput;
+        previousDifference = u1 = u2 = 0.0;
+    }
+
+    double Take(double x, double c0, double c1, double a1, double a2) noexcept
+    {
+        return detail::TakeUnitDc(*this, x, c0, c1, a1, a2);
+    }
+
+    static math::Double2 TakePair(UnitDcState& left, UnitDcState& right, math::Double2 x,
+                                  math::Double2 c0, math::Double2 c1,
+                                  math::Double2 a1, math::Double2 a2) noexcept
+    {
+        return detail::TakeUnitDcPair<detail::UnitDcPath::Travelling>(left, right, x, c0, c1, a1, a2);
+    }
+};
+
 // Difference-form 2-pole / 2-zero loss section:
 //   y = x - (1 - z^-1)(c0 + c1 z^-1) / (1 + a1 z^-1 + a2 z^-2) x
 // Exact unity gain at DC in float, double, Float2, and Double2.
@@ -498,12 +575,7 @@ struct UnitDcSection
     {
         if (!active)
             return x;
-        const T difference = x - previousInput;
-        previousInput = x;
-        const T w = c0 * difference + c1 * previousDifference;
-        previousDifference = difference;
-        const T u = w - a1 * u1 - a2 * u2;
-        u2 = u1;
+        const T u = detail::TakeUnitDc(*this, x, c0, c1, a1, a2);
         u1 = math::FlushDenormal(u);
         return x - u;
     }
@@ -522,25 +594,7 @@ inline math::Double2 ProcessPair(UnitDcSection<double>& a, UnitDcSection<double>
     const math::Double2 c1v = math::Double2::Of(a.c1, b.c1);
     const math::Double2 a1v = math::Double2::Of(a.a1, b.a1);
     const math::Double2 a2v = math::Double2::Of(a.a2, b.a2);
-    const math::Double2 prevIn = math::Double2::Of(a.previousInput, b.previousInput);
-    const math::Double2 prevDiff = math::Double2::Of(a.previousDifference, b.previousDifference);
-    const math::Double2 u1v = math::Double2::Of(a.u1, b.u1);
-    const math::Double2 u2v = math::Double2::Of(a.u2, b.u2);
-
-    const math::Double2 diff = x - prevIn;
-    const math::Double2 w = math::MulAdd(c1v * prevDiff, c0v, diff);
-    const math::Double2 u = math::MulSub(math::MulSub(w, a1v, u1v), a2v, u2v);
-    const math::Double2 cleanU = math::FlushDenormal(u);
-
-    a.previousInput = x[0];
-    b.previousInput = x[1];
-    a.previousDifference = diff[0];
-    b.previousDifference = diff[1];
-    a.u2 = a.u1;
-    b.u2 = b.u1;
-    a.u1 = cleanU[0];
-    b.u1 = cleanU[1];
-    return x - u;
+    return x - detail::TakeUnitDcPair<detail::UnitDcPath::Fixed>(a, b, x, c0v, c1v, a1v, a2v);
 }
 
 } // namespace protocodus::dsp::filters

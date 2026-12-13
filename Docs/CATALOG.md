@@ -1,4 +1,4 @@
-# Protocodus DSP Catalog (`v0.69.0`)
+# Protocodus DSP Catalog (`v0.70.0`)
 
 Reference guide for choosing, placing, and integrating the 94 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
@@ -59,7 +59,7 @@ Reference guide for choosing, placing, and integrating the 94 headers across 19 
 | Fit a Thiran delay and one pole pair at three phase anchors | `Filters/StringDispersion.h` | `StringDispersionCollocation(omega0, maxDelay, omega, fixedLag).Refine(fit)` updates the delay, decay ratio and pole ratio. Frequencies are radians per sample. Keep the unwrapped upper anchor at low rates. |
 | Choose dispersion order for a stiff string | `Filters/StringDispersion.h` | `DesignStringDispersion` searches first-order stages, then adds pole pairs for longer strings and retries at maximum order when needed. `StringDispersionOptions` holds product-specific bounds and initial frequencies. |
 | Fit a stiff-string cascade at setup | `Filters/StringDispersion.h` | `SearchFirstOrderDispersion` returns the fewest stages within tolerance, the best feasible alternative or infinite error. Pass `FitStringDispersion` the starting coefficient, radius/angle pairs and a `DispersionBoundary` policy. A false return means the seed was invalid. Check the final cents before accepting a design. |
-| Waveguide string HF bending & constant-angle/viscous loss sections with exact `H(1) = 1` | `Filters/StringLoss.h` | `LossSectionDesign`, `DesignBendingLoss`, `DesignConstantLoss` (optional `viscous`), `UnitDcSection<T>`, `ProcessPair` |
+| Waveguide string HF bending & constant-angle/viscous loss sections with exact `H(1) = 1` | `Filters/StringLoss.h` | `LossSectionDesign`, `DesignBendingLoss`, `DesignConstantLoss` (optional `viscous`), `UnitDcState` (moving coefficients, `Take` and `TakePair` return the loss), `UnitDcSection<T>`, `ProcessPair` |
 | Split a fixed delay into a whole offset and a fractional allpass | `Filters/Thiran.h` | `ThiranDelayTap` for external history. `ThiranFractionalPair` shares two samples between two taps. Apply each whole offset in the external queue. |
 | Difference-form 1st/2nd-order Thiran maximally-flat fractional-delay allpass (`H(1) = 1`) | `Filters/Thiran.h` | `Thiran1<T>`, `Thiran2<T>`, `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, `Thiran2PhaseLag` |
 | Zero-delay topology-preserving SVF with core bands and multi-mode trapezoidal EQ sections (`float`, `double`, `Double2`, folded `TptSvfFoldedQuad`) safe for audio-rate sweeps | `Filters/TptStateVariable.h` | `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>`, `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>`, `TptSvfFoldedSection<T>`, `TptSvfFoldedQuad` |

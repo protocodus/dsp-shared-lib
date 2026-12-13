@@ -3494,6 +3494,51 @@ void WaveguideDesignMatchesDecayAndPhase()
         CHECK(filters::FitWaveguideDispersion<-950>(kRate, f, 1.0e-4, {}, 4) == 0.0f);
 }
 
+void TravellingUnitDcLoss()
+{
+    using math::Double2;
+    using filters::UnitDcState;
+    static_assert(sizeof(UnitDcState) == 4 * sizeof(double), "Only the four histories are stored");
+    UnitDcState left, right, pairL, pairR;
+    left.Reset(0.75);
+    right.Reset(-0.25);
+    for (int i = 0; i < 128; ++i)
+    {
+        const double a2 = 0.1 + 0.001 * i;
+        CHECK(left.Take(0.75, 0.25 + a2, -a2, -0.5, a2) == 0.0);
+        CHECK(right.Take(-0.25, 0.1, 0.12 - a2, -0.5, a2) == 0.0);
+    }
+    pairL = left;
+    pairR = right;
+    for (int i = 0; i < 4096; ++i)
+    {
+        const double l = std::sin(i * 0.23), r = std::cos(i * 0.53);
+        const double q = 0.1 + 0.05 * std::sin(i * 0.003);
+        const auto taken = UnitDcState::TakePair(pairL, pairR, Double2::Of(l, r),
+            Double2::Of(0.6 - q, 0.12), Double2::Of(-q, 0.06 - q),
+            Double2::Of(-0.6, -0.35), Double2::Splat(q));
+        CHECK(std::abs(taken[0] - left.Take(l, 0.6 - q, -q, -0.6, q)) < 1.0e-14);
+        CHECK(std::abs(taken[1] - right.Take(r, 0.12, 0.06 - q, -0.35, q)) < 1.0e-14);
+        CHECK(pairL.previousInput == l && pairR.previousInput == r);
+        CHECK(pairL.previousDifference == left.previousDifference);
+        CHECK(pairR.previousDifference == right.previousDifference);
+    }
+    left.Reset();
+    CHECK(left.Take(1.0, 0.6, -0.1, -0.7, 0.1) == 0.6);
+    CHECK(std::abs(left.Take(1.0, 0.6, -0.1, -0.7, 0.1) - 0.32) < 1.0e-14);
+    left.Reset(-0.5);
+    CHECK(left.Take(-0.5, 0.6, -0.1, -0.7, 0.1) == 0.0);
+    CHECK(left.Take(0.5, 1.0e-120, 0.0, 0.0, 0.0) == 1.0e-120);
+    CHECK(left.u1 == 1.0e-120);
+
+    // A configured pair still applies its own denormal floor.
+    filters::UnitDcSection<double> a, b;
+    a.active = b.active = true;
+    a.c0 = b.c0 = 1.0e-120;
+    filters::ProcessPair(a, b, Double2::Splat(1.0));
+    CHECK(a.u1 == 0.0 && b.u1 == 0.0);
+}
+
 void StringLossAndUnitDcSections()
 {
     static_assert(alignof(filters::UnitDcSection<float>) <= 8, "UnitDcSection<float> alignment > 8");
@@ -4312,6 +4357,7 @@ int main()
     StringDispersionMatchesLoopResonances();
     StringDispersionSearchAndFit();
     WaveguideDesignMatchesDecayAndPhase();
+    TravellingUnitDcLoss();
     StringLossAndUnitDcSections();
     TptSvfDouble2ParityAndIndependentLanes();
     BiquadConstSkirtAndResonatorDesigns();
