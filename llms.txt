@@ -1,4 +1,4 @@
-# Protocodus DSP (`v0.68.0`)
+# Protocodus DSP (`v0.68.1`)
 
 > Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 93 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
@@ -64,7 +64,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Filters/AnalogFilter.h`: `AnalogFilter<MaxOrder>` (continuous `b(s)/a(s)` bilinear discretizer for orders up to 3 with `matchHz` prewarp, configurable `maxNormalizedHz`, `Follow`, `Settled()`, denormal flush).
   - `Filters/AxialWave.h`: `AxialWave` designs a passive longitudinal string ring from `AxialString` and processes stretch increments. `AxialTuning` selects the phase fit near Nyquist.
   - `Filters/AxialStretch.h`: `AxialStretch::SlopeIntegral` folds a delay ring into a string with finite longitudinal travel. Keep an `AxialCellTable` per loop for held pitches. `AxialReduction` selects the order of the four-lane partial sums.
-  - `Filters/Biquad.h`: `Biquad`, `BiquadPair`, `BiquadCascade2` (`Double2` serial 2x), `BiquadCascade4` (`Float4` serial 4x) with zero-latency in-place `ProcessBlock` (~2x speedup over scalar chains), `Shape` (`HighPass`, `LowPass`, `BandPass`, `BandPassConstSkirt`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `DesignResonator`.
+  - `Filters/Biquad.h`: `Biquad`, `BiquadPair` (use `ProcessWithFloor` for a custom state threshold), `BiquadCascade2` (`Double2` serial 2x), `BiquadCascade4` (`Float4` serial 4x) with zero-latency in-place `ProcessBlock` (~2x speedup over scalar chains), `Shape` (`HighPass`, `LowPass`, `BandPass`, `BandPassConstSkirt`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `DesignResonator`.
   - `Filters/DelayLine.h`: `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `Lagrange7TapPair`, `DelayInterpolation`, `DelayLine<T, Capacity>` (`float`, `double`, `Double2`), `KaiserSincTable<Taps, Phases>`, `CrossfadeTap`.
   - `Filters/FixedDerivative.h` computes a fractional-delay difference in `FixedDerivative<MaxDelaySamples>`. Supply a rate ratio to `Process`, `ProcessAcrossRelease` or `ProcessAcrossStep`.
   - `Filters/Hilbert.h`: `AnalyticSample`, `HilbertTransformer` (17th-order elliptic halfband polyphase quadrature network).

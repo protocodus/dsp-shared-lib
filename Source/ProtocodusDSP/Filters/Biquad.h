@@ -204,9 +204,18 @@ struct BiquadPair
 
     math::Double2 Process(math::Double2 x) noexcept
     {
-        const math::Double2 y = math::MulAdd(z1, b0, x);
-        z1 = math::FlushDenormal(math::MulSub(math::MulAdd(z2, b1, x), a1, y));
-        z2 = math::FlushDenormal(math::MulSub(b2 * x, a2, y));
+        const math::Double2 y = Advance(x);
+        FlushDenormals();
+        return y;
+    }
+
+    // Some cascades have a higher state floor at their float boundaries.
+    // Apply it once, after both new states have been computed.
+    math::Double2 ProcessWithFloor(math::Double2 x, double floor) noexcept
+    {
+        const math::Double2 y = Advance(x);
+        z1 = math::FlushTiny(z1, floor);
+        z2 = math::FlushTiny(z2, floor);
         return y;
     }
 
@@ -220,6 +229,15 @@ struct BiquadPair
     {
         z1 = math::Double2::Splat(0.0);
         z2 = math::Double2::Splat(0.0);
+    }
+
+private:
+    math::Double2 Advance(math::Double2 x) noexcept
+    {
+        const math::Double2 y = math::MulAdd(z1, b0, x);
+        z1 = math::MulSub(math::MulAdd(z2, b1, x), a1, y);
+        z2 = math::MulSub(b2 * x, a2, y);
+        return y;
     }
 };
 

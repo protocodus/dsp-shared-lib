@@ -53,6 +53,31 @@ namespace {
 constexpr double kRate = 48000.0;
 constexpr double kPi = 3.14159265358979323846;
 
+void BiquadPairCustomStateFloor()
+{
+    using math::Double2;
+    filters::BiquadPair direct, reference;
+    direct.SetBoth(filters::Design(filters::Shape::HighShelf, 2500.0, 0.6, -7.0, 48000.0));
+    reference = direct;
+    for (int step = 0; step < 4096; ++step)
+    {
+        const auto input = Double2::Of(step == 0 ? 1.0 : 0.0, step == 35 ? -1.0e-27 : 0.0);
+        const auto expected = reference.Process(input);
+        reference.z1 = math::FlushTiny(reference.z1, 1.0e-30);
+        reference.z2 = math::FlushTiny(reference.z2, 1.0e-30);
+        const auto result = direct.ProcessWithFloor(input, 1.0e-30);
+        for (int lane = 0; lane < 2; ++lane)
+        {
+            CHECK(expected[lane] == result[lane]);
+            CHECK(reference.z1[lane] == direct.z1[lane] && reference.z2[lane] == direct.z2[lane]);
+        }
+    }
+    filters::BiquadPair section;
+    section.z2 = Double2::Of(-1.0e-30, 0.99e-30);
+    section.ProcessWithFloor(Double2::Splat(0.0), 1.0e-30);
+    CHECK(section.z1[0] == -1.0e-30 && section.z1[1] == 0.0);
+}
+
 void OrificePressureAndFlow()
 {
     using filters::OrificeFlow;
@@ -4164,6 +4189,7 @@ void Wave1FilterExtensions()
 
 int main()
 {
+    BiquadPairCustomStateFloor();
     OrificePressureAndFlow();
     WaveguideContactEnergyAndRelease();
     AxialStretchCells<filters::AxialReduction::Single>();
