@@ -6,10 +6,13 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/RandomBits.h"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 
 namespace protocodus::dsp::filters {
 
@@ -132,6 +135,151 @@ private:
     {
         return math::IsFinite(x) ? std::clamp(x, lo, hi) : lo;
     }
+};
+
+// Sum the squared increments from one period behind the write cursor
+// through the cursor itself. Accumulate into the preceding polarization's
+// sum so both fields enter the contact-work budget in sample order.
+template <class History>
+inline double AddContactSlopeEnergy(const History& history, int write, float period,
+                                    double energy = 0.0) noexcept
+{
+    const std::size_t size = history.size();
+    if (size < 11 || (size & (size - 1)) != 0 || !math::IsFinite(period))
+        return energy;
+    const auto length = static_cast<std::size_t>(std::clamp(
+        math::Round(static_cast<double>(period)), 8.0, static_cast<double>(size - 3)));
+    const std::size_t mask = size - 1;
+    const auto cursor = static_cast<std::size_t>(write);
+    const auto* data = history.data();
+    float previous = data[(cursor - length) & mask];
+    for (std::size_t age = length; age > 0; --age)
+    {
+        const float current = data[(cursor - age + 1) & mask];
+        const double difference = static_cast<double>(current) - previous;
+        energy += difference * difference;
+        previous = current;
+    }
+    return energy;
+}
+
+// Borrow the caller's pulse and playback cursor. A retained release tail
+// can keep playing its own copy while another contact is prepared.
+template <std::size_t Capacity>
+class LegatoPulse
+{
+    static_assert(Capacity >= 5 && Capacity <= std::numeric_limits<int>::max() / 2);
+
+public:
+    LegatoPulse(std::array<float, Capacity>& pulse, int& age, int& last) noexcept
+        : pulse_(pulse), age_(age), last_(last) {}
+
+    // Build the contact displacement and return the sum of squared slopes
+    // of the stored samples. The caller budgets work and chooses direction.
+    // The sample at both endpoints is zero. Draw once per interval, including
+    // the final one, to preserve the independent friction stream.
+    double Prepare(double sampleRate, int intervals, bool pullOff, double frictionShare,
+                   std::uint32_t& state) noexcept
+    {
+        age_ = last_ = 0;
+        pulse_[0] = 0.0f;
+        // The upper corner is capped at 0.4 times the sample rate.
+        if (!(sampleRate > 2250.0 && math::IsFinite(sampleRate)
+              && frictionShare >= 0.0 && frictionShare < 1.0))
+            return 0.0;
+        const int last = std::clamp(intervals, 4, static_cast<int>(Capacity) - 1);
+        const double high = 1.0 - math::Exp(-2.0 * math::kPi
+            * std::min(5000.0, 0.4 * sampleRate) / sampleRate);
+        const double low = 1.0 - math::Exp(-2.0 * math::kPi * 900.0 / sampleRate);
+        double highState = 0.0, lowState = 0.0;
+        double smoothNorm = 0.0, cross = 0.0;
+        double previousSmooth = 0.0, previousNoise = 0.0;
+
+        // A hammer rises for half the pulse. A pull-off loads for two
+        // thirds, then retraces that shape at twice the speed. Reflect the
+        // stored float samples to avoid a second set of sine evaluations.
+        std::array<float, Capacity> profile;
+        profile[0] = 0.0f;
+        const int rise = pullOff ? 2 * last / 3 : last / 2;
+        for (int i = 1; i <= last; ++i)
+        {
+            const auto index = static_cast<std::size_t>(i);
+            if (i <= rise)
+            {
+                const double phase = pullOff
+                    ? math::kPi * (0.75 * (static_cast<double>(i) / last))
+                    : math::kPi * i / last;
+                const double sine = math::Sin(phase);
+                profile[index] = static_cast<float>(sine * sine);
+            }
+            else
+                profile[index] = profile[static_cast<std::size_t>((pullOff ? 2 : 1) * (last - i))];
+
+            const double smooth = profile[index];
+            const double white = math::SignedXorShift32(state);
+            highState += high * (white - highState);
+            lowState += low * (white - lowState);
+            pulse_[index] = static_cast<float>(smooth * (highState - lowState));
+            const double noise = pulse_[index];
+            const double slope = smooth - previousSmooth;
+            smoothNorm += slope * slope;
+            cross += slope * (noise - previousNoise);
+            previousSmooth = smooth;
+            previousNoise = noise;
+        }
+
+        // Orthogonalize in the slope inner product before dividing the
+        // energy between the friction and smooth components.
+        const double projection = cross / smoothNorm;
+        double noiseNorm = 0.0;
+        previousNoise = 0.0;
+        for (int i = 1; i <= last; ++i)
+        {
+            const auto index = static_cast<std::size_t>(i);
+            float& noise = pulse_[index];
+            noise = static_cast<float>(noise - projection * profile[index]);
+            const double difference = noise - previousNoise;
+            noiseNorm += difference * difference;
+            previousNoise = noise;
+        }
+        const double gain = noiseNorm > 0.0 ? math::Sqrt(
+            frictionShare * smoothNorm / ((1.0 - frictionShare) * noiseNorm)) : 0.0;
+        double norm = 0.0, previous = 0.0;
+        for (int i = 1; i <= last; ++i)
+        {
+            const auto index = static_cast<std::size_t>(i);
+            float& value = pulse_[index];
+            value = static_cast<float>(profile[index] + gain * value);
+            const double difference = value - previous;
+            norm += difference * difference;
+            previous = value;
+        }
+        last_ = last;
+        return norm;
+    }
+
+    // Consume the final zero before marking the source idle. The caller
+    // may still have delayed paths in flight after the source has stopped.
+    float Next(float amplitude) noexcept
+    {
+        if (last_ <= 0)
+            return 0.0f;
+        if (static_cast<unsigned>(age_) > static_cast<unsigned>(last_)
+            || static_cast<std::size_t>(last_) >= Capacity)
+        {
+            last_ = 0;
+            return 0.0f;
+        }
+        const float value = amplitude * pulse_[static_cast<std::size_t>(age_)];
+        if (++age_ > last_)
+            last_ = 0;
+        return value;
+    }
+
+private:
+    std::array<float, Capacity>& pulse_;
+    int& age_;
+    int& last_;
 };
 
 } // namespace protocodus::dsp::filters
