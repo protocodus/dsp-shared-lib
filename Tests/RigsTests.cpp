@@ -2693,6 +2693,68 @@ void CommercialReleaseFixesTests()
     }
 }
 
+void ActiveToneResponse()
+{
+    // Compare the measured response with the impedances at the two
+    // virtual earth nodes, including the bilinear frequency mapping.
+    for (double rate : {44100.0, 48000.0, 96000.0, 192000.0})
+    for (bool bass : {false, true})
+    for (bool cab : {false, true})
+    {
+        rigs::RigToneCircuit eq;
+        eq.Prepare(rate, bass, cab);
+        for (int bin : {4, 37, 541, 1536})
+        {
+            constexpr int n = 4096;
+            const double w = 2.0 * kPi * bin / n;
+            const std::complex<double> s(0, 2.0 * rate * std::tan(w * 0.5));
+            for (double u : {0.0, 0.25, 0.5, 0.75, 1.0})
+            {
+                const double gain = std::pow(10.0, 0.6 * (u - 0.5));
+                const double ri = 30e3 / (1.0 + gain);
+                const auto yc = s * (bass ? (cab ? 120e-9 : 100e-9) : (cab ? 68e-9 : 56e-9));
+                const auto low = (1.0 / ri + yc) / (1.0 / (30e3 - ri) + yc);
+                // Sweep the upper shelf in the opposite direction. Find
+                // the wiper independently by bisection of its HF gain.
+                double lo = 1e4, hi = 3e4;
+                for (int i = 0; i < 50; ++i)
+                {
+                    const double a = 0.5 * (lo + hi);
+                    if ((1.0/30e3 + 1.0/a) / (1.0/30e3 + 1.0/(4e4-a)) > 1.0/gain)
+                        lo = a;
+                    else
+                        hi = a;
+                }
+                const auto yw = s * (bass ? (cab ? 2.7e-9 : 3.3e-9) : (cab ? 1.5e-9 : 2.2e-9));
+                const auto tap = yw / (1.0/lo + 1.0/(4e4-lo) + yw);
+                const auto high = (1.0/30e3 + tap/lo) / (1.0/30e3 + tap/(4e4-lo));
+                eq.Reset({u, 1.0 - u});
+                std::complex<double> measured {};
+                for (int i = -2*n; i < n; ++i)
+                {
+                    double l = std::cos(i*w), r = 0.0;
+                    eq.Stereo(l, r);
+                    CHECK(r == 0.0);
+                    if (u == 0.5) CHECK(l == std::cos(i*w));
+                    if (i >= 0) measured += l * std::polar(2.0/n, -i*w);
+                }
+                CHECK(std::abs(measured - low*high) < 1e-6);
+            }
+        }
+        eq.Reset({});
+        double previous = 0.0;
+        for (int i = 0; i < 20000; ++i)
+        {
+            if (i % 137 == 0)
+                eq.Set({i % 2 ? 0.0 : 1.0, 0.5});
+            const double sample = eq.Mono(0.25);
+            CHECK(std::isfinite(sample));
+            if (i > 0) CHECK(std::abs(sample - previous) < 0.002);
+            previous = sample;
+        }
+    }
+}
+
 void ParallelAmpOutputs()
 {
     rigs::AmpStageConfig config;
@@ -2766,6 +2828,17 @@ void ParallelAmpOutputs()
         s.on = false;
         s.cabinetOn = true;
         const auto cleanCab = render({true, 0, 1, 1});
+        s.inputEq = {0.0, 1.0};
+        CHECK(render({true, 0, 1, 1}) == cleanCab);
+        s.on = true;
+        CHECK(render({true, 1, 0, 0}) == di);
+        CHECK(render({true, 0, 1, 0}) != amp);
+        s.inputEq = {};
+        s.cabEq = {1.0, 0.0};
+        CHECK(render({true, 0, 1, 0}) == amp);
+        CHECK(render({true, 0, 0, 1}) != cab);
+        s.cabEq = {};
+        s.on = false;
         const auto directCab = render({});
         for (int i = 512; i < n; ++i)
             CHECK(cleanCab[i] == directCab[i] && cleanCab[n + i] == directCab[n + i]);
@@ -2814,6 +2887,7 @@ int main()
     CaptureArrivalTimes();
     CommercialReleaseFixesTests();
     AmpAndCabinetMix();
+    ActiveToneResponse();
     ParallelAmpOutputs();
     for (int factor : {1, 2, 4})
         CabinetBypassPreservesAmpBlend(factor);

@@ -24,6 +24,7 @@
 // Large: allocate on the heap once at setup; zero heap allocations or libm
 // calls after Prepare().
 
+#include "ProtocodusDSP/Control/Smoother.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
@@ -55,6 +56,7 @@ struct AmpStageConfig
     bool enableDualMono = false;
     bool monoSingleMic = false;
     bool buildBassAmps = true;
+    bool bassEq = false;
 };
 
 // Output gains are independent of drive. The amp power switch selects the
@@ -83,6 +85,112 @@ struct AmpSends
 
     double Amp(int i) const noexcept { return amp && math::IsFinite(amp[i]) ? amp[i] : 0.0; }
     double Cab(int i) const noexcept { return cab && math::IsFinite(cab[i]) ? cab[i] : 0.0; }
+};
+
+// Positions are linear in dB. The centre detent is exactly flat.
+struct ToneSettings
+{
+    double low = 0.5, high = 0.5;
+    bool operator==(const ToneSettings& other) const noexcept
+    {
+        return low == other.low && high == other.high;
+    }
+};
+
+// Two inverting, buffered active RC sections in series, with ideal op amps.
+// The first shapes bass, the second treble. Their inversions cancel.
+// The amp feeds its normal preamp and tone stack. The mic pair feeds a
+// separate stereo circuit after the room return, before the cab fader.
+class RigToneCircuit
+{
+public:
+    void Prepare(double rate, bool bass, bool mic) noexcept
+    {
+        lowScale = 2.0 * rate * (bass ? (mic ? 120e-9 : 100e-9) : (mic ? 68e-9 : 56e-9));
+        highScale = 2.0 * rate * (bass ? (mic ? 2.7e-9 : 3.3e-9) : (mic ? 1.5e-9 : 2.2e-9));
+        rampSamples = math::RoundToInt(0.008 * rate);
+        Reset({});
+    }
+
+    void Reset(ToneSettings knobs) noexcept
+    {
+        left = {};
+        right = {};
+        Set(knobs, true);
+    }
+
+    void ResetRight() noexcept { right = {}; }
+
+    void Set(ToneSettings knobs, bool snap = false) noexcept
+    {
+        if (!snap && knobs == current)
+            return;
+        current = knobs;
+        // Low: equal capacitors across the input and feedback arms of a
+        // 10k pot with 10k end stops. Zf/Zi = (1/Ri + sC)/(1/Rf + sC).
+        const double lowGain = Gain(knobs.low);
+        const double rf = 30000.0 * lowGain / (1.0 + lowGain);
+        // High: equal 30k input and feedback resistors. A 20k pot with
+        // 10k stops spans input to output. Its wiper goes via C to virtual
+        // earth. With a = Ri/(Ri+Rf), the pole uses Rp + 30k*a, the zero
+        // Rp + 30k*(1-a), where Rp = Ri || Rf. Solve for the pot position
+        // giving the requested asymptotic gain.
+        const double highGain = Gain(knobs.high);
+        const double b = (highGain - 1.0) / (highGain + 1.0);
+        const double a = 0.5 - 5.0 * b / (3.0 + math::Sqrt(9.0 + 40.0 * b * b));
+        const double rp = 40000.0 * a * (1.0 - a);
+        // Bilinear transform: TPT integrator step = 1/(1 + 2*fs*RC).
+        // Slew the two pole positions and gains without clearing history.
+        const int n = snap ? 0 : rampSamples;
+        lowStep.Aim(1.0 / (1.0 + lowScale * rf), n);
+        highStep.Aim(1.0 / (1.0 + highScale * (rp + 30000.0 * a)), n);
+        lowDelta.Aim(lowGain - 1.0, n);
+        highDelta.Aim(highGain - 1.0, n);
+    }
+
+    double Mono(double input) noexcept
+    {
+        Advance();
+        return Filter(input, left);
+    }
+
+    void Stereo(double& l, double& r) noexcept
+    {
+        Advance();
+        l = Filter(l, left);
+        r = Filter(r, right);
+    }
+
+private:
+    struct History { double low = 0.0, high = 0.0; };
+    History left, right;
+    ToneSettings current {};
+    control::LinearRamp lowStep, highStep, lowDelta, highDelta;
+    double lowScale = 0.0, highScale = 0.0;
+    int rampSamples = 0;
+
+    static double Gain(double position) noexcept
+    {
+        return position == 0.5 ? 1.0 : math::Exp10((position - 0.5) * 0.6);
+    }
+
+    void Advance() noexcept
+    {
+        if (lowStep.Settled())
+            return;
+        lowStep.Next();
+        highStep.Next();
+        lowDelta.Next();
+        highDelta.Next();
+    }
+
+    double Filter(double x, History& h) const noexcept
+    {
+        // Keep the capacitor states warm even at unity. A zero delta
+        // passes the original sample exactly, including legacy patches.
+        const double y = x + lowDelta.value * filters::OnePole::StepLow(x, lowStep.value, h.low);
+        return y + highDelta.value * filters::OnePole::StepHigh(y, highStep.value, h.high);
+    }
 };
 
 struct AmpStageSettings
@@ -117,6 +225,7 @@ struct AmpStageSettings
     bool ampDryInvert = false;
     bool cabDryInvert = false;
     AmpOutputMixer mixer {};
+    ToneSettings inputEq {}, cabEq {};
 
     bool operator==(const AmpStageSettings& o) const noexcept
     {
@@ -131,7 +240,8 @@ struct AmpStageSettings
             && cabinet == o.cabinet && sameMic(mics[0], o.mics[0]) && sameMic(mics[1], o.mics[1]) && room == o.room
             && oversampling == o.oversampling && spring == o.spring && doubleMode == o.doubleMode
             && ampBlend == o.ampBlend && cabBlend == o.cabBlend && ampDryInvert == o.ampDryInvert
-            && cabDryInvert == o.cabDryInvert && mixer == o.mixer;
+            && cabDryInvert == o.cabDryInvert && mixer == o.mixer
+            && inputEq == o.inputEq && cabEq == o.cabEq;
     }
 };
 
@@ -223,6 +333,8 @@ public:
             dual.reset();
         }
 
+        inputTone.Prepare(rate, config.bassEq, false);
+        cabTone.Prepare(rate, config.bassEq, true);
         roomSendHpf.Set(160.0, rate);
         PrepareRig();
         up.Design();
@@ -258,6 +370,8 @@ public:
 
     void Reset() noexcept
     {
+        inputTone.Reset(current.inputEq);
+        cabTone.Reset(current.cabEq);
         ClearResamplers();
         rig.Reset();
         if (dual)
@@ -300,6 +414,14 @@ public:
         if (clean.on != current.on && ampMix > 0.0 && ampMix < 1.0 && cabMix > 0.0)
             coneMix.Turn(clean.on ? 1.0 - ampMix : ampMix, mixStep);
         current = clean;
+        if (ampWaking || factorChanged || primeOutputs)
+            inputTone.Reset(clean.inputEq);
+        else
+            inputTone.Set(clean.inputEq);
+        if (cabWaking || factorChanged || primeOutputs)
+            cabTone.Reset(clean.cabEq);
+        else
+            cabTone.Set(clean.cabEq);
         if (factorChanged)
         {
             factor = newFactor;
@@ -330,6 +452,7 @@ public:
         }
         if (doubleWaking && dual && !factorChanged)
         {
+            inputTone.ResetRight();
             dual->ClearResamplers();
             dual->ClearCross();
             dual->springReverb.Reset();
@@ -392,7 +515,7 @@ public:
             double ampVelocity = 0.0;
             double ampDirect = 0.0;
             if (runAmp)
-                ProcessMonoAmpSample(rig, *this, dry + sends.Amp(i), CabShare(), AmpShare(), ampVelocity, ampDirect);
+                ProcessMonoAmpSample(rig, *this, inputTone.Mono(dry + sends.Amp(i)), CabShare(), AmpShare(), ampVelocity, ampDirect);
 
             AdvanceMixes();
             AdvanceSpring();
@@ -436,6 +559,7 @@ public:
                 wetR = scale * r;
                 if (config.useCaptureRoom)
                     ApplySingleCaptureRoom(cabScale * roomSend, wetL, wetR, micGain);
+                cabTone.Stereo(wetL, wetR);
             }
 
             if (WetOnly(cabShare, ampShare))
@@ -503,8 +627,10 @@ public:
             double ampVelR = 0.0, ampDirR = 0.0;
             if (runAmp)
             {
-                ProcessMonoAmpSample(rig, *this, dryL + left.Amp(i), CabShare(), AmpShare(), ampVelL, ampDirL);
-                ProcessMonoAmpSample(dual->rig, *dual, dryR + right.Amp(i), CabShare(), AmpShare(), ampVelR, ampDirR);
+                double inputL = dryL + left.Amp(i), inputR = dryR + right.Amp(i);
+                inputTone.Stereo(inputL, inputR);
+                ProcessMonoAmpSample(rig, *this, inputL, CabShare(), AmpShare(), ampVelL, ampDirL);
+                ProcessMonoAmpSample(dual->rig, *dual, inputR, CabShare(), AmpShare(), ampVelR, ampDirR);
             }
 
             AdvanceMixes();
@@ -568,6 +694,7 @@ public:
                                          roomSendScale * outScaleR * roomSendR,
                                          wetL, wetR, micGain);
                 }
+                cabTone.Stereo(wetL, wetR);
             }
 
             if (WetOnly(cabShare, ampShare))
@@ -1397,6 +1524,8 @@ private:
                          : (s.oversampling == 1 ? 1
                          : (s.oversampling == 2 ? 2 : 4));
         out.spring = CleanUnit(s.spring, 0.0);
+        out.inputEq = {CleanUnit(s.inputEq.low, 0.5), CleanUnit(s.inputEq.high, 0.5)};
+        out.cabEq = {CleanUnit(s.cabEq.low, 0.5), CleanUnit(s.cabEq.high, 0.5)};
         out.mixer.di = CleanUnit(s.mixer.di, 1.0);
         out.mixer.amp = CleanUnit(s.mixer.amp, 1.0);
         out.mixer.cab = CleanUnit(s.mixer.cab, 1.0);
@@ -1557,6 +1686,7 @@ private:
         applied.controls = savedControls;
     }
 
+    RigToneCircuit inputTone, cabTone;
     AmpStageConfig config {};
     double rate = 48000.0;
     AmpRig rig;
