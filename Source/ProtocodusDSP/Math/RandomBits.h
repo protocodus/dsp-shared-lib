@@ -27,6 +27,29 @@ namespace protocodus::dsp::math {
     return state ^ (state << 5);
 }
 
+// Signed-word float draws for string contacts and gestures. Recover a
+// stalled stream *after* advancing. Preserve the word as the caller's
+// state and interpret the high bit as a sign without narrowing an
+// out-of-range unsigned value to int32_t. Rounding can reach both endpoints.
+[[nodiscard]] constexpr float SignedXorShift32(std::uint32_t& state) noexcept
+{
+    const std::uint32_t word = XorShift32(state);
+    state = word == 0 ? 0x6d2b79f5u : word;
+    const auto sample = state < 0x80000000u ? static_cast<std::int32_t>(state)
+                                            : -1 - static_cast<std::int32_t>(~state);
+    return static_cast<float>(sample) * 0x1p-31f;
+}
+
+// Three independent draws with unit total variance. Sequence the state
+// changes explicitly and retain the left-to-right float sum.
+[[nodiscard]] constexpr float SignedXorShift32Sum3(std::uint32_t& state) noexcept
+{
+    const float a = SignedXorShift32(state);
+    const float b = SignedXorShift32(state);
+    const float c = SignedXorShift32(state);
+    return (a + b) + c;
+}
+
 // Calibrated one-word streams. Unlike the raw transition, the stream
 // remaps a zero seed to one. Keep all 32 bits for the double-precision
 // samples so adjacent words remain distinguishable.
