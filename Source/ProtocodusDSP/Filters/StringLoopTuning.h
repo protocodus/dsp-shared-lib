@@ -10,8 +10,54 @@
 #include <array>
 #include <cstddef>
 #include <limits>
+#include <type_traits>
 
 namespace protocodus::dsp::filters {
+
+// A hand touching a string adds a decay rate, including on an already
+// sounding tail. Period controls the precision of the period and decay
+// target. Gain controls the rounding of the multiplier after the power.
+template <class Period, class Gain>
+class StringDamping
+{
+    static_assert(std::is_same_v<Period, float> || std::is_same_v<Period, double>);
+    static_assert(std::is_same_v<Gain, float> || std::is_same_v<Gain, double>);
+
+public:
+    explicit StringDamping(float pressure) noexcept
+        : rate_(pressure > 0.0f
+            ? pressure / math::Exp(math::Log(4.0f)
+                + pressure * (math::Log(0.080f) - math::Log(4.0f)))
+            : 0.0f)
+    {
+    }
+
+    float DecayTime(float intrinsicT60) const noexcept
+    {
+        return rate_ > 0.0f ? 1.0f / (1.0f / intrinsicT60 + rate_) : intrinsicT60;
+    }
+
+    // Only the additional high-frequency loss belongs in the shelf.
+    // Use the current loop frequency so a bend preserves the time scale.
+    float HighMix(float intrinsic, float frequency) const noexcept
+    {
+        if (!(rate_ > 0.0f))
+            return intrinsic;
+        const float exponent = (1.0f / 0.62f - 1.0f) * rate_ / std::max(frequency, 1.0f);
+        const auto factor = static_cast<Gain>(math::Pow(static_cast<Period>(0.001), exponent));
+        const float mix = static_cast<float>(1.0f - (1.0f - intrinsic) * factor);
+        return math::IsFinite(mix) ? std::clamp(mix, 0.0f, 0.95f) : 0.0f;
+    }
+
+    static Gain PeriodGain(float t60, float frequency) noexcept
+    {
+        const Period exponent = Period(1) / std::max(t60 * frequency, 1.0f);
+        return static_cast<Gain>(math::Pow(static_cast<Period>(0.001), exponent));
+    }
+
+private:
+    float rate_;
+};
 
 struct StringLoopLoss
 {
@@ -29,24 +75,58 @@ struct StringLoopLoss
         return 2.0 * math::Atan((rate / reference) * math::Tan(0.5 * omega));
     }
 
-    static double BendingMagnitude(double gain, double a1, double a2, double omega) noexcept
+    struct Shelf
     {
-        double s1, c1, s2, c2;
-        math::SinCos(omega, s1, c1);
-        math::SinCos(2.0 * omega, s2, c2);
-        return gain / math::Abs(math::Complex(1.0 + a1 * c1 + a2 * c2, a1 * s1 + a2 * s2));
+        float coefficient, mix;
+    };
+
+    struct Section
+    {
+        float gain, a1, a2, n2 = 0.0f;
+    };
+
+    // The shelves see the reference rate. Evaluate both with one rotation,
+    // preserving the phase precision used to calibrate the original loop.
+    // Both higher-order sections reuse the same host-rate rotation.
+    template <class Phase>
+    static float Magnitude(float omega, double rate, Shelf broad, Shelf high,
+                           Section bending, Section constant) noexcept
+    {
+        static_assert(std::is_same_v<Phase, float> || std::is_same_v<Phase, double>);
+        const auto warped = static_cast<float>(ReferenceOmega(omega, rate));
+        Phase s, c;
+        math::SinCos(static_cast<Phase>(warped), s, c);
+        const auto magnitude = [sine = static_cast<float>(s), cosine = static_cast<float>(c)](Shelf filter)
+        {
+            const float coefficient = filter.coefficient;
+            const float re = 1.0f - coefficient * cosine;
+            const float im = coefficient * sine;
+            const float norm = re * re + im * im;
+            const float lowRe = (1.0f - coefficient) * re / norm;
+            const float lowIm = -(1.0f - coefficient) * im / norm;
+            return static_cast<float>(math::Hypot((1.0f - filter.mix) + filter.mix * lowRe,
+                                                  filter.mix * lowIm));
+        };
+        const float shelves = (broad.mix == 0.0f ? 1.0f : magnitude(broad)) * magnitude(high);
+        double s1, c1;
+        math::SinCos(static_cast<double>(omega), s1, c1);
+        const auto bend = BendingMagnitudeAt(bending.gain, bending.a1, bending.a2, omega, s1, c1);
+        const auto flat = ConstantResponseAt(constant.gain, constant.a1, constant.a2, constant.n2,
+                                             math::Complex(c1, -s1));
+        return shelves * static_cast<float>(bend * math::Abs(flat));
     }
 
-    // Reconstruct the coefficients of the unit-DC difference form at the
-    // precision stored in the voice. Rounding them in double moves pitch.
+    static double BendingMagnitude(double gain, double a1, double a2, double omega) noexcept
+    {
+        double s1, c1;
+        math::SinCos(omega, s1, c1);
+        return BendingMagnitudeAt(gain, a1, a2, omega, s1, c1);
+    }
+
     static math::Complex ConstantResponse(double gain, double a1, double a2,
                                          double n2, double omega) noexcept
     {
-        const auto z = math::Polar(1.0, -omega);
-        const auto denominator = 1.0 + a1 * z + a2 * z * z;
-        const double g0 = 1.0f - static_cast<float>(gain);
-        const double g1 = static_cast<float>(n2) - static_cast<float>(a2);
-        return 1.0 - (1.0 - z) * (g0 + g1 * z) / denominator;
+        return ConstantResponseAt(gain, a1, a2, n2, math::Polar(1.0, -omega));
     }
 
     static double ConstantMagnitude(double gain, double a1, double a2, double n2, double omega) noexcept
@@ -78,6 +158,26 @@ struct StringLoopLoss
                 - constantN1 - constantN2, constantA1, constantA2, constantN2, omega));
         return mixed(broadCoefficient, broadMix) + mixed(highCoefficient, highMix)
              + bending + constant;
+    }
+
+private:
+    static double BendingMagnitudeAt(double gain, double a1, double a2, double omega,
+                                     double s1, double c1) noexcept
+    {
+        double s2, c2;
+        math::SinCos(2.0 * omega, s2, c2);
+        return gain / math::Abs(math::Complex(1.0 + a1 * c1 + a2 * c2, a1 * s1 + a2 * s2));
+    }
+
+    // Reconstruct the coefficients of the unit-DC difference form at the
+    // precision stored in the voice. Rounding them in double moves pitch.
+    static math::Complex ConstantResponseAt(double gain, double a1, double a2,
+                                           double n2, math::Complex z) noexcept
+    {
+        const auto denominator = 1.0 + a1 * z + a2 * z * z;
+        const double g0 = 1.0f - static_cast<float>(gain);
+        const double g1 = static_cast<float>(n2) - static_cast<float>(a2);
+        return 1.0 - (1.0 - z) * (g0 + g1 * z) / denominator;
     }
 };
 

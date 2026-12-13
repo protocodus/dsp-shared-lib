@@ -3297,6 +3297,51 @@ void SecondOrderAllpassDispersion()
     }
 }
 
+void DampingFollowsTheMovingFundamental()
+{
+    using Rounded = filters::StringDamping<double, float>;
+    using Wide = filters::StringDamping<float, double>;
+    using Loss = filters::StringLoopLoss;
+    CHECK(Rounded(0).DecayTime(5.4f) == 5.4f && Wide(0).HighMix(0.19f, 82.4f) == 0.19f);
+    CHECK(Wide(1).HighMix(0.94f, 1.f) == 0.95f);
+    CHECK(Rounded::PeriodGain(0, 0) == 0.001f);
+    for (float pressure : { 0.0f, 0.125f, 0.45f, 0.86f, 1.0f })
+        for (float f : { 55.f, 82.4f, 261.63f, 659.26f, 2093.f })
+        {
+            const double rate = pressure / (4.0 * std::pow(0.08 / 4.0, pressure));
+            const double muted = 1.0 / (1.0 / 4.2 + rate);
+            const double mix = 1.0 - 0.75 * std::pow(0.001, (1.0 / 0.62 - 1.0) * rate / f);
+            CHECK(std::abs(Rounded(pressure).DecayTime(4.2f) - muted) < 1.e-6);
+            CHECK(std::abs(Wide(pressure).HighMix(0.25f, f) - mix) < 3.e-7);
+            CHECK(std::abs(Rounded(pressure).HighMix(0.25f, f) - mix) < 3.e-7);
+            CHECK(std::abs(Wide::PeriodGain(static_cast<float>(muted), f)
+                           - std::pow(0.001, 1.0 / (muted * f))) < 1.e-7);
+            CHECK(std::abs(Rounded::PeriodGain(static_cast<float>(muted), f)
+                           - std::pow(0.001, 1.0 / (muted * f))) < 1.e-7);
+        }
+
+    for (double rate : { 8000., 44100., 48000., 96000., 192000., 768000. })
+        for (float f : { 55.f, 261.63f, 2093.f })
+        {
+            const float w = static_cast<float>(2.0 * kPi * f / rate);
+            const auto z = std::polar(1.0, -static_cast<double>(w));
+            const auto r = std::polar(1.0, -2.0 * std::atan(rate / 48000.0 * std::tan(0.5 * w)));
+            const auto shelf = [&](double pole, double mix) {
+                return 1.0 - mix + mix * (1.0 - pole) / (1.0 - pole * r);
+            };
+            const auto bend = 0.875 / (1.0 - 0.25 * z + 0.125 * z * z);
+            const auto flat = 1.0 - (1.0 - z) * (0.25 - 0.125 * z)
+                                  / (1.0 - 0.5 * z + 0.25 * z * z);
+            const auto one = shelf(0.75, 0.25) * bend * flat;
+            const Loss::Shelf broad { 0.625f, 0.375f }, high { 0.75f, 0.25f };
+            const Loss::Section b { 0.875f, -0.25f, 0.125f }, c { 0.75f, -0.5f, 0.25f, 0.125f };
+            const auto two = shelf(0.625, 0.375) * one;
+            CHECK(std::abs(Loss::Magnitude<float>(w, rate, {}, high, b, c) - std::abs(one)) < 5.e-7);
+            CHECK(std::abs(Loss::Magnitude<float>(w, rate, broad, high, b, c) - std::abs(two)) < 5.e-7);
+            CHECK(std::abs(Loss::Magnitude<double>(w, rate, broad, high, b, c) - std::abs(two)) < 5.e-7);
+        }
+}
+
 void StringLoopTuningIncludesLossAndDispersion()
 {
     using filters::StringAllpasses;
@@ -4700,6 +4745,7 @@ int main()
     ThiranAllpassAndPhaseDelay();
     ThiranFractionalPairPreservesFixedDelays();
     SecondOrderAllpassDispersion();
+    DampingFollowsTheMovingFundamental();
     StringLoopTuningIncludesLossAndDispersion();
     ThiranDispersionRefinement();
     ThreePointStringDispersion();
