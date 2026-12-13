@@ -335,6 +335,7 @@ C library on this machine.
 | 0.64.0 | Share the multiport bridge junction solve and paired column products. |
 | 0.65.0 | Reuse frequency rotations when fitting the string delay across a bend grid. |
 | 0.66.0 | Shared Bernoulli flow for changing gaps, fixed vents and impedance-loaded scalar or four-lane ports. |
+| 0.66.1 | Keep the highest SplitMix64 midpoint inside the open interval for uniform and bipolar noise. |
 
 ## References
 
