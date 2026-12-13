@@ -368,6 +368,7 @@ C library on this machine.
 | 0.84.0 | Share pick slip time, reference grid and release energy calculation. |
 | 0.85.0 | Skip unused energy reductions and folded waves for calibrated pick releases. |
 | 0.86.0 | Share hand damping and evaluate string loop gains with common filter rotations. |
+| 0.87.0 | Retain delayed pick and legato arrivals together across repeated plucks. |
 
 ## References
 
