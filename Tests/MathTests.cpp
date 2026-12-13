@@ -477,6 +477,33 @@ void ReproducibleNoise()
     static_assert(m::XorShift32(0xffffffffu) == 0x3e01fu && m::XorShift32(0x80000000u) == 0x80084000u);
     static_assert(m::Lcg32(std::uint32_t{0xffffffffu}) == 0x3c558d52u);
 
+    // Compare interleaved draws with the original integer recurrence and
+    // scaling, including reseeding and the three draws consumed per sum.
+    static_assert(sizeof(m::XorShift32Noise) == sizeof(std::uint32_t));
+    m::XorShift32Noise stream;
+    for (const std::uint32_t seed : { 0u, 1u, 0x80000000u, 0xffffffffu, 0x9e3779b9u })
+    {
+        stream.Seed(seed);
+        m::XorShift32Noise fresh(seed);
+        std::uint32_t word = seed ? seed : 1u;
+        const auto next = [&word] {
+            word ^= word << 13;
+            word ^= word >> 17;
+            word ^= word << 5;
+            return word;
+        };
+        CHECK(stream.Next() == next());
+        CHECK(fresh.Next() == word);
+        for (int i = 0; i < 4096; ++i)
+        {
+            CHECK(stream.Unit() == static_cast<double>(next()) / 4294967296.0);
+            CHECK(stream.Bipolar() == static_cast<double>(next()) / 2147483648.0 - 1.0);
+            const double a = next(), b = next(), c = next();
+            CHECK(stream.BipolarSum3() == (a + b + c) / 2147483648.0 - 3.0);
+            CHECK(stream.Next() == next());
+        }
+    }
+
     // Check both scalar and vector transitions against widened arithmetic.
     std::uint32_t words[4] = { 0u, 1u, 0x80000000u, 0xffffffffu };
     auto lanes = m::UInt4::Load(words);

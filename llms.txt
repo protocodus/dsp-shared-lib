@@ -1,4 +1,4 @@
-# Protocodus DSP (`v0.66.1`)
+# Protocodus DSP (`v0.67.0`)
 
 > Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 92 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
@@ -54,7 +54,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Math/FastMath.h`: `Exp2`, `Exp`, `Expm1`, `Log`, `Log2`, `Log2Fast`, `Log1p`, `Log10`, `Exp10`, `Pow`, `Softplus`, `Tanh`, `TanhFast`, `TanhEstrin`, `Sinh`, `Asinh`, `Atanh`, `Asin`, `Acos`, `Atan`, `Atan2`, `Cbrt`, `Hypot`, `Erfc`, `BesselI0`, `Sin`, `Cos`, `SinCos`, `SinTurns`, `CosTurns`, `SinCosTurns`, `SinTurnsFast`, `CosTurnsFast`, `Tan`, `DecibelsToGain`, `GainToDecibels`, `float` overloads (`Exp2`, `Exp`, `Log`, `Log2`, `SinCos`, `Atan2`), `LogParts`.
   - `Math/FastMathTables.h` (`detail`): generated `constexpr` tables for `FastMath.h` (`kExp2Table`, `kLogTable`, `kLog2Table`, `kTanhFastFine`, `kTanhFastTail`).
   - `Math/HermiteTable.h`: `HermiteTable<Size>` (cubic Hermite LUT storing `{value, slope}`, scalar `Evaluate` & `Double2` `EvaluatePair`).
-  - `Math/RandomBits.h`: `Mix32`, `XorShift32`, `Lcg32` (scalar or `UInt4`). The caller owns seeding and scaling.
+  - `Math/RandomBits.h`: `Mix32`, `XorShift32`, `Lcg32` (scalar or `UInt4`). Use `XorShift32Noise` for a stored 32-bit stream with zero mapped to seed one, `Unit`, `Bipolar` and `BipolarSum3`.
   - `Math/Random.h`: `BoxMullerNoise` (two words per clipped normal), `Random` (SplitMix64 `Uniform`, `Bipolar`, ziggurat `Gaussian`, clamped `BoundedGaussian`, `Skip`, `FromState`), `BoundedGaussianOf`, `Ziggurat` (`Ziggurat::Gaussian` / `Sample` accepting any 64-bit uniform bit generator), `ZigguratProposal`.
   - `Math/LinearAlgebra.h`: `SolveLinearSystem` for square real systems with an absolute pivot floor, `Inverse` for nonsingular real or complex matrices, `GivensQrSolver<MaxCols>` (stack-allocated streaming Givens-QR solver with weighted rows and `AddRidge` regularization, `alignof <= 8`).
   - `Math/NoiseCurve.h`: `NoiseCurve(seed, time).Sample(axis)` samples a bounded, seekable Hermite curve without advancing a noise stream.
