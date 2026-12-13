@@ -7,6 +7,7 @@
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Modal/BridgeMatrix.h"
+#include "ProtocodusDSP/Modal/BridgeMobility.h"
 #include "ProtocodusDSP/Modal/ForceMomentBank.h"
 #include "ProtocodusDSP/Modal/ModalBank.h"
 #include "ProtocodusDSP/Modal/StringBody.h"
@@ -15,12 +16,106 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <vector>
 
 using namespace protocodus::dsp::modal;
 
 namespace {
+
+void SaddleMobilityResponse()
+{
+    using Bank = BridgeMobility<3>;
+    static_assert(alignof(Bank) <= 8);
+    constexpr double rate = 48000.0, k = 2.0 * rate;
+    const auto prototype = MobilityPrototype::FromPole({0.91, 0.21}, rate);
+    const auto analog = k * (std::complex<double>(0.91, 0.21) - 1.0)
+                      / (std::complex<double>(0.91, 0.21) + 1.0);
+    CHECK(std::abs(prototype.omega - std::abs(analog)) < 1.0e-9);
+    CHECK(std::abs(prototype.damping + analog.real()) < 1.0e-9);
+    CHECK(MobilityPrototype::FromPole({-1.0, 0.0}, rate).omega == 0.0);
+    Bank b;
+    b.modes[1].Set(prototype, rate, 4.0f, -1.0f, 2.0f);
+    b.UpdateModes();
+    CHECK(b.silent && b.activeModeCount == 1 && b.activeModes[0] == 1);
+    CHECK(std::abs(b.modes[1].denominator1 + 1.82) < 1.0e-13);
+    CHECK(std::abs(b.modes[1].denominator2 - (0.91 * 0.91 + 0.21 * 0.21)) < 1.0e-13);
+
+    // Probe the two columns with independent impulses. Sum the actual
+    // motion and compare to the continuous velocity/force transfer function
+    // evaluated on the bilinear frequency axis.
+    for (bool moment : {false, true})
+        for (const double phase : {0.0, 0.025, 0.21, 0.4, 1.2, 2.5})
+        {
+            b.Reset();
+            std::complex<double> h {}, r {};
+            for (int i = 0; i < 2048; ++i)
+            {
+                b.Process({ i == 0 && !moment ? 1.0f : 0.0f, i == 0 && moment ? 1.0f : 0.0f });
+                const auto rotation = std::polar(1.0, -phase * i);
+                h += double(b.displacement) * rotation;
+                r += double(b.rotation) * rotation;
+            }
+            const std::complex<double> s(0.0, k * std::tan(phase * 0.5));
+            const auto response = s / (s * s + 2.0 * prototype.damping * s + prototype.omega * prototype.omega);
+            CHECK(std::abs(h - (moment ? -1.0 : 4.0) * response) < 3.0e-10);
+            CHECK(std::abs(r - (moment ? 2.0 : -1.0) * response) < 3.0e-10);
+        }
+
+    b.Reset();
+    b.Process({});
+    CHECK(b.silent && b.displacement == 0.0f && b.rotation == 0.0f);
+    b.Process({1.0f, 0.25f});
+    const auto history = b.modes[1].output1;
+    CHECK(history[0] != 0.0 && history[1] != 0.0);
+    b.modes[1].Set({16000.0, 200.0}, rate, 1.0f, 0.0f, 0.0f);
+    b.UpdateModes(true);
+    CHECK(!b.silent && b.modes[1].output1 == history);
+    b.Process({0.0f, 0.5f});
+    CHECK(b.modes[1].output1[1] == history[1]);
+    b.UpdateModes();
+    CHECK(b.silent && b.modes[1].output1[0] == 0.0 && b.modes[1].output1[1] == 0.0);
+    b.modes[1].Set({1.0e-30, 0.0}, rate, 1.0f, 0.0f, 0.0f);
+    b.modes[2].Set({1.0e-30, 1.0e-30}, rate, 1.0f, 0.0f, 0.0f);
+    b.UpdateModes();
+    CHECK(b.activeModeCount == 0);
+}
+
+void SaddleSingleJunctionFade()
+{
+    BridgeMobility<2> a, b;
+    a.modes[0].Set({3600.0, 120.0}, 48000.0, 300.0f, 70.0f, 400.0f);
+    b.modes[1].Set({4100.0, 200.0}, 48000.0, 210.0f, -40.0f, 100.0f);
+    a.UpdateModes();
+    b.UpdateModes();
+    const float h = a.immediateHeave, c = a.immediateCross, r = a.immediateRock;
+    for (int i = 0; i <= 256; ++i)
+    {
+        const float w = i / 256.0f;
+        const auto mix = [w](double x, double y) { return w * x + (1.0 - w) * y; };
+        const double y00 = mix(h, b.immediateHeave), y01 = mix(c, b.immediateCross);
+        const double y11 = mix(r, b.immediateRock);
+        const double ph = mix(a.pastHeave, b.pastHeave), pr = mix(a.pastRock, b.pastRock);
+        const BridgeDrive drive { float(std::sin(i * 0.07)), float(std::cos(i * 0.1)), 4.0f, -0.5f, 2.0f };
+        a.Process(drive, b, w);
+        const double force = drive.incidentHeave - 4.0 * a.displacement + 0.5 * a.rotation;
+        const double moment = drive.incidentRock + 0.5 * a.displacement - 2.0 * a.rotation;
+        CHECK(std::abs(a.displacement - (y00 * force + y01 * moment + ph)) < 1.0e-7);
+        CHECK(std::abs(a.rotation - (y01 * force + y11 * moment + pr)) < 1.0e-7);
+        CHECK(std::abs(a.bodyIntegratedForce - force) < 2.0e-7);
+        CHECK(std::abs(a.bodyIntegratedMoment - moment) < 2.0e-7);
+        CHECK(a.modes[0].input1 == b.modes[1].input1);
+        CHECK(a.immediateHeave == h && a.immediateCross == c && a.immediateRock == r);
+    }
+    a.Process({std::numeric_limits<float>::infinity(), 0.0f});
+    CHECK(a.silent && a.displacement == 0.0f && a.rotation == 0.0f && a.pastHeave == 0.0f);
+    CHECK(a.modes[0].output1[0] == 0.0 && a.modes[0].output2[1] == 0.0);
+    a.immediateHeave = 1.0f;
+    a.immediateCross = 0.0f;
+    a.Process({1.0f, 0.0f, -1.0f, 0.0f, 1.0f});
+    CHECK(a.silent && a.bodyIntegratedForce == 0.0f && a.bodyIntegratedMoment == 0.0f);
+}
 
 // Compare the packed renderer with independent complex poles. The first
 // bank has a partial tail, followed by padding and a second bank. Switch
@@ -723,6 +818,8 @@ int main()
     RunModesPreciseEliminatesPreloadDeadband();
     RestingGroupKeepsStateWhileUnheardGroupSkips();
     LoadedBridge<1>();
+    SaddleMobilityResponse();
+    SaddleSingleJunctionFade();
     LoadedBridge<5>();
     LoadedBridge<10>();
     LoadedBridge<26>();

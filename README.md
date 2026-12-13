@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (94 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (95 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -190,6 +190,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Oscillators/StringRub.h` | Band-limited winding ridges and fixed-rate fingertip noise | Basstra, Electry | Basstra, Electry |
 | `Modal/ModalBank.h` | SoA `lanes=4/8` SIMD modal resonator bank (`ModalBank<MaxModes, Lanes, MaxCoordinates, Outputs>`) with `Float4`/`Double2` execution, optional `strikeShape`/`strikeForce` excitation, x86-64 AVX2/FMA3 runtime dispatch (`HasAvx2Fma`), optional 4-channel quadrature radiation (`Process4`, `RunModesPrecise4`, `SetModeQuadrature`), `RunModesPrecise` Nyquist-tail precision mode, `GroupKind` run-skipping, phase-preserving retune, and `RateInvariantResonatorGain` | Aculyre `ModeBank.h`, Acukoto `ModeBank`, Aculele `AculeleEngine.cpp`, Maremba `DspMath.h` | Maremba |
 | `Modal/BridgeMatrix.h` | Loaded bridge junction inverse and paired column products | Acukoto, Aculyre | Body mobility and string impedance coupling |
+| `Modal/BridgeMobility.h` | Heave and rock mobility, paired pole histories, ordered residue sums and a common loaded junction during crossfades | Aculele and Acustra saddle models | Aculele, Acustra |
 | `Modal/ForceMomentBank.h` | Stereo force and moment resonator bank with rest-state tracking, partial groups and scalar, four-lane or AVX2 rendering | Aculele, Acustra | Body radiation |
 | `Modal/StringBody.h` | Coupled plate and air resonance with bridge, radiation and player loading | Acustra, Aculele | Acustra, Aculele |
 
@@ -346,6 +347,7 @@ C library on this machine.
 | 0.69.0 | Sparse stereo EQ for fitted contours with float stage boundaries, double state and tail-preserving retunes. |
 | 0.70.0 | Shared unity-DC loss history for moving waveguide coefficients and partial first traversals. |
 | 0.70.1 | Initialize both biquad coefficient lanes in one write per vector to avoid a GCC partial-write diagnostic. |
+| 0.71.0 | Two-coordinate saddle mobility with paired histories, one coefficient set per mode and a passive crossfade solve. |
 
 ## References
 
