@@ -87,6 +87,34 @@ struct AmpSends
     double Cab(int i) const noexcept { return cab && math::IsFinite(cab[i]) ? cab[i] : 0.0; }
 };
 
+// Host-owned, optional recording buffers. They must be distinct from the main
+// buffers (which may alias the input). Record a stage once, before its mixer
+// trim and master gain. Preserve the power/bypass fade on the wet branches.
+struct StereoTap
+{
+    float* left = nullptr;
+    float* right = nullptr;
+    explicit operator bool() const noexcept { return left || right; }
+    StereoTap Offset(int n) const noexcept { return {left ? left + n : nullptr, right ? right + n : nullptr}; }
+    void Write(int i, double l, double r) const noexcept
+    {
+        if (left) left[i] = static_cast<float>(l);
+        if (right) right[i] = static_cast<float>(r);
+    }
+};
+
+struct AmpTaps
+{
+    StereoTap di, amp, cab;
+    AmpTaps Offset(int n) const noexcept { return {di.Offset(n), amp.Offset(n), cab.Offset(n)}; }
+    void Bypass(int i, double l, double r) const noexcept
+    {
+        di.Write(i, l, r);
+        amp.Write(i, 0.0, 0.0);
+        cab.Write(i, 0.0, 0.0);
+    }
+};
+
 // Positions are linear in dB. The centre detent is exactly flat.
 struct ToneSettings
 {
@@ -484,7 +512,8 @@ public:
     const AmpRig& Rig() const noexcept { return rig; }
 
     // `input` may alias `left`. Non-finite inputs are sanitized to 0.
-    void Process(const float* input, float* left, float* right, int samples, AmpSends sends = {}) noexcept
+    void Process(const float* input, float* left, float* right, int samples, AmpSends sends = {},
+                 AmpTaps taps = {}) noexcept
     {
         if (!input || !left || !right || samples <= 0)
             return;
@@ -496,6 +525,7 @@ public:
             for (int i = 0; i < samples; ++i)
             {
                 const float v = math::IsFinite(input[i]) ? input[i] : 0.0f;
+                taps.Bypass(i, v, v);
                 // A short on/off gesture can end warm-up before the dry
                 // tap has finished returning to zero delay.
                 left[i] = right[i] = static_cast<float>(BypassGain() * dryAlign.Process(v, mixStep));
@@ -510,12 +540,13 @@ public:
 
             const float dryF = math::IsFinite(input[i]) ? input[i] : 0.0f;
             const double dry = static_cast<double>(dryF);
+            taps.di.Write(i, dry, dry);
             const double aligned = dryAlign.Process(dry, mixStep);
 
             double ampVelocity = 0.0;
             double ampDirect = 0.0;
             if (runAmp)
-                ProcessMonoAmpSample(rig, *this, inputTone.Mono(dry + sends.Amp(i)), CabShare(), AmpShare(), ampVelocity, ampDirect);
+                ProcessMonoAmpSample(rig, *this, inputTone.Mono(dry + sends.Amp(i)), !taps.amp && WetOnly(CabShare(), AmpShare()), ampVelocity, ampDirect);
 
             AdvanceMixes();
             AdvanceSpring();
@@ -562,7 +593,10 @@ public:
                 cabTone.Stereo(wetL, wetR);
             }
 
-            if (WetOnly(cabShare, ampShare))
+            if (taps.cab)
+                taps.cab.Write(i, wetL * cabMix, wetR * cabMix);
+            const bool wetOnly = WetOnly(cabShare, ampShare);
+            if (wetOnly && !taps.amp)
             {
                 left[i] = static_cast<float>(wetL);
                 right[i] = static_cast<float>(wetR);
@@ -577,8 +611,10 @@ public:
                     else
                         directAmpOut += springMixGain * kSpringDirectScale * springRev;
                 }
-                left[i] = Output(aligned, ampDry, directAmpOut, wetL);
-                right[i] = Output(aligned, ampDry, directAmpOut, wetR);
+                if (taps.amp)
+                    taps.amp.Write(i, directAmpOut * ampMix, directAmpOut * ampMix);
+                left[i] = wetOnly ? static_cast<float>(wetL) : Output(aligned, ampDry, directAmpOut, wetL);
+                right[i] = wetOnly ? static_cast<float>(wetR) : Output(aligned, ampDry, directAmpOut, wetR);
             }
         }
     }
@@ -588,13 +624,13 @@ public:
     // Right Cab -> Right Mic) sharing the studio DiffuseRoom and cross-room bleed.
     // Falls back cleanly to Process(inL, outL, outR, samples) when dual is disabled.
     void ProcessDual(const float* inL, const float* inR, float* outL, float* outR, int samples,
-                     AmpSends left = {}, AmpSends right = {}) noexcept
+                     AmpSends left = {}, AmpSends right = {}, AmpTaps taps = {}) noexcept
     {
         if (!inL || !inR || !outL || !outR || samples <= 0)
             return;
         if (!dual)
         {
-            Process(inL, outL, outR, samples, left);
+            Process(inL, outL, outR, samples, left, taps);
             return;
         }
         PrimeOutputs();
@@ -606,6 +642,7 @@ public:
             {
                 const float l = math::IsFinite(inL[i]) ? inL[i] : 0.0f;
                 const float r = math::IsFinite(inR[i]) ? inR[i] : 0.0f;
+                taps.Bypass(i, l, r);
                 const double gain = BypassGain();
                 outL[i] = static_cast<float>(gain * dryAlign.Process(l, mixStep));
                 outR[i] = static_cast<float>(gain * dual->dryAlign.Process(r, mixStep));
@@ -620,6 +657,7 @@ public:
 
             const double dryL = static_cast<double>(math::IsFinite(inL[i]) ? inL[i] : 0.0f);
             const double dryR = static_cast<double>(math::IsFinite(inR[i]) ? inR[i] : 0.0f);
+            taps.di.Write(i, dryL, dryR);
             const double alignedL = dryAlign.Process(dryL, mixStep);
             const double alignedR = dual->dryAlign.Process(dryR, mixStep);
 
@@ -629,8 +667,8 @@ public:
             {
                 double inputL = dryL + left.Amp(i), inputR = dryR + right.Amp(i);
                 inputTone.Stereo(inputL, inputR);
-                ProcessMonoAmpSample(rig, *this, inputL, CabShare(), AmpShare(), ampVelL, ampDirL);
-                ProcessMonoAmpSample(dual->rig, *dual, inputR, CabShare(), AmpShare(), ampVelR, ampDirR);
+                ProcessMonoAmpSample(rig, *this, inputL, !taps.amp && WetOnly(CabShare(), AmpShare()), ampVelL, ampDirL);
+                ProcessMonoAmpSample(dual->rig, *dual, inputR, !taps.amp && WetOnly(CabShare(), AmpShare()), ampVelR, ampDirR);
             }
 
             AdvanceMixes();
@@ -697,7 +735,10 @@ public:
                 cabTone.Stereo(wetL, wetR);
             }
 
-            if (WetOnly(cabShare, ampShare))
+            if (taps.cab)
+                taps.cab.Write(i, wetL * cabMix, wetR * cabMix);
+            const bool wetOnly = WetOnly(cabShare, ampShare);
+            if (wetOnly && !taps.amp)
             {
                 outL[i] = static_cast<float>(wetL);
                 outR[i] = static_cast<float>(wetR);
@@ -719,8 +760,10 @@ public:
                         dirAmpR += springMixGain * kSpringDirectScale * springRevR;
                     }
                 }
-                outL[i] = Output(alignedL, ampDryL, dirAmpL, wetL);
-                outR[i] = Output(alignedR, ampDryR, dirAmpR, wetR);
+                if (taps.amp)
+                    taps.amp.Write(i, dirAmpL * ampMix, dirAmpR * ampMix);
+                outL[i] = wetOnly ? static_cast<float>(wetL) : Output(alignedL, ampDryL, dirAmpL, wetL);
+                outR[i] = wetOnly ? static_cast<float>(wetR) : Output(alignedR, ampDryR, dirAmpR, wetR);
             }
         }
     }
@@ -949,7 +992,7 @@ private:
 
     template <typename ResamplerHolder>
     void ProcessMonoAmpSample(AmpRig& targetRig, ResamplerHolder& res, double dry,
-                              double curCabMix, double curAmpMix,
+                              bool skipDirect,
                               double& ampVelocity, double& ampDirect) noexcept
     {
         const double ampIn = config.ampVoltsPerInput * dry;
@@ -1016,7 +1059,7 @@ private:
             res.delay2xVel = s1;
             const double ds0 = res.downDirect2.Decimate(d0, d1);
             const double ds1 = res.downDirect2.Decimate(d2, d3);
-            if (WetOnly(curCabMix, curAmpMix))
+            if (skipDirect)
             {
                 res.downDirect.Push(res.delay2xDirect);
                 res.downDirect.Push(ds0);
@@ -1035,7 +1078,7 @@ private:
             const double v0 = targetRig.ProcessAmp(first, &d0);
             const double v1 = targetRig.ProcessAmp(second, &d1);
             ampVelocity = res.down.Decimate(v0, v1);
-            if (WetOnly(curCabMix, curAmpMix))
+            if (skipDirect)
             {
                 res.downDirect.Push(d0);
                 res.downDirect.Push(d1);
