@@ -11,6 +11,7 @@
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Filters/DelayLine.h"
 #include "ProtocodusDSP/Filters/FixedDerivative.h"
+#include "ProtocodusDSP/Filters/FretFriction.h"
 #include "ProtocodusDSP/Filters/Hilbert.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Filters/OrificeFlow.h"
@@ -144,6 +145,75 @@ void OrificePressureAndFlow()
             CHECK(std::abs(scalar - expected) <= 5.0e-7 * std::abs(expected));
         }
     }
+}
+
+void FretFrictionAndArrivals()
+{
+    using filters::FretFriction;
+    FretFriction source;
+    std::uint32_t pressure = 11, roughness = 17;
+    CHECK(FretFriction::PressureGain(0.0f, pressure) == 1.0f);
+    CHECK(pressure == math::XorShift32(math::XorShift32(math::XorShift32(11))));
+    for (double rate : { 8000., 44100., 48000., 192000., 768000. })
+    {
+        const FretFriction::Rates design(rate);
+        CHECK(design.tailSamples == static_cast<int>(0.12 * rate));
+        CHECK(design.wanderSpread > 0.0f && design.wanderPole > 0.0f);
+        const auto seed = pressure;
+        source.gesture = 0.5f;
+        CHECK(source.Wander(design, 0.0f, pressure) == 0.5f);
+        CHECK(pressure == math::XorShift32(seed));
+        for (float hz : { 0.f, 150.f, 268.61908f, 1100.f, 3500.f, 9600.f })
+        {
+            source.Stop();
+            const auto prior = roughness;
+            source.Drive(design, hz, 1.0f, 123.0f, roughness);
+            CHECK(roughness == math::XorShift32(prior));
+            CHECK(source.remaining == design.tailSamples);
+            CHECK(source.lowCoefficient > 0 && source.lowCoefficient < source.highCoefficient);
+            CHECK(source.highCoefficient < 1 && source.leak > 0 && source.leak < 1);
+            // Recover the energy independently by summing the impulse
+            // response of the two stored float poles.
+            double low = source.lowCoefficient, high = source.highCoefficient, sum = 0;
+            const int count = static_cast<int>(20.0 / low) + 1;
+            for (int i = 0; i < count; ++i)
+            {
+                const double sample = high - low;
+                sum += sample * sample;
+                low *= 1.0 - source.lowCoefficient;
+                high *= 1.0 - source.highCoefficient;
+            }
+            CHECK(std::abs(sum * source.forceGain * source.forceGain / 3.0 - 1.0) < 1.e-6);
+        }
+    }
+
+    const FretFriction::Rates design(48000);
+    filters::WaveguideArrivals<32, true> arrivals;
+    CHECK(arrivals.prepareSize(32));
+    source.Stop();
+    source.emittedForce = 0.8f;
+    source.Launch(arrivals, design, 0.0f, 18.0f, 0.5f);
+    CHECK(!arrivals.remaining && source.sourceWave == 0.0f);
+    source.Launch(arrivals, design, 0.4f, 18.0f, 0.5f);
+    CHECK(source.sourceWave == 1.0f);
+    source.Stop();
+    // The two fractional packets survive a stopped source.
+    for (int i = 0; i < 16; ++i)
+    {
+        const float weight = i == 4 || i == 5 ? 0.5f : i == 13 || i == 14 ? -0.5f : 0.0f;
+        const auto out = arrivals.process();
+        CHECK(out[0] == weight * 0.8660254f && out[1] == weight * 0.5f);
+    }
+    CHECK(!arrivals.overflow && !arrivals.remaining);
+    source.Drive(design, 800.f, 0.2f, 50.f, roughness);
+    source.Launch(arrivals, design, 1.f, 500.f, 0.1f);
+    CHECK(!arrivals.overflow && arrivals.remaining > 0);
+    for (int i = 1; i < design.tailSamples; ++i)
+        CHECK(source.Drain());
+    CHECK(!source.Drain() && !source.Drain());
+    CHECK(source.low == 0 && source.high == 0 && source.remaining == 0);
+    CHECK(source.emittedForce == 0 && source.sourceWave == 0);
+    CHECK(FretFriction::Rates(0.0).sampleRate == 48000.0);
 }
 
 void LegatoContactWorkAndPlayback()
@@ -4504,6 +4574,7 @@ int main()
     BiquadPairCustomStateFloor();
     StereoContourRetunesAndFloatBoundaries();
     OrificePressureAndFlow();
+    FretFrictionAndArrivals();
     LegatoContactWorkAndPlayback();
     WaveguideContactEnergyAndRelease();
     AxialStretchCells<filters::AxialReduction::Single>();

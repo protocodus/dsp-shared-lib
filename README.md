@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (99 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (100 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -130,6 +130,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Filters/Biquad.h` | `Biquad`, `BiquadPair` (`Double2`), and staggered-wavefront serial cascades `BiquadCascade2` (`Double2`) & `BiquadCascade4` (`Float4`) with zero added latency, in-place block processing, denormal-safe tails, and prewarped cookbook designs (`Shape::BandPassConstSkirt`, `DesignResonator`). `SetCoefficients`/`SetBoth` preserve delay state; `DesignPeakFromAmplitude`/`DesignShelfFromAmplitude` retain poles at 0 dB | Keyra's `PianoModel.cpp`, Respira, Maremba | `BassAmp`, `Microphone`, `SpringReverb`, `Radiation`, `TapeLoss`, `TapeMachine`, `TapeTransport` · Aculele, Acustra, Basstra, Electry, Keyra, Maremba, Reform, Remit, Respira, Retra |
 | `Filters/DelayLine.h` | Paired float-ring reader (`Lagrange7TapPair`), fixed-storage power-of-two delay line (`DelayLine<T, Capacity>`) supporting `float`, `double`, and `Double2`, free fractional polynomial interpolators (`InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, plus `Lagrange3Weights`/`Lagrange7Weights`), `KaiserSincTable<Taps, Phases>`, and smoothstep integer `CrossfadeTap` | Retra, Binaurel, Basstra, Electry, Oregana, YouKnow | `FixedDerivative`, `TapeTransport` · Basstra, Binaurel, Churech, Electry, Oregana, Respira, Retra, YouKnow |
 | `Filters/FixedDerivative.h` | Finite difference over a fixed reference period, with fractional delay and separate history corrections for releases and steps. | Acustra, Aculele | Acustra, Aculele |
+| `Filters/FretFriction.h` | Sliding finger pressure, normalized surface noise and transverse arrivals | Acustra, Aculele | Acustra, Aculele |
 | `Filters/Hilbert.h` | 17th-order elliptic halfband polyphase allpass network (`HilbertTransformer`) packed in `Double2` lanes for wideband 90-degree quadrature `AnalyticSample` pairs and ripple-free `Envelope` detection | new | Remix |
 | `Filters/OnePole.h` | `OnePole` & `OnePolePair` (FP64 TPT low/high/allpass/shelf), `OnePoleFoh` (ramp-invariant FOH low-pass via `-Expm1(-step)`), `OnePoleSection` (bilinear shelves/emphasis/reciprocal), `MatchedPole` & `MatchedPolePair` & `MatchedPoleZero` (Nyquist-matched), `VicanekOnePole` & `VicanekOnePolePair` (difference-form), `DcBlocker`, `BilinearPoleRemap`, `RestoreOnePoleState`, `DesignZeroFreeMatchedPole`, `PoleAtRate`, `SmootherAtRate`, and `CascadeVariance` | Retra `Filters.h`, YouKnow `YouKnowEngine.h` & `YouKnowOutputJack.h`, Electry `TeleCoils`, Acustra/Aculele `OnePoleCoefficients`, Convretor, Maremba/Respira `DspMath.h`, and `Tape/TapeMachine.h` | `Room`, `SpringReverb`, `StudioRoom`, `AmpRig`, `AmpStage`, `TapeHysteresis`, `TapeLoss`, `TapeMachine`, `TapeTransport` · Aculele, Acustra, Binaurel, Churech, Electry, Keyra, Maremba, Press78, Reboot, Recut, Remit, Remix, Respira, Retra, Unrest, YouKnow |
 | `Filters/OrificeFlow.h` | Implicit flow through an orifice with linear and quadratic loads, with cached coefficients for a fixed vent and a packed conductance form | Respira, Oregana | Reed gaps, pallet vents, valves and loaded wind ports |
@@ -361,6 +362,7 @@ C library on this machine.
 | 0.77.0 | Shared bounded refinement of coupled string delay and dispersion. The solver holds a fixed Thiran tap during each solve, reuses accepted trial errors and forms one triangle of the normal matrix. |
 | 0.78.0 | Shared signed-word float noise for contact and gesture models, including explicit zero recovery and a sequenced three-draw sum. |
 | 0.79.0 | Shared hammer-on and pull-off pulses with orthogonal friction, slope energy and bounded playback. Reflect the rising curve to avoid repeated sine evaluations. |
+| 0.80.0 | Shared sliding contact with prepared pressure dynamics, a reduced expression for discrete filter energy and two fractional arrivals. |
 
 ## References
 
