@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (100 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (101 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -135,6 +135,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Filters/OnePole.h` | `OnePole` & `OnePolePair` (FP64 TPT low/high/allpass/shelf), `OnePoleFoh` (ramp-invariant FOH low-pass via `-Expm1(-step)`), `OnePoleSection` (bilinear shelves/emphasis/reciprocal), `MatchedPole` & `MatchedPolePair` & `MatchedPoleZero` (Nyquist-matched), `VicanekOnePole` & `VicanekOnePolePair` (difference-form), `DcBlocker`, `BilinearPoleRemap`, `RestoreOnePoleState`, `DesignZeroFreeMatchedPole`, `PoleAtRate`, `SmootherAtRate`, and `CascadeVariance` | Retra `Filters.h`, YouKnow `YouKnowEngine.h` & `YouKnowOutputJack.h`, Electry `TeleCoils`, Acustra/Aculele `OnePoleCoefficients`, Convretor, Maremba/Respira `DspMath.h`, and `Tape/TapeMachine.h` | `Room`, `SpringReverb`, `StudioRoom`, `AmpRig`, `AmpStage`, `TapeHysteresis`, `TapeLoss`, `TapeMachine`, `TapeTransport` · Aculele, Acustra, Binaurel, Churech, Electry, Keyra, Maremba, Press78, Reboot, Recut, Remit, Remix, Respira, Retra, Unrest, YouKnow |
 | `Filters/OrificeFlow.h` | Implicit flow through an orifice with linear and quadratic loads, with cached coefficients for a fixed vent and a packed conductance form | Respira, Oregana | Reed gaps, pallet vents, valves and loaded wind ports |
 | `Filters/OtaSvf.h` | Nonlinear trapezoidal 2-integrator OTA SVF (`OtaSvf`, `OtaSvfNetwork`) with per-stage `tanh` Newton solver + monotone bracketed fallback, prewarp knee/decramping, `Double2` `ProcessPair`, and `TanhEstrin`-accelerated 4-voice `ProcessQuad` | Ceres `ceres.cpp` | Ceres, Remix |
+| `Filters/ReleaseTouch.h` | Finger release envelope, normalized two-pole touch and frozen release paths | Acustra, Aculele | Acustra, Aculele |
 | `Filters/Repluck.h` | Repeated pluck contact, phase alignment and work bound | Acustra, Aculele | Acustra, Aculele |
 | `Filters/SecondOrderAllpass.h` | Difference-form 2nd-order dispersion allpass `SecondOrderAllpass<T>` (`float`, `double`, `Float2`, `Double2`) with exact `H(1) = 1` across retuning, `MulAdd`-safe `Double2` `ProcessPair`, plus `SecondOrderAllpassCoefficients`, `SecondOrderAllpassBasis` and `SecondOrderAllpassPhase` | Aculele `SecondOrderAllpass` | `SpringReverb` · Aculele, Aculyre, Acustra |
 | `Filters/StereoContour.h` | Stereo EQ for fitted contours with float stage boundaries and double state | Aculele and Acustra capture EQ | Aculele, Acustra |
@@ -363,6 +364,7 @@ C library on this machine.
 | 0.78.0 | Shared signed-word float noise for contact and gesture models, including explicit zero recovery and a sequenced three-draw sum. |
 | 0.79.0 | Shared hammer-on and pull-off pulses with orthogonal friction, slope energy and bounded playback. Reflect the rising curve to avoid repeated sine evaluations. |
 | 0.80.0 | Shared sliding contact with prepared pressure dynamics, a reduced expression for discrete filter energy and two fractional arrivals. |
+| 0.81.0 | Shared finger release with peak-normalized envelopes, continuous filter history and a single silence check when flushing the fractional paths. |
 
 ## References
 
