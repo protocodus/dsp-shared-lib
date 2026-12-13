@@ -550,6 +550,21 @@ void Randomness()
     }
     CHECK(same);
 
+    // Counters immediately before the words 0 and UINT64_MAX. A random
+    // sample would need about 2^53 draws to hit the top midpoint.
+    for (const auto counter : { 0x61c8864680b583ebull, 0x31628af67b2131abull })
+    {
+        const auto start = m::Random::FromState(counter);
+        auto raw = start, uniform = start, bipolar = start;
+        const auto word = raw.Next();
+        CHECK(word == (counter == 0x61c8864680b583ebull ? 0ull : 0xffffffffffffffffull));
+        const double u = uniform.Uniform(), b = bipolar.Bipolar();
+        CHECK(u == (word == 0 ? 0x1p-54 : 0x1.fffffffffffffp-1));
+        CHECK(u > 0.0 && u < 1.0 && b > -1.0 && b < 1.0 && b == 2.0 * u - 1.0);
+        const auto next = raw.Next();
+        CHECK(uniform.Next() == next && bipolar.Next() == next);
+    }
+
     // Uniform and Bipolar: open ranges, mean and variance within 5 sigma.
     constexpr int kUniforms = 1000000;
     m::Random uniforms(3);

@@ -48,11 +48,13 @@ constexpr std::uint64_t SplitMix(std::uint64_t z) noexcept
     return z ^ (z >> 31);
 }
 
-// (bits >> 11 + 1/2) / 2^53: 2^53 evenly spaced values in (0, 1), symmetric
-// about 1/2, so 1 - u is exact and neither u nor 1 - u is ever 0.
+// Keep the midpoint mapping of the high 53 bits. The top midpoint is
+// 1 - 2^-54, which rounds to 1 in binary64. Limit only that cell so the
+// draw and its complement stay positive, including for all-ones input.
 constexpr double OpenUnit(std::uint64_t bits) noexcept
 {
-    return (static_cast<double>(bits >> 11) + 0.5) * 0x1.0p-53;
+    const double midpoint = (static_cast<double>(bits >> 11) + 0.5) * 0x1.0p-53;
+    return Min(midpoint, 0x1.fffffffffffffp-1);
 }
 
 // Marsaglia and Tsang's ziggurat ("The Ziggurat Method for Generating
@@ -238,12 +240,10 @@ public:
     // called n times. Random(seed) then Skip(i) gives the i-th draw directly.
     constexpr void Skip(std::uint64_t n) noexcept { state += n * detail::kSplitMixGamma; }
 
-    // (0, 1), 2^53 evenly spaced values symmetric about 1/2: never 0 or 1,
-    // so Log(Uniform()) is finite.
+    // Open interval (0, 1), safe for Log(u) and Log(1 - u).
     constexpr double Uniform() noexcept { return detail::OpenUnit(Next()); }
 
-    // (-1, 1), symmetric, mean exactly 0 over the whole period. Exact: twice
-    // a value on a grid of 2^-53, less 1.
+    // One draw mapped to the open interval (-1, 1).
     constexpr double Bipolar() noexcept { return 2.0 * Uniform() - 1.0; }
 
     // Standard normal (mean 0, variance 1), from one draw.
