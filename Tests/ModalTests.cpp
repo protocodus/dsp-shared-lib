@@ -8,17 +8,20 @@
 #include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Modal/BridgeMatrix.h"
 #include "ProtocodusDSP/Modal/BridgeMobility.h"
+#include "ProtocodusDSP/Modal/BridgeResponse.h"
 #include "ProtocodusDSP/Modal/ForceMomentBank.h"
 #include "ProtocodusDSP/Modal/ModalBank.h"
 #include "ProtocodusDSP/Modal/ResonatorBlock.h"
 #include "ProtocodusDSP/Modal/StringBody.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 using namespace protocodus::dsp::modal;
@@ -62,6 +65,77 @@ void ResonatorBlocks()
         CHECK(s1[0] == 13.0 && s1[5] == 17.0 && s2[0] == 19.0 && s2[5] == 23.0);
         CHECK(pull[0] == 29.0f && pull[5] == 31.0f);
     }
+}
+
+template <class Blend, class Port>
+void BridgeContactResponse()
+{
+    using Table = BridgeResponse<9, Blend, Port>;
+    using C = std::complex<double>;
+    static_assert(alignof(Table) <= 8);
+    constexpr float rate = 48000.0f, gain = 0.75f;
+    constexpr float pi = 3.14159265358979323846f;
+    Table t;
+    CHECK(!t.Evaluate(0.0f, rate, 0.0f, 0.0f).valid);
+    CHECK(!t.Evaluate(200.0f, 0.0f, 0.0f, 0.0f).valid);
+    CHECK(!t.Add({}, 1.0f, 1.0f, 1.0f, true));
+    CHECK(!t.Add({1.0, std::numeric_limits<double>::infinity()}, 1.0f, 0.0f, 0.0f, false));
+    CHECK(Table::Prewarp(0.5f * rate, 2.0f, rate).omega == 0.0);
+    CHECK(Table::Prewarp(80.0f, 0.0f, rate).omega == 0.0);
+
+    // Independent complex evaluation, sweeping both sides of the poles.
+    // Vary the split to cover every SIMD tail length and both pure banks.
+    for (int primary = 0; primary <= 9; ++primary)
+    {
+        t.Begin(gain);
+        CHECK(!t.plate && t.ordered == 0 && t.count == 0);
+        for (int i = 0; i < 9; ++i)
+        {
+            const float f = 100.0f + 150.0f * i;
+            const auto pole = Table::Prewarp(f, 12.0f, rate);
+            const double expected = 2.0 * rate * std::tan(double(pi * f / rate));
+            CHECK(std::abs(pole.omega - expected) < expected * 2.0e-7);
+            CHECK(std::abs(pole.damping - expected / 24.0) < expected * 1.0e-8);
+            CHECK(t.Add(pole, 3.0f + i, -0.5f, 1.0f, i < primary));
+            if (i == primary)
+                CHECK(!t.Add(pole, 1.0f, 0.0f, 1.0f, true));
+        }
+        CHECK(t.ordered == primary && t.count == 9);
+        CHECK(!t.Add({2.0, 0.1}, 1.0f, 0.0f, 1.0f, false));
+        t.SetPlate({500.0, 40.0}, 0.5f, 2.0f);
+        for (const float f : {51.0f, 99.0f, 100.0f, 101.0f, 700.0f, 1912.0f, 15000.0f})
+        {
+            const C s(0.0, 2.0 * rate * std::tan(0.5 * (2.0f * pi * f / rate)));
+            const auto section = [s](double omega, double damping) {
+                return s / (s * s + 2.0 * damping * s + omega * omega);
+            };
+            C h = 0.5 * gain * section(500.0, 40.0), c {}, r = 2.0 * gain * section(500.0, 40.0);
+            for (const auto& m : t.modes)
+            {
+                const C y = double(gain) * section(m.omega, m.damping);
+                h += double(m.heave) * y;
+                c += double(m.cross) * y;
+                r += double(m.rock) * y;
+            }
+            for (float arm : {-0.95f, 0.0f, 0.3f})
+                for (float height : {0.0f, 0.23f})
+                {
+                    const auto port = t.Evaluate(f, rate, arm, height);
+                    const auto close = [](protocodus::dsp::math::Complex actual, C target) {
+                        constexpr double tolerance = std::is_same_v<Blend, float> ? 8.0e-6
+                            : std::is_same_v<Port, float> ? 4.0e-7 : 1.0e-12;
+                        return std::abs(C(actual.Real(), actual.Imag()) - target)
+                            <= tolerance * std::max(1.0e-10, std::abs(target));
+                    };
+                    CHECK(port.valid);
+                    CHECK(close(port.normal, h + 2.0 * arm * c + double(arm) * arm * r));
+                    CHECK(close(port.transfer, -double(height) * (c + double(arm) * r)));
+                    CHECK(close(port.parallel, double(height) * height * r));
+                }
+        }
+    }
+    t.Begin(1.0f);
+    CHECK(t.Evaluate(100.0f, rate, 0.0f, 0.0f).normal.Real() == 0.0);
 }
 
 void SaddleMobilityResponse()
@@ -861,6 +935,9 @@ int main()
     RestingGroupKeepsStateWhileUnheardGroupSkips();
     LoadedBridge<1>();
     SaddleMobilityResponse();
+    BridgeContactResponse<float, double>();
+    BridgeContactResponse<double, float>();
+    BridgeContactResponse<double, double>();
     SaddleSingleJunctionFade();
     LoadedBridge<5>();
     LoadedBridge<10>();
