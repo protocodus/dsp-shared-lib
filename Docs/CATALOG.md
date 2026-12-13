@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.62.0`)
+# Protocodus DSP Catalog (`v0.63.0`)
 
-Reference guide for choosing, placing, and integrating the 88 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 89 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -32,6 +32,7 @@ Reference guide for choosing, placing, and integrating the 88 headers across 19 
 |---|---|---|
 | Continuous `b(s)/a(s)` up to order 3, bilinear discretizer with prewarp and `< 1e-60` tail settling | `Filters/AnalogFilter.h` | `AnalogFilter<MaxOrder>` (`Design`, `Reset`, `Settled`, `CopyStateFrom`, `Follow`, `Process`) |
 | Axial string waves and uniform stretch | `Filters/AxialWave.h` | `AxialString`, `AxialTuning`, `AxialWave` |
+| Integrate squared transverse slopes along a string | `Filters/AxialStretch.h` | `AxialStretch`, `AxialCellTable`, `AxialReduction` |
 | Static or live-modulated RBJ EQ / filter stages (`Biquad`, stereo `BiquadPair` on `Double2`, or staggered-wavefront serial cascades `BiquadCascade2` / `BiquadCascade4`) | `Filters/Biquad.h` | `Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `Shape` (`HighPass`, `LowPass`, `BandPass`, `BandPassConstSkirt`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `DesignResonator`, `SetCoefficients`, `SetBoth`, `Retune`, `RetuneBoth`, `Clear`, `FlushDenormals` |
 | Fixed-storage fractional delay line (`float`, `double`, `Double2`) with polynomial & Kaiser-sinc interpolation + smoothstep tap crossfader | `Filters/DelayLine.h` | `DelayLine<T, Capacity>`, `DelayInterpolation`, `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `Lagrange7TapPair`, `KaiserSincTable<Taps, Phases>`, `CrossfadeTap` |
 | Difference over a reference period at varying sample rates | `Filters/FixedDerivative.h` | `FixedDerivative<MaxDelaySamples>` takes the sample rate divided by the reference rate. Use `ProcessAcrossRelease` for a level change or `ProcessAcrossStep` to preserve the preceding slope. |

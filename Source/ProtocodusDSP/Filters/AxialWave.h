@@ -1,7 +1,7 @@
 #pragma once
 
 // Longitudinal waves excited by the change in transverse string stretch.
-// The string model integrates its own spatial cells. This ring runs at the
+// AxialStretch integrates the spatial cells. This ring runs at the
 // host rate, including at a cell spacing of more than one sample.
 
 #include "ProtocodusDSP/Filters/Thiran.h"
