@@ -4,6 +4,7 @@
 // displacement increments so landing on a vibrating string preserves its
 // instantaneous shape. The same spatial basis gathers and returns the waves.
 
+#include "ProtocodusDSP/Filters/WaveguideStorage.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/RandomBits.h"
@@ -258,6 +259,8 @@ public:
         return norm;
     }
 
+    bool Pending() const noexcept { return last_ > 0; }
+
     // Consume the final zero before marking the source idle. The caller
     // may still have delayed paths in flight after the source has stopped.
     float Next(float amplitude) noexcept
@@ -281,5 +284,57 @@ private:
     int& age_;
     int& last_;
 };
+
+// Keep the already emitted waves when a new pluck changes the travel
+// times. Mix arrivals, since adding histories would combine samples from
+// different delays and different fractional filters. Both sources share
+// one offset and add to any packets retained by an earlier pluck.
+// A null pick means its travel is disabled. A full buffer sets overflow
+// and stops before consuming the first sample outside the active span.
+template <int Size, bool RateSized, int QueueSize, std::size_t PulseSize>
+bool RetainRepluckArrivals(WaveguideArrivals<QueueSize, RateSized>& arrivals,
+                           WaveguideTravel<Size, RateSized>* pick, std::array<float, 2> pickGain,
+                           WaveguideTravel<Size, RateSized>& finger, LegatoPulse<PulseSize> pulse,
+                           float amplitude, std::array<float, 2> fingerGain) noexcept
+{
+    constexpr float split = 0.7071067811865475f;
+    const int limit = static_cast<int>(arrivals.wave[0].size());
+    int offset = 0;
+    if (pick && !pick->active)
+        pick = nullptr;
+    while (pick || finger.active || pulse.Pending())
+    {
+        if (offset >= limit)
+        {
+            arrivals.overflow = true;
+            return false;
+        }
+        float normal = 0.0f, parallel = 0.0f;
+        if (pick)
+        {
+            const auto paths = pick->process(0.0f);
+            const float local = split * (paths[0] - paths[1]);
+            normal += pickGain[0] * local;
+            parallel += pickGain[1] * local;
+            if (!pick->active)
+                pick = nullptr;
+        }
+        if (pulse.Pending() || finger.active)
+        {
+            const auto paths = finger.process(pulse.Next(amplitude));
+            // A one-plane pulse already carries its full amplitude.
+            if (fingerGain[1] == 0.0f)
+                normal += split * (paths[0] - paths[1]);
+            else
+            {
+                const float local = split * (paths[0] - paths[1]);
+                normal += fingerGain[0] * local;
+                parallel += fingerGain[1] * local;
+            }
+        }
+        arrivals.add(offset++, normal, parallel);
+    }
+    return true;
+}
 
 } // namespace protocodus::dsp::filters

@@ -297,6 +297,72 @@ void FretFrictionAndArrivals()
     CHECK(FretFriction::Rates(0.0).sampleRate == 48000.0);
 }
 
+template <bool RateSized>
+void RepluckKeepsBothContacts()
+{
+    using Travel = filters::WaveguideTravel<64, RateSized>;
+    using Arrivals = filters::WaveguideArrivals<128, RateSized>;
+    Travel pick, finger;
+    Arrivals queue;
+    if constexpr (RateSized)
+    {
+        CHECK(pick.history.prepareSize(32));
+        CHECK(finger.history.prepareSize(32));
+        CHECK(queue.prepareSize(64));
+    }
+    queue.readIndex = 127;
+    queue.add(1, 0.125f, -0.5f);
+    queue.add(7, -0.5f, 0.25f);
+
+    // The pick was emitted one frame ago. Both of its arrivals coincide
+    // with the first nonzero sample of the finger pulse, across the wrap.
+    pick.reset(2, 5);
+    pick.process(1.0f);
+    finger.reset(0, 3);
+    std::array<float, 5> samples { 0.0f, 1.0f, 0.5f, 0.0f, 0.0f };
+    int age = 0, last = 3;
+    filters::LegatoPulse pulse(samples, age, last);
+    CHECK(filters::RetainRepluckArrivals(queue, &pick, { 0.5f, -0.25f }, finger,
+                                         pulse, 1.0f, { 0.25f, 0.5f }));
+    CHECK(!pick.active && !finger.active && !pulse.Pending() && age == 4);
+    CHECK(!queue.overflow && queue.remaining == 8);
+    constexpr float split = 0.7071067811865475f;
+    for (int i = 0; i < 8; ++i)
+    {
+        const auto got = queue.process();
+        const float p = i == 1 ? split : i == 4 ? -split : 0.0f;
+        const float f = i == 2 ? 0.5f * split : i == 5 ? -0.5f * split : p;
+        const float n = i == 1 ? 0.125f : i == 7 ? -0.5f : 0.0f;
+        const float t = i == 1 ? -0.5f : i == 7 ? 0.25f : 0.0f;
+        CHECK(got[0] == n + (0.5f * p + 0.25f * f));
+        CHECK(got[1] == t + (-0.25f * p + 0.5f * f));
+    }
+
+    // One-plane contact already carries its own gain. Disabled pick travel
+    // must keep its cursor and state for the caller.
+    age = 1;
+    last = 3;
+    finger.reset(0, 3);
+    pick.reset(7, 9);
+    pick.process(1.0f);
+    CHECK(filters::RetainRepluckArrivals(queue, static_cast<Travel*>(nullptr), {}, finger,
+                                         pulse, 0.5f, { 0.0f, 0.0f }));
+    const auto single = queue.process();
+    CHECK(single[0] == 0.5f * split && single[1] == 0.0f);
+    CHECK(pick.active && pick.writeIndex == 1);
+
+    filters::WaveguideArrivals<8, RateSized> small;
+    if constexpr (RateSized)
+        CHECK(small.prepareSize(4));
+    small.add(1, 0.25f, -0.125f);
+    CHECK(!filters::RetainRepluckArrivals(small, &pick, { 1.f, 1.f }, finger, pulse, 0.f, {}));
+    CHECK(small.overflow && pick.active);
+    CHECK(pick.writeIndex == 1 + static_cast<int>(small.wave[0].size()));
+    small.process();
+    const auto retained = small.process();
+    CHECK(retained[0] == 0.25f && retained[1] == -0.125f);
+}
+
 void LegatoContactWorkAndPlayback()
 {
     // One period of differences includes the sample at the write head.
@@ -4703,6 +4769,8 @@ int main()
     ReleaseTouchAndFrozenPaths();
     FretFrictionAndArrivals();
     LegatoContactWorkAndPlayback();
+    RepluckKeepsBothContacts<false>();
+    RepluckKeepsBothContacts<true>();
     WaveguideContactEnergyAndRelease();
     AxialStretchCells<filters::AxialReduction::Single>();
     AxialStretchCells<filters::AxialReduction::Alternating>();
