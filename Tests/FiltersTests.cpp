@@ -13,6 +13,7 @@
 #include "ProtocodusDSP/Filters/FixedDerivative.h"
 #include "ProtocodusDSP/Filters/Hilbert.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
+#include "ProtocodusDSP/Filters/OrificeFlow.h"
 #include "ProtocodusDSP/Filters/OtaSvf.h"
 #include "ProtocodusDSP/Filters/Repluck.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
@@ -51,6 +52,56 @@ namespace {
 
 constexpr double kRate = 48000.0;
 constexpr double kPi = 3.14159265358979323846;
+
+void OrificePressureAndFlow()
+{
+    using filters::OrificeFlow;
+    // At small openings or with a heavy air column the direct difference
+    // of roots would round all the way to zero.
+    const OrificeFlow closed;
+    CHECK(!closed.IsOpen());
+    CHECK(closed.Signed(-2000.0) == 0.0);
+    CHECK(OrificeFlow::Magnitude(1.0, 0.0, 2.0) == 0.5);
+    for (double area : { 1.0e-9, 8.0e-6, 2.0e-4 })
+    {
+        const double a = OrificeFlow::Resistance(area, 1.2, 0.65);
+        CHECK(std::abs(a * (0.65 * area) * (0.65 * area) - 0.6) <= 3.0e-16);
+        for (double b : { 1.0, 0.6 / area, 1.0e14 })
+        {
+            const OrificeFlow port(a, b);
+            CHECK(port.IsOpen());
+            for (double p : { -2500.0, -0.5, -1.0e-20, 0.0, 1.0e-20, 0.5, 2500.0 })
+            {
+                const double q = port.Signed(p);
+                const double m = OrificeFlow::Magnitude(std::abs(p), a, b);
+                CHECK(q * p >= 0.0);
+                CHECK(std::abs(q * (b + a * std::abs(q)) - p) <= 1.0e-15 * std::abs(p));
+                CHECK(std::abs(std::abs(q) - m) <= 1.0e-15 * m);
+            }
+        }
+    }
+
+    // Conductance and resistance give the same physical load. Mix reverse,
+    // forward, idle and fully closed ports within a single vector.
+    using math::Float4;
+    const Float4 pressure = Float4::Of(-0.75f, 4.0f, 0.0f, -1.0f);
+    const Float4 k = Float4::Of(0.35f, 1.25f, 0.75f, 0.0f);
+    for (float z : { 0.0f, 0.25f, 1.0f, 2.0f })
+    {
+        const Float4 flows = OrificeFlow::Loaded(pressure, k, Float4::Splat(z));
+        for (int i = 0; i < 4; ++i)
+        {
+            const float scalar = OrificeFlow::Loaded(pressure[i], k[i], z);
+            const double drive = std::abs(pressure[i]);
+            double magnitude = static_cast<double>(k[i]) * std::sqrt(drive);
+            if (k[i] > 0.0f && z > 0.0f)
+                magnitude = OrificeFlow::Magnitude(drive, 1.0 / (static_cast<double>(k[i]) * k[i]), z);
+            const double expected = std::copysign(magnitude, pressure[i]);
+            CHECK(std::abs(flows[i] - expected) <= 5.0e-7 * std::abs(expected));
+            CHECK(std::abs(scalar - expected) <= 5.0e-7 * std::abs(expected));
+        }
+    }
+}
 
 void WaveguideContactEnergyAndRelease()
 {
@@ -4113,6 +4164,7 @@ void Wave1FilterExtensions()
 
 int main()
 {
+    OrificePressureAndFlow();
     WaveguideContactEnergyAndRelease();
     AxialStretchCells<filters::AxialReduction::Single>();
     AxialStretchCells<filters::AxialReduction::Alternating>();
