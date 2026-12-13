@@ -189,6 +189,7 @@ public:
         sendLoad = directLoad;
         roomRateHz = roomRate;
         ApplyControls();
+        SnapMaster();
         roomFadeStep = 1.0 / (kFadeSeconds * roomRate);
         fade = 1.0;
         switching = false;
@@ -256,7 +257,10 @@ public:
     {
         const bool switched = switching ? (a != nextAmp || c.channel != controls.channel)
                                         : (a != amp || c.channel != activeChannel);
+        const bool changedMaster = c.master != controls.master;
         controls = c;
+        if (changedMaster)
+            RampMaster();
         nextAmp = a;
         if (switched)
             switching = true;
@@ -292,6 +296,7 @@ public:
         if (heads->bassAmp && ampChanged && amp != Amp::HotRod && amp != Amp::BritishCrunch && amp != Amp::CaliforniaLead)
             heads->bassAmp->Reset();
         ApplyControls();
+        SnapMaster();
         switching = false;
         fade = 1.0;
         hold = 0;
@@ -326,13 +331,13 @@ public:
 
     // A guitar amp's clean Master, as a gain after the cabinet (1 on every
     // other channel and amp); its last 2% gates it to silence.
-    double OutputScale() const noexcept { return CleanMasterScale(true); }
+    double OutputScale() const noexcept { return outputScale.value; }
     // The same without that gate: AmpStage divides a dry blend's speaker
     // velocity by it, so the scale after the cabinet brings the dry guitar
     // back at its own level, gated with the amp. Divided by the gated scale
     // (0.28.0), it was 0/0 at Master 0 and grew without bound near it, and
     // the speaker's back-EMF carried that into the amp.
-    double DryBlendScale() const noexcept { return CleanMasterScale(false); }
+    double DryBlendScale() const noexcept { return dryScale.value; }
 
     // Per-cabinet calibration multiplier: bass cabinets to nominal DI
     // (-11 VU), guitar cabinets to the open combo. Through the same guitar
@@ -745,6 +750,23 @@ private:
             heads->bassAmp->SetLoad(Driver(ampCabinet), Box(ampCabinet));
     }
 
+    // The control-rate slew can traverse the entire clean gate in one
+    // update. Interpolate the actual gains (after the taper and gate) at
+    // the power stage's rate. Keep the ungated divisor strictly positive.
+    void SnapMaster() noexcept
+    {
+        outputScale.Snap(CleanMasterScale(true));
+        dryScale.Snap(CleanMasterScale(false));
+    }
+
+    void RampMaster() noexcept
+    {
+        const double rate = heads->options.powerAmpAtRoomRate ? roomRateHz : heads->rate;
+        const int n = static_cast<int>(0.002 * rate);
+        outputScale.Aim(CleanMasterScale(true), n);
+        dryScale.Aim(CleanMasterScale(false), n);
+    }
+
     double CleanMasterScale(bool gated) const noexcept
     {
         if (activeChannel != 0
@@ -898,6 +920,8 @@ private:
     // was asked for during the fade is applied together.
     void Fade(bool atRoomRate) noexcept
     {
+        outputScale.Next();
+        dryScale.Next();
         const double step = atRoomRate ? roomFadeStep : heads->step;
         if (switching)
         {
@@ -917,6 +941,7 @@ private:
             activeChannel = math::Clamp(controls.channel, 0, 2);
             tightState = 0.0;
             ApplyControls();
+            RampMaster();
             switching = false;
             hold = static_cast<int>(kHoldSeconds * (atRoomRate ? roomRateHz : heads->rate));
             return;
@@ -1274,6 +1299,7 @@ private:
     Amp amp = Amp::HotRod, nextAmp = Amp::HotRod;
     int activeChannel = 0;
     AmpControls controls {};
+    control::LinearRamp outputScale, dryScale;
     Cabinet ampCabinet = Cabinet::OpenCombo, nextCabinet = Cabinet::OpenCombo;
     double tightState = 0.0;
     bool built = false, bassTablesBuilt = false, switching = false;

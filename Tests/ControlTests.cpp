@@ -297,6 +297,40 @@ void CheckQuinticGlide()
     }
 }
 
+void CheckLiveChanges()
+{
+    control::StateCrossfade<double> path;
+    path.Prepare(1000, 0.004);
+    double live = 1.0;
+    auto read = [&]() { return path.Process(live, [](double& s) { return s; }); };
+    auto change = [&](double s) { path.BeforeChange(live); live = s; };
+    change(2.0);
+    CHECK(read() == 2.0);
+    change(3.0);
+    change(4.0);
+    CHECK(read() == 2.3125);
+    change(5.0);
+    CHECK(read() == 3.0);
+    change(6.0);
+    CHECK(read() == 3.6875);
+    CHECK(read() == 4.0);
+    change(8.0);
+    CHECK(read() == 4.625);
+    path.Reset();
+    CHECK(read() == 8.0);
+
+    control::SourceSwitch source;
+    source.Reset();
+    source.Start(4);
+    CHECK(source.Process(1.0) == 1.0);
+    source.Start(4);
+    CHECK(source.Process(-1.0) > 0.7);
+    CHECK(source.Process(-1.0) == 0.0);
+    source.Start(2);
+    CHECK(source.Process(1.0) == 0.5);
+    CHECK(source.Process(1.0) == 1.0);
+}
+
 void CheckPendingCrossfader()
 {
     struct Settings { double gain = 1.0; int mode = 0; };
@@ -410,6 +444,7 @@ int main()
     CheckBatchGlide();
     CheckTriangularSmoother();
     CheckQuinticGlide();
+    CheckLiveChanges();
     CheckPendingCrossfader();
     CheckControlCurves();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Control");

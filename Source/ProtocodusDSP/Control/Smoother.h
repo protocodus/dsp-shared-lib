@@ -502,4 +502,106 @@ private:
     bool started_ = false;
 };
 
+// Keep both signal paths live through a coefficient change. Snapshot the
+// outgoing state before editing the caller's processor. During a fade a
+// second edit preserves the current destination until the next fade can
+// begin. Later edits coalesce. At most two paths run per sample, and no
+// copies are needed in steady state. State must own its history by value.
+template <typename State>
+class StateCrossfade
+{
+public:
+    void Prepare(double rate, double seconds) noexcept
+    {
+        fade.Prepare(rate, seconds);
+        Reset();
+    }
+
+    void Reset() noexcept
+    {
+        fade.Settle();
+        queued = active = false;
+    }
+
+    void BeforeChange(const State& live) noexcept
+    {
+        if (!active)
+            return;
+        if (fade.Settled())
+            outgoing = live;
+        else if (fade.Fading() && !queued)
+        {
+            destination = live;
+            queued = true;
+        }
+        fade.Request();
+    }
+
+    template <typename Render>
+    double Process(State& live, Render render) noexcept
+    {
+        if (fade.Settled())
+        {
+            const double sample = render(live);
+            active = active || sample != 0.0;
+            return sample;
+        }
+        if (fade.ReadyToStart() && queued)
+        {
+            outgoing = destination;
+            queued = false;
+        }
+        fade.Tick();
+        const double a = render(outgoing);
+        const double b = render(queued ? destination : live);
+        return fade.Fading() ? a + (b - a) * fade.Weight() : b;
+    }
+
+private:
+    PendingCrossfader<int> fade;
+    State outgoing {}, destination {};
+    bool active = false, queued = false;
+};
+
+// A topology switch can remove the old source altogether. In that case
+// bridge from its last sample, including when another switch interrupts it.
+// Use only for discrete changes, never for a continuous knob.
+class SourceSwitch
+{
+public:
+    void Reset() noexcept
+    {
+        glide.Snap(1.0);
+        last = 0.0;
+        active = false;
+    }
+
+    void Start(int samples) noexcept
+    {
+        if (!active)
+            return;
+        from = last;
+        glide.Snap(0.0);
+        glide.Retarget(1.0, samples);
+    }
+
+    double Process(double sample) noexcept
+    {
+        active = active || sample != 0.0;
+        if (!glide.Settled())
+        {
+            const double w = glide.Next();
+            if (!glide.Settled())
+                sample = from + (sample - from) * w;
+        }
+        last = sample;
+        return sample;
+    }
+
+private:
+    QuinticGlide glide;
+    double from = 0.0, last = 0.0;
+    bool active = false;
+};
+
 } // namespace protocodus::dsp::control

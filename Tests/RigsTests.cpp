@@ -379,6 +379,35 @@ void RoomReprepareMatchesFresh()
     }
 }
 
+void CleanMasterTransitions()
+{
+    auto rig = MakeRig();
+    for (auto amp : {rigs::Amp::HotRod, rigs::Amp::BritishCrunch, rigs::Amp::CaliforniaLead})
+    {
+        rigs::AmpControls knob {};
+        knob.channel = 0;
+        knob.master = 0.0;
+        rig->SnapState(amp, knob, rigs::Cabinet::OpenCombo);
+        CHECK(rig->OutputScale() == 0.0);
+        for (double target : {0.04, 1.0, 0.0})
+        {
+            const double start = rig->OutputScale();
+            knob.master = target;
+            rig->SetAmp(amp, knob);
+            CHECK(rig->OutputScale() == start);
+            double previous = start;
+            for (int i = 0; i < 256; ++i)
+            {
+                rig->ProcessAmp(0.01);
+                CHECK(rig->DryBlendScale() > 0.0);
+                CHECK(std::abs(rig->OutputScale() - previous) < 0.35);
+                previous = rig->OutputScale();
+            }
+            CHECK(previous == (target == 0.0 ? 0.0 : rig->DryBlendScale()));
+        }
+    }
+}
+
 void RoomScalesItsShare()
 {
     std::vector<double> full, none;
@@ -2767,6 +2796,7 @@ int main()
     LiveMicrophoneMoves();
     LiveRoomMoves();
     CabinetTailMoves();
+    CleanMasterTransitions();
     RoomScalesItsShare();
     RoomReprepareMatchesFresh();
     SwitchingCabinetsIsQuiet();
