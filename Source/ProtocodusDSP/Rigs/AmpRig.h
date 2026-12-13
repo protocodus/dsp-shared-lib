@@ -60,6 +60,7 @@
 #include "ProtocodusDSP/Tubes/Pentode.h"
 #include "ProtocodusDSP/Tubes/Triode.h"
 
+#include <memory>
 #include <type_traits>
 
 namespace protocodus::dsp::rigs {
@@ -129,13 +130,23 @@ struct AmpRigOptions
 class AmpRig
 {
 public:
+    AmpRig() = default;
+    AmpRig(const AmpRig&) = delete;
+    AmpRig& operator=(const AmpRig&) = delete;
+
     // Builds and settles everything: not real time, and the rig is large,
     // so it lives on the heap. `ampRate` is the rate ProcessAmp / ProcessPreamp
     // runs at, `roomRate` Process's (and ProcessPowerAmp's when powerAmpAtRoomRate is set).
-    void Prepare(double ampRate, double roomRate, const AmpRigOptions& options = {}) noexcept
+    void Prepare(double ampRate, double roomRate, const AmpRigOptions& options = {})
+    {
+        PrepareRates(ampRate, roomRate, options, 1);
+    }
+
+private:
+    void PrepareRates(double ampRate, double roomRate, const AmpRigOptions& options, int maxFactor)
     {
         const bool sameRoomRate = built && roomRateHz == roomRate;
-        rigOptions = options;
+        heads = &primary;
         if (!built)
         {
             inverterTube.Prepare(tubes::k12AX7);
@@ -144,12 +155,13 @@ public:
             powerTubesQuad.Prepare(tubes::InParallel(tubes::k6L6GC, 2));
             powerTubesEL34.Prepare(tubes::kEL34);
 
-            hotRodPreamp.Build(preampTube);
-            hotRodPower.Build(inverterTube, powerTubes, amps::HotRodDeluxe(), &Driver(ampCabinet), Box(ampCabinet));
-            britishPreamp.Build(preampTube);
-            britishPower.Build(inverterTube, powerTubesEL34, amps::British50(), &Driver(ampCabinet), Box(ampCabinet));
-            californiaPreamp.Build(preampTube);
-            californiaPower.Build(inverterTube, powerTubesQuad, amps::California100(), &Driver(ampCabinet), Box(ampCabinet));
+            primary.hotRodPreamp.Build(preampTube);
+            primary.hotRodPower.Build(inverterTube, powerTubes, amps::HotRodDeluxe(), &Driver(ampCabinet), Box(ampCabinet));
+            primary.britishPreamp.Build(preampTube);
+            primary.britishPower.Build(inverterTube, powerTubesEL34, amps::British50(), &Driver(ampCabinet), Box(ampCabinet));
+            primary.californiaPreamp.Build(preampTube);
+            primary.californiaPower.Build(inverterTube, powerTubesQuad, amps::California100(), &Driver(ampCabinet), Box(ampCabinet));
+            primary.load = ampCabinet;
 
             directLoad = {};
             directLoad.AddVoltageInput(1, 0);
@@ -159,54 +171,40 @@ public:
             directParts = speakers::AddLoudspeaker(directLoad, 2, 0, 3, 4, directSpec, 5);
             built = true;
         }
-        if (options.buildBassAmps && !bassBuilt)
+        if (options.buildBassAmps && !bassTablesBuilt)
         {
             studioPreampTube.Prepare(tubes::k6SL7);
             rockDriverTube.Prepare(tubes::k12AU7);
             powerTubes6550.Prepare(tubes::InParallel(tubes::k6550, 3));
-            bassAmp.Build(preampTube, inverterTube, powerTubes, powerTubes6550, Driver(ampCabinet), Box(ampCabinet),
-                          &studioPreampTube, &rockDriverTube);
-            bassBuilt = true;
+            bassTablesBuilt = true;
         }
-        // The preamp's draw at idle, as the drawing gives it (47 V across
-        // R75's 10 k): close enough to start from, the supply finds the rest.
-        hotRodPower.SetMode(options.guitarPowerAmpMode);
-        britishPower.SetMode(options.guitarPowerAmpMode);
-        californiaPower.SetMode(options.guitarPowerAmpMode);
-        const double powerRate = options.powerAmpAtRoomRate ? roomRate : ampRate;
-        const double lowGainPreRate = options.adaptiveLeadOnlyPreamp ? roomRate : ampRate;
-        const double bassRate = options.adaptiveLeadOnlyPreamp ? roomRate : ampRate;
-        hotRodPower.Prepare(powerRate, (392.0 - 345.0) / 10e3);
-        hotRodPreamp.Prepare(lowGainPreRate, hotRodPower.PreampSupply());
-        britishPower.Prepare(powerRate, 3.0e-3);
-        britishPreamp.Prepare(lowGainPreRate, britishPower.PreampSupply());
-        californiaPower.Prepare(powerRate, 3.5e-3);
-        californiaPreamp.Prepare(ampRate, californiaPower.PreampSupply());
+        if (options.buildBassAmps && !heads->bassAmp)
         {
-            filters::OnePole hp;
-            hp.Set(240.0, lowGainPreRate);
-            tightG[0] = hp.G;
-            hp.Set(180.0, lowGainPreRate);
-            tightG[1] = hp.G;
-            hp.Set(160.0, ampRate);
-            tightG[2] = hp.G;
+            heads->bassAmp = std::make_unique<amps::BassAmplifier>();
+            heads->bassAmp->Build(preampTube, inverterTube, powerTubes, powerTubes6550, Driver(ampCabinet), Box(ampCabinet),
+                                  &studioPreampTube, &rockDriverTube);
         }
-        if (bassBuilt)
-            bassAmp.Prepare(bassRate);
+        if (!options.buildBassAmps)
+            heads->bassAmp.reset();
+        if (heads->load != ampCabinet)
+            SetHeadLoad();
+
+        // Copy the topology before discretising it. The models referenced
+        // by TubeCircuit are immutable and live in this rig or the primary
+        // head set. Reuse those tables instead of fitting the diodes again.
+        PrepareAlternate(twice, maxFactor >= 2, 2.0 * roomRate, roomRate, options);
+        PrepareAlternate(fourTimes, maxFactor >= 4, 4.0 * roomRate, roomRate, options);
+        PrepareHeads(ampRate, roomRate, options);
         directLoad.Prepare(roomRate);
         directLoad.Update();
-        ampRateHz = ampRate;
         roomRateHz = roomRate;
         ApplyControls();
-        fadeStep = 1.0 / (kFadeSeconds * powerRate);
         roomFadeStep = 1.0 / (kFadeSeconds * roomRate);
         fade = 1.0;
         switching = false;
         hold = 0;
 
-        // An oversampling switch changes only the amp rate. Keep the
-        // fixed room's impulse calibration; always rebuild separation
-        // and paths, and discard the old cabinet's filter histories.
+        // Keep the fixed room calibration across prepares at the same host rate.
         if (!sameRoomRate)
             field.Prepare(reverbs::kLivingRoom, roomRate);
         for (int side = 0; side < 2; ++side)
@@ -224,6 +222,7 @@ public:
         roomGain = room;
     }
 
+public:
     // Clears room, microphones, cone history, and amp state without
     // reallocating or upsetting the settled tube operating point.
     void Reset() noexcept
@@ -239,14 +238,14 @@ public:
 
     void ResetAmp() noexcept
     {
-        hotRodPreamp.Reset();
-        hotRodPower.Reset();
-        britishPreamp.Reset();
-        britishPower.Reset();
-        californiaPreamp.Reset();
-        californiaPower.Reset();
-        if (bassBuilt)
-            bassAmp.Reset();
+        heads->hotRodPreamp.Reset();
+        heads->hotRodPower.Reset();
+        heads->britishPreamp.Reset();
+        heads->britishPower.Reset();
+        heads->californiaPreamp.Reset();
+        heads->californiaPower.Reset();
+        if (heads->bassAmp)
+            heads->bassAmp->Reset();
         tightState = 0.0;
     }
 
@@ -295,16 +294,12 @@ public:
         if (cabChanged)
         {
             roomCabinet = cab;
-            hotRodPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
-            britishPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
-            californiaPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
-            if (bassBuilt)
-                bassAmp.SetLoad(Driver(ampCabinet), Box(ampCabinet));
+            SetHeadLoad();
             SetDirectLoad(ampCabinet);
             PrepareRoom();
         }
-        if (bassBuilt && ampChanged && amp != Amp::HotRod && amp != Amp::BritishCrunch && amp != Amp::CaliforniaLead)
-            bassAmp.Reset();
+        if (heads->bassAmp && ampChanged && amp != Amp::HotRod && amp != Amp::BritishCrunch && amp != Amp::CaliforniaLead)
+            heads->bassAmp->Reset();
         ApplyControls();
         switching = false;
         fade = 1.0;
@@ -313,8 +308,8 @@ public:
 
     Amp ActiveAmp() const noexcept { return amp; }
     Cabinet ActiveCabinet() const noexcept { return ampCabinet; }
-    const AmpRigOptions& Options() const noexcept { return rigOptions; }
-    amps::PowerAmpMode GuitarPowerAmpMode() const noexcept { return hotRodPower.Mode(); }
+    const AmpRigOptions& Options() const noexcept { return heads->options; }
+    amps::PowerAmpMode GuitarPowerAmpMode() const noexcept { return heads->hotRodPower.Mode(); }
 
     // Legacy sign-only routing, excluding volume.
     void MicRoutingGains(int side, double& outL, double& outR) const noexcept
@@ -454,36 +449,36 @@ public:
         const double cleanBreakupDrive = 1.0 + 5.2 * cleanBreakupU * cleanBreakupU;
         if (amp == Amp::HotRod)
         {
-            hotRodPreamp.SetSupply(hotRodPower.PreampSupply());
+            heads->hotRodPreamp.SetSupply(heads->hotRodPower.PreampSupply());
             const double preIn = (ch == 0) ? (0.165 * gatedInput)
                                : (ch == 1) ? (0.18 * gatedInput)
-                                           : (2.00 * filters::OnePole::StepHigh(gatedInput, tightG[0], tightState));
-            drive = hotRodPreamp.Process(preIn);
+                                           : (2.00 * filters::OnePole::StepHigh(gatedInput, heads->highPass[0], tightState));
+            drive = heads->hotRodPreamp.Process(preIn);
             if (ch == 0)
                 drive *= 0.25 * cleanBreakupDrive;
-            current = hotRodPreamp.SupplyCurrent();
+            current = heads->hotRodPreamp.SupplyCurrent();
         }
         else if (amp == Amp::BritishCrunch)
         {
-            britishPreamp.SetSupply(britishPower.PreampSupply());
+            heads->britishPreamp.SetSupply(heads->britishPower.PreampSupply());
             const double preIn = (ch == 0) ? (0.14 * gatedInput)
                                : (ch == 1) ? (0.90 * gatedInput)
-                                           : (1.45 * filters::OnePole::StepHigh(gatedInput, tightG[1], tightState));
-            drive = britishPreamp.Process(preIn);
+                                           : (1.45 * filters::OnePole::StepHigh(gatedInput, heads->highPass[1], tightState));
+            drive = heads->britishPreamp.Process(preIn);
             if (ch == 0)
                 drive *= 0.78 * cleanBreakupDrive;
-            current = britishPreamp.SupplyCurrent();
+            current = heads->britishPreamp.SupplyCurrent();
         }
         else if (amp == Amp::CaliforniaLead)
         {
-            californiaPreamp.SetSupply(californiaPower.PreampSupply());
+            heads->californiaPreamp.SetSupply(heads->californiaPower.PreampSupply());
             const double preIn = (ch == 0) ? (0.11 * gatedInput)
                                : (ch == 1) ? (0.95 * gatedInput)
-                                           : (1.35 * filters::OnePole::StepHigh(gatedInput, tightG[2], tightState));
-            drive = californiaPreamp.Process(preIn);
+                                           : (1.35 * filters::OnePole::StepHigh(gatedInput, heads->highPass[2], tightState));
+            drive = heads->californiaPreamp.Process(preIn);
             if (ch == 0)
                 drive *= 1.10 * cleanBreakupDrive;
-            current = californiaPreamp.SupplyCurrent();
+            current = heads->californiaPreamp.SupplyCurrent();
         }
         if (supplyCurrent)
             *supplyCurrent = current;
@@ -500,30 +495,30 @@ public:
         double cleanVelMakeup = 1.0;
         if (amp == Amp::HotRod)
         {
-            vSpk = hotRodPower.Process(drive, preampAmps);
-            velocity = hotRodPower.ConeVelocity();
+            vSpk = heads->hotRodPower.Process(drive, preampAmps);
+            velocity = heads->hotRodPower.ConeVelocity();
             if (activeChannel == 0)
                 cleanVelMakeup = 2.0;
         }
         else if (amp == Amp::BritishCrunch)
         {
-            vSpk = britishPower.Process(drive, preampAmps);
-            velocity = britishPower.ConeVelocity();
+            vSpk = heads->britishPower.Process(drive, preampAmps);
+            velocity = heads->britishPower.ConeVelocity();
             if (activeChannel == 0)
                 cleanVelMakeup = 2.2;
         }
         else if (amp == Amp::CaliforniaLead)
         {
-            vSpk = californiaPower.Process(drive, preampAmps);
-            velocity = californiaPower.ConeVelocity();
+            vSpk = heads->californiaPower.Process(drive, preampAmps);
+            velocity = heads->californiaPower.ConeVelocity();
             if (activeChannel == 0)
                 cleanVelMakeup = 2.2;
         }
-        else if (bassBuilt)
+        else if (heads->bassAmp)
         {
-            velocity = bassAmp.Process(drive, &vSpk);
+            velocity = heads->bassAmp->Process(drive, &vSpk);
         }
-        Fade(rigOptions.powerAmpAtRoomRate);
+        Fade(heads->options.powerAmpAtRoomRate);
         const double scale = fade * cleanVelMakeup;
         if (speakerVoltage)
             *speakerVoltage = scale * vSpk;
@@ -632,6 +627,107 @@ public:
     }
 
 private:
+    friend class AmpStage;
+
+    // Rate-specific circuits share this rig's tube tables, speaker paths,
+    // microphone histories and room. Only AmpStage needs the other rates.
+    struct HeadSet
+    {
+        amps::HotRodPreamp hotRodPreamp;
+        amps::PushPullAmp hotRodPower;
+        amps::BritishPreamp britishPreamp;
+        amps::PushPullAmp britishPower;
+        amps::CaliforniaPreamp californiaPreamp;
+        amps::PushPullAmp californiaPower;
+        std::unique_ptr<amps::BassAmplifier> bassAmp;
+        Cabinet load = Cabinet::OpenCombo;
+        AmpRigOptions options {};
+        double rate = 96000.0, step = 0.0;
+        double highPass[3] {};
+    };
+
+    void PrepareHeads(double ampRate, double roomRate, const AmpRigOptions& options) noexcept
+    {
+        heads->options = options;
+        heads->rate = ampRate;
+        // The preamp's draw at idle, as the drawing gives it (47 V across
+        // R75's 10 k): close enough to start from, the supply finds the rest.
+        heads->hotRodPower.SetMode(options.guitarPowerAmpMode);
+        heads->britishPower.SetMode(options.guitarPowerAmpMode);
+        heads->californiaPower.SetMode(options.guitarPowerAmpMode);
+        const double powerRate = options.powerAmpAtRoomRate ? roomRate : ampRate;
+        const double lowGainPreRate = options.adaptiveLeadOnlyPreamp ? roomRate : ampRate;
+        const double bassRate = options.adaptiveLeadOnlyPreamp ? roomRate : ampRate;
+        heads->hotRodPower.Prepare(powerRate, (392.0 - 345.0) / 10e3);
+        heads->hotRodPreamp.Prepare(lowGainPreRate, heads->hotRodPower.PreampSupply());
+        heads->britishPower.Prepare(powerRate, 3.0e-3);
+        heads->britishPreamp.Prepare(lowGainPreRate, heads->britishPower.PreampSupply());
+        heads->californiaPower.Prepare(powerRate, 3.5e-3);
+        heads->californiaPreamp.Prepare(ampRate, heads->californiaPower.PreampSupply());
+        {
+            filters::OnePole hp;
+            hp.Set(240.0, lowGainPreRate);
+            heads->highPass[0] = hp.G;
+            hp.Set(180.0, lowGainPreRate);
+            heads->highPass[1] = hp.G;
+            hp.Set(160.0, ampRate);
+            heads->highPass[2] = hp.G;
+        }
+        if (heads->bassAmp)
+            heads->bassAmp->Prepare(bassRate);
+        heads->step = 1.0 / (kFadeSeconds * powerRate);
+    }
+
+    void PrepareAlternate(std::unique_ptr<HeadSet>& slot, bool needed, double ampRate,
+                          double roomRate, AmpRigOptions options)
+    {
+        if (!needed)
+        {
+            slot.reset();
+            return;
+        }
+        if (!slot)
+            slot = std::make_unique<HeadSet>();
+        slot->hotRodPreamp = primary.hotRodPreamp;
+        slot->hotRodPower = primary.hotRodPower;
+        slot->britishPreamp = primary.britishPreamp;
+        slot->britishPower = primary.britishPower;
+        slot->californiaPreamp = primary.californiaPreamp;
+        slot->californiaPower = primary.californiaPower;
+        if (primary.bassAmp)
+            slot->bassAmp = std::make_unique<amps::BassAmplifier>(*primary.bassAmp);
+        else
+            slot->bassAmp.reset();
+        slot->load = primary.load;
+        heads = slot.get();
+        options.adaptiveLeadOnlyPreamp = false;
+        PrepareHeads(ampRate, roomRate, options);
+        heads = &primary;
+    }
+
+    // Only factors resolved and warmed by AmpStage::Prepare reach here.
+    // The destination may contain old audio or a different cabinet load.
+    void SelectRate(int factor) noexcept
+    {
+        heads = factor == 1 ? &primary : (factor == 2 ? twice.get() : fourTimes.get());
+        if (heads->load != ampCabinet)
+            SetHeadLoad();
+        ResetAmp();
+        ClearRoom();
+        roomGain = room;
+        SnapMicrophones();
+    }
+
+    void SetHeadLoad() noexcept
+    {
+        heads->load = ampCabinet;
+        heads->hotRodPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
+        heads->britishPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
+        heads->californiaPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
+        if (heads->bassAmp)
+            heads->bassAmp->SetLoad(Driver(ampCabinet), Box(ampCabinet));
+    }
+
     double CleanMasterScale(bool gated) const noexcept
     {
         if (activeChannel != 0
@@ -783,7 +879,7 @@ private:
     // was asked for during the fade is applied together.
     void Fade(bool atRoomRate) noexcept
     {
-        const double step = atRoomRate ? roomFadeStep : fadeStep;
+        const double step = atRoomRate ? roomFadeStep : heads->step;
         if (switching)
         {
             fade = math::Max(fade - step, 0.0);
@@ -792,22 +888,18 @@ private:
             if (nextCabinet != ampCabinet)
             {
                 ampCabinet = nextCabinet;
-                hotRodPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
-                britishPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
-                californiaPower.SetLoad(Driver(ampCabinet), Box(ampCabinet));
-                if (bassBuilt)
-                    bassAmp.SetLoad(Driver(ampCabinet), Box(ampCabinet));
+                SetHeadLoad();
                 SetDirectLoad(ampCabinet);
             }
-            if (bassBuilt && nextAmp != amp && nextAmp != Amp::HotRod && nextAmp != Amp::BritishCrunch
+            if (heads->bassAmp && nextAmp != amp && nextAmp != Amp::HotRod && nextAmp != Amp::BritishCrunch
                 && nextAmp != Amp::CaliforniaLead)
-                bassAmp.Reset();
+                heads->bassAmp->Reset();
             amp = nextAmp;
             activeChannel = math::Clamp(controls.channel, 0, 2);
             tightState = 0.0;
             ApplyControls();
             switching = false;
-            hold = static_cast<int>(kHoldSeconds * (atRoomRate ? roomRateHz : ampRateHz));
+            hold = static_cast<int>(kHoldSeconds * (atRoomRate ? roomRateHz : heads->rate));
             return;
         }
         if (hold > 0)
@@ -834,34 +926,34 @@ private:
             h.master = (channel == 0) ? (0.42 + 0.18 * controls.master) : controls.master;
             if (amp == Amp::HotRod)
             {
-                hotRodPreamp.SetChannel(static_cast<amps::HotRodPreamp::Channel>(channel));
-                hotRodPreamp.SetControls(h);
-                hotRodPower.SetPresence(controls.presence);
+                heads->hotRodPreamp.SetChannel(static_cast<amps::HotRodPreamp::Channel>(channel));
+                heads->hotRodPreamp.SetControls(h);
+                heads->hotRodPower.SetPresence(controls.presence);
             }
             else if (amp == Amp::BritishCrunch)
             {
-                britishPreamp.SetChannel(static_cast<amps::BritishPreamp::Channel>(channel));
-                britishPreamp.SetControls(h);
-                britishPower.SetPresence(controls.presence);
+                heads->britishPreamp.SetChannel(static_cast<amps::BritishPreamp::Channel>(channel));
+                heads->britishPreamp.SetControls(h);
+                heads->britishPower.SetPresence(controls.presence);
             }
             else
             {
-                californiaPreamp.SetChannel(static_cast<amps::CaliforniaPreamp::Channel>(channel));
-                californiaPreamp.SetControls(h);
-                californiaPower.SetPresence(controls.presence);
+                heads->californiaPreamp.SetChannel(static_cast<amps::CaliforniaPreamp::Channel>(channel));
+                heads->californiaPreamp.SetControls(h);
+                heads->californiaPower.SetPresence(controls.presence);
             }
             return;
         }
-        if (!bassBuilt)
+        if (!heads->bassAmp)
             return;
         amps::BassModel m = amps::BassModel::TubeStudio;
         if (amp == Amp::BassRockStack)
             m = amps::BassModel::RockStack;
         else if (amp == Amp::BassSolidPunch)
             m = amps::BassModel::SolidPunch;
-        bassAmp.SetModel(m);
-        bassAmp.SetChannel(static_cast<amps::BassChannel>(channel));
-        bassAmp.SetControls({controls.gain, controls.bass, controls.middle, controls.treble, controls.contour, controls.master});
+        heads->bassAmp->SetModel(m);
+        heads->bassAmp->SetChannel(static_cast<amps::BassChannel>(channel));
+        heads->bassAmp->SetControls({controls.gain, controls.bass, controls.middle, controls.treble, controls.contour, controls.master});
     }
 
     // The cone, the diffuse field's sources and both microphones' paths for
@@ -1153,25 +1245,20 @@ private:
         return HearMode<2, false>(slot, diffuse);
     }
 
-    // The amp: shared tube curve tables deduplicated across heads.
+    // Head sets hold pointers to these tables and to the primary set's
+    // fixed diode curves. Their addresses must remain stable.
     tubes::TriodeModel inverterTube, preampTube, studioPreampTube, rockDriverTube;
     tubes::PentodeModel powerTubes, powerTubesQuad, powerTubesEL34, powerTubes6550;
-    amps::HotRodPreamp hotRodPreamp;
-    amps::PushPullAmp hotRodPower;
-    amps::BritishPreamp britishPreamp;
-    amps::PushPullAmp britishPower;
-    amps::CaliforniaPreamp californiaPreamp;
-    amps::PushPullAmp californiaPower;
-    amps::BassAmplifier bassAmp;
+    HeadSet primary;
+    std::unique_ptr<HeadSet> twice, fourTimes;
+    HeadSet* heads = &primary;
     Amp amp = Amp::HotRod, nextAmp = Amp::HotRod;
     int activeChannel = 0;
     AmpControls controls {};
     Cabinet ampCabinet = Cabinet::OpenCombo, nextCabinet = Cabinet::OpenCombo;
-    AmpRigOptions rigOptions {};
-    double tightG[3] {};
     double tightState = 0.0;
-    bool built = false, bassBuilt = false, switching = false;
-    double fade = 1.0, fadeStep = 0.0, roomFadeStep = 0.0;
+    bool built = false, bassTablesBuilt = false, switching = false;
+    double fade = 1.0, roomFadeStep = 0.0;
     int hold = 0;
 
     static void PanGains(double pan, double& gL, double& gR) noexcept
@@ -1199,7 +1286,7 @@ private:
 
     // The room.
     Cabinet roomCabinet = Cabinet::OpenCombo;
-    double ampRateHz = 96000.0, roomRateHz = 48000.0;
+    double roomRateHz = 48000.0;
     circuits::LinearCircuit<5, 5, 1, 1> directLoad {};
     speakers::LoudspeakerParts directParts {};
     double directVelocityPerVolt = 0.0;

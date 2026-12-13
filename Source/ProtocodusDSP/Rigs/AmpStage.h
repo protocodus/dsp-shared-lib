@@ -242,6 +242,11 @@ public:
         const bool wasBypassed = !Engaged();
         const AmpStageSettings clean = Sanitize(s);
         const int newFactor = ResolveOversampling(clean.oversampling, rate);
+        if (!rig.built)
+        {
+            current = clean;
+            return;
+        }
         const bool factorChanged = newFactor != factor;
         const bool ampWaking = clean.on && !current.on && ampMix == 0.0;
         const bool cabWaking = clean.cabinetOn && !current.cabinetOn && cabMix == 0.0;
@@ -253,7 +258,7 @@ public:
         {
             factor = newFactor;
             ClearResamplers();
-            PrepareRig();
+            SelectRigRate();
             warm = clean.on ? warmSamples : 0;
             fresh = true;
         }
@@ -1182,18 +1187,30 @@ private:
             dual->ClearResamplers();
     }
 
-    void PrepareRig() noexcept
+    void PrepareRig()
     {
         AmpRigOptions opts;
         opts.guitarPowerAmpMode = config.fastPowerAmp ? amps::PowerAmpMode::FastImplicit
                                                       : amps::PowerAmpMode::FullCircuit;
         opts.powerAmpAtRoomRate = config.hybridPowerAmpRate;
-        opts.adaptiveLeadOnlyPreamp = AdaptiveLeadActive();
         opts.buildBassAmps = config.buildBassAmps;
-        const int maxFactor = AdaptiveLeadActive() ? 2 : factor;
-        rig.Prepare(static_cast<double>(maxFactor) * rate, rate, opts);
+        // Settle each reachable clock once, before the first callback. The
+        // adaptive 1x mode has its own circuit even when Lead runs at 2x.
+        opts.adaptiveLeadOnlyPreamp = config.hybridPowerAmpRate && config.adaptiveLeadPreamp && rate < 88200.0;
+        const double initialRate = opts.adaptiveLeadOnlyPreamp ? 2.0 * rate : rate;
+        const int maxFactor = ResolveOversampling(4, rate);
+        rig.PrepareRates(initialRate, rate, opts, maxFactor);
         if (dual)
-            dual->rig.Prepare(static_cast<double>(maxFactor) * rate, rate, opts);
+            dual->rig.PrepareRates(initialRate, rate, opts, maxFactor);
+        if (factor != 1)
+            SelectRigRate();
+    }
+
+    void SelectRigRate() noexcept
+    {
+        rig.SelectRate(factor);
+        if (dual)
+            dual->rig.SelectRate(factor);
     }
 
     static double CleanUnit(double v, double fallback) noexcept

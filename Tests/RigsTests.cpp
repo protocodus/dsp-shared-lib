@@ -1640,6 +1640,68 @@ void LiveAmpReversal()
     }
 }
 
+// A dry note can finish in the very batch that accepts a queued rate
+// change. Each supported rate must already own a settled circuit. The
+// options live with the circuit, so their identities check reuse without
+// a timing threshold that would vary with CI load or sanitizers.
+void ReusePreparedAmpRates()
+{
+    for (const bool bass : {false, true})
+    {
+        rigs::AmpStageConfig config;
+        config.buildBassAmps = bass;
+        config.fastPowerAmp = config.hybridPowerAmpRate = config.adaptiveLeadPreamp = !bass;
+        config.enableDualMono = !bass;
+        config.useCaptureRoom = true;
+        auto stage = std::make_unique<rigs::AmpStage>();
+        rigs::AmpStageSettings s;
+        s.amp = bass ? rigs::Amp::BassTubeStudio : rigs::Amp::CaliforniaLead;
+        s.cabinet = bass ? rigs::Cabinet::Bass115 : rigs::Cabinet::Modern412;
+        s.oversampling = 4;
+        stage->SetSettings(s);
+        for (const double rate : {48000.0, 192000.0, 96000.0})
+        {
+            stage->Prepare(rate, config);
+            const rigs::AmpRigOptions* used[5] {};
+            for (const int requested : {4, 1, 2, 4, 2, 1})
+            {
+                s.on = s.cabinetOn = false;
+                s.oversampling = requested;
+                stage->SetSettings(s);
+                const int f = rigs::AmpStage::ResolveOversampling(requested, rate);
+                const auto* active = &stage->Rig().Options();
+                if (used[f])
+                    CHECK(used[f] == active);
+                for (int other : {1, 2, 4})
+                    if (other != f)
+                        CHECK(used[other] != active);
+                used[f] = active;
+                CHECK(active->adaptiveLeadOnlyPreamp == (!bass && f == 1 && rate < 88200.0));
+                CHECK(stage->DelaySamples() == 0);
+
+                // Revisit a previously sounding bank after changing its load.
+                // A stale cabinet or a resumed tail would break a silent reset.
+                s.on = s.cabinetOn = true;
+                s.doubleMode = !bass;
+                s.cabinet = bass ? (f == 1 ? rigs::Cabinet::Bass115 : rigs::Cabinet::Bass810)
+                                 : (f == 1 ? rigs::Cabinet::OpenCombo : rigs::Cabinet::Modern412);
+                stage->SetSettings(s);
+                CHECK(stage->Rig().ActiveCabinet() == s.cabinet);
+                float left[64] {}, right[64] {}, input[64] {0.5f};
+                if (bass)
+                    stage->Process(input, left, right, 64);
+                else
+                    stage->ProcessDual(input, input, left, right, 64);
+                for (int i = 0; i < 64; ++i)
+                    CHECK(std::isfinite(left[i]) && std::isfinite(right[i]));
+                s.on = s.cabinetOn = false;
+                stage->SetSettings(s);
+                stage->Reset();
+            }
+        }
+    }
+}
+
 void SelectableOversamplingModes()
 {
     CHECK(rigs::AmpStage::ResolveOversampling(0, 48000.0) == 2);
@@ -2620,6 +2682,7 @@ int main()
     IndependentAmpAndCabinetModes();
     RigRoomCost();
     SelectableOversamplingModes();
+    ReusePreparedAmpRates();
     LowCpuHybridAndAdaptiveLeadModes();
     CleanHeadroomAndDriveDistinction();
     AmpStageCaptureRoomMode();
