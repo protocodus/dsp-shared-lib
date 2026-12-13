@@ -374,6 +374,7 @@ C library on this machine.
 | 0.88.0 | Accumulate bridge and piezo loads from both string planes and preserve the load while the body rings. |
 | 0.89.0 | Track one period of string energy as bends and glides change the pitch. |
 | 0.90.0 | Mix time-aligned DI, direct amp and miked cabinet outputs independently in AmpStage, including double tracking. Serial routing remains the default. |
+| 0.92.0 | Retaper Overdrive and Distortion in the guitar rigs and bass heads. The drive pot and preamp input now share the guitar gain sweep. Ease both ends of a speaker fade when switching heads or cabinets. |
 | 0.91.0 | Add buffered RC input and stereo mic shelves in `Rigs/AmpStage.h` with guitar and bass component values and smoothed controls. |
 | 0.89.1 | Prepare the reachable amp clocks at setup so a pending quality change can finish after release without settling tube circuits on the audio thread. |
 

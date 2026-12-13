@@ -440,7 +440,7 @@ public:
         double current = 0.0;
         const int ch = activeChannel;
         const double gainGate = controls.gain < 0.02 ? math::Max(0.0, controls.gain * 50.0) : 1.0;
-        const double gatedInput = gainGate * input;
+        const double gatedInput = gainGate * input * driveTrim;
         const double cleanBreakupU = math::Max(0.0, (controls.gain - 0.72) / 0.28);
         const double cleanBreakupDrive = 1.0 + 5.2 * cleanBreakupU * cleanBreakupU;
         if (amp == Amp::HotRod)
@@ -515,7 +515,7 @@ public:
             velocity = heads->bassAmp->Process(drive, &vSpk);
         }
         Fade(heads->options.powerAmpAtRoomRate);
-        const double scale = fade * cleanVelMakeup;
+        const double scale = SpeakerFade() * cleanVelMakeup;
         if (speakerVoltage)
             *speakerVoltage = scale * vSpk;
         return scale * velocity;
@@ -539,7 +539,7 @@ public:
         directLoad.Advance(&inputVolts);
         if (advanceFade)
             Fade(true);
-        return fade * vMotional * directVelocityPerVolt;
+        return SpeakerFade() * vMotional * directVelocityPerVolt;
     }
 
     // A second linear drive into the same cabinet. Its cone history must
@@ -558,7 +558,7 @@ public:
         sendLoad.Ready();
         const double vMotional = sendLoad.Output(directParts.motional, &inputVolts);
         sendLoad.Advance(&inputVolts);
-        return fade * vMotional * directVelocityPerVolt;
+        return SpeakerFade() * vMotional * directVelocityPerVolt;
     }
 
     // One sample at the room's rate: ProcessAmp's velocity taken down to
@@ -916,6 +916,11 @@ private:
         sendLoad.Update();
     }
 
+    // The microphones hear acceleration. A linear fade of cone velocity
+    // creates a pressure step at both endpoints, even at small drive.
+    // Keep the switching clock linear and give the gain zero end slopes.
+    double SpeakerFade() const noexcept { return fade * fade * (3.0 - 2.0 * fade); }
+
     // The speakers' fade, and the switch while they are silent: whatever
     // was asked for during the fade is applied together.
     void Fade(bool atRoomRate) noexcept
@@ -963,7 +968,25 @@ private:
             h.volume = (channel == 0 && amp == Amp::HotRod)
                 ? (0.65 * controls.gain + 0.35 * controls.gain * controls.gain)
                 : (channel == 0 ? controls.gain : 0.5);
-            h.drive = controls.gain;
+            // Gang the input pad with the physical drive pot. The extra
+            // stage on More Drive otherwise clips almost fully by 20%.
+            // Move in dB, saving the largest changes in grid voltage for
+            // the compressed end. ApplyControls sees the slewed control,
+            // so this does no curve evaluation per audio sample.
+            const double g = math::Clamp(controls.gain, 0.0, 1.0);
+            h.drive = g;
+            driveTrim = 1.0;
+            if (channel == 1)
+            {
+                h.drive = 0.18 + 0.82 * g;
+                driveTrim = amp == Amp::CaliforniaLead
+                    ? 0.46 + 1.30 * g * g : 0.43 + 0.77 * g * g * g;
+            }
+            else if (channel == 2)
+            {
+                h.drive = 0.36 + 0.64 * g;
+                driveTrim = 0.016 * math::Exp(g * (1.1 + 3.2 * g));
+            }
             h.bass = controls.bass;
             h.middle = controls.middle;
             h.treble = controls.treble;
@@ -1298,6 +1321,7 @@ private:
     HeadSet* heads = &primary;
     Amp amp = Amp::HotRod, nextAmp = Amp::HotRod;
     int activeChannel = 0;
+    double driveTrim = 1.0;
     AmpControls controls {};
     control::LinearRamp outputScale, dryScale;
     Cabinet ampCabinet = Cabinet::OpenCombo, nextCabinet = Cabinet::OpenCombo;

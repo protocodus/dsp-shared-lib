@@ -1,4 +1,4 @@
-# Protocodus DSP Catalog (`v0.91.0`)
+# Protocodus DSP Catalog (`v0.92.0`)
 
 Reference guide for choosing, placing, and integrating the 101 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 

@@ -1910,6 +1910,8 @@ void LowCpuHybridAndAdaptiveLeadModes()
     }
 
     // Live click-free switching HotRod -> CaliforniaLead -> BritishCrunch -> HotRod at 1x (48 kHz) + NaN recovery.
+    // Low gain exposes pressure steps that a clipped waveform can hide.
+    for (double gain : {0.2, 0.7})
     {
         auto sw = std::make_unique<rigs::AmpStage>();
         sw->Prepare(48000.0, pCfg);
@@ -1917,7 +1919,7 @@ void LowCpuHybridAndAdaptiveLeadModes()
         s.on = true;
         s.cabinetOn = true;
         s.oversampling = 1;
-        s.controls = {1, 0.7, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+        s.controls = {1, gain, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
         s.amp = rigs::Amp::HotRod;
         sw->SetSettings(s);
         sw->Reset();
@@ -1982,6 +1984,63 @@ void LowCpuHybridAndAdaptiveLeadModes()
         CHECK(std::sqrt(rms / 1200) > 0.01);
     }
     std::printf("AmpStage P-mode adaptive lead, FullCircuit toggle, and NaN recovery verified\n");
+}
+
+// Measure the speaker terminals so the cab and the mic cannot mask a
+// drive control that runs out of range. Reject a flat last third, an
+// abrupt switch to clipping or a collapse in output at maximum gain.
+void DriveProgression()
+{
+    using rigs::Amp;
+    using rigs::Cabinet;
+    auto rig = std::make_unique<AmpRig>();
+    rig->Prepare(48000, 48000, {amps::PowerAmpMode::FastImplicit, true, true, true});
+    struct Head { Amp amp; Cabinet cab; bool bass; };
+    for (Head head : {Head {Amp::HotRod, Cabinet::OpenCombo, false},
+                      Head {Amp::BritishCrunch, Cabinet::Classic412, false},
+                      Head {Amp::CaliforniaLead, Cabinet::Modern412, false},
+                      Head {Amp::BassTubeStudio, Cabinet::Bass115, true},
+                      Head {Amp::BassRockStack, Cabinet::Bass810, true},
+                      Head {Amp::BassSolidPunch, Cabinet::Bass410, true}})
+    {
+        const double volts = head.bass ? 0.27 : 0.13;
+        const int period = head.bass ? 480 : 240;
+        for (int channel : {1, 2})
+        {
+            double previous = -100.0, first = 0.0, peak = 0.0;
+            for (double gain : {0.1, 0.3, 0.5, 0.7, 1.0})
+            {
+                rig->SnapState(head.amp, {channel, gain, 0.5, 0.5, 0.5, 0.5, 0.60, 0.5}, head.cab);
+                rig->Reset();
+                constexpr int samples = 6 * 480;
+                std::complex<double> fundamental {};
+                double sum = 0.0, squares = 0.0;
+                for (int n = -16 * 480; n < samples; ++n)
+                {
+                    const double ph = 2.0 * kPi * n / period;
+                    double v = 0.0;
+                    rig->ProcessAmp(volts * std::sin(ph), &v);
+                    if (n < 0)
+                        continue;
+                    sum += v;
+                    squares += v * v;
+                    fundamental += v * std::polar(1.0, -ph);
+                }
+                const double power = (squares - sum * sum / samples) / samples;
+                const double f = 2.0 * std::norm(fundamental) / (samples * samples);
+                CHECK(f > 1e-8 && power > f);
+                const double db = 10.0 * std::log10((power - f) / f);
+                if (gain == 0.1)
+                    first = db;
+                CHECK(db > previous + 0.2);
+                previous = db;
+                peak = std::max(peak, power);
+                CHECK(power > 0.5 * peak);
+            }
+            CHECK(previous - first > 5.0);
+            CHECK(previous > (channel == 1 ? -15.0 : -9.0));
+        }
+    }
 }
 
 void CleanHeadroomAndDriveDistinction()
@@ -2882,6 +2941,7 @@ int main()
     ReusePreparedAmpRates();
     LowCpuHybridAndAdaptiveLeadModes();
     CleanHeadroomAndDriveDistinction();
+    DriveProgression();
     AmpStageCaptureRoomMode();
     CaptureRoomFollowsMicFaders();
     CaptureArrivalTimes();

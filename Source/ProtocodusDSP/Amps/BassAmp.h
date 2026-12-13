@@ -435,29 +435,29 @@ private:
         }
         else if (channel == BassChannel::Overdrive)
         {
-            chDriveBase = 2.6;
-            chDriveSpan = 8.5;
+            chDriveBase = 1.55;
+            chDriveSpan = 13.0;
             chSubShare = 0.25;
             chAsym = 0.20;
             chS2Drive = 1.4;
             chLevel = 0.96;
 
-            tubeDriveBase = 0.95;
-            tubeDriveSpan = 2.8;
+            tubeDriveBase = 0.61;
+            tubeDriveSpan = 4.3;
             tubeStage2Drive = 0.055;
             tubeLevel = 0.0032;
         }
         else
         {
-            chDriveBase = 6.0;
-            chDriveSpan = 20.0;
+            chDriveBase = 2.3;
+            chDriveSpan = 33.0;
             chSubShare = 0.22;
             chAsym = 0.28;
             chS2Drive = 2.1;
             chLevel = 0.88;
 
-            tubeDriveBase = 2.4;
-            tubeDriveSpan = 6.5;
+            tubeDriveBase = 1.5;
+            tubeDriveSpan = 9.9;
             tubeStage2Drive = 0.085;
             tubeLevel = 0.0030;
         }
@@ -467,10 +467,19 @@ private:
 
     void UpdateGainAndMaster() noexcept
     {
-        driveScale = chDriveBase + chDriveSpan * controls.gain * controls.gain;
+        // A little travel at the bottom of both drive channels, then
+        // increasingly large voltage steps as the stages compress. The
+        // solid-state shaper saturates early, especially on Distortion.
+        const double g = controls.gain;
+        double taper = g * g;
+        if (channel == BassChannel::Overdrive)
+            taper = g * (0.18 + 0.82 * g);
+        else if (channel == BassChannel::Distortion)
+            taper = g * (0.28 + 0.72 * g * g);
+        driveScale = chDriveBase + chDriveSpan * taper;
         masterDrive = (0.35 + 2.6 * controls.master * controls.master) * ampOutGain;
 
-        tubeStage1Drive = tubeDriveBase + tubeDriveSpan * controls.gain * controls.gain;
+        tubeStage1Drive = tubeDriveBase + tubeDriveSpan * taper;
         const double tubeScale = model == BassModel::RockStack ? 2.15 : 3.25;
         tubeMasterDrive = (0.35 + 2.6 * controls.master * controls.master) * ampOutGain * tubeScale;
     }
