@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.72.0`)
+# Protocodus DSP Catalog (`v0.73.0`)
 
-Reference guide for choosing, placing, and integrating the 95 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 96 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -160,6 +160,7 @@ Reference guide for choosing, placing, and integrating the 95 headers across 19 
 | Drift-corrected sine and cosine from a unit phasor and a fixed or varying unit step | `Oscillators/Quadrature.h` | `RotateQuadrature`, `RotationOrder` |
 | Sliding fingertip excitation for plain or wound strings | `Oscillators/StringRub.h` | `StringRub` |
 | SoA `lanes=4/8` SIMD modal resonator bank with AVX2/FMA3 dispatch, 4-ch quadrature, `RunModesPrecise`, `GroupKind` run-skipping, phase-preserving retune, and rate-invariant gain | `Modal/ModalBank.h` | `ModalBank<MaxModes, Lanes, MaxCoordinates, Outputs>`, `GroupKind`, `ResonatorDenominatorAt`, `RateInvariantResonatorGain`, `ModalResonatorPoles` |
+| Two- and four-mode bandpass feedback for scaled drives | `Modal/ResonatorBlock.h` | `AdvanceModePair`, `AdvanceModes4`, `ModeProducts` |
 | Solve a loaded bridge junction and apply its stored columns | `Modal/BridgeMatrix.h` | `BridgeMatrix`, `BridgeProducts` |
 | Two-coordinate saddle and body mobility | `Modal/BridgeMobility.h` | `BridgeDrive`, `BridgeMode`, `BridgeMobility`, `MobilityPrototype` |
 | Project two mechanical drives through complex poles onto stereo outputs | `Modal/ForceMomentBank.h` | `ForceMomentMode`, `ForceMomentBank`, `ForceMomentTier`, `WideResidueOrder` |

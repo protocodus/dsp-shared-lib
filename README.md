@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (95 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (96 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -189,6 +189,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Oscillators/Quadrature.h` | Unit-circle rotation with one Newton correction, scalar and paired double precision | Tremulant, church and diffuse room drift, tape transport | Oregana, Churech, Respira, Reelism, Electry, Basstra |
 | `Oscillators/StringRub.h` | Band-limited winding ridges and fixed-rate fingertip noise | Basstra, Electry | Basstra, Electry |
 | `Modal/ModalBank.h` | SoA `lanes=4/8` SIMD modal resonator bank (`ModalBank<MaxModes, Lanes, MaxCoordinates, Outputs>`) with `Float4`/`Double2` execution, optional `strikeShape`/`strikeForce` excitation, x86-64 AVX2/FMA3 runtime dispatch (`HasAvx2Fma`), optional 4-channel quadrature radiation (`Process4`, `RunModesPrecise4`, `SetModeQuadrature`), `RunModesPrecise` Nyquist-tail precision mode, `GroupKind` run-skipping, phase-preserving retune, and `RateInvariantResonatorGain` | Aculyre `ModeBank.h`, Acukoto `ModeBank`, Aculele `AculeleEngine.cpp`, Maremba `DspMath.h` | Maremba |
+| `Modal/ResonatorBlock.h` | Two- and four-mode transposed DF-II feedback with FP32 pull state and FP64 radiation | ModalBank, Aculyre, Acukoto | Aculyre, Acukoto, ModalBank |
 | `Modal/BridgeMatrix.h` | Loaded bridge junction inverse and paired column products | Acukoto, Aculyre | Body mobility and string impedance coupling |
 | `Modal/BridgeMobility.h` | Heave and rock mobility, paired pole histories, ordered residue sums and a common loaded junction during crossfades | Aculele and Acustra saddle models | Aculele, Acustra |
 | `Modal/ForceMomentBank.h` | Stereo force and moment resonator bank with rest-state tracking, partial groups and scalar, four-lane or AVX2 rendering | Aculele, Acustra | Body radiation |
@@ -349,6 +350,7 @@ C library on this machine.
 | 0.70.1 | Initialize both biquad coefficient lanes in one write per vector to avoid a GCC partial-write diagnostic. |
 | 0.71.0 | Two-coordinate saddle mobility with paired histories, one coefficient set per mode and a passive crossfade solve. |
 | 0.72.0 | Convert four floats to two double pairs and back with portable lane order and scalar-aligned storage. |
+| 0.73.0 | Share FP64 modal feedback and FP32 coupling updates across dense and sparse soundboxes. |
 
 ## References
 
