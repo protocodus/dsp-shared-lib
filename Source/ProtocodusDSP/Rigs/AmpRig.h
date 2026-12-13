@@ -238,6 +238,7 @@ public:
         if (heads->bassAmp)
             heads->bassAmp->Reset();
         tightState = 0.0;
+        recovery = {};
     }
 
     void ClearRoom() noexcept
@@ -288,6 +289,7 @@ public:
         controls = c;
         activeChannel = math::Clamp(c.channel, 0, 2);
         tightState = 0.0;
+        recovery = {};
         ampCabinet = nextCabinet = cab;
         if (cabChanged)
         {
@@ -442,7 +444,8 @@ public:
         double current = 0.0;
         const int ch = activeChannel;
         const double gainGate = controls.gain < 0.02 ? math::Max(0.0, controls.gain * 50.0) : 1.0;
-        const double gatedInput = gainGate * input * driveTrim;
+        const double signal = ch == 2 && IsGuitar() ? RecoverDrive(input) : input;
+        const double gatedInput = gainGate * signal * driveTrim;
         const double cleanBreakupU = math::Max(0.0, (controls.gain - 0.72) / 0.28);
         const double cleanBreakupDrive = 1.0 + 5.2 * cleanBreakupU * cleanBreakupU;
         if (amp == Amp::HotRod)
@@ -650,6 +653,18 @@ public:
 private:
     friend class AmpStage;
 
+    struct DriveCoefficients
+    {
+        double rise, fall, memory, smooth;
+        void Set(double rate) noexcept
+        {
+            rise = 1.0 - math::Exp(-1.0 / (0.0004 * rate));
+            fall = math::Exp(-1.0 / (0.011 * rate));
+            memory = math::Exp(-1.0 / (0.150 * rate));
+            smooth = 1.0 - math::Exp(-1.0 / (0.00045 * rate));
+        }
+    };
+
     // Rate-specific circuits share this rig's tube tables, speaker paths,
     // microphone histories and room. Only AmpStage needs the other rates.
     struct HeadSet
@@ -665,6 +680,7 @@ private:
         AmpRigOptions options {};
         double rate = 96000.0, step = 0.0;
         double highPass[3] {};
+        DriveCoefficients lead {}, rhythm {};
     };
 
     void PrepareHeads(double ampRate, double roomRate, const AmpRigOptions& options) noexcept
@@ -679,6 +695,8 @@ private:
         const double powerRate = options.powerAmpAtRoomRate ? roomRate : ampRate;
         const double lowGainPreRate = options.adaptiveLeadOnlyPreamp ? roomRate : ampRate;
         const double bassRate = options.adaptiveLeadOnlyPreamp ? roomRate : ampRate;
+        heads->lead.Set(ampRate);
+        heads->rhythm.Set(lowGainPreRate);
         heads->hotRodPower.Prepare(powerRate, (392.0 - 345.0) / 10e3);
         heads->hotRodPreamp.Prepare(lowGainPreRate, heads->hotRodPower.PreampSupply());
         heads->britishPower.Prepare(powerRate, 3.0e-3);
@@ -951,6 +969,7 @@ private:
             amp = nextAmp;
             activeChannel = math::Clamp(controls.channel, 0, 2);
             tightState = 0.0;
+            recovery = {};
             ApplyControls();
             RampMaster();
             switching = false;
@@ -965,10 +984,40 @@ private:
         fade = math::Min(fade + step, 1.0);
     }
 
+    bool IsGuitar() const noexcept
+    {
+        return amp == Amp::HotRod || amp == Amp::BritishCrunch || amp == Amp::CaliforniaLead;
+    }
+
+    // Follow the fall from a recent pick peak, before the cascaded gain
+    // stages flatten it. A steady or rising note sees the full drive pot.
+    double RecoverDrive(double input) noexcept
+    {
+        const auto& t = amp == Amp::CaliforniaLead ? heads->lead : heads->rhythm;
+        const double level = math::Abs(input);
+        auto& e = recovery;
+        e.fast = level > e.fast ? e.fast + t.rise * (level - e.fast) : e.fast * t.fall;
+        if (e.fast < 1e-15)
+            e.fast = 0.0;
+        e.peak = math::Max(e.fast, e.peak * t.memory);
+        // An 11 ms release bridges the troughs of a low E. Below
+        // -8.75 dB relative to the slower peak, ease the input pad in
+        // continuously. No absolute gate threshold or MIDI timing.
+        if (e.peak < 1e-12)
+        {
+            e = {};
+            return input;
+        }
+        const double u = math::Min(1.0, e.fast / (0.365 * e.peak));
+        const double knee = u * u * (3.0 - 2.0 * u);
+        e.pad += t.smooth * (knee * knee - e.pad);
+        return input * (1.0 - recoveryDepth * (1.0 - e.pad));
+    }
+
     void ApplyControls() noexcept
     {
         const int channel = math::Clamp(controls.channel, 0, 2);
-        if (amp == Amp::HotRod || amp == Amp::BritishCrunch || amp == Amp::CaliforniaLead)
+        if (IsGuitar())
         {
             amps::HotRodPreamp::Controls h;
             h.volume = (channel == 0 && amp == Amp::HotRod)
@@ -990,6 +1039,10 @@ private:
             }
             else if (channel == 2)
             {
+                // Compensate for compression progressively in the upper
+                // half of the pot, up to 19 dB less drive on deep tails.
+                const double amount = math::Clamp((g - 0.48) / 0.52, 0.0, 1.0);
+                recoveryDepth = 1.0 - math::Exp(-2.20 * amount * amount);
                 h.drive = 0.36 + 0.64 * g;
                 driveTrim = 0.016 * math::Exp(g * (1.1 + 3.2 * g));
             }
@@ -1346,6 +1399,11 @@ private:
     AmpControls controls {};
     control::LinearRamp outputScale, dryScale;
     Cabinet ampCabinet = Cabinet::OpenCombo, nextCabinet = Cabinet::OpenCombo;
+    struct DriveEnvelope
+    {
+        double fast = 0.0, peak = 0.0, pad = 1.0;
+    } recovery;
+    double recoveryDepth = 0.0;
     double tightState = 0.0;
     bool built = false, bassTablesBuilt = false, switching = false;
     double fade = 1.0, roomFadeStep = 0.0;

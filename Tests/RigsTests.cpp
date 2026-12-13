@@ -2090,6 +2090,53 @@ void DriveProgression()
     }
 }
 
+// At high gain the cascaded stages used to clip the tail of a muted
+// eighth as hard as its attack. Probe at the speaker, without a cab,
+// playing three identical bursts without resetting between attacks.
+void DistortionRecoversBetweenStrokes()
+{
+    using rigs::Amp;
+    auto rig = std::make_unique<AmpRig>();
+    for (int rate : {48000, 96000})
+    {
+        rig->Prepare(rate, rate, {amps::PowerAmpMode::FastImplicit, true, true, true});
+        for (Amp amp : {Amp::HotRod, Amp::BritishCrunch, Amp::CaliforniaLead})
+        {
+            for (double gain : {0.90, 1.0})
+            {
+                rig->SnapState(amp, {2, gain, 0.85, 0.15, 0.6, 0.8, 0.69, 0.5}, rigs::Cabinet::Modern412);
+                rig->Reset();
+                double first = 0.0;
+                for (int hit = 0; hit < 3; ++hit)
+                {
+                    double strike = 0.0, body = 0.0, tail = 0.0;
+                    for (int n = 0; n < rate * 150 / 1000; ++n)
+                    {
+                        const double t = static_cast<double>(n) / rate;
+                        const double phase = 2.0 * kPi * 100.0 * t;
+                        const double env = std::exp(-std::max(0.0, t - 0.035) * 32.0);
+                        double v = 0.0;
+                        rig->ProcessAmp(0.18 * env * (std::sin(phase) + 0.4 * std::sin(2.0 * phase)), &v);
+                        if (t >= 0.010 && t < 0.040)
+                            strike += v * v;
+                        if (t >= 0.045 && t < 0.075)
+                            body += v * v;
+                        if (t >= 0.120)
+                            tail += v * v;
+                    }
+                    if (hit == 0)
+                        first = strike;
+                    // Equal 30 ms windows. Keep the driven body within 2 dB
+                    // and recover at least 3.5 dB without hard muting.
+                    CHECK(strike > 0.75 * first && strike < 1.25 * first);
+                    CHECK(body > 0.63 * strike);
+                    CHECK(tail > 0.01 * strike && tail < 0.45 * strike);
+                }
+            }
+        }
+    }
+}
+
 void CleanHeadroomAndDriveDistinction()
 {
     const rigs::AmpStageConfig cfg {0.234, 0.0216, false, 0.0, 0.002, 0.002, 0.04, 40.0, true, true, true, false};
@@ -2990,6 +3037,7 @@ int main()
     LowCpuHybridAndAdaptiveLeadModes();
     CleanHeadroomAndDriveDistinction();
     DriveProgression();
+    DistortionRecoversBetweenStrokes();
     AmpStageCaptureRoomMode();
     CaptureRoomFollowsMicFaders();
     CaptureArrivalTimes();
