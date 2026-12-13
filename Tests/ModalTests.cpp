@@ -5,6 +5,7 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Modal/BridgeMatrix.h"
 #include "ProtocodusDSP/Modal/ModalBank.h"
 #include "ProtocodusDSP/Modal/StringBody.h"
 
@@ -19,6 +20,47 @@ using namespace protocodus::dsp::modal;
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+
+// Independently check (I + Y Z) v = drive after solving for v. The
+// non-symmetric impedances expose swapped factors and lost transposes.
+template <std::size_t N>
+void LoadedBridge()
+{
+    using Matrix = BridgeMatrix<N>;
+    using Vector = typename Matrix::Vector;
+    static_assert(alignof(Matrix) <= 8);
+    Matrix mobility, load;
+    Vector drive {};
+    for (std::size_t i = 0; i < N; ++i)
+    {
+        drive[i] = std::sin(i + 0.125);
+        for (std::size_t j = 0; j < N; ++j)
+        {
+            mobility.m[i][j] = i == j ? 0.12 + 0.03 * i : std::sin(1.7 * i + j) / (5.0 * N);
+            load.m[i][j] = i == j ? 1.0 + 0.025 * i : std::cos(i - 0.4 * j) / (3.0 * N);
+        }
+    }
+    const auto columns = mobility.LoadedInverse(load).Transposed();
+    const auto velocity = columns.template ApplyColumns<BridgeProducts::MultiplyAdd>(drive);
+    const auto separate = columns.template ApplyColumns<BridgeProducts::Separate>(drive);
+    const auto force = load.Transposed().ApplyColumns(velocity);
+    const auto response = mobility.Transposed().ApplyColumns(force);
+    for (std::size_t i = 0; i < N; ++i)
+    {
+        CHECK(std::fabs(velocity[i] + response[i] - drive[i]) < 3.0e-14);
+        double expected = 0.0, rounded = 0.0;
+        for (std::size_t j = 0; j < N; ++j)
+        {
+            expected += columns.m[j][i] * drive[j];
+            const double term = columns.m[j][i] * drive[j];
+            rounded += term;
+        }
+        CHECK(velocity[i] == expected);
+        CHECK(separate[i] == rounded);
+    }
+    const auto unloaded = mobility.LoadedInverse(Matrix {});
+    CHECK(unloaded.ApplyColumns(drive) == drive);
+}
 
 void StringBodyGeometryAndPlayerLoss()
 {
@@ -562,6 +604,10 @@ int main()
     ModalBankMatchesScalarReference<8>();
     RunModesPreciseEliminatesPreloadDeadband();
     RestingGroupKeepsStateWhileUnheardGroupSkips();
+    LoadedBridge<1>();
+    LoadedBridge<5>();
+    LoadedBridge<10>();
+    LoadedBridge<26>();
     StringBodyGeometryAndPlayerLoss();
     PhasePreservingRetuneAndRateInvariance();
     QuadratureAndAvx2DispatchParity();
