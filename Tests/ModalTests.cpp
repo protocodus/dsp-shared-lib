@@ -306,6 +306,52 @@ void UpperOctaveRadiation()
     CHECK(calls == 0 && bank[10].poleImaginary == 0.0f);
 }
 
+void SaddleStringPorts()
+{
+    SaddleDrive::Load load;
+    SaddleDrive voice;
+    CHECK(!voice.HoldLoad(load));
+
+    // The string has bent since this tail was captured. The two normal
+    // waves deliver 2 and 1.5 units of force, plus the hand's 0.5.
+    voice.AddNormal(-0.5f, 0.25f, { 2.0f, 0.5f }, { true, { 3.0f, 0.25f } });
+    voice.AddForce(-0.5f, 0.25f, 0.5f);
+    voice.AddParallel(0.25f, { 2.0f, -0.25f });
+    voice.AddParallel(0.25f, { 3.0f, 0.5f });
+    CHECK(voice.HoldLoad(load));
+    CHECK(voice.bridge.incidentHeave == 4.0f && voice.bridge.incidentRock == -2.5f);
+    CHECK(voice.bridge.impedance0 == 5.0f && voice.bridge.impedance1 == -2.5f);
+    CHECK(voice.bridge.impedance2 == 1.5625f);
+    CHECK(voice.piezoIncident == 1.0f && voice.piezoSum == 1.25f && voice.piezoMoment == -0.625f);
+    CHECK(voice.PiezoWave(0.5f, 0.25f) == 0.53125f);
+
+    // Empty frames must keep all five load terms and no external force.
+    SaddleDrive quiet;
+    CHECK(quiet.HoldLoad(load));
+    CHECK(quiet.bridge.impedance0 == 5.0f && quiet.bridge.impedance1 == -2.5f);
+    CHECK(quiet.bridge.impedance2 == 1.5625f && quiet.piezoIncident == 0.0f);
+    CHECK(quiet.bridge.incidentHeave == 0.0f && quiet.bridge.incidentRock == 0.0f);
+    CHECK(quiet.PiezoWave(0.5f, 0.25f) == -0.46875f);
+
+    // A very small port below the floor must leave the held load intact.
+    SaddleDrive tiny;
+    tiny.AddNormal(0.5f, 0.25f, { 1.0e-6f, 0.0f });
+    CHECK(tiny.HoldLoad(load));
+    CHECK(tiny.bridge.impedance0 == 5.0f && load.sum == 5.0f);
+
+    // Equal impedances with opposite waves cancel the drive while both
+    // still load the saddle. A second string replaces the previous load.
+    SaddleDrive pair;
+    pair.AddNormal(0.5f, 1.0f, { 2.0f, 0.25f }, { true, { 2.0f, -0.25f } });
+    pair.AddNormal(-0.5f, 1.0f, { 3.0f, 0.5f }, { false, { 5.0f, -1.0f } });
+    CHECK(pair.HoldLoad(load));
+    CHECK(load.sum == 7.0f && load.moment == 0.5f && load.inertia == 1.75f);
+    CHECK(load.piezoSum == load.sum && load.piezoMoment == load.moment);
+    CHECK(pair.bridge.incidentHeave == 3.0f && pair.piezoIncident == pair.bridge.incidentHeave);
+    CHECK(pair.bridge.incidentRock == -1.5f);
+    CHECK(pair.PiezoWave(0.25f, 0.5f) == 1.0f);
+}
+
 void SaddleMobilityResponse()
 {
     using Bank = BridgeMobility<3>;
@@ -1102,6 +1148,7 @@ int main()
     RunModesPreciseEliminatesPreloadDeadband();
     RestingGroupKeepsStateWhileUnheardGroupSkips();
     LoadedBridge<1>();
+    SaddleStringPorts();
     SaddleMobilityResponse();
     ConjugatePoleResponses();
     UpperOctaveRadiation<float, double>();

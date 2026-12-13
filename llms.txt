@@ -1,4 +1,4 @@
-# Protocodus DSP (`v0.87.0`)
+# Protocodus DSP (`v0.88.0`)
 
 > Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 101 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
@@ -162,7 +162,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Modal/ModalBank.h`: `ResonatorDenominatorAt`, `RateInvariantResonatorGain`, `RetuneDirectResonatorState`, `DirectResonatorEnergy`, `ModalResonatorPoles`, `GroupKind`, `ModalBank<MaxModes, Lanes, MaxCoordinates, Outputs>`.
   - `Modal/ResonatorBlock.h`: `AdvanceModePair`, `AdvanceModes4` use FP64 modal state and caller-scaled drive, with selectable product grouping and an FP32 pull copy for four modes.
   - `Modal/BridgeMatrix.h`: `BridgeMatrix<N>::LoadedInverse(load)` returns the inverse of identity plus mobility times load. Store `Transposed()` for `ApplyColumns`, choosing separate or contractible products via `BridgeProducts`.
-  - `Modal/BridgeMobility.h`: `BridgeMobility<N>` solves the heave and rock response of a string-loaded saddle. Set each `BridgeMode` from an analog `MobilityPrototype` or its `FromPole` inverse transform, call `UpdateModes` and then `Process` per `BridgeDrive`. Both sides of a fade receive the same force and moment.
+  - `Modal/BridgeMobility.h`: `BridgeMobility<N>` solves the heave and rock response of a string-loaded saddle. Set each `BridgeMode` from an analog `MobilityPrototype` or its `FromPole` inverse transform, call `UpdateModes` and then `Process` per `BridgeDrive`. Both sides of a fade receive the same force and moment. `SaddleDrive` adds normal and parallel string ports, retained tails and release forces to the junction and the weighted pickup. Keep its `Load` across frames and call `HoldLoad` after summing the ports.
   - `Modal/BridgeResponse.h`: `BridgeResponse` evaluates heave, rocking and cross mobility at a string contact, including the plate floor, and returns a `BridgePortMobility` without advancing the time-domain bridge. `BridgeDesign` prepares the sounding bank, the observer or both from the same measured modes. Shared radiation poles are evaluated once per mode. Choose `BridgeTarget::Playback` or `BridgeTarget::Observer` for separate passes to compile away the unused path.
   - `Modal/ForceMomentBank.h`: `ForceMomentBank<N, WideResidueOrder::Contribution>` advances complex modes driven by force and moment. Supply the union of audible groups to `Load` to retain muted modes during configuration changes. `Render` returns the stereo sum. Select `Avx2` or `Avx2Fma` only after a setup-time CPU check. `WideResidueOrder::Terms` accumulates individual products in the eight-lane path.
   - `Modal/Radiation.h`: `AccumulateRadiation` sums stereo force or force and moment channels. `ContinueRadiation` extends the measured spectrum using a 96-point density estimate, seeded phases and a 48 kHz reference hold.
