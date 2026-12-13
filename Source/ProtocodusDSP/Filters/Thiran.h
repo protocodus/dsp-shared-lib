@@ -273,6 +273,17 @@ struct ThiranFractionalPair
 
     std::array<float, 2> Process(float source) noexcept
     {
+        // Once the last input has passed, the absolute feedback sum is
+        // below one in both operating bands. Neither state can grow back
+        // into a nonzero float after the pair has crossed this bound.
+        constexpr double silent = 0.25 * std::numeric_limits<float>::denorm_min();
+        return ProcessUntilQuiet(source, silent);
+    }
+
+    // A caller flushing into a queue with a higher noise floor can stop
+    // both paths at that floor, without a second pass over their histories.
+    std::array<float, 2> ProcessUntilQuiet(float source, double bound) noexcept
+    {
         if (source != 0.0f)
         {
             active = true;
@@ -286,11 +297,7 @@ struct ThiranFractionalPair
         x1_ = source;
         if (remaining_ > 0)
             --remaining_;
-        // Once the last input has passed, the absolute feedback sum is
-        // below one in both operating bands. Neither state can grow back
-        // into a nonzero float after the pair has crossed this bound.
-        constexpr double silent = 0.25 * std::numeric_limits<float>::denorm_min();
-        if (Quiet(silent))
+        if (Quiet(bound))
             active = false;
         return paths;
     }

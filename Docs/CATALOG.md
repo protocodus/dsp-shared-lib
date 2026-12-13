@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.80.0`)
+# Protocodus DSP Catalog (`v0.81.0`)
 
-Reference guide for choosing, placing, and integrating the 100 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 101 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -41,6 +41,7 @@ Reference guide for choosing, placing, and integrating the 100 headers across 19
 | FP64 TPT one-pole, FOH ramp-invariant low-pass, DF-II shelves/emphasis/reciprocal, Nyquist-matched poles, Vicanek difference-form LP, DC blocker, and rate scaling | `Filters/OnePole.h` | `OnePole`, `OnePolePair`, `OnePoleFoh`, `OnePoleSection`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `VicanekOnePolePair`, `DcBlocker`, `BilinearPoleRemap`, `RestoreOnePoleState`, `DesignZeroFreeMatchedPole`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance` |
 | Solve Bernoulli flow with a linear load | `Filters/OrificeFlow.h` | `OrificeFlow` |
 | Nonlinear trapezoidal 2-integrator OTA SVF (`tanh` Newton + bracketed fallback, prewarp decramping, `Double2` `ProcessPair` & `TanhEstrin` `ProcessQuad`) | `Filters/OtaSvf.h` | `OtaSvfNetwork`, `OtaSvfOutputs`, `OtaSvf` (`Process`, `ProcessPair`, `ProcessQuad`) |
+| Finger lifts with persistent waveguide arrivals | `Filters/ReleaseTouch.h` | `ReleaseEnvelope`, `ReleaseTouch`, `ReleaseTravel` |
 | Condition a ringing string and add a new release at its current period | `Filters/Repluck.h` | `RepluckCycle`, `RepluckGain` |
 | Difference-form 2nd-order dispersion allpass with exact `H(1) = 1` across retuning | `Filters/SecondOrderAllpass.h` | `SecondOrderAllpass<T>`, `ProcessPair`, `SecondOrderAllpassCoefficients`, `SecondOrderAllpassBasis`, `SecondOrderAllpassPhase` |
 | Sparse stereo EQ with fitted peak and shelf sections | `Filters/StereoContour.h` | `StereoContour`, `DesignContour`, `kFlatContour` |

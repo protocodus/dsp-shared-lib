@@ -16,6 +16,7 @@
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Filters/OrificeFlow.h"
 #include "ProtocodusDSP/Filters/OtaSvf.h"
+#include "ProtocodusDSP/Filters/ReleaseTouch.h"
 #include "ProtocodusDSP/Filters/Repluck.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StereoContour.h"
@@ -144,6 +145,86 @@ void OrificePressureAndFlow()
             CHECK(std::abs(flows[i] - expected) <= 5.0e-7 * std::abs(expected));
             CHECK(std::abs(scalar - expected) <= 5.0e-7 * std::abs(expected));
         }
+    }
+}
+
+void ReleaseTouchAndFrozenPaths()
+{
+    using namespace filters;
+    ReleaseEnvelope shape;
+    const float peak = shape.Begin(48000.0f, 0.0015f, 0.014f);
+    CHECK(shape.Next(peak) == 0.0f);
+    float highest = 0.0f;
+    for (int i = 0; i < 2048; ++i)
+        highest = std::max(highest, shape.Next(peak));
+    CHECK(std::abs(highest - 1.0f) < 0.0001f);
+    CHECK(shape.Begin(48000, 0.01f, 0.01f) == 0 && shape.Next(1) == 0);
+
+    ReleaseTouch touch;
+    for (float rate : { 8000.f, 44100.f, 96000.f, 384000.f, 768000.f })
+    {
+        touch.Begin(rate, 600.f, 123.f, 1.0f, 0.014f, 0.02f);
+        CHECK(touch.remaining > 12.0f * 0.02f * rate);
+        const double a = touch.coefficient;
+        const double r = 1.0 - a;
+        double energy = 0.0, power = 1.0;
+        for (int i = 1; i < 8192; ++i)
+        {
+            const double impulse = a * a * i * power;
+            energy += impulse * impulse;
+            power *= r;
+        }
+        const float envelopeGain = shape.Begin(rate, 0.0015f, 0.014f);
+        const double gain = touch.amplitude / envelopeGain;
+        CHECK(std::abs(energy * gain * gain / 3.0 - 1.0) < 1.e-6);
+    }
+
+    std::uint32_t seed = 0;
+    touch.Begin(48000, 1000, 170, 0.33f, 0.016f);
+    CHECK(touch.Next(seed) == 0.0f && seed == 0x6d2b79f5u);
+    for (int i = 0; i < 100; ++i)
+        touch.Next(seed);
+    const auto prior = touch;
+    touch.Begin(48000, 1500, 320, 0.5f, 0.010f);
+    CHECK(prior.stage1 != 0 && prior.stage1 == touch.stage1);
+    CHECK(prior.stage2 != 0 && prior.stage2 == touch.stage2);
+    CHECK(prior.launched != 0 && prior.launched == touch.launched);
+    auto split = touch;
+    auto other = seed;
+    while (touch.remaining > 1)
+    {
+        CHECK(split.Advance(other));
+        CHECK(split.Launch(split.stage2) == touch.Next(seed));
+    }
+    const auto last = seed;
+    CHECK(touch.Next(seed) == 0 && touch.Next(seed) == 0 && seed == last);
+    CHECK(touch.stage1 == 0 && touch.stage2 == 0 && touch.launched == 0);
+    touch.Begin(48000, 0.f, 123.f, 1.0f, 0.01f);
+    CHECK(!touch.remaining);
+    touch.Begin(48000, 1000.f, 123.f, 1.0f, std::numeric_limits<float>::max());
+    CHECK(!touch.remaining);
+
+    // Replacing a contact must freeze its original integer and fractional
+    // delays. Compare draining up front to running the old geometry to rest.
+    for (float period : { 1.001f, 35.25f, 760.43f })
+    {
+        ReleaseTravel travel;
+        WaveguideArrivals<8192> early, continuous;
+        travel.Begin(0.02f, period, 8192);
+        travel.Send(early, 0.75f);
+        auto reference = travel;
+        continuous = early;
+        CHECK(early.process() == continuous.process());
+        const int drained = travel.Drain(early);
+        CHECK(drained > 0 && drained <= 8192 && !travel.active && travel.Quiet(1.e-30));
+        CHECK(!early.overflow && travel.Drain(early) == 0);
+        travel.Begin(0.8f, 222.5f, 8192);
+        for (int i = 0; i < 8192; ++i)
+        {
+            reference.Send(continuous, 0.f);
+            CHECK(early.process() == continuous.process());
+        }
+        CHECK(!early.remaining && !continuous.remaining);
     }
 }
 
@@ -4574,6 +4655,7 @@ int main()
     BiquadPairCustomStateFloor();
     StereoContourRetunesAndFloatBoundaries();
     OrificePressureAndFlow();
+    ReleaseTouchAndFrozenPaths();
     FretFrictionAndArrivals();
     LegatoContactWorkAndPlayback();
     WaveguideContactEnergyAndRelease();
