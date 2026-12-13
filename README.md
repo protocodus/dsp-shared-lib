@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (96 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (97 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -192,6 +192,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Modal/ResonatorBlock.h` | Two- and four-mode transposed DF-II feedback with FP32 pull state and FP64 radiation | ModalBank, Aculyre, Acukoto | Aculyre, Acukoto, ModalBank |
 | `Modal/BridgeMatrix.h` | Loaded bridge junction inverse and paired column products | Acukoto, Aculyre | Body mobility and string impedance coupling |
 | `Modal/BridgeMobility.h` | Heave and rock mobility, paired pole histories, ordered residue sums and a common loaded junction during crossfades | Aculele and Acustra saddle models | Aculele, Acustra |
+| `Modal/BridgeResponse.h` | Frequency-domain saddle response with independent blend and port precision | Acustra and Aculele saddle observers | Acustra, Aculele |
 | `Modal/ForceMomentBank.h` | Stereo force and moment resonator bank with rest-state tracking, partial groups and scalar, four-lane or AVX2 rendering | Aculele, Acustra | Body radiation |
 | `Modal/StringBody.h` | Coupled plate and air resonance with bridge, radiation and player loading | Acustra, Aculele | Acustra, Aculele |
 
@@ -349,6 +350,7 @@ C library on this machine.
 | 0.71.0 | Two-coordinate saddle mobility with paired histories, one coefficient set per mode and a passive crossfade solve. |
 | 0.72.0 | Convert four floats to two double pairs and back with portable lane order and scalar-aligned storage. |
 | 0.73.0 | Share FP64 modal feedback and FP32 coupling updates across dense and sparse soundboxes. |
+| 0.74.0 | Evaluate saddle mobility at a string contact with exact pole ordering and independent blend and projection precision. |
 
 ## References
 

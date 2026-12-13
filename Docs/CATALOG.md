@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.73.0`)
+# Protocodus DSP Catalog (`v0.74.0`)
 
-Reference guide for choosing, placing, and integrating the 96 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 97 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -163,6 +163,7 @@ Reference guide for choosing, placing, and integrating the 96 headers across 19 
 | Two- and four-mode bandpass feedback for scaled drives | `Modal/ResonatorBlock.h` | `AdvanceModePair`, `AdvanceModes4`, `ModeProducts` |
 | Solve a loaded bridge junction and apply its stored columns | `Modal/BridgeMatrix.h` | `BridgeMatrix`, `BridgeProducts` |
 | Two-coordinate saddle and body mobility | `Modal/BridgeMobility.h` | `BridgeDrive`, `BridgeMode`, `BridgeMobility`, `MobilityPrototype` |
+| Bridge port mobility and heave/rock projection | `Modal/BridgeResponse.h` | `BridgeResponse`, `BridgePortMobility` |
 | Project two mechanical drives through complex poles onto stereo outputs | `Modal/ForceMomentBank.h` | `ForceMomentMode`, `ForceMomentBank`, `ForceMomentTier`, `WideResidueOrder` |
 | Retune the A0 and T1 modes from box geometry and top material | `Modal/StringBody.h` | `BodyGeometry`, `MorphStringBody`, `BodyShapeMorph`, `NearestModeDetune`, `PlayerLoadedQ` |
 
