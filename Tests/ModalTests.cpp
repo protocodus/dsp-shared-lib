@@ -11,6 +11,7 @@
 #include "ProtocodusDSP/Modal/BridgeResponse.h"
 #include "ProtocodusDSP/Modal/ForceMomentBank.h"
 #include "ProtocodusDSP/Modal/ModalBank.h"
+#include "ProtocodusDSP/Modal/Radiation.h"
 #include "ProtocodusDSP/Modal/ResonatorBlock.h"
 #include "ProtocodusDSP/Modal/StringBody.h"
 
@@ -136,6 +137,97 @@ void BridgeContactResponse()
     }
     t.Begin(1.0f);
     CHECK(t.Evaluate(100.0f, rate, 0.0f, 0.0f).normal.Real() == 0.0);
+}
+
+void ConjugatePoleResponses()
+{
+    using C = std::complex<double>;
+    using protocodus::dsp::math::Complex;
+    const ForceMomentMode mode {0.35f, 0.9f, 1.0f, -0.5f, -2.0f, 0.25f,
+                                0.0f, -1.0f, 0.75f, 0.5f};
+    const C pole(mode.poleReal, mode.poleImaginary);
+    const C residues[] {{1.0, -0.5}, {-2.0, 0.25}, {0.0, -1.0}, {0.75, 0.5}};
+    for (int i = 0; i <= 256; ++i)
+    {
+        const C z = std::polar(1.0, -std::acos(-1.0) * i / 256.0);
+        const Complex inverseZ(z.real(), z.imag());
+        std::array<Complex, 4> all {};
+        std::array<Complex, 2> stereo {};
+        AccumulateRadiation(mode, inverseZ, all);
+        AccumulateRadiation(mode, inverseZ, stereo);
+        for (std::size_t k = 0; k < all.size(); ++k)
+        {
+            const C expected = residues[k] / (1.0 - pole * z)
+                             + std::conj(residues[k]) / (1.0 - std::conj(pole) * z);
+            CHECK(std::abs(C(all[k].Real(), all[k].Imag()) - expected) < 1.0e-12);
+            if (k < 2)
+                CHECK(std::abs(C(stereo[k].Real(), stereo[k].Imag()) - expected) < 1.0e-12);
+        }
+    }
+    std::array<Complex, 2> dc {};
+    AccumulateRadiation({0.0f, 0.0f, 1.0f, 0.7f, -0.5f, 2.0f}, {0.0, 1.0}, dc);
+    CHECK(dc[0] == Complex(2.0, 0.0) && dc[1] == Complex(-1.0, 0.0));
+}
+
+template <class Angle, class Phase>
+void UpperOctaveRadiation()
+{
+    using C = std::complex<double>;
+    constexpr float rate = 48000.0f;
+    const double pi = std::acos(-1.0);
+    const C fitted = std::polar(0.94, 2.0 * pi * 9500.0 / rate);
+    const ForceMomentMode m {float(fitted.real()), float(fitted.imag()), 0.25f, -0.5f};
+    std::array<ForceMomentMode, 32> bank;
+    bank.fill(m);
+    // A second bank begins after the reference modes. The fit must ignore
+    // it and leave both that bank and the unreserved suffix untouched.
+    bank[8].leftReal = 100.0f;
+    int calls = 0;
+    const auto flat = [&calls](float, float) { ++calls; return 1.0; };
+    const int next = ContinueRadiation<Angle, Phase>(bank, 8, 10, 19, rate, flat);
+    CHECK(next == 29 && calls == 14);
+    CHECK(bank[8].leftReal == 100.0f && bank[9].leftReal == 0.25f && bank[29].leftReal == 0.25f);
+    CHECK(bank[23].poleImaginary > 0.0f && bank[24].poleImaginary == 0.0f);
+
+    // Check the first new mode's energy against an independent response
+    // sum of eight coincident poles. They add coherently before squaring.
+    const C pole(m.poleReal, m.poleImaginary);
+    const C residue(m.leftReal, m.leftImaginary);
+    const double top = std::arg(pole) * rate / (2.0 * pi);
+    double power = 0.0;
+    for (int i = 0; i < 96; ++i)
+    {
+        const double f = 0.5 * top * (1.0 + (i + 0.5) / 96.0);
+        const C z = std::polar(1.0, -2.0 * pi * f / rate);
+        const C response = residue / (1.0 - pole * z)
+                         + std::conj(residue) / (1.0 - std::conj(pole) * z);
+        power += std::norm(8.0 * response) / 96.0;
+    }
+    const double step = std::exp2(1.0 / 16.0);
+    const double frequency = top * step;
+    const double spacing = 0.5 * frequency * (step - 1.0 / step);
+    const double radius = std::exp(-pi * frequency * (step - 1.0) / rate);
+    const C continued(bank[10].poleReal, bank[10].poleImaginary);
+    const double expected = power / rate * spacing * (1.0 - radius * radius);
+    const double actual = std::norm(C(bank[10].leftReal, bank[10].leftImaginary));
+    CHECK(std::abs(actual - expected) < 1.0e-5 * expected);
+    CHECK(std::abs(continued - std::polar(radius, 2.0 * pi * frequency / rate)) < 1.0e-6);
+    CHECK(bank[10].rightReal == 0.0f && bank[10].leftMomentImaginary == 0.0f);
+
+    calls = 0;
+    for (int i = 0; i < 8; i += 2)
+    {
+        bank[i].leftReal = -m.leftReal;
+        bank[i].leftImaginary = -m.leftImaginary;
+    }
+    const int clipped = ContinueRadiation<Angle, Phase>(bank, 8, 30, 19, rate, flat);
+    CHECK(clipped == 32 && calls == 2 && bank[31].poleImaginary > 0.0f);
+    CHECK(bank[30].leftReal == 0.0f && bank[31].leftImaginary == 0.0f);
+    calls = 0;
+    ContinueRadiation<Angle, Phase>(bank, 7, 10, 19, rate, flat);
+    CHECK(calls == 0 && bank[10].poleImaginary == 0.0f);
+    ContinueRadiation<Angle, Phase>(bank, 8, 10, 19, 96000.0f, flat);
+    CHECK(calls == 0 && bank[10].poleImaginary == 0.0f);
 }
 
 void SaddleMobilityResponse()
@@ -935,6 +1027,9 @@ int main()
     RestingGroupKeepsStateWhileUnheardGroupSkips();
     LoadedBridge<1>();
     SaddleMobilityResponse();
+    ConjugatePoleResponses();
+    UpperOctaveRadiation<float, double>();
+    UpperOctaveRadiation<double, float>();
     BridgeContactResponse<float, double>();
     BridgeContactResponse<double, float>();
     BridgeContactResponse<double, double>();
