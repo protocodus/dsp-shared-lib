@@ -17,6 +17,7 @@
 #include "ProtocodusDSP/Filters/Repluck.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StringDispersion.h"
+#include "ProtocodusDSP/Filters/StringFilterResponse.h"
 #include "ProtocodusDSP/Filters/StringLoopTuning.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
@@ -858,6 +859,47 @@ void WaveguideDamperScattering()
                 }
             CHECK(after <= before + 1.0e-6);
         }
+    }
+}
+
+void StringFilterResponse()
+{
+    using filters::LossSectionDesign;
+    using filters::StringAllpassPhase;
+    const LossSectionDesign constant {0.72, -0.5, 0.1, -0.2, 0.08};
+    const LossSectionDesign bending {0.55, -0.6, 0.15, 0.0, 0.0};
+    const std::array<std::array<double, 2>, 3> pair {{{-1.6, 0.81}, {-0.3, 0.42}, {0.3, 0.91}}};
+    for (double omega : {1.0e-6, 0.003, 0.113, 1.1, 2.8, 3.14})
+    {
+        const filters::StringFilterResponse response(omega);
+        const auto z = std::polar(1.0, -omega);
+        const auto loss = [&](const LossSectionDesign& s)
+        {
+            return (s.gain + s.n1 * z + s.n2 * z * z) / (1.0 + s.a1 * z + s.a2 * z * z);
+        };
+        const auto losses = loss(constant) * loss(bending);
+        CHECK(std::fabs(response.Gain(constant, bending) - std::abs(losses)) < 3.0e-14);
+        CHECK(response.Gain({}, {}) == 1.0);
+        for (int count = 0; count <= 3; ++count)
+            for (int stages : {0, 1, 7})
+            {
+                const double coefficient = -0.7;
+                const auto stage = (coefficient + z) / (1.0 + coefficient * z);
+                double expected = -std::arg(losses) - stages * std::arg(stage);
+                for (int i = 0; i < count; ++i)
+                {
+                    const auto& a = pair[static_cast<std::size_t>(i)];
+                    expected += 2.0 * omega + 2.0 * std::arg(1.0 + a[0] * z + a[1] * z * z);
+                }
+                const auto direct = response.Lag<StringAllpassPhase::Denominator>(
+                    stages, coefficient, count, pair, constant, bending);
+                const auto transfer = response.Lag<StringAllpassPhase::Transfer>(
+                    stages, coefficient, count, pair, constant, bending);
+                CHECK(std::fabs(direct - expected) < 2.0e-12);
+                CHECK(std::fabs(transfer - expected) < 2.0e-12);
+            }
+        CHECK(response.Lag<StringAllpassPhase::Transfer>(0, 0.0, 99, pair, {}, {})
+              == response.Lag<StringAllpassPhase::Transfer>(0, 0.0, 3, pair, {}, {}));
     }
 }
 
@@ -4091,6 +4133,7 @@ int main()
     WaveguideBridgeRejectsStaticDeflection();
     WaveguideDamperPlacementAndTuning();
     WaveguideDamperScattering();
+    StringFilterResponse();
     StagedStringDispersion();
     WaveguideLineTuningAndTap();
     WaveguideHistoryWrapAndOverlap();

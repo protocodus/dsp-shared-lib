@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (90 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (91 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -144,6 +144,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Filters/WaveguideContact.h` | Fractional hand placement and relaxing velocity contact | Acustra, Aculele | Acustra, Aculele |
 | `Filters/WaveguideTap.h` | Four- and eight-sample spatial taps on counter-propagating rails, paired pickup reads and collocated injection | BassString and StratString | Basstra, Electry |
 | `Filters/StringDispersion.h` | `DesignStringDispersion` chooses the stage count and extends the fit with up to four pole pairs. `SearchFirstOrderDispersion` bounds the coarse and fine coefficient search. `StringDispersionErrors` evaluates tuning errors in cents. `FitStringDispersion` refines a caller-seeded cascade and reuses derivatives on damping retries. `StringDispersionCollocation` matches a fractional read and one allpass at three frequencies. | Aculyre, Acukoto, Acustra, Aculele | Acukoto, Aculele, Aculyre, Acustra |
+| `Filters/StringFilterResponse.h` | String loss gain and allpass phase with shared rotations | Acukoto, Aculyre | Bend grid and line delay setup |
 | `Filters/StringLoopTuning.h` | Loop loss and phase at two rates with reusable Thiran tuning and pole-pair fitting | Acustra, Aculele | Acustra, Aculele |
 | `Filters/StringLoss.h` | Waveguide string HF loss sections: `DesignBendingLoss` (20/160 dB/s collocation), `DesignConstantLoss` (two-relaxation passive fit + `airRoot` + optional `viscous`), `UnitDcSection<T>` (`float`, `double`, `Float2`, `Double2`) with exact `H(1) = 1`, and `MulAdd`/`MulSub`-safe `Double2` `ProcessPair` | Aculele & Aculyre `bendingLossSection` / `constantLossSection` / `UnitDcSection`, Acukoto `viscous` loss | `StringDispersion` · Acukoto, Aculele, Aculyre, Acustra |
 | `Filters/Thiran.h` | Difference-form 1st- and 2nd-order Thiran fractional-delay allpasses `Thiran1<T>` and `Thiran2<T>` (`float`, `double`, `Float2`, `Double2` via `MulAdd`) with exact `H(1) = 1`, `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, and `Thiran2PhaseLag`. `ThiranDelayTap` and `ThiranFractionalPair` handle fixed fractional delays with external whole-sample offsets. | Aculele (`H(1)=1` difference form), Aculyre, Remit `MovingReadPair` | Acukoto, Aculele, Aculyre, Acustra, Maremba, Remit |
@@ -333,6 +334,7 @@ C library on this machine.
 | 0.62.0 | Evaluate Gaussian pick release waves together and omit saturated periodic images. |
 | 0.63.0 | Share folded-string stretch integration and interpolation caches with both calibrated reduction orders. |
 | 0.64.0 | Share the multiport bridge junction solve and paired column products. |
+| 0.65.0 | Reuse frequency rotations when fitting the string delay across a bend grid. |
 
 ## References
 
