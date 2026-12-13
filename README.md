@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (93 headers across 19 active folders)
+Source/ProtocodusDSP/   the library (94 headers across 19 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, TPT 1-pole/SVF/OTA SVF, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves
@@ -135,6 +135,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Filters/OtaSvf.h` | Nonlinear trapezoidal 2-integrator OTA SVF (`OtaSvf`, `OtaSvfNetwork`) with per-stage `tanh` Newton solver + monotone bracketed fallback, prewarp knee/decramping, `Double2` `ProcessPair`, and `TanhEstrin`-accelerated 4-voice `ProcessQuad` | Ceres `ceres.cpp` | Ceres, Remix |
 | `Filters/Repluck.h` | Repeated pluck contact, phase alignment and work bound | Acustra, Aculele | Acustra, Aculele |
 | `Filters/SecondOrderAllpass.h` | Difference-form 2nd-order dispersion allpass `SecondOrderAllpass<T>` (`float`, `double`, `Float2`, `Double2`) with exact `H(1) = 1` across retuning, `MulAdd`-safe `Double2` `ProcessPair`, plus `SecondOrderAllpassCoefficients`, `SecondOrderAllpassBasis` and `SecondOrderAllpassPhase` | Aculele `SecondOrderAllpass` | `SpringReverb` · Aculele, Aculyre, Acustra |
+| `Filters/StereoContour.h` | Stereo EQ for fitted contours with float stage boundaries and double state | Aculele and Acustra capture EQ | Aculele, Acustra |
 | `Filters/WaveguideLine.h` | `WaveguideLineTuning` holds fixed phase terms while solving a Thiran delay. `WaveguideLineTap` selects the same tap at setup and playback. `WaveguideHistory` handles pending plucks, energy windows and bounded clears on caller-owned rings. |
 | `Filters/WaveguideSplit.h` | Moving split between integer and fractional string rails | Basstra, Electry | Basstra, Electry |
 | `Filters/WaveguideStorage.h` | Rate-sized delay history, paired contact delays and two-plane arrivals | Acustra, Aculele | Acustra, Aculele |
@@ -340,6 +341,7 @@ C library on this machine.
 | 0.67.0 | Shared one-word xorshift noise with exact double scaling and three-draw sums. |
 | 0.68.0 | Shared complex modal bank with force and moment drives, stereo residues, retained muted modes and ordered AVX2 reductions. |
 | 0.68.1 | Allow a stereo biquad to flush its two states once at a caller-selected floor. |
+| 0.69.0 | Sparse stereo EQ for fitted contours with float stage boundaries, double state and tail-preserving retunes. |
 
 ## References
 

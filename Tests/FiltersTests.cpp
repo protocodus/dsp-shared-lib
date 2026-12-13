@@ -17,6 +17,7 @@
 #include "ProtocodusDSP/Filters/OtaSvf.h"
 #include "ProtocodusDSP/Filters/Repluck.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
+#include "ProtocodusDSP/Filters/StereoContour.h"
 #include "ProtocodusDSP/Filters/StringDispersion.h"
 #include "ProtocodusDSP/Filters/StringFilterResponse.h"
 #include "ProtocodusDSP/Filters/StringLoopTuning.h"
@@ -1259,6 +1260,78 @@ bool ExactJuryStable(double a1, double a2)
     const double s3c = twoSum(s3, e3, e3c);
     const double sign = s3c != 0.0 ? s3c : (e3c != 0.0 ? e3c : e2);
     return sign > 0.0;
+}
+
+void StereoContourRetunesAndFloatBoundaries()
+{
+    using namespace filters;
+    for (const auto shape : {Shape::Peak, Shape::LowShelf, Shape::HighShelf})
+    {
+        for (const double a : {0.73, 1.0, 1.2})
+        {
+            const auto c = DesignContour(shape, 750.0, 0.8, a, kRate);
+            const Biquad f { c[0], c[1], c[2], c[3], c[4] };
+            CHECK(std::abs(Gain(f, 750.0) - (shape == Shape::Peak ? a * a : a)) < 1.0e-11);
+            CHECK(std::abs(Gain(f, 0.0) - (shape == Shape::LowShelf ? a * a : 1.0)) < 1.0e-11);
+            CHECK(std::abs(Gain(f, kRate / 2.0) - (shape == Shape::HighShelf ? a * a : 1.0)) < 1.0e-11);
+            CHECK(c != kFlatContour);
+        }
+        CHECK(DesignContour(shape, 7800.0, 1.1, 0.9, 8000.0)
+              == DesignContour(shape, 3600.0, 1.1, 0.9, 8000.0));
+        CHECK(DesignContour(shape, 100.0, 0.0, 0.9, kRate) == kFlatContour);
+        CHECK(DesignContour(shape, 100.0, 1.0, 0.0, kRate) == kFlatContour);
+        CHECK(DesignContour(shape, 100.0, 1.0, 1.1, 0.0) == kFlatContour);
+        CHECK(DesignContour(shape, std::numeric_limits<double>::quiet_NaN(), 1.0, 1.1, kRate) == kFlatContour);
+        CHECK(DesignContour(shape, 1.0e-18, 1.0, 1.1, kRate) == kFlatContour);
+    }
+    CHECK(DesignContour(Shape::HighPass, 100.0, 1.0, 1.1, kRate) == kFlatContour);
+
+    StereoContour<8> chain;
+    chain.UpdateActiveSections();
+    CHECK(chain.activeCount == 0 && chain.IsQuiet());
+    float left = 0.3f, right = -0.1f;
+    chain.Process(left, right);
+    CHECK(left == 0.3f && right == -0.1f);
+
+    chain.coefficients[2] = DesignContour(Shape::LowShelf, 250.0, 0.75, 0.81, kRate);
+    chain.coefficients[7] = DesignContour(Shape::Peak, 1100.0, 2.0, 1.5, kRate);
+    chain.UpdateActiveSections();
+    CHECK(chain.activeCount == 2 && chain.active[0] == 2 && chain.active[1] == 7);
+    BiquadPair first, second;
+    const auto set = [](BiquadPair& f, const ContourCoefficients& c) {
+        f.SetBoth({ c[0], c[1], c[2], c[3], c[4] });
+    };
+    set(first, chain.coefficients[2]);
+    set(second, chain.coefficients[7]);
+    for (int i = 0; i < 2048; ++i)
+    {
+        if (i == 512)
+        {
+            chain.coefficients[2] = kFlatContour;
+            chain.UpdateActiveSections();
+            CHECK(chain.activeCount == 2 && !chain.IsQuiet());
+            set(first, kFlatContour);
+        }
+        if (i == 514)
+        {
+            chain.UpdateActiveSections();
+            CHECK(chain.activeCount == 1 && chain.active[0] == 7);
+        }
+        left = i % 53 == 0 ? 0.7f : 0.0f;
+        right = i % 101 == 3 ? -0.3f : 0.0f;
+        const auto mid = first.Process(math::Double2::Of(left, right));
+        const auto out = second.Process(math::Double2::Of(static_cast<float>(mid[0]), static_cast<float>(mid[1])));
+        chain.Process(left, right);
+        CHECK(static_cast<float>(out[0]) == left && static_cast<float>(out[1]) == right);
+    }
+    CHECK(!chain.IsQuiet());
+    chain.Clear();
+    CHECK(chain.IsQuiet() && chain.activeCount == 1);
+    chain.stateRight[7][1] = -1.0e-32;
+    CHECK(!chain.IsQuiet());
+    left = right = 0.0f;
+    chain.Process(left, right);
+    CHECK(chain.IsQuiet() && left == 0.0f && right == 0.0f);
 }
 
 // Low- and high-pass: |H| = Q at the corner, 1 in the passband's limit, 0
@@ -4190,6 +4263,7 @@ void Wave1FilterExtensions()
 int main()
 {
     BiquadPairCustomStateFloor();
+    StereoContourRetunesAndFloatBoundaries();
     OrificePressureAndFlow();
     WaveguideContactEnergyAndRelease();
     AxialStretchCells<filters::AxialReduction::Single>();
