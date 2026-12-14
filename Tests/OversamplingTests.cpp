@@ -8,6 +8,7 @@
 
 #include "ProtocodusDSP/Oversampling/LinearPhaseHalfband.h"
 #include "ProtocodusDSP/Oversampling/PolyphaseHalfband.h"
+#include "ProtocodusDSP/Oversampling/PolyphaseResampler.h"
 #include "ProtocodusDSP/Oversampling/RateBridge.h"
 #include "ProtocodusDSP/Oversampling/RateIsland.h"
 
@@ -1569,6 +1570,501 @@ int main()
                         return 0.0;
                     });
             }
+        }
+    }
+
+    // =========================================================================
+    // PolyphaseResampler.h: arbitrary-ratio & varispeed Kaiser-sinc resampler
+    // =========================================================================
+    {
+        static_assert(alignof(oversampling::PolyphaseResampler<double, 128, 512>) <= 8);
+        static_assert(alignof(oversampling::PolyphaseResampler<float, 64, 256>) <= 8);
+        static_assert(alignof(oversampling::PolyphaseResampler<math::Double2, 128, 512>) <= 8);
+
+        auto fitSine = [](const std::vector<double>& y, std::size_t start, std::size_t end,
+                          double normFreq, double& magOut, double& residRmsOut) {
+            const double w = 2.0 * kPi * normFreq;
+            double ss = 0.0, cc = 0.0, sc = 0.0, ys = 0.0, yc = 0.0;
+            for (std::size_t n = start; n < end; ++n)
+            {
+                const double s = std::sin(w * static_cast<double>(n));
+                const double c = std::cos(w * static_cast<double>(n));
+                ss += s * s;
+                cc += c * c;
+                sc += s * c;
+                ys += y[n] * s;
+                yc += y[n] * c;
+            }
+            const double det = ss * cc - sc * sc;
+            const double aS = (cc * ys - sc * yc) / det;
+            const double aC = (-sc * ys + ss * yc) / det;
+            magOut = std::hypot(aS, aC);
+            double err2 = 0.0;
+            for (std::size_t n = start; n < end; ++n)
+            {
+                const double pred = aS * std::sin(w * static_cast<double>(n))
+                                  + aC * std::cos(w * static_cast<double>(n));
+                const double d = y[n] - pred;
+                err2 += d * d;
+            }
+            residRmsOut = std::sqrt(err2 / static_cast<double>(end - start));
+        };
+
+        auto measureToneAt = [](const std::vector<double>& y, std::size_t start, std::size_t end,
+                                double normFreq) -> double {
+            const double w = 2.0 * kPi * normFreq;
+            double ss = 0.0, cc = 0.0, sc = 0.0, ys = 0.0, yc = 0.0;
+            for (std::size_t n = start; n < end; ++n)
+            {
+                const double s = std::sin(w * static_cast<double>(n));
+                const double c = std::cos(w * static_cast<double>(n));
+                ss += s * s;
+                cc += c * c;
+                sc += s * c;
+                ys += y[n] * s;
+                yc += y[n] * c;
+            }
+            const double det = ss * cc - sc * sc;
+            const double aS = (cc * ys - sc * yc) / det;
+            const double aC = (-sc * ys + ss * yc) / det;
+            return std::hypot(aS, aC);
+        };
+
+        // 1. DC unity across all phases & all 4 quality presets & key rate pairs.
+        {
+            auto src = std::make_unique<oversampling::PolyphaseResampler<double, 128, 512>>();
+            const std::pair<double, double> ratePairs[] = {
+                { 44100.0, 48000.0 },
+                { 48000.0, 44100.0 },
+                { 96000.0, 44100.0 },
+                { 44100.0, 96000.0 },
+                { 192000.0, 44100.0 },
+                { 44100.0, 192000.0 }, // L=640 > 512 -> exercises uniform linear sub-phase interp
+            };
+            const oversampling::ResamplerQuality qualities[] = {
+                oversampling::ResamplerQuality::Draft,
+                oversampling::ResamplerQuality::Normal,
+                oversampling::ResamplerQuality::High,
+                oversampling::ResamplerQuality::Mastering,
+            };
+            for (const auto [inRate, outRate] : ratePairs)
+            {
+                for (const auto q : qualities)
+                {
+                    src->Prepare(inRate, outRate, q);
+                    constexpr std::size_t kIn = 1024u;
+                    std::vector<double> in(kIn, 1.0);
+                    std::vector<double> out(src->MaxOutputFrames(kIn), 0.0);
+                    const auto counts = src->Process(in.data(), kIn, out.data(), out.size());
+                    CHECK(counts.consumed == kIn);
+                    CHECK(counts.produced > 100u);
+                    const std::size_t settledStart = static_cast<std::size_t>(
+                        std::ceil(static_cast<double>(src->ActiveTaps()) * (outRate / inRate))) + 4u;
+                    double maxDcErr = 0.0;
+                    for (std::size_t i = settledStart; i < counts.produced; ++i)
+                        maxDcErr = std::max(maxDcErr, std::fabs(out[i] - 1.0));
+                    CHECK(maxDcErr < 1.0e-13);
+                }
+            }
+        }
+
+        // 2. Exact group delay verification (impulse centroid matches GroupDelayOutputSamples).
+        {
+            auto src = std::make_unique<oversampling::PolyphaseResampler<double, 128, 512>>();
+            const std::pair<double, double> delayPairs[] = {
+                { 48000.0, 48000.0 },
+                { 44100.0, 48000.0 },
+                { 48000.0, 44100.0 },
+                { 44100.0, 96000.0 },
+                { 96000.0, 44100.0 },
+                { 192000.0, 44100.0 },
+            };
+            for (const auto [inRate, outRate] : delayPairs)
+            {
+                src->Prepare(inRate, outRate, oversampling::ResamplerQuality::High);
+                CHECK(src->GroupDelayInputSamples() == 32.0);
+                CHECK(std::fabs(src->GroupDelayOutputSamples() - 32.0 * (outRate / inRate)) < 1.0e-12);
+
+                constexpr std::size_t kIn = 512u;
+                constexpr std::size_t kImp = 160u;
+                std::vector<double> in(kIn, 0.0);
+                in[kImp] = 1.0;
+                std::vector<double> out(src->MaxOutputFrames(kIn), 0.0);
+                const auto counts = src->Process(in.data(), kIn, out.data(), out.size());
+                double num = 0.0, den = 0.0;
+                for (std::size_t m = 0; m < counts.produced; ++m)
+                {
+                    num += static_cast<double>(m) * out[m];
+                    den += out[m];
+                }
+                const double centroid = num / den;
+                const double expected = static_cast<double>(kImp) * (outRate / inRate) + src->GroupDelayOutputSamples();
+                CHECK(std::fabs(centroid - expected) < 1.0e-3);
+            }
+        }
+
+        // 3. Passband flatness & stopband alias/image rejection across all target rates & tiers.
+        {
+            auto src = std::make_unique<oversampling::PolyphaseResampler<double, 128, 512>>();
+
+            // 3a. Quality tier SNR progression on 44.1k -> 48k with 5 kHz sine.
+            struct TierCheck { oversampling::ResamplerQuality q; double minSnrDb; };
+            const TierCheck tiers[] = {
+                { oversampling::ResamplerQuality::Draft,     60.0 },
+                { oversampling::ResamplerQuality::Normal,    85.0 },
+                { oversampling::ResamplerQuality::High,     105.0 },
+                { oversampling::ResamplerQuality::Mastering, 125.0 },
+            };
+            for (const auto tc : tiers)
+            {
+                src->Prepare(44100.0, 48000.0, tc.q);
+                CHECK(src->IsExactRational());
+                constexpr std::size_t kIn = 4096u;
+                std::vector<double> in(kIn);
+                for (std::size_t i = 0; i < kIn; ++i)
+                    in[i] = std::sin(2.0 * kPi * (5000.0 / 44100.0) * static_cast<double>(i));
+                std::vector<double> out(src->MaxOutputFrames(kIn), 0.0);
+                const auto counts = src->Process(in.data(), kIn, out.data(), out.size());
+                double mag = 0.0, resid = 0.0;
+                fitSine(out, 512u, counts.produced - 256u, 5000.0 / 48000.0, mag, resid);
+                const double gainErrDb = std::fabs(20.0 * std::log10(std::max(mag, 1.0e-15)));
+                const double snrDb = 20.0 * std::log10((mag / std::sqrt(2.0)) / std::max(resid, 1.0e-16));
+                CHECK(gainErrDb < 0.02);
+                CHECK(snrDb >= tc.minSnrDb);
+            }
+
+            // 3b. Downsampling alias rejection: 48k -> 44.1k, 96k -> 44.1k, 192k -> 44.1k.
+            struct AliasCase { double inRate; double outRate; double passHz; double stopHz; double minRejDb; };
+            const AliasCase aliasCases[] = {
+                { 48000.0,  44100.0, 8000.0, 23200.0, 110.0 },
+                { 96000.0,  44100.0, 8000.0, 32000.0, 118.0 },
+                { 192000.0, 44100.0, 8000.0, 45000.0, 118.0 },
+            };
+            for (const auto ac : aliasCases)
+            {
+                src->Prepare(ac.inRate, ac.outRate, oversampling::ResamplerQuality::Mastering);
+                CHECK(src->IsExactRational());
+                constexpr std::size_t kIn = 8192u;
+                std::vector<double> inPass(kIn), inStop(kIn);
+                for (std::size_t i = 0; i < kIn; ++i)
+                {
+                    inPass[i] = std::sin(2.0 * kPi * (ac.passHz / ac.inRate) * static_cast<double>(i));
+                    inStop[i] = std::sin(2.0 * kPi * (ac.stopHz / ac.inRate) * static_cast<double>(i));
+                }
+
+                std::vector<double> outPass(src->MaxOutputFrames(kIn), 0.0);
+                const auto cPass = src->Process(inPass.data(), kIn, outPass.data(), outPass.size());
+                double mag = 0.0, resid = 0.0;
+                fitSine(outPass, 256u, cPass.produced - 128u, ac.passHz / ac.outRate, mag, resid);
+                CHECK(std::fabs(20.0 * std::log10(std::max(mag, 1.0e-15))) < 0.01);
+
+                src->Reset();
+                std::vector<double> outStop(src->MaxOutputFrames(kIn), 0.0);
+                const auto cStop = src->Process(inStop.data(), kIn, outStop.data(), outStop.size());
+                double sum2 = 0.0;
+                const std::size_t start = 256u, end = cStop.produced - 128u;
+                for (std::size_t i = start; i < end; ++i)
+                    sum2 += outStop[i] * outStop[i];
+                const double rmsStop = std::sqrt(sum2 / static_cast<double>(end - start));
+                const double rejDb = -20.0 * std::log10(std::max(rmsStop / (1.0 / std::sqrt(2.0)), 1.0e-16));
+                CHECK(rejDb >= ac.minRejDb);
+            }
+
+            // 3c. Upsampling image rejection: 44.1k -> 96k (exact) and 44.1k -> 192k (interpolated).
+            for (const double outRate : { 96000.0, 192000.0 })
+            {
+                src->Prepare(44100.0, outRate, oversampling::ResamplerQuality::Mastering);
+                constexpr std::size_t kIn = 4096u;
+                std::vector<double> in(kIn);
+                const double fTone = 10000.0;
+                for (std::size_t i = 0; i < kIn; ++i)
+                    in[i] = std::sin(2.0 * kPi * (fTone / 44100.0) * static_cast<double>(i));
+                std::vector<double> out(src->MaxOutputFrames(kIn), 0.0);
+                const auto counts = src->Process(in.data(), kIn, out.data(), out.size());
+                const std::size_t start = 600u, end = counts.produced - 400u;
+
+                // Fit and subtract the fundamental before measuring stopband images so
+                // rectangular-window leakage from the 0 dBFS fundamental doesn't mask -145 dB images.
+                const double w0 = 2.0 * kPi * (fTone / outRate);
+                double ss = 0.0, cc = 0.0, sc = 0.0, ys = 0.0, yc = 0.0;
+                for (std::size_t n = start; n < end; ++n)
+                {
+                    const double s = std::sin(w0 * static_cast<double>(n));
+                    const double c = std::cos(w0 * static_cast<double>(n));
+                    ss += s * s;
+                    cc += c * c;
+                    sc += s * c;
+                    ys += out[n] * s;
+                    yc += out[n] * c;
+                }
+                const double det = ss * cc - sc * sc;
+                const double aS = (cc * ys - sc * yc) / det;
+                const double aC = (-sc * ys + ss * yc) / det;
+                const double fundMag = std::hypot(aS, aC);
+                std::vector<double> resid(counts.produced, 0.0);
+                double err2 = 0.0;
+                for (std::size_t n = start; n < end; ++n)
+                {
+                    const double r = out[n] - (aS * std::sin(w0 * static_cast<double>(n))
+                                             + aC * std::cos(w0 * static_cast<double>(n)));
+                    resid[n] = r;
+                    err2 += r * r;
+                }
+                const double residRms = std::sqrt(err2 / static_cast<double>(end - start));
+                const double snrDb = 20.0 * std::log10((fundMag / std::sqrt(2.0)) / std::max(residRms, 1.0e-16));
+                const double img1Mag = measureToneAt(resid, start, end, (44100.0 - fTone) / outRate);
+                const double img2Mag = measureToneAt(resid, start, end, (44100.0 + fTone) / outRate);
+                CHECK(std::fabs(20.0 * std::log10(std::max(fundMag, 1.0e-15))) < 0.01);
+                CHECK(snrDb >= (src->IsExactRational() ? 138.0 : 125.0));
+                CHECK(-20.0 * std::log10(std::max(img1Mag, 1.0e-16)) >= 140.0);
+                CHECK(-20.0 * std::log10(std::max(img2Mag, 1.0e-16)) >= 140.0);
+            }
+        }
+
+        // 4. Streaming push/pull chunk-size invariance (bit-exact across chunk sizes 1, 7, 64).
+        {
+            auto refSrc = std::make_unique<oversampling::PolyphaseResampler<double, 128, 512>>();
+            auto chunkSrc = std::make_unique<oversampling::PolyphaseResampler<double, 128, 512>>();
+            for (const auto [inRate, outRate] : std::array<std::pair<double, double>, 2>{
+                     std::pair<double, double>{ 44100.0, 48000.0 },
+                     std::pair<double, double>{ 96000.0, 44100.0 } })
+            {
+                refSrc->Prepare(inRate, outRate, oversampling::ResamplerQuality::High);
+                chunkSrc->Prepare(inRate, outRate, oversampling::ResamplerQuality::High);
+                constexpr std::size_t kIn = 1024u;
+                std::vector<double> in(kIn);
+                for (std::size_t i = 0; i < kIn; ++i)
+                    in[i] = 0.6 * std::sin(0.13 * static_cast<double>(i)) + 0.3 * std::cos(0.41 * static_cast<double>(i));
+
+                std::vector<double> refOut(refSrc->MaxOutputFrames(kIn), 0.0);
+                const auto refC = refSrc->Process(in.data(), kIn, refOut.data(), refOut.size());
+                refOut.resize(refC.produced);
+
+                for (const auto [inChunk, outChunk] : std::array<std::pair<std::size_t, std::size_t>, 3>{
+                         std::pair<std::size_t, std::size_t>{ 1u, 1u },
+                         std::pair<std::size_t, std::size_t>{ 7u, 13u },
+                         std::pair<std::size_t, std::size_t>{ 64u, 64u } })
+                {
+                    chunkSrc->Reset();
+                    std::vector<double> got;
+                    got.reserve(refOut.size() + 16u);
+                    std::vector<double> tmp(outChunk, 0.0);
+                    std::size_t pos = 0u;
+                    while (pos < kIn)
+                    {
+                        const std::size_t avail = std::min(inChunk, kIn - pos);
+                        const auto c = chunkSrc->Process(in.data() + pos, avail, tmp.data(), outChunk);
+                        pos += c.consumed;
+                        for (std::size_t k = 0; k < c.produced; ++k)
+                            got.push_back(tmp[k]);
+                        // If output filled before consuming all input, continue draining.
+                        CHECK(c.consumed > 0u || c.produced > 0u);
+                    }
+                    // Drain any remaining queued output phases for the last pushed input.
+                    for (;;)
+                    {
+                        const auto c = chunkSrc->Process(nullptr, 0u, tmp.data(), outChunk);
+                        if (c.produced == 0u)
+                            break;
+                        for (std::size_t k = 0; k < c.produced; ++k)
+                            got.push_back(tmp[k]);
+                    }
+                    CHECK(got.size() == refOut.size());
+                    for (std::size_t i = 0; i < std::min(got.size(), refOut.size()); ++i)
+                        CHECK(got[i] == refOut[i]);
+                }
+            }
+        }
+
+        // 5. Smooth live varispeed sweep SetRatio(0.25 .. 4.0) without clicks or history reset.
+        {
+            auto src = std::make_unique<oversampling::PolyphaseResampler<double, 64, 256>>();
+            src->PrepareVarispeed(oversampling::ResamplerQuality::High, 1.0, 0.25);
+            const double inRate = 48000.0;
+            const double fTone = 400.0;
+            constexpr std::size_t kBlocks = 128u;
+            constexpr std::size_t kBlockIn = 16u;
+            std::vector<double> in(kBlockIn), out(256u);
+            std::vector<double> stream;
+            std::size_t sampleIdx = 0u;
+
+            for (std::size_t b = 0; b < kBlocks; ++b)
+            {
+                // Smoothly sweep ratio across 0.25 .. 4.0 via log-cosine trajectory.
+                const double t = static_cast<double>(b) / static_cast<double>(kBlocks - 1u);
+                const double ratio = std::pow(2.0, 2.0 * std::sin(2.0 * kPi * t)); // [0.25, 4.0]
+                src->SetRatio(ratio);
+                for (std::size_t i = 0; i < kBlockIn; ++i, ++sampleIdx)
+                    in[i] = std::sin(2.0 * kPi * (fTone / inRate) * static_cast<double>(sampleIdx));
+                const auto c = src->Process(in.data(), kBlockIn, out.data(), out.size());
+                CHECK(c.consumed == kBlockIn);
+                for (std::size_t i = 0; i < c.produced; ++i)
+                    stream.push_back(out[i]);
+            }
+            CHECK(stream.size() > 1000u);
+            // After initial filter warmup, verify bounded continuous waveform (zero clicks).
+            double maxJump = 0.0;
+            double maxAmp = 0.0;
+            for (std::size_t i = 128u; i < stream.size(); ++i)
+            {
+                CHECK(std::isfinite(stream[i]));
+                maxAmp = std::max(maxAmp, std::fabs(stream[i]));
+                maxJump = std::max(maxJump, std::fabs(stream[i] - stream[i - 1u]));
+            }
+            // At min ratio 0.25, effective output rate = 12 kHz -> max slope of 400 Hz sine = 2*pi*400/12000 ≈ 0.21.
+            CHECK(maxAmp <= 1.05);
+            CHECK(maxJump < 0.26);
+
+            // Also test live handoff from exact rational Prepare(44100, 48000) -> SetRatio(1.25) without click.
+            src->Prepare(44100.0, 48000.0, oversampling::ResamplerQuality::High);
+            CHECK(src->IsExactRational());
+            std::vector<double> steadyIn(256u);
+            for (std::size_t i = 0; i < 256u; ++i)
+                steadyIn[i] = std::sin(2.0 * kPi * (500.0 / 44100.0) * static_cast<double>(i));
+            std::vector<double> partA(512u), partB(512u);
+            const auto cA = src->Process(steadyIn.data(), 128u, partA.data(), partA.size());
+            src->SetRatio(1.25);
+            CHECK(!src->IsExactRational());
+            const auto cB = src->Process(steadyIn.data() + 128u, 128u, partB.data(), partB.size());
+            CHECK(cA.produced > 64u && cB.produced > 64u);
+            // Continuity across the exact->interpolated handoff boundary!
+            CHECK(std::fabs(partB[0] - partA[cA.produced - 1u]) < 0.15);
+        }
+
+        // 6. Double2 stereo vs scalar parity + float resampler parity.
+        {
+            auto st = std::make_unique<oversampling::PolyphaseResampler<math::Double2, 128, 512>>();
+            auto mL = std::make_unique<oversampling::PolyphaseResampler<double, 128, 512>>();
+            auto mR = std::make_unique<oversampling::PolyphaseResampler<double, 128, 512>>();
+            auto fl = std::make_unique<oversampling::PolyphaseResampler<float, 64, 256>>();
+
+            for (int mode = 0; mode < 2; ++mode)
+            {
+                if (mode == 0)
+                {
+                    st->Prepare(44100.0, 48000.0, oversampling::ResamplerQuality::High);
+                    mL->Prepare(44100.0, 48000.0, oversampling::ResamplerQuality::High);
+                    mR->Prepare(44100.0, 48000.0, oversampling::ResamplerQuality::High);
+                    fl->Prepare(44100.0, 48000.0, oversampling::ResamplerQuality::High);
+                }
+                else
+                {
+                    st->PrepareVarispeed(oversampling::ResamplerQuality::High, 1.37, 1.0);
+                    mL->PrepareVarispeed(oversampling::ResamplerQuality::High, 1.37, 1.0);
+                    mR->PrepareVarispeed(oversampling::ResamplerQuality::High, 1.37, 1.0);
+                    fl->PrepareVarispeed(oversampling::ResamplerQuality::High, 1.37, 1.0);
+                }
+                constexpr std::size_t kIn = 512u;
+                std::vector<double> inL(kIn), inR(kIn);
+                std::vector<float> inF(kIn);
+                std::vector<math::Double2> inS(kIn);
+                for (std::size_t i = 0; i < kIn; ++i)
+                {
+                    inL[i] = 0.7 * std::sin(0.17 * static_cast<double>(i));
+                    inR[i] = 0.5 * std::cos(0.29 * static_cast<double>(i));
+                    inF[i] = static_cast<float>(inL[i]);
+                    inS[i] = math::Double2::Of(inL[i], inR[i]);
+                }
+                const std::size_t cap = st->MaxOutputFrames(kIn);
+                std::vector<math::Double2> outS(cap);
+                std::vector<double> outL(cap), outR(cap);
+                std::vector<float> outF(cap);
+
+                const auto cS = st->Process(inS.data(), kIn, outS.data(), cap);
+                const auto cL = mL->Process(inL.data(), kIn, outL.data(), cap);
+                const auto cR = mR->Process(inR.data(), kIn, outR.data(), cap);
+                const auto cF = fl->Process(inF.data(), kIn, outF.data(), cap);
+                CHECK(cS.produced == cL.produced && cS.produced == cR.produced && cS.produced == cF.produced);
+
+                double maxErrL = 0.0, maxErrR = 0.0;
+                float maxErrF = 0.0f;
+                for (std::size_t i = 0; i < cS.produced; ++i)
+                {
+                    maxErrL = std::max(maxErrL, std::fabs(outS[i].v[0] - outL[i]));
+                    maxErrR = std::max(maxErrR, std::fabs(outS[i].v[1] - outR[i]));
+                    maxErrF = std::max(maxErrF, std::fabs(outF[i] - static_cast<float>(outL[i])));
+                }
+                CHECK(maxErrL < 1.0e-14);
+                CHECK(maxErrR < 1.0e-14);
+                CHECK(maxErrF < 5.0e-5f);
+            }
+        }
+
+        // 7. Adversarial matrix: SetRatio before Prepare, NaN/Inf/1e20 recovery,
+        //    O(1) Reset() bit-equivalence, IsSilent() re-entry.
+        {
+            const double nan = std::numeric_limits<double>::quiet_NaN();
+            const double inf = std::numeric_limits<double>::infinity();
+
+            auto r = std::make_unique<oversampling::PolyphaseResampler<double, 64, 256>>();
+            auto fresh = std::make_unique<oversampling::PolyphaseResampler<double, 64, 256>>();
+            auto rPair = std::make_unique<oversampling::PolyphaseResampler<math::Double2, 64, 256>>();
+
+            // SetRatio & Process before Prepare() must be safe (no div-by-zero or NaN).
+            r->SetRatio(1.5);
+            r->SetRatio(nan);
+            r->SetRatio(-2.0);
+            double preIn[4] = { 0.5, nan, inf, -0.25 };
+            double preOut[4] = {};
+            const auto preC = r->Process(preIn, 4u, preOut, 4u);
+            CHECK(preC.consumed == 4u && preC.produced == 4u);
+            for (double v : preOut)
+                CHECK(std::isfinite(v));
+
+            // Prepare with bad rates degrades safely.
+            r->Prepare(nan, -100.0, oversampling::ResamplerQuality::Normal);
+            CHECK(r->IsPrepared() && std::isfinite(r->Ratio()));
+
+            // Prepare valid conversion & test silence re-entry.
+            r->Prepare(44100.0, 48000.0, oversampling::ResamplerQuality::Normal);
+            fresh->Prepare(44100.0, 48000.0, oversampling::ResamplerQuality::Normal);
+            rPair->Prepare(44100.0, 48000.0, oversampling::ResamplerQuality::Normal);
+            CHECK(r->IsSilent());
+            CHECK(rPair->IsSilent());
+
+            std::vector<double> imp(96u, 0.0);
+            imp[0] = 1.0;
+            std::vector<double> impOut(128u, 0.0);
+            (void)r->Process(imp.data(), 1u, impOut.data(), 4u);
+            CHECK(!r->IsSilent());
+            (void)r->Process(imp.data() + 1u, 95u, impOut.data(), 128u);
+            CHECK(r->IsSilent());
+
+            // Inject NaN, +-Inf, 1e20 spikes then clean audio -> all outputs finite.
+            std::vector<double> dirty(128u, 0.0);
+            dirty[0] = nan;
+            dirty[1] = inf;
+            dirty[2] = -inf;
+            dirty[3] = 1.0e20;
+            for (std::size_t i = 4u; i < dirty.size(); ++i)
+                dirty[i] = 0.5 * std::sin(0.1 * static_cast<double>(i));
+            std::vector<double> dirtyOut(256u, 0.0);
+            const auto cDirty = r->Process(dirty.data(), dirty.size(), dirtyOut.data(), dirtyOut.size());
+            for (std::size_t i = 0; i < cDirty.produced; ++i)
+                CHECK(std::isfinite(dirtyOut[i]));
+
+            std::vector<math::Double2> dirtyPair(128u, math::Double2::Splat(0.0));
+            dirtyPair[0] = math::Double2::Of(nan, inf);
+            dirtyPair[1] = math::Double2::Of(-inf, 1.0e20);
+            for (std::size_t i = 2u; i < dirtyPair.size(); ++i)
+                dirtyPair[i] = math::Double2::Of(0.5 * std::sin(0.1 * static_cast<double>(i)),
+                                                 -0.5 * std::cos(0.1 * static_cast<double>(i)));
+            std::vector<math::Double2> dirtyPairOut(256u, math::Double2::Splat(0.0));
+            const auto cDP = rPair->Process(dirtyPair.data(), dirtyPair.size(), dirtyPairOut.data(), dirtyPairOut.size());
+            for (std::size_t i = 0; i < cDP.produced; ++i)
+                CHECK(std::isfinite(dirtyPairOut[i].v[0]) && std::isfinite(dirtyPairOut[i].v[1]));
+
+            // O(1) Reset() bit-exact equivalence against freshly prepared instance.
+            r->Reset();
+            CHECK(r->IsSilent());
+            std::vector<double> cleanIn(256u), out1(512u), out2(512u);
+            for (std::size_t i = 0; i < cleanIn.size(); ++i)
+                cleanIn[i] = 0.5 * std::sin(0.21 * static_cast<double>(i));
+            const auto c1 = r->Process(cleanIn.data(), cleanIn.size(), out1.data(), out1.size());
+            const auto c2 = fresh->Process(cleanIn.data(), cleanIn.size(), out2.data(), out2.size());
+            CHECK(c1.consumed == c2.consumed && c1.produced == c2.produced);
+            for (std::size_t i = 0; i < c1.produced; ++i)
+                CHECK(out1[i] == out2[i]);
         }
     }
 
