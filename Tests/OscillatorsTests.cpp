@@ -6,6 +6,7 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Oscillators/Blep.h"
+#include "ProtocodusDSP/Oscillators/ContactGestures.h"
 #include "ProtocodusDSP/Oscillators/Quadrature.h"
 #include "ProtocodusDSP/Oscillators/StringRub.h"
 
@@ -546,6 +547,129 @@ void FixedPointSincStepBufferSuppressesAliasing()
     CHECK(blepAlias < 1.0e-4 * naiveAlias);
 }
 
+void ContactGesturesChecks()
+{
+    static_assert(alignof(ContactGestures<>) <= 8, "ContactGestures alignment > 8");
+    static_assert(alignof(ContactGestureProfile) <= 8, "ContactGestureProfile alignment > 8");
+    static_assert(alignof(ContactGestureDrive) <= 8, "ContactGestureDrive alignment > 8");
+
+    // 1. QuarticPulse shape invariants: 0 at endpoints, 1 at midpoint, non-negative, symmetric.
+    CHECK(ContactGestures<>::QuarticPulse(-1, 11) == 0.0f);
+    CHECK(ContactGestures<>::QuarticPulse(0, 11) == 0.0f);
+    CHECK(ContactGestures<>::QuarticPulse(10, 11) == 0.0f);
+    CHECK(ContactGestures<>::QuarticPulse(11, 11) == 0.0f);
+    CHECK(std::fabs(ContactGestures<>::QuarticPulse(5, 11) - 1.0f) < 1.0e-6f);
+    for (int i = 0; i < 11; ++i)
+    {
+        const float p = ContactGestures<>::QuarticPulse(i, 11);
+        CHECK(p >= 0.0f && p <= 1.0f + 1.0e-6f);
+        CHECK(std::fabs(p - ContactGestures<>::QuarticPulse(10 - i, 11)) < 1.0e-6f);
+    }
+
+    // 2. Impact + rebound + staggered multi-finger contacts: finite, bounded, deterministic,
+    //    auto-deactivates cleanly, StopChannels works, and voice stealing stays bounded.
+    constexpr ContactGestureProfile kKnock { 0.004f, 1800.0f, 0.012f, 0.003f, 0.004f, 0.04f, 0.30f, false, 0, 0.0f, 0.25f };
+    constexpr ContactGestureProfile kSlap  { 0.002f, 3600.0f, 0.008f, 0.002f, 0.003f, -0.05f, 0.0f, false, 3, 0.0025f, 0.40f };
+    constexpr ContactGestureProfile kSlide { 0.120f, 3000.0f, 0.0005f, 0.0007f, 0.0009f, -0.03f, 0.0f, true, 0, 0.0f, 0.18f };
+
+    ContactGestures<8> gA;
+    ContactGestures<8> gB;
+    gA.Restart(0x123456789abcdef0ULL);
+    gB.Restart(0x123456789abcdef0ULL);
+    CHECK(gA.Trigger(kKnock, 0.8f, 1, 48000.0));
+    CHECK(gA.Trigger(kSlap, 0.7f, 2, 48000.0));
+    CHECK(gB.Trigger(kKnock, 0.8f, 1, 48000.0));
+    CHECK(gB.Trigger(kSlap, 0.7f, 2, 48000.0));
+    CHECK(gA.Active() && gA.ActiveCount() == 2);
+
+    double energyForce = 0.0, energyAir = 0.0;
+    int ticks = 0;
+    while (gA.Active() && ticks < 48000)
+    {
+        const ContactGestureDrive dA = gA.Render();
+        const ContactGestureDrive dB = gB.Render();
+        CHECK(std::isfinite(dA.force) && std::isfinite(dA.moment) && std::isfinite(dA.pickup)
+              && std::isfinite(dA.air) && std::isfinite(dA.airSide));
+        CHECK(dA.force == dB.force && dA.moment == dB.moment && dA.pickup == dB.pickup
+              && dA.air == dB.air && dA.airSide == dB.airSide);
+        energyForce += static_cast<double>(dA.force) * static_cast<double>(dA.force);
+        energyAir += static_cast<double>(dA.air) * static_cast<double>(dA.air);
+        ++ticks;
+    }
+    CHECK(!gA.Active() && gA.ActiveCount() == 0);
+    CHECK(energyForce > 1.0e-5 && energyAir > 1.0e-7);
+    const ContactGestureDrive idle = gA.Render();
+    CHECK(idle.force == 0.0f && idle.air == 0.0f);
+
+    // StopChannels removes only targeted channels.
+    CHECK(gA.Trigger(kKnock, 0.9f, 1, 48000.0));
+    CHECK(gA.Trigger(kSlap, 0.9f, 5, 48000.0));
+    CHECK(gA.ActiveCount() == 2);
+    gA.StopChannels(1, 2);
+    CHECK(gA.ActiveCount() == 1);
+    gA.Reset();
+    CHECK(!gA.Active() && gA.ActiveCount() == 0);
+
+    // Voice stealing stays <= MaxVoices.
+    for (int i = 0; i < 20; ++i)
+        CHECK(gA.Trigger(kKnock, 0.6f, i, 48000.0));
+    CHECK(gA.ActiveCount() == 8);
+
+    // 3. Rate-invariant bandpass noise RMS normalization across 44.1..192 kHz.
+    constexpr ContactGestureProfile kNoiseOnly { 0.040f, 1200.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, false, 0, 0.0f, 0.0f };
+    double rmsAtRates[4] {};
+    const double rates[4] = { 44100.0, 48000.0, 96000.0, 192000.0 };
+    for (int r = 0; r < 4; ++r)
+    {
+        ContactGestures<4> g;
+        g.Restart(0x9e3779b97f4a7c15ULL);
+        double sumSq = 0.0;
+        int totalSamples = 0;
+        for (int hit = 0; hit < 16; ++hit)
+        {
+            CHECK(g.Trigger(kNoiseOnly, 0.8f, 0, rates[r]));
+            while (g.Active())
+            {
+                const ContactGestureDrive d = g.Render();
+                sumSq += static_cast<double>(d.air) * static_cast<double>(d.air);
+                ++totalSamples;
+            }
+        }
+        rmsAtRates[r] = std::sqrt(sumSq / static_cast<double>(totalSamples));
+        CHECK(rmsAtRates[r] > 0.1);
+    }
+    for (int r = 1; r < 4; ++r)
+    {
+        const double ratio = rmsAtRates[r] / rmsAtRates[0];
+        CHECK(ratio > 0.85 && ratio < 1.15);
+    }
+
+    // 4. Winding-ridge slide profile + Nyquist fade at low sample rate + NaN/Inf rejection.
+    {
+        ContactGestures<4> g;
+        CHECK(g.Trigger(kSlide, 0.75f, 0, 16000.0));
+        double slideEnergy = 0.0;
+        int steps = 0;
+        while (g.Active() && steps < 48000)
+        {
+            const ContactGestureDrive d = g.Render();
+            CHECK(std::isfinite(d.force) && std::isfinite(d.air) && std::isfinite(d.pickup));
+            slideEnergy += static_cast<double>(d.air) * static_cast<double>(d.air);
+            ++steps;
+        }
+        CHECK(!g.Active() && slideEnergy > 0.0);
+
+        const float nanF = std::numeric_limits<float>::quiet_NaN();
+        const double nanD = std::numeric_limits<double>::quiet_NaN();
+        CHECK(!g.Trigger(kKnock, nanF, 0, 48000.0));
+        CHECK(!g.Trigger(kKnock, 0.0f, 0, 48000.0));
+        CHECK(!g.Trigger(kKnock, -0.5f, 0, 48000.0));
+        CHECK(!g.Trigger(kKnock, 0.5f, 0, nanD));
+        CHECK(!g.Trigger(kKnock, 0.5f, 0, 4000.0));
+        CHECK(!g.Active());
+    }
+}
+
 } // namespace
 
 int main()
@@ -559,5 +683,6 @@ int main()
     SincStepBufferIntegratesWithoutDrift();
     FixedPointSincStepBufferInvariantsAndExactSum();
     FixedPointSincStepBufferSuppressesAliasing();
+    ContactGesturesChecks();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Oscillators");
 }

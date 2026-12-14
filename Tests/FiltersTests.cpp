@@ -26,6 +26,7 @@
 #include "ProtocodusDSP/Filters/StereoContour.h"
 #include "ProtocodusDSP/Filters/StringDispersion.h"
 #include "ProtocodusDSP/Filters/StringFilterResponse.h"
+#include "ProtocodusDSP/Filters/StringIntonation.h"
 #include "ProtocodusDSP/Filters/StringLoopTuning.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
@@ -6234,6 +6235,122 @@ int main()
         CHECK(taps8[3] == 1.0f);
         CHECK(filters::DesignHannSincTaps<8>(1.0e20, taps8) == 1000000000);
         CHECK(filters::DesignHannSincTaps<8>(1.5, static_cast<float*>(nullptr)) == 0);
+    }
+
+    // StringIntonation: Varieschi & Gower compensated nut + saddle setback solver,
+    // ActionMetres, ActionStretchMetres, RestTension, AxialStiffness.
+    {
+        static_assert(alignof(filters::ActionSpec) <= 8, "ActionSpec alignment > 8");
+        static_assert(alignof(filters::PreparedActionGeometry) <= 8, "PreparedActionGeometry alignment > 8");
+        static_assert(alignof(filters::IntonationSolution) <= 8, "IntonationSolution alignment > 8");
+
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        constexpr double kInch = 0.0254;
+        constexpr double kStratScale = 25.5 * kInch; // 0.6477 m
+
+        // 1. ActionMetres & ActionStretchMetres on Fender vintage Strat geometry.
+        filters::ActionSpec stratSpec;
+        stratSpec.scaleMetres = kStratScale;
+        stratSpec.heightAtLowFret = 0.0005;
+        stratSpec.heightAtHighFret = 5.0 / 64.0 * kInch;
+        stratSpec.lowFret = 1.0;
+        stratSpec.highFret = 17.0;
+        const filters::PreparedActionGeometry stratAction = filters::PrepareActionGeometry(stratSpec);
+
+        CHECK(std::fabs(filters::ActionMetres(stratAction, 1.0) - 0.0005) < 1.0e-12);
+        CHECK(std::fabs(filters::ActionMetres(stratAction, 17.0) - 5.0 / 64.0 * kInch) < 1.0e-12);
+        CHECK(stratAction.nutHeightMetres > 0.0 && stratAction.nutHeightMetres < 0.0005);
+        CHECK(stratAction.saddleHeightMetres > 5.0 / 64.0 * kInch);
+        CHECK(filters::ActionMetres(stratAction, 0.0) == stratAction.nutHeightMetres);
+        CHECK(filters::ActionMetres(stratAction, 1.0e9) == stratAction.saddleHeightMetres);
+
+        // ActionStretchMetres matches Electry's published vintage Strat stretches
+        // (~3.6 um at fret 1, ~8.5 um at fret 12, ~16.4 um at fret 20).
+        CHECK(filters::ActionStretchMetres(stratAction, 0.0) == 0.0);
+        const double s1 = filters::ActionStretchMetres(stratAction, 1.0);
+        const double s12 = filters::ActionStretchMetres(stratAction, 12.0);
+        const double s20 = filters::ActionStretchMetres(stratAction, 20.0);
+        CHECK(std::fabs(s1 - 3.6e-6) < 0.3e-6);
+        CHECK(std::fabs(s12 - 8.5e-6) < 0.3e-6);
+        CHECK(std::fabs(s20 - 16.4e-6) < 0.5e-6);
+        CHECK(s1 < s12 && s12 < s20);
+
+        // 2. RestTension (Mersenne's law) and AxialStiffness (Hooke's law).
+        const double muLowE = 0.00675; // kg/m (approx 0.046" wound low E)
+        const double fLowE = 82.4068892282175;
+        const double t0 = filters::RestTension(kStratScale, fLowE, muLowE);
+        const double expectedT0 = muLowE * (2.0 * kStratScale * fLowE) * (2.0 * kStratScale * fLowE);
+        CHECK(std::fabs(t0 - expectedT0) < 1.0e-12);
+
+        const double coreD = 0.0185 * kInch;
+        const double runL = kStratScale + 0.055 + 0.050;
+        const double kAxial = filters::AxialStiffness(coreD, runL);
+        const double expectedK = filters::kSteelYoungsModulusPa * (0.25 * math::kPi * coreD * coreD) / runL;
+        CHECK(std::fabs(kAxial - expectedK) < 1.0e-9);
+
+        // 3. Ideal unstretched string: exact zero compensation and zero setback.
+        const auto idealSol = filters::SolveCompensatedIntonation(kStratScale, 21, [](int) noexcept { return 1.0; });
+        CHECK(std::fabs(idealSol.openMetres - kStratScale) < 1.0e-12);
+        CHECK(std::fabs(idealSol.setbackMetres) < 1.0e-12);
+        CHECK(std::fabs(idealSol.nutForwardMetres) < 1.0e-12);
+        CHECK(idealSol.maxResidualCents < 1.0e-10);
+
+        // 4. Realistic Strat low E (21 frets, 25.3 um press): Varieschi & Gower 2-param
+        //    compensation brings all 21 frets within 0.6 cents vs > 10 cents uncompensated!
+        constexpr double kPress = 25.3e-6;
+        const auto sol = filters::SolveCompensatedIntonation(stratAction, t0, kAxial, kPress, 21);
+        CHECK(sol.setbackMetres > 0.0002 && sol.setbackMetres < 0.005);
+        CHECK(sol.nutForwardMetres > 0.001 && sol.nutForwardMetres < 0.010);
+        CHECK(sol.maxResidualCents < 0.6);
+
+        // Compare against uncompensated string (must be > 10 cents sharp).
+        const filters::IntonationSolution uncomp { kStratScale, 0.0, 0.0, 0.0 };
+        double uncompMax = 0.0;
+        for (int f = 1; f <= 21; ++f)
+        {
+            const double tr = 1.0 + (kAxial / t0) * (kPress + filters::ActionStretchMetres(stratAction, static_cast<double>(f)));
+            uncompMax = std::fmax(uncompMax,
+                std::fabs(filters::IntonationErrorCents(uncomp, kStratScale, static_cast<double>(f), tr)));
+        }
+        CHECK(uncompMax > 10.0);
+
+        // Verify least-squares optimality: perturbing openMetres or setbackMetres strictly
+        // increases the linear objective sum_f (openMetres - setback * w_f - y_f)^2.
+        auto objective = [&](double openM, double sbM) {
+            double sse = 0.0;
+            for (int f = 1; f <= 21; ++f)
+            {
+                const double tr = 1.0 + (kAxial / t0) * (kPress + filters::ActionStretchMetres(stratAction, static_cast<double>(f)));
+                const double sharp = std::sqrt(tr);
+                const double w = std::pow(2.0, static_cast<double>(f) / 12.0) / sharp;
+                const double y = kStratScale / sharp;
+                const double r = openM - sbM * w - y;
+                sse += r * r;
+            }
+            return sse;
+        };
+        const double optSse = objective(sol.openMetres, sol.setbackMetres);
+        CHECK(objective(sol.openMetres + 1.0e-5, sol.setbackMetres) > optSse);
+        CHECK(objective(sol.openMetres - 1.0e-5, sol.setbackMetres) > optSse);
+        CHECK(objective(sol.openMetres, sol.setbackMetres + 1.0e-5) > optSse);
+        CHECK(objective(sol.openMetres, sol.setbackMetres - 1.0e-5) > optSse);
+
+        // 5. Bass 34" scale check (Basstra geometry, 20 frets).
+        const filters::PreparedActionGeometry bassAction = filters::PrepareActionGeometry(
+            { 34.0 * kInch, 0.0006, 6.0 / 64.0 * kInch, 1.0, 17.0 });
+        const double bassT0 = filters::RestTension(bassAction.scaleMetres, 41.2034446, 0.029);
+        const double bassK = filters::AxialStiffness(0.0220 * kInch, bassAction.scaleMetres + 0.095);
+        const auto bassSol = filters::SolveCompensatedIntonation(bassAction, bassT0, bassK, kPress, 20);
+        CHECK(bassSol.setbackMetres > 0.0 && bassSol.nutForwardMetres > 0.0);
+        CHECK(bassSol.maxResidualCents < 0.5);
+
+        // 6. NaN / degenerate input guards.
+        CHECK(filters::ActionMetres(stratAction, nan) == stratAction.nutHeightMetres);
+        CHECK(filters::ActionStretchMetres(stratAction, nan) == 0.0);
+        CHECK(filters::RestTension(nan, 100.0, 0.01) == 0.0);
+        CHECK(filters::AxialStiffness(-1.0, 1.0) == 0.0);
+        CHECK(filters::SolveCompensatedIntonation(nan, 21, [](int) noexcept { return 1.0; }).openMetres == 0.0);
+        CHECK(filters::SolveCompensatedIntonation(kStratScale, 1, [](int) noexcept { return 1.0; }).setbackMetres == 0.0);
     }
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");

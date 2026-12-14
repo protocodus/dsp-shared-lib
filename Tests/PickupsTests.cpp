@@ -1,6 +1,7 @@
 // ProtocodusDSP.Pickups: magnetic sensing and Gaussian pick contact.
 
 #include "Check.h"
+#include "ProtocodusDSP/Pickups/ContinuousPluckRelease.h"
 #include "ProtocodusDSP/Pickups/GaussianAperture.h"
 #include "ProtocodusDSP/Pickups/MagneticPickup.h"
 #include "ProtocodusDSP/Pickups/PickBendingProfile.h"
@@ -363,6 +364,186 @@ void TwoPlaneMotion()
     CHECK(std::fabs(contact - Slope(0.0) / Slope(referenceGap)) < 3.0e-7);
 }
 
+void ContinuousPluckReleaseAndBending()
+{
+    namespace pk = protocodus::dsp::pickups;
+    static_assert(alignof(pk::ReleasedTriangle) <= 8, "ReleasedTriangle alignment > 8");
+    static_assert(alignof(pk::ReleaseUnloading) <= 8, "ReleaseUnloading alignment > 8");
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    constexpr double kTwoPi = 6.28318530717958647693;
+
+    // 1. ReleasedTriangle: unslipped limit, ODE verification, periodicity, and harmonic rolloff.
+    {
+        const pk::ReleasedTriangle ideal(200.0, 0.25, 0.0);
+        CHECK(std::fabs(ideal.AtTime(0.0)) < 1.0e-15);
+        CHECK(std::fabs(ideal.AtTime(50.0) - 1.0) < 1.0e-15);
+        CHECK(std::fabs(ideal.AtTime(125.0) - 0.5) < 1.0e-15);
+        CHECK(std::fabs(ideal.AtTime(200.0)) < 1.0e-15);
+        CHECK(std::fabs(ideal.AtPhase(1.25) - 1.0) < 1.0e-15);
+        CHECK(std::fabs(ideal.AtPhase(-0.75) - 1.0) < 1.0e-15);
+        CHECK(ideal.AtTime(nan) == 0.0 && ideal.AtPhase(inf) == 0.0);
+
+        // Continuous ODE tau * y'(t) + y(t) == ideal_velocity(t) on interior points.
+        constexpr double P = 240.0;
+        constexpr double pos = 0.25;
+        constexpr double tau = 6.5;
+        const pk::ReleasedTriangle tri(P, pos, tau);
+        CHECK(std::fabs(tri.AtTime(0.0)) < 1.0e-15);
+        CHECK(std::fabs(tri.AtTime(P)) < 1.0e-12); // zero-mean velocity over one period
+
+        const double h = 1.0e-4;
+        const double high = 1.0 / (pos * P);
+        const double low = -1.0 / ((1.0 - pos) * P);
+        auto checkOdeAt = [&](double t, double expectedIdeal) {
+            const double ym = (tri.AtTime(t) - tri.AtTime(t - h)) / h;
+            const double yp = (tri.AtTime(t + h) - tri.AtTime(t)) / h;
+            const double y = 0.5 * (ym + yp);
+            const double dy = (yp - ym) / h;
+            CHECK(std::fabs(tau * dy + y - expectedIdeal) < 1.0e-5);
+        };
+        checkOdeAt(15.0, high);
+        checkOdeAt(45.0, high);
+        checkOdeAt(90.0, low);
+        checkOdeAt(180.0, low);
+
+        // Continuous-time 1 / sqrt(1 + (omega * tau)^2) harmonic magnitude rolloff.
+        // Use N = 2048 samples over one period so aliasing of the sharp triangle's
+        // O(1/k^2) tail stays well below 1e-4 for harmonics k = 1..12.
+        constexpr int N = 2048;
+        const pk::ReleasedTriangle idealN(static_cast<double>(N), pos, 0.0);
+        const pk::ReleasedTriangle slipN(static_cast<double>(N), pos, tau);
+        for (int k = 1; k <= 12; ++k)
+        {
+            double reI = 0.0, imI = 0.0, reS = 0.0, imS = 0.0;
+            for (int n = 0; n < N; ++n)
+            {
+                const double ph = static_cast<double>(n) / static_cast<double>(N);
+                const double ang = kTwoPi * static_cast<double>(k) * ph;
+                const double c = std::cos(ang), s = std::sin(ang);
+                const double vi = idealN.AtPhase(ph);
+                const double vs = slipN.AtPhase(ph);
+                reI += vi * c; imI -= vi * s;
+                reS += vs * c; imS -= vs * s;
+            }
+            const double magI = std::hypot(reI, imI);
+            const double magS = std::hypot(reS, imS);
+            if (magI > 1.0e-6)
+            {
+                const double omegaTau = kTwoPi * static_cast<double>(k) * tau / static_cast<double>(N);
+                const double expectedRatio = 1.0 / std::sqrt(1.0 + omegaTau * omegaTau);
+                CHECK(std::fabs((magS / magI) - expectedRatio) < 2.0e-4);
+            }
+        }
+
+        // NaN construction sanitizes cleanly.
+        const pk::ReleasedTriangle bad(nan, inf, -3.0);
+        CHECK(std::isfinite(bad.AtPhase(0.5)));
+    }
+
+    // 2. ReleasedPluck + ComputeReleaseUnloading + ApplyPointPluckBending.
+    {
+        // Fractional-period zero-mean check.
+        constexpr double fracP = 137.37;
+        constexpr double pos = 0.23;
+        const double high = 1.0 / (pos * fracP);
+        const double low = -1.0 / ((1.0 - pos) * fracP);
+        std::array<double, 512> fracWave {};
+        const int fracCount = pk::ReleasedPluck(fracWave, fracP, pos, high, low, 4.2);
+        CHECK(fracCount == 138);
+        double fracSum = 0.0;
+        for (int i = 0; i < fracCount; ++i)
+            fracSum += fracWave[static_cast<std::size_t>(i)];
+        CHECK(std::fabs(fracSum) < 1.0e-12);
+
+        // Causal unloading transient integral equals (high - start) * tau.
+        const double startVal = pk::ReleasedStart(fracP, pos, high, low, 4.2);
+        const pk::ReleaseUnloading unload = pk::ComputeReleaseUnloading(fracP, pos, high, low, 4.2);
+        const double totalUnload = unload.first / (1.0 - unload.decay);
+        CHECK(std::fabs(totalUnload - (high - startVal) * 4.2) < 1.0e-12);
+        CHECK(pk::ComputeReleaseUnloading(fracP, pos, high, low, 0.0).first == 0.0);
+
+        // Woodhouse stiff-string compliance: q_n / q_{n,flex} == 1 / (1 + B n^2)
+        // across tau = 0, general tau, and exact tau == lengthSamples (Taylor branch).
+        constexpr int N = 256;
+        constexpr double P = static_cast<double>(N);
+        constexpr double B = 4.0e-4;
+        const double lengthSamples = (std::sqrt(B) / kTwoPi) * P;
+        const double hN = 1.0 / (pos * P);
+        const double lN = -1.0 / ((1.0 - pos) * P);
+
+        for (double tau : { 0.0, 3.5, lengthSamples })
+        {
+            std::array<double, 512> flexWave {};
+            const int cnt = pk::ReleasedPluck(flexWave, P, pos, hN, lN, tau);
+            CHECK(cnt == N);
+            std::array<double, 512> stiffWave = flexWave;
+            const double y0 = pk::ApplyPointPluckBending(stiffWave, P, pos, hN, lN, tau, B);
+            CHECK(std::isfinite(y0));
+            if (tau == 0.0)
+                CHECK(y0 == 0.0);
+
+            // Total integral (DC) stays zero after bending correction.
+            double sumStiff = 0.0;
+            for (int i = 0; i < N; ++i)
+                sumStiff += stiffWave[static_cast<std::size_t>(i)];
+            CHECK(std::fabs(sumStiff) < 1.0e-11);
+
+            // Verify exact complex DFT of the cell-integrated stiff wave against the
+            // independent analytical Poisson-summed Fourier series of the continuous
+            // wave filtered by 1 / ((1 + j omega tau) * (1 + B m^2)) and box-integrated
+            // over each unit cell [n, n + 1].
+            const double deltaHL = hN - lN;
+            for (int k = 1; k <= 20; ++k)
+            {
+                double reS = 0.0, imS = 0.0;
+                for (int n = 0; n < N; ++n)
+                {
+                    const double ang = kTwoPi * static_cast<double>(k * n) / P;
+                    reS += stiffWave[static_cast<std::size_t>(n)] * std::cos(ang);
+                    imS -= stiffWave[static_cast<std::size_t>(n)] * std::sin(ang);
+                }
+
+                // Independent closed-form DFT bin k: sum over aliased harmonics m = k + j*N.
+                // Continuous Fourier coefficient of symmetric 3-segment wave v_ideal(t):
+                //   V_ideal(m) = (high - low) * sin(pi * m * pos) / (pi * m / P)
+                // Unit-cell integral int_n^{n+1} exp(i 2pi m t / P) dt
+                //   = exp(i 2pi m n / P) * sinc(m / P) * exp(i pi m / P),
+                // and DFT bin k evaluates sum_n wave[n] exp(-i 2pi k n / N), selecting m = k + j*N.
+                double refRe = 0.0, refIm = 0.0;
+                constexpr double kPi = 3.14159265358979323846;
+                for (int j = -40; j <= 40; ++j)
+                {
+                    const double m = static_cast<double>(k + j * N);
+                    const double vIdeal = deltaHL * std::sin(kPi * m * pos) / (kPi * m);
+                    const double sincCell = std::sin(kPi * m / P) / (kPi * m / P);
+                    const double stiffFactor = 1.0 / (1.0 + B * m * m);
+                    const double wTau = kTwoPi * m * tau / P;
+                    // 1 / (1 + i * wTau) = (1 - i * wTau) / (1 + wTau^2)
+                    const double invDen = 1.0 / (1.0 + wTau * wTau);
+                    const double hRe = invDen;
+                    const double hIm = -wTau * invDen;
+                    // Cell-midpoint phase factor exp(+i * pi * m / P)
+                    const double cellAng = kPi * m / P;
+                    const double cRe = std::cos(cellAng);
+                    const double cIm = std::sin(cellAng);
+                    const double scale = P * vIdeal * sincCell * stiffFactor;
+                    refRe += scale * (hRe * cRe - hIm * cIm);
+                    refIm += scale * (hRe * cIm + hIm * cRe);
+                }
+                CHECK(std::hypot(reS - refRe, imS - refIm) < 1.0e-7);
+            }
+        }
+
+        // Invalid / non-finite guards.
+        std::array<double, 64> tmp {};
+        CHECK(pk::ReleasedPluck(tmp, nan, 0.5, 1.0, -1.0, 1.0) == 0);
+        CHECK(pk::ApplyPointPluckBending(tmp, 32.0, 0.5, 1.0, -1.0, 1.0, 0.0) == 0.0);
+        CHECK(pk::ApplyPointPluckBending(tmp, 32.0, 0.5, 1.0, -1.0, 1.0, nan) == 0.0);
+    }
+}
+
 } // namespace
 
 int main()
@@ -374,5 +555,6 @@ int main()
     SensitivityAndBounds();
     TwoPlaneMotion();
     InvalidPreparation();
+    ContinuousPluckReleaseAndBending();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Pickups");
 }
