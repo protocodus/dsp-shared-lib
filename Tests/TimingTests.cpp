@@ -264,6 +264,18 @@ void CheckRationalClock()
         CHECK(slow.Position(slow.Start() - 1, 0) < 0);
     }
 
+    // Regression: far cycle distance (cycle - c0_ > INT64_MAX) must not trigger signed overflow UB.
+    {
+        RationalClock farClk;
+        farClk.Set(1000LL, 1LL, 48000, 0);
+        farClk.Restart(-1000);
+        const std::int64_t posFar = farClk.Position(std::numeric_limits<std::int64_t>::max(), 0);
+        CHECK(posFar != 0);
+        farClk.Restart(1000);
+        const std::int64_t posNegFar = farClk.Position(std::numeric_limits<std::int64_t>::min(), 0);
+        CHECK(posNegFar != 0);
+    }
+
     // Restart, Reset, and invalid argument clamping.
     trimmed.Restart(123456);
     CHECK(trimmed.Start() == 123456 && trimmed.PhaseOffset() == 0);
@@ -305,13 +317,20 @@ void CheckClockDivider()
     CHECK(d.due == 5 + k * 13);
     CHECK(d.due >= bigNow && d.due - 13 < bigNow);
 
-    // Regression S9: Extreme span (now - due > INT64_MAX) must not trigger signed overflow UB.
+    // Regression S9: Extreme span (now - due > INT64_MAX) and near-INT64_MAX saturation
+    // must not trigger signed overflow UB or wrap `due` negative.
     {
         ClockDivider extreme;
         extreme.Reset(std::numeric_limits<std::int64_t>::min() + 10, 1000000000LL);
         const std::int64_t reloads = extreme.CatchUp(100);
         CHECK(reloads > 0);
         CHECK(extreme.due >= 100 && extreme.due - 1000000000LL < 100);
+
+        ClockDivider nearMax;
+        nearMax.Reset(0, 100);
+        const std::int64_t max64 = std::numeric_limits<std::int64_t>::max();
+        const std::int64_t kMax = nearMax.CatchUp(max64);
+        CHECK(kMax > 0 && nearMax.due == max64);
     }
 
     // Non-positive period safety.

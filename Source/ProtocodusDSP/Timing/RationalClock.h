@@ -3,10 +3,11 @@
 // Exact 64-bit integer timing primitives:
 // - `Gcd64`: overflow-safe 64-bit greatest common divisor (including INT64_MIN).
 // - `RationalClock`: drift-free master-clock-to-host-sample integer timebase
-//   with 0.01 ppm crystal trim, GCD-reduced rates, overflow-free wide
-//   multiply-divide across arbitrary DAW block sizes, and exact bidirectional
-//   sub-sample `Position` / `CycleAtPosition` mapping up to `kMaxSubBits = 30`
-//   (from Reboot `Render/Timebase.h`).
+//   with 0.01 ppm crystal trim, freestanding pure-C++17 128-bit multiply-divide
+//   (zero `__*ti3` compiler-rt symbols under `-fno-builtin`, bit-identical
+//   across Clang/GCC/MSVC/Rack), overflow-safe DAW block sizes, and exact
+//   bidirectional sub-sample `Position` / `CycleAtPosition` mapping up to
+//   `kMaxSubBits = 30` (from Reboot `Render/Timebase.h`).
 // - `ClockDivider`: reloading cycle divider with overflow-free O(1) `CatchUp`
 //   for silent channels (from Reboot `Chips/Timer.h`).
 // - `RationalRate`, `ApproximateRationalRate`, and `RationalRatioStepper`:
@@ -24,22 +25,10 @@ namespace protocodus::dsp::timing {
 
 namespace detail {
 
-#if defined(__SIZEOF_INT128__)
-__extension__ using UInt128 = unsigned __int128;
-__extension__ using Int128 = __int128;
-
-[[nodiscard]] inline UInt128 Gcd128(UInt128 a, UInt128 b) noexcept
-{
-    while (b != 0)
-    {
-        const UInt128 r = a % b;
-        a = b;
-        b = r;
-    }
-    return a != 0 ? a : UInt128 { 1 };
-}
-#else
-// Portable pure-C++17 unsigned 128-bit arithmetic for targets without __int128 (e.g. MSVC).
+// Freestanding pure-C++17 unsigned 128-bit arithmetic.
+// Avoids compiler `__int128` division helpers (`___udivti3` / `___divti3` /
+// `___umodti3`) that break freestanding Reason Rack Extension linking under
+// `-fno-builtin`, while keeping a native 64-bit fast path whenever `hi == 0`.
 struct UInt128
 {
     std::uint64_t lo = 0;
@@ -70,6 +59,8 @@ struct UInt128
     {
         return hi < o.hi || (hi == o.hi && lo < o.lo);
     }
+    [[nodiscard]] constexpr bool operator>(const UInt128& o) const noexcept { return o < *this; }
+    [[nodiscard]] constexpr bool operator<=(const UInt128& o) const noexcept { return !(o < *this); }
     [[nodiscard]] constexpr bool operator>=(const UInt128& o) const noexcept { return !(*this < o); }
 
     [[nodiscard]] constexpr UInt128 operator+(const UInt128& o) const noexcept
@@ -104,17 +95,33 @@ struct UInt128
     }
 };
 
+// Exact 128-bit unsigned division with native 64-bit fast path when both
+// operands fit in 64 bits. Emits zero compiler-rt `__*ti3` calls.
 inline void DivMod128(UInt128 num, UInt128 den, UInt128& qOut, UInt128& rOut) noexcept
 {
-    UInt128 q(0, 0);
-    UInt128 r(0, 0);
     if (den.IsZero())
     {
-        qOut = q;
-        rOut = r;
+        qOut = UInt128(0, 0);
+        rOut = UInt128(0, 0);
         return;
     }
-    for (int bit = 127; bit >= 0; --bit)
+    if (num.hi == 0 && den.hi == 0)
+    {
+        qOut = UInt128(0, num.lo / den.lo);
+        rOut = UInt128(0, num.lo % den.lo);
+        return;
+    }
+    if (num < den)
+    {
+        qOut = UInt128(0, 0);
+        rOut = num;
+        return;
+    }
+    UInt128 q(0, 0);
+    UInt128 r(0, 0);
+    // Start at the highest populated half to skip 64 zero iterations when num.hi == 0.
+    const int topBit = num.hi != 0 ? 127 : 63;
+    for (int bit = topBit; bit >= 0; --bit)
     {
         r = r << 1;
         const std::uint64_t b = bit >= 64 ? ((num.hi >> (bit - 64)) & 1ull) : ((num.lo >> bit) & 1ull);
@@ -143,7 +150,6 @@ inline void DivMod128(UInt128 num, UInt128 den, UInt128& qOut, UInt128& rOut) no
     }
     return a.IsZero() ? UInt128(1) : a;
 }
-#endif
 
 } // namespace detail
 
@@ -334,17 +340,20 @@ private:
 };
 
 // A hardware board's master clock against the host's sample clock in exact
-// integers (from Reboot Render/Timebase.h, hardened with GCD rate reduction
-// and 128-bit overflow-free multiply-divide across arbitrary DAW block sizes
-// and sub-sample resolutions up to `kMaxSubBits = 30`).
+// integers (from Reboot Render/Timebase.h, hardened with freestanding 128-bit
+// multiply-divide across arbitrary DAW block sizes and sub-sample resolutions
+// up to `kMaxSubBits = 30`).
 //
 // The clock is clockNum / clockDen Hz (e.g., 2A03's 19687500 / 11 Hz), off
 // nominal by a crystal trim in 0.01 ppm units (1 part in kTrimUnit = 10^8),
 // and the host rate is a whole number of hertz. With T = kTrimUnit, cycle c
 // falls at c * sampleRate * clockDen * T / (clockNum * (T + trim)) samples.
-// The ratio `(perSample_, perCycle_)` is reduced by its GCD and all
-// intermediate products use exact 128-bit arithmetic, maintaining the exact
-// invariant `0 <= f0_ < perCycle_` across `Advance()` and `Trim()`.
+// Full kTrimUnit precision is preserved whenever `(perSample_, perCycle_)` fit
+// in 64 bits; extreme inputs exceeding `INT64_MAX` are GCD-reduced (and halved
+// together if still above `INT64_MAX`) to stay overflow-free. All intermediate
+// products use freestanding `UInt128` arithmetic (zero `__*ti3` runtime calls),
+// maintaining the exact invariant `0 <= f0_ < perCycle_` across `Advance()`
+// and `Trim()`.
 class RationalClock
 {
 public:
@@ -366,7 +375,8 @@ public:
 
     // Retunes the clock from the block's start on as a crystal trimmer turned
     // while running: preserves the physical sub-sample offset `f0_ / perSample_`
-    // and normalizes `(c0_, f0_)` so `0 <= f0_ < perCycle_` always holds.
+    // with nearest-integer rounding and normalizes `(c0_, f0_)` modulo
+    // `perCycle_` so `0 <= f0_ < perCycle_` always holds.
     void Trim(std::int64_t trim) noexcept
     {
         std::int64_t nextSample = 1;
@@ -375,26 +385,6 @@ public:
         if (nextSample == perSample_ && nextCycle == perCycle_)
             return;
 
-        // Scale f0_ to preserve physical time f0_ / perSample_ with nearest-integer
-        // rounding, then normalize (c0_, f0_) modulo nextCycle so 0 <= f0_ < perCycle_.
-        std::uint64_t scaledF0 = 0;
-#if defined(__SIZEOF_INT128__)
-        const detail::UInt128 oldPs = static_cast<detail::UInt128>(static_cast<std::uint64_t>(perSample_));
-        const detail::UInt128 num = static_cast<detail::UInt128>(static_cast<std::uint64_t>(f0_))
-            * static_cast<detail::UInt128>(static_cast<std::uint64_t>(nextSample))
-            + (oldPs >> 1);
-        const detail::UInt128 q = num / oldPs;
-        const detail::UInt128 cyc = static_cast<detail::UInt128>(static_cast<std::uint64_t>(nextCycle));
-        if (q >= cyc)
-        {
-            c0_ -= static_cast<std::int64_t>(q / cyc);
-            scaledF0 = static_cast<std::uint64_t>(q % cyc);
-        }
-        else
-        {
-            scaledF0 = static_cast<std::uint64_t>(q);
-        }
-#else
         const detail::UInt128 oldPs(static_cast<std::uint64_t>(perSample_));
         const detail::UInt128 num = detail::UInt128::Mul64(
             static_cast<std::uint64_t>(f0_), static_cast<std::uint64_t>(nextSample))
@@ -402,6 +392,7 @@ public:
         detail::UInt128 q, rem;
         detail::DivMod128(num, oldPs, q, rem);
         const detail::UInt128 cyc(static_cast<std::uint64_t>(nextCycle));
+        std::uint64_t scaledF0 = 0;
         if (q >= cyc)
         {
             detail::UInt128 back, modF0;
@@ -413,7 +404,6 @@ public:
         {
             scaledF0 = q.lo;
         }
-#endif
         perSample_ = nextSample;
         perCycle_ = nextCycle;
         f0_ = static_cast<std::int64_t>(scaledF0);
@@ -459,7 +449,8 @@ public:
 
     // Where `cycle` falls, in 2^-subBits samples from the block's start, rounded
     // down. Exact to the last bit for all `subBits` in `[0, kMaxSubBits]` with
-    // zero shift truncation or signed-shift UB.
+    // zero shift truncation, zero signed-overflow UB on `cycle - c0_`, and zero
+    // signed-shift UB.
     [[nodiscard]] std::int64_t Position(std::int64_t cycle, int subBits) const noexcept
     {
         const int bits = math::Clamp(subBits, 0, kMaxSubBits);
@@ -467,28 +458,11 @@ public:
         const std::uint64_t pc = static_cast<std::uint64_t>(perCycle_);
         const std::uint64_t f0u = static_cast<std::uint64_t>(f0_);
 
-#if defined(__SIZEOF_INT128__)
-        const detail::Int128 units = static_cast<detail::Int128>(f0u)
-            + static_cast<detail::Int128>(cycle - c0_) * static_cast<detail::Int128>(pc);
-        const detail::Int128 ps128 = static_cast<detail::Int128>(ps);
-        detail::Int128 q = units / ps128;
-        detail::Int128 r = units % ps128;
-        if (r < 0)
-        {
-            r += ps128;
-            --q;
-        }
-        if (bits == 0)
-            return static_cast<std::int64_t>(q);
-        const detail::UInt128 frac = (static_cast<detail::UInt128>(r) << bits)
-            / static_cast<detail::UInt128>(ps);
-        const std::uint64_t qBits = static_cast<std::uint64_t>(static_cast<std::int64_t>(q)) << bits;
-        return static_cast<std::int64_t>(qBits + static_cast<std::uint64_t>(frac));
-#else
-        const std::int64_t dc = cycle - c0_;
-        const bool dcNeg = dc < 0;
-        const std::uint64_t absDc = dcNeg ? (0ull - static_cast<std::uint64_t>(dc))
-                                          : static_cast<std::uint64_t>(dc);
+        // Unsigned magnitude difference avoids signed int64_t overflow on far cycles.
+        const bool dcNeg = cycle < c0_;
+        const std::uint64_t absDc = dcNeg
+            ? (static_cast<std::uint64_t>(c0_) - static_cast<std::uint64_t>(cycle))
+            : (static_cast<std::uint64_t>(cycle) - static_cast<std::uint64_t>(c0_));
         const detail::UInt128 delta = detail::UInt128::Mul64(absDc, pc);
         const detail::UInt128 f0w(f0u);
         const detail::UInt128 psw(ps);
@@ -513,10 +487,10 @@ public:
         {
             detail::UInt128 q, r;
             detail::DivMod128(delta - f0w, psw, q, r);
-            qSigned = -static_cast<std::int64_t>(q.lo);
+            qSigned = static_cast<std::int64_t>(0ull - q.lo);
             if (!r.IsZero())
             {
-                --qSigned;
+                qSigned = static_cast<std::int64_t>(static_cast<std::uint64_t>(qSigned) - 1ull);
                 remU = ps - r.lo;
             }
         }
@@ -526,7 +500,6 @@ public:
         detail::DivMod128(detail::UInt128(remU) << bits, psw, frac, unused);
         const std::uint64_t qBits = static_cast<std::uint64_t>(qSigned) << bits;
         return static_cast<std::int64_t>(qBits + frac.lo);
-#endif
     }
 
     // Moves the block start `frames` samples forward (no-op if frames <= 0).
@@ -536,22 +509,15 @@ public:
         if (frames <= 0)
             return;
         const std::int64_t next = CycleAt(frames);
-        const std::uint64_t dc = static_cast<std::uint64_t>(next - c0_);
+        const std::uint64_t dc = static_cast<std::uint64_t>(next) - static_cast<std::uint64_t>(c0_);
         const std::uint64_t fr = static_cast<std::uint64_t>(frames);
         const std::uint64_t ps = static_cast<std::uint64_t>(perSample_);
         const std::uint64_t pc = static_cast<std::uint64_t>(perCycle_);
-#if defined(__SIZEOF_INT128__)
-        const detail::UInt128 nextF0 = static_cast<detail::UInt128>(static_cast<std::uint64_t>(f0_))
-            + static_cast<detail::UInt128>(dc) * static_cast<detail::UInt128>(pc)
-            - static_cast<detail::UInt128>(fr) * static_cast<detail::UInt128>(ps);
-        f0_ = static_cast<std::int64_t>(static_cast<std::uint64_t>(nextF0));
-#else
         const detail::UInt128 lhs = detail::UInt128(static_cast<std::uint64_t>(f0_))
             + detail::UInt128::Mul64(dc, pc);
         const detail::UInt128 rhs = detail::UInt128::Mul64(fr, ps);
         const detail::UInt128 nextF0 = lhs - rhs;
         f0_ = static_cast<std::int64_t>(nextF0.lo);
-#endif
         c0_ = next;
     }
 
@@ -566,28 +532,6 @@ private:
         const std::uint64_t srU = static_cast<std::uint64_t>(sampleRate_);
         constexpr std::uint64_t kMaxSigned = 0x7fffffffffffffffull;
 
-#if defined(__SIZEOF_INT128__)
-        detail::UInt128 ps = static_cast<detail::UInt128>(numU) * static_cast<detail::UInt128>(trimScale);
-        detail::UInt128 pc = static_cast<detail::UInt128>(srU)
-            * static_cast<detail::UInt128>(denU) * static_cast<detail::UInt128>(trimUnitU);
-        // Preserve full kTrimUnit phase precision whenever both fit in int64_t;
-        // GCD-reduce (and halve if still huge) when extreme inputs exceed INT64_MAX.
-        if (ps > static_cast<detail::UInt128>(kMaxSigned)
-            || pc > static_cast<detail::UInt128>(kMaxSigned))
-        {
-            const detail::UInt128 g = detail::Gcd128(ps, pc);
-            ps /= g;
-            pc /= g;
-            while (ps > static_cast<detail::UInt128>(kMaxSigned)
-                   || pc > static_cast<detail::UInt128>(kMaxSigned))
-            {
-                ps = (ps + 1) >> 1;
-                pc = (pc + 1) >> 1;
-            }
-        }
-        outPerSample = ps > 0 ? static_cast<std::int64_t>(ps) : 1;
-        outPerCycle = pc > 0 ? static_cast<std::int64_t>(pc) : 1;
-#else
         detail::UInt128 ps = detail::UInt128::Mul64(numU, trimScale);
         const detail::UInt128 srDen = detail::UInt128::Mul64(srU, denU);
         // Multiply 128-bit srDen by 64-bit trimUnitU without overflow.
@@ -597,14 +541,18 @@ private:
             const detail::UInt128 hiPart = detail::UInt128::Mul64(srDen.hi, trimUnitU);
             pc.hi += hiPart.lo;
         }
+
+        // Preserve full kTrimUnit phase precision whenever both fit in int64_t;
+        // if extreme inputs exceed INT64_MAX, GCD-reduce and halve together
+        // (approximate only when coprime values still exceed INT64_MAX).
         const detail::UInt128 limit(0, kMaxSigned);
-        if (ps >= limit || pc >= limit)
+        if (ps > limit || pc > limit)
         {
             const detail::UInt128 g = detail::Gcd128(ps, pc);
             detail::UInt128 rUnused;
             detail::DivMod128(ps, g, ps, rUnused);
             detail::DivMod128(pc, g, pc, rUnused);
-            while (ps >= limit || pc >= limit)
+            while (ps > limit || pc > limit)
             {
                 ps = (ps + detail::UInt128(1)) >> 1;
                 pc = (pc + detail::UInt128(1)) >> 1;
@@ -612,7 +560,6 @@ private:
         }
         outPerSample = ps.lo > 0 ? static_cast<std::int64_t>(ps.lo) : 1;
         outPerCycle = pc.lo > 0 ? static_cast<std::int64_t>(pc.lo) : 1;
-#endif
     }
 
     [[nodiscard]] std::int64_t CycleFromScaledSamples(std::int64_t position, int bits) const noexcept
@@ -624,35 +571,26 @@ private:
         const std::uint64_t pc = static_cast<std::uint64_t>(perCycle_);
         const std::uint64_t f0u = static_cast<std::uint64_t>(f0_);
 
-#if defined(__SIZEOF_INT128__)
-        detail::UInt128 scaled = static_cast<detail::UInt128>(posU) * static_cast<detail::UInt128>(ps);
-        if (bits > 0)
-        {
-            const detail::UInt128 mask = (detail::UInt128 { 1 } << bits) - 1;
-            scaled = (scaled + mask) >> bits;
-        }
-        if (scaled <= static_cast<detail::UInt128>(f0u))
-            return c0_;
-        const detail::UInt128 target = scaled - static_cast<detail::UInt128>(f0u);
-        const detail::UInt128 steps = (target + static_cast<detail::UInt128>(pc) - 1)
-            / static_cast<detail::UInt128>(pc);
-        return c0_ + static_cast<std::int64_t>(static_cast<std::uint64_t>(steps));
-#else
         detail::UInt128 scaled = detail::UInt128::Mul64(posU, ps);
         if (bits > 0)
         {
-            const detail::UInt128 mask((detail::UInt128(1) << bits) - detail::UInt128(1));
+            const detail::UInt128 mask = (detail::UInt128(1) << bits) - detail::UInt128(1);
             scaled = (scaled + mask) >> bits;
         }
         const detail::UInt128 f0w(f0u);
-        if (!(scaled >= f0w) || (scaled.hi == f0w.hi && scaled.lo == f0w.lo))
+        if (scaled <= f0w)
             return c0_;
         const detail::UInt128 target = scaled - f0w;
+        // Fast native 64-bit division whenever target + pc - 1 fits in uint64_t.
+        if (target.hi == 0 && target.lo <= (0xffffffffffffffffull - pc))
+        {
+            const std::uint64_t steps = (target.lo + pc - 1ull) / pc;
+            return static_cast<std::int64_t>(static_cast<std::uint64_t>(c0_) + steps);
+        }
         const detail::UInt128 pcw(pc);
         detail::UInt128 steps, rem;
         detail::DivMod128((target + pcw) - detail::UInt128(1), pcw, steps, rem);
-        return c0_ + static_cast<std::int64_t>(steps.lo);
-#endif
+        return static_cast<std::int64_t>(static_cast<std::uint64_t>(c0_) + steps.lo);
     }
 
     std::int64_t num_ = 1;
@@ -667,8 +605,9 @@ private:
 // Reloading cycle divider in master cycles (from Reboot Chips/Timer.h):
 // `due` is the cycle of its next reload, repeating every `period` cycles.
 // Silent channels skip visiting it and catch up in O(1) when heard again,
-// resuming in exact hardware phase. Uses unsigned difference arithmetic so
-// arbitrary 64-bit spans (`now - due > INT64_MAX`) never trigger signed UB.
+// resuming in exact hardware phase. Uses unsigned difference arithmetic and
+// INT64_MAX saturation so arbitrary 64-bit spans never trigger signed UB or
+// wrap `due` negative.
 struct ClockDivider
 {
     std::int64_t due = 0;
@@ -681,7 +620,8 @@ struct ClockDivider
     }
 
     // Number of reloads occurring strictly before `now`, advancing `due` to
-    // the first reload at or after `now` in O(1).
+    // the first reload at or after `now` (clamped at INT64_MAX if the next
+    // reload would exceed INT64_MAX) in O(1).
     constexpr std::int64_t CatchUp(std::int64_t now) noexcept
     {
         if (due >= now || period <= 0)
@@ -689,8 +629,11 @@ struct ClockDivider
         const std::uint64_t diff = static_cast<std::uint64_t>(now) - static_cast<std::uint64_t>(due);
         const std::uint64_t p = static_cast<std::uint64_t>(period);
         const std::uint64_t k = (diff - 1ull) / p + 1ull;
-        due = static_cast<std::int64_t>(static_cast<std::uint64_t>(due) + k * p);
         constexpr std::uint64_t kMaxSigned = 0x7fffffffffffffffull;
+        const std::uint64_t maxAdvance = kMaxSigned - static_cast<std::uint64_t>(due);
+        due = (k > maxAdvance / p)
+            ? static_cast<std::int64_t>(kMaxSigned)
+            : static_cast<std::int64_t>(static_cast<std::uint64_t>(due) + k * p);
         return k > kMaxSigned ? static_cast<std::int64_t>(kMaxSigned) : static_cast<std::int64_t>(k);
     }
 };
