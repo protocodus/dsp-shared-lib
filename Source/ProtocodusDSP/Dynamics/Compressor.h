@@ -1,14 +1,12 @@
 #pragma once
 
-// Feed-forward log-domain compressor with soft knee (Giannoulis, Massberg,
-// Reiss, "Digital dynamic range compressor design", JAES 60(6), 2012) and
-// programme-dependent dual-stage release.
+// Feed-forward compressor in the log domain, for the glue a hot tape gives.
+// The gain computer runs every 16 samples on the peak of the 16 before
+// (lanes independent or stereo-linked to the larger lane) and the linear gain
+// is ramped across the next 16:
 //
-// The gain computer runs at a control interval of 16 samples on the peak of
-// the preceding 16 samples (lanes independent or stereo-linked), ramping the
-// linear gain across the next 16 samples:
-//
-//   static curve (threshold T, ratio R, knee W):
+//   static curve (Giannoulis, Massberg, Reiss, "Digital dynamic range
+//   compressor design", JAES 60(6), 2012), threshold T, ratio R, knee W:
 //       2 (x - T) < -W     reduction = 0
 //       2 |x - T| <= W     reduction = (1 - 1/R) (x - T + W/2)^2 / (2 W)
 //       otherwise          reduction = (1 - 1/R) (x - T)
@@ -16,6 +14,12 @@
 //   slow = one-pole of fast, attack 150 ms, release 6 x fast release
 //   GR   = Max(fast, 0.7 * slow)
 //   gain = 10^((makeup - GR) / 20)
+//
+// The slow follower makes the release programme dependent: after a sustained
+// passage the gain recovers on the slow time constant, after a transient on
+// the fast one. Default knee 12 dB, the 0.7 weight and the 150 ms slow attack
+// are [estimate]s: a wide knee and a low ratio are how tape compresses, and
+// the dual release follows the "auto release" of bus compressors.
 //
 // Promoted from Tape/TapeMachine.h::TapeCompressor.
 

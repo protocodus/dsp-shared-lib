@@ -51,24 +51,30 @@ struct IronSpec
 };
 
 // The Langevin function L(Q) = coth(Q) - 1/Q and its first two derivatives,
-// each lane on its own. With E = exp(-2|Q|) in (0, 1] and r = 1 / (1 - E):
+// each lane on its own. With E = exp(-2|Q|), in (0, 1] so it cannot
+// overflow, and r = 1 / (1 - E):
 //
 //   L   = sign(Q) ((1 + E) r - 1/|Q|)
 //   L'  = 1/Q^2 - 4 E r^2
 //   L'' = sign(Q) (8 E (1 + E) r^3 - 2/|Q|^3)
 //
-// On |Q| <= 2.0 a [4/4] continued-fraction Pade rational avoids cancellation.
+// Below |Q| = 2.0, where the closed form loses digits to a vanishing 1 - E
+// and Q, the [4/4] continued-fraction Pade rational takes over [estimate:
+// error <= 2.2e-14 on L, <= 1.9e-13 on L', <= 1.5e-12 on L'']. Both forms
+// are branch-selected per lane when lanes straddle the threshold.
 struct Langevin
 {
     static constexpr double kSeriesBelow = 2.0;
 
+    // |Q|, held at the series' edge where it is smaller, and E for it.
     static math::Double2 Magnitude(math::Double2 q) noexcept
     {
         return math::Max(math::Abs(q), math::Double2::Splat(kSeriesBelow));
     }
 
-    // E = exp(-2 |Q|), held at exp(-600) past |Q| = 300 so deep saturation
-    // never raises underflow.
+    // E = exp(-2 |Q|). Past |Q| = 300 it is held at exp(-600) = 2.6e-261:
+    // already nothing beside 1, and still a normal number, so a field far
+    // into saturation cannot raise underflow.
     static math::Double2 Decay(math::Double2 magnitude) noexcept
     {
         return math::Exp(math::Min(magnitude, math::Double2::Splat(300.0)) * -2.0);
@@ -267,24 +273,61 @@ struct Langevin
     }
 };
 
-// Jiles-Atherton hysteresis, two independent lanes in Double2.
+// Jiles-Atherton hysteresis, two independent lanes. With field H and
+// magnetisation M:
+//
+//   Q       = (H + alpha M) / a
+//   M_an    = M_s L(Q),   Delta = M_an - M
+//   delta   = sign(dH),   delta_M = 1 if delta Delta > 0 else 0
+//   D1      = (1 - c) delta k - alpha Delta
+//   phi1    = (1 - c) delta_M Delta / D1
+//   phi2    = c (M_s / a) L'(Q)
+//   dM/dH   = g = (phi1 + phi2) / (1 - alpha phi2)
+//
+// One sample is the integral of g from the previous field to the present
+// one, so no time derivative of H is estimated and none can ring. A field
+// that does not move leaves M alone.
+//
+//   Rk2       midpoint rule (0.27.1's)
+//   Rk4       classical Runge-Kutta
+//   Nr4, Nr8  implicit trapezoid, F(M) = M - M0 - (dH/2)(g0 + g(H1, M)),
+//             solved by Newton's method with the analytic dg/dM, at most 4 or 8
+//             steps. A lane stops once two steps are done and its last one was
+//             no more than 1e-12 M_s (two is the usual count: the first iterate
+//             is a second-order prediction), and the loop ends when both have.
+//
+// Guards, each by lane: |D1| is held to 1e-6 with the sign of delta; g is
+// held to [0, 4 M_s / a] (the model can return a negative susceptibility
+// just after a reversal, which is unphysical), and dg/dM is 0 where that
+// clamp acts; M is held to +/-1.25 M_s and flushed below 1e-18.
 struct HysteresisPair
 {
+    // The mean-field coupling in these normalised units (M_s about 1, a
+    // about 0.5). [estimate] This default is 0.27.1's weak positive value,
+    // alpha M_s / a of 0.03, which JilesAthertonCore keeps. TapeMachine
+    // sets the coating's demagnetising field instead, a negative alpha
+    // (kOxideDemagnetising, TapeSpecs.h).
     double alpha = 0.015;
+    // [estimate] aligns 0 VU (-18 dBFS) into the linear-to-warm knee
     double driveScale = 2.8;
     HysteresisSolver solver = HysteresisSolver::Nr4;
 
+    // Per lane, from the formulation and the bias.
     math::Double2 ms = math::Double2::Splat(1.0);
     math::Double2 a = math::Double2::Splat(0.48);
     math::Double2 k = math::Double2::Splat(0.22);
     math::Double2 c = math::Double2::Splat(0.75);
     math::Double2 outScale = math::Double2::Splat(1.0);
 
+    // State.
     math::Double2 m = math::Double2::Splat(0.0);
     math::Double2 hPrev = math::Double2::Splat(0.0);
 
-    // Configure from any spec carrying {saturationMs, anhystereticA, coercivityK, reversibilityC}
-    // (such as circuits::HysteresisCoreSpec or tape::FormulationSpec). Keeps magnetisation state.
+    // Coefficients only: the magnetisation is kept, so a formulation or bias
+    // change while playing does not click. Configure accepts any spec carrying
+    // {saturationMs, anhystereticA, coercivityK, reversibilityC} (such as
+    // circuits::HysteresisCoreSpec or tape::FormulationSpec).
+    // Bias mapping [estimate, as 0.27.1].
     template <typename Spec>
     void Configure(const Spec& spec, double biasLane0 = 0.0, double biasLane1 = 0.0) noexcept
     {
@@ -295,6 +338,13 @@ struct HysteresisPair
             msL[lane] = spec.saturationMs;
             aL[lane] = math::Max(1.0e-4, spec.anhystereticA * math::Max(0.3, 1.0 + 0.30 * bias[lane]));
             cL[lane] = math::Clamp(spec.reversibilityC + 0.08 * bias[lane], 0.45, 0.92);
+            // FormulationSpec::coercivityK is 0.27.1's figure, fitted in its
+            // own arrangement of the slope, which weighted the pinning term
+            // by (1 - c). In Jiles and Atherton's arrangement the same loop
+            // has k = coercivityK / (1 - c): to first order in alpha the two
+            // slopes are then equal, and the AC-biased linearity the
+            // formulations were fitted for (no expansion between -36 and
+            // -18 dBFS) is kept.
             kL[lane] = spec.coercivityK * math::Max(0.2, 1.0 - 0.25 * bias[lane]) / (1.0 - cL[lane]);
             const double chi0 = (cL[lane] * msL[lane]) / (3.0 * aL[lane]);
             const double smallSignalSlope = chi0 / math::Max(0.1, 1.0 - alpha * chi0);
@@ -339,6 +389,7 @@ struct HysteresisPair
         slopeStale_ = true;
     }
 
+    // dM/dH at (h, mVal) for a field moving in direction delta (+1 or -1).
     math::Double2 Slope(math::Double2 h, math::Double2 mVal, math::Double2 delta) const noexcept
     {
         math::Double2 l, d1;
@@ -346,6 +397,7 @@ struct HysteresisPair
         return SlopeFrom(l, d1, mVal, delta);
     }
 
+    // The same with d(dM/dH)/dM, delta and delta_M held.
     math::Double2 SlopeAndJacobian(math::Double2 h, math::Double2 mVal, math::Double2 delta,
                                    math::Double2& dgdm) const noexcept
     {
@@ -354,6 +406,16 @@ struct HysteresisPair
         return SlopeAndJacobianFrom(l, d1, d2, mVal, delta, dgdm);
     }
 
+    // x is the record signal; returns the magnetisation M. The caller blocks
+    // its DC and scales by outScale.
+    //
+    // With the demagnetising field the slope falls by the coating's whole
+    // shear inside a few a of field, and a sample whose field crosses that
+    // knee in one step leaves Newton's method no root it reaches in its
+    // count (T23: 20 kHz 4 dB over the 1 kHz MOL at 4x left 0.02 M_s). A
+    // lane whose field moves more than kMaxFieldStep is taken in equal
+    // parts, by itself: the other lane arrives when it would have alone and
+    // keeps exactly what it then had.
     inline math::Double2 Process(math::Double2 x) noexcept
     {
         const math::Double2 h = x * driveScale;
@@ -366,6 +428,7 @@ struct HysteresisPair
         const math::Double2 zero = math::Double2::Splat(0.0);
         for (int i = 1, most = parts0 > parts1 ? parts0 : parts1; i <= most; ++i)
         {
+            // 1 on a lane that had arrived before this part.
             const math::Double2 arrived = math::Double2::Of(i > parts0 ? 1.0 : 0.0, i > parts1 ? 1.0 : 0.0);
             const math::Double2 along = math::Double2::Of(static_cast<double>(i) / parts0, static_cast<double>(i) / parts1);
             const math::Double2 last = math::Double2::Of(i >= parts0 ? 1.0 : 0.0, i >= parts1 ? 1.0 : 0.0);
@@ -384,6 +447,10 @@ struct HysteresisPair
         return m;
     }
 
+    // [measured, T23] Nr4 holds its 1e-6 M_s residual to field steps of 9 a
+    // (20 kHz at 4x, 6 dB over the alignment level); 6 a leaves a margin.
+    // Eight parts carry 20 kHz to 18 dB over it, beyond which the result is
+    // bounded and not exact.
     static constexpr double kMaxFieldStep = 6.0;
     static constexpr int kMaxParts = 8;
 
@@ -403,6 +470,8 @@ private:
 
     static int PartsFor(double span) noexcept
     {
+        // A finite overload can span trillions of field steps (T28).
+        // Bound the count before converting it to an integer.
         if (!(span > 0.0))
             return 1;
         if (span >= (kMaxParts - 1) * kMaxFieldStep)
@@ -410,6 +479,7 @@ private:
         return static_cast<int>(span / kMaxFieldStep) + 1;
     }
 
+    // One step of the field to h.
     inline math::Double2 Advance(math::Double2 h) noexcept
     {
         const math::Double2 zero = math::Double2::Splat(0.0);
@@ -442,6 +512,7 @@ private:
             return m;
         }
 
+        // Implicit trapezoid.
         const math::Double2 one = math::Double2::Splat(1.0);
         const bool reseat = reseat_[0] != 0.0 || reseat_[1] != 0.0;
         if (dh[0] == 0.0 && dh[1] == 0.0 && !slopeStale_ && !reseat
@@ -453,6 +524,10 @@ private:
         const int iterations = solver == HysteresisSolver::Nr8 ? 8 : 4;
         const math::Double2 halfDh = dh * 0.5;
 
+        // g0 = g(H0, M0, delta). While the field keeps its direction it is
+        // the slope the last sample's final Newton step ended on, which sits
+        // within that step of (H0, M0). After a reversal, or a parameter
+        // change, it comes from the Langevin terms kept from that step.
         math::Double2 g0 = gLast_;
         const bool slopeNeeded = slopeStale_ || reseat || delta[0] != deltaPrev_[0] || delta[1] != deltaPrev_[1];
         if (slopeNeeded)
@@ -460,6 +535,8 @@ private:
             math::Double2 kept = slopeStale_ ? zero : math::SelectGreater(delta * deltaPrev_, zero, one, zero);
             if (reseat)
             {
+                // The limit or the flush moved M off the point the kept
+                // terms belong to: that lane takes them afresh.
                 math::Double2 lFresh, d1Fresh;
                 Langevin::Evaluate((hPrev + m * alpha) * invA_, lFresh, d1Fresh);
                 l0_ = math::SelectGreater(reseat_, zero, lFresh, l0_);
@@ -473,9 +550,16 @@ private:
             slopeStale_ = false;
         }
 
+        // Predictor: the trapezoid with its end slope extrapolated along
+        // the slope's trend over the last field step (0 after a reversal,
+        // which leaves the Euler step M0 + dH g0). It only places the first
+        // iterate: Newton's method then reaches the same root a step sooner.
         const math::Double2 g1 = math::Clamp(math::MulAdd(g0, trend_, dh), zero, gMax_);
         next = math::MulAdd(m, halfDh, g0 + g1);
 
+        // Each lane iterates until its own step is within tolerance and is
+        // then left exactly as it is while the other finishes, so a lane's
+        // result never depends on its neighbour.
         const math::Double2 far = math::Double2::Splat(1.0e-4);
         const math::Double2 seriesEdge = math::Double2::Splat(Langevin::kSeriesBelow);
         math::Double2 g = g0, dgdm = zero, d2 = zero, lastStep = zero;
@@ -508,6 +592,8 @@ private:
             }
             const math::Double2 gNow = SlopeAndJacobianFrom(lNow, d1Now, d2Now, next, delta, dgdmNow);
             const math::Double2 f = math::MulSub(next - m, halfDh, g0 + gNow);
+            // F' is 1 where the field is still or the clamp acts. Held away
+            // from 0, a step can never run away.
             const math::Double2 fp = math::Max(math::MulSub(one, halfDh, dgdmNow), math::Double2::Splat(0.25));
             const math::Double2 step = f / fp;
 
@@ -523,17 +609,24 @@ private:
             if (open[0] == 0.0 && open[1] == 0.0)
                 break;
         }
+        // The Langevin terms and the slope were taken one step before the
+        // point reached: carry them there to first order, so what the next
+        // sample starts from is off by the square of that step, not by the
+        // step.
         const math::Double2 shift = lastStep * invA_ * alpha;
         l0_ = math::MulSub(l0_, d0_, shift);
         d0_ = math::MulSub(d0_, d2, shift);
         g = math::Clamp(math::MulSub(g, dgdm, lastStep), zero, gMax_);
 
+        // For the next sample: the slope reached, and its trend per unit of
+        // field over this step (0 where the field did not move).
         const math::Double2 moved = math::SelectGreater(math::Abs(dh), math::Double2::Splat(1.0e-9), one, zero);
         trend_ = moved * (g - g0) / math::SelectGreater(moved, zero, dh, one);
         gLast_ = g;
         deltaPrev_ = delta;
         hPrev = h;
         m = math::FlushTiny(math::Clamp(next, -mLimit_, mLimit_), kStateFloor);
+        // Anything but an exact match (a NaN included) reseats the lane.
         reseat_ = math::SelectGreater(math::Double2::Splat(1.0e-300), math::Abs(m - next), zero, one);
         return m;
     }
@@ -607,12 +700,23 @@ private:
     double cachedAlpha_ = 0.015;
 };
 
-// A coupling transformer's nonlinear magnetising branch (two lanes in Double2):
+// A coupling transformer, two lanes. A transformer driven from a zero source
+// impedance does not distort; the distortion is the magnetising current,
+// nonlinear in flux, dropping across the source resistance. In the
+// normalised flux u = phi / phi_s:
 //
 //   du/dt = x / phi_s - w_c G(u),          y = x - w_c phi_s G(u)
 //   G(u)  = g(u + u_0) - g(u_0),           g(u) = u + beta u^3
 //
-// Small-signal first-order high-pass at cornerHz; LF saturation falls as 1/f^3.
+// The output is the flux derivative, taken algebraically from the state
+// equation, so there is no numerical differentiator. u_0 is the core's
+// standing magnetisation: subtracting g(u_0) keeps the idle state at zero
+// and leaves the asymmetry that makes even harmonics. G is evaluated in its
+// expanded form u (1 + beta (u (u + 3 u_0) + 3 u_0^2)), which is exactly 0 at
+// rest and has no cancellation.
+//
+// Small-signal it is a first-order high-pass at cornerHz. The nonlinear term
+// falls as 1/f^3, so it thickens the low end and leaves 1 kHz alone.
 // 2x internally sub-stepped trapezoidal Newton solve; exactly zero at rest.
 struct IronPair
 {

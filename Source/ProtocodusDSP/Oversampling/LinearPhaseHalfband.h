@@ -736,6 +736,9 @@ public:
     static constexpr int kMaxStages = MaxStages;
     static constexpr int kChannels = Channels;
 
+    // Number of 2x halfband stages for `factor`, floored to the highest power
+    // of two (<= MaxStages): non-power-of-two factors round down (e.g. 6 -> 2
+    // stages = 4x). Returns 0 for factor <= 1.
     static constexpr int StagesFor(int factor) noexcept
     {
         int s = 0;
@@ -748,6 +751,10 @@ public:
         return s;
     }
 
+    // Exact base-rate group delay in samples across `StagesFor(factor)` cascaded
+    // 2x stages: sum_{i=0}^{s-1} (OddTaps - 1) / 2^i. May be fractional when
+    // `StagesFor(factor)` exceeds `1 + ctz(OddTaps - 1)` (e.g. OddTaps=17,
+    // 6 stages -> 31.5 samples).
     static constexpr double DelaySamples(int factor) noexcept
     {
         const int s = StagesFor(factor);
@@ -764,6 +771,9 @@ public:
         return total;
     }
 
+    // Integer base-rate delay; truncates toward zero if DelaySamples(factor) is
+    // fractional (exact integer whenever StagesFor(factor) <= 1 + ctz(OddTaps - 1),
+    // e.g. up to 5 stages for OddTaps = 17: 0, 16, 24, 28, 30, 31).
     static constexpr int DelayFor(int factor) noexcept
     {
         return static_cast<int>(DelaySamples(factor));

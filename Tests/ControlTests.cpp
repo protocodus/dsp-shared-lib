@@ -603,9 +603,22 @@ void CheckDriftSuite()
         CHECK(totalFrames > 100000);
         CHECK(maxSecondDiff < 1.0e-5); // smooth C^2 trajectory across many wraps
 
-        // Reset reproduces initial values exactly.
+        // Reset reproduces initial values exactly, and default Reset() preserves current seed_.
         a.Reset(99u);
         CHECK(a.Value() == v0);
+        a.Advance(500);
+        a.Reset();
+        CHECK(a.Value() == v0);
+
+        control::CubicSplineDrift c(48000.0);
+        c.SetSeed(12345u);
+        c.Reset();
+        control::CubicSplineDrift d(48000.0);
+        d.Reset(12345u);
+        CHECK(c.Value() == d.Value());
+        control::CubicSplineDrift def(48000.0);
+        def.Reset(42u);
+        CHECK(c.Value() != def.Value());
     }
 }
 

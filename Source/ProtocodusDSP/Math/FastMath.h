@@ -375,7 +375,7 @@ inline double Pow(double x, double y) noexcept
 }
 
 // Table-free 2^y via IEEE-754 exponent scaling + degree-6 minimax polynomial on
-// [-0.5, 0.5] (measured worst relative error 2.46e-9, bound 3e-9 on [-1022, 1023.99]).
+// [-0.5, 0.5] (measured worst relative error 2.53e-9 near y = 560.5, bound 3e-9 on [-1022, 1023.99]).
 // Returns 0 below -1022 (and NaN for NaN), +inf from 1023.99609375.
 inline double Exp2Fast(double y) noexcept
 {

@@ -312,9 +312,16 @@ public:
         Reset(seed_);
     }
 
+    // Retain target rate and current seed, clear phase, snap rate smoothing,
+    // and regenerate the initial four knots.
+    void Reset() noexcept
+    {
+        Reset(seed_);
+    }
+
     // Retain target rate, clear phase, snap rate smoothing, and regenerate the
     // initial four knots for `seed`.
-    void Reset(unsigned seed = 42u) noexcept
+    void Reset(unsigned seed) noexcept
     {
         SeedGenerators(seed);
         phase_ = 0.0;

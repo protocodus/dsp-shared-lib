@@ -1200,8 +1200,8 @@ int main()
                       "KaiserHalfbandDecimatorChain<Double2> alignment <= 8");
 
         // 1. UpsampleInterpolatedFirst: exact impulse peak at 2*K - 1 (odd phase of frame K - 1),
-        //    1 high-rate sample earlier than Upsample, exact symmetry, block/planar parity,
-        //    and bit-exact match to Lamer's HalfbandInterpolator equation.
+        //    1 high-rate sample earlier than Upsample, exact symmetry, zero non-centre odd-phase
+        //    taps, block/planar parity, and direct polyphase equation verification.
         {
             constexpr int kPairs = 16;
             oversampling::KaiserHalfbandUpsampler2xN<kPairs, float, 2> up;
@@ -1223,20 +1223,30 @@ int main()
             }
             const int centre = 2 * kPairs - 1;
             CHECK(std::fabs(irL[static_cast<std::size_t>(centre)] - 1.0f) < 1.0e-6f);
-            // Odd offsets around centre are zero except centre itself (halfband property on odd indices).
+            // Linear-phase symmetry around centre and halfband zero-crossings at every even offset != 0.
             for (int d = 1; d <= centre; ++d)
             {
                 CHECK(std::fabs(irL[static_cast<std::size_t>(centre + d)]
                                 - irL[static_cast<std::size_t>(centre - d)]) < 1.0e-6f);
+                if ((d & 1) == 0)
+                {
+                    CHECK(irL[static_cast<std::size_t>(centre + d)] == 0.0f);
+                    CHECK(irL[static_cast<std::size_t>(centre - d)] == 0.0f);
+                }
             }
 
-            // Compare phase ordering against Upsample(): UpsampleInterpolatedFirst(n) == Upsample(n + 1).
+            // Independent direct polyphase equation verification (interpolated even first,
+            // delayed centre sample second) and 1-sample phase shift vs Upsample().
+            oversampling::KaiserHalfbandKernel<static_cast<std::size_t>(kPairs)> kernel;
+            kernel.Design(8.0);
             up.Reset();
             upRef.Reset();
             std::vector<float> hiInterpFirst(128), hiCentreFirst(128);
+            std::array<float, 64> srcL {};
             for (int i = 0; i < 64; ++i)
             {
-                const float in[2] = { static_cast<float>(std::sin(0.19 * i)), static_cast<float>(std::cos(0.31 * i)) };
+                srcL[static_cast<std::size_t>(i)] = static_cast<float>(std::sin(0.19 * i));
+                const float in[2] = { srcL[static_cast<std::size_t>(i)], static_cast<float>(std::cos(0.31 * i)) };
                 float a0[2] {}, a1[2] {}, b0[2] {}, b1[2] {};
                 up.UpsampleInterpolatedFirst(in, a0, a1);
                 upRef.Upsample(in, b0, b1);
@@ -1244,17 +1254,33 @@ int main()
                 hiInterpFirst[static_cast<std::size_t>(2 * i + 1)] = a1[0];
                 hiCentreFirst[static_cast<std::size_t>(2 * i)] = b0[0];
                 hiCentreFirst[static_cast<std::size_t>(2 * i + 1)] = b1[0];
+
+                // Direct polyphase sum: even = sum_{k=0}^{K-1} (2*h_k) * (x[i-(K-1-k)] + x[i-(K+k)]),
+                // odd = x[i-(K-1)].
+                auto sampleAt = [&](int idx) -> float {
+                    return (idx >= 0 && idx < 64) ? srcL[static_cast<std::size_t>(idx)] : 0.0f;
+                };
+                float directEven = 0.0f;
+                for (int k = 0; k < kPairs; ++k)
+                {
+                    const float tap = static_cast<float>(2.0 * kernel.taps[static_cast<std::size_t>(k)]);
+                    directEven += tap * (sampleAt(i - (kPairs - 1 - k)) + sampleAt(i - (kPairs + k)));
+                }
+                const float directOdd = sampleAt(i - (kPairs - 1));
+                CHECK(std::fabs(a0[0] - directEven) < 1.0e-6f);
+                CHECK(a1[0] == directOdd);
             }
             for (int h = 0; h < 127; ++h)
                 CHECK(std::fabs(hiInterpFirst[static_cast<std::size_t>(h)]
                                 - hiCentreFirst[static_cast<std::size_t>(h + 1)]) < 1.0e-6f);
 
-            // Block & planar parity.
+            // Block & planar parity (2 channels * 2x upsample * kN frames = kN * 4 floats).
             oversampling::KaiserHalfbandUpsampler2xN<kPairs, float, 2> upBlk, upPln;
             upBlk.Design(8.0);
             upPln.Design(8.0);
             constexpr int kN = 48;
-            std::array<float, kN * 2> inInter {}, outBlk {};
+            std::array<float, kN * 2> inInter {};
+            std::array<float, kN * 4> outBlk {};
             std::array<float, kN> inL {}, inR {};
             std::array<float, kN * 2> outPlnL {}, outPlnR {};
             for (int i = 0; i < kN; ++i)
@@ -1281,6 +1307,12 @@ int main()
             for (double t : oversampling::kKaiser67Beta10Taps)
                 tapSum += t;
             CHECK(std::fabs(tapSum - 0.25) < 1.0e-14);
+
+            // Cross-check hardcoded outer-to-inner taps against KaiserHalfbandKernel<17>::Design(10.0).
+            oversampling::KaiserHalfbandKernel<17> k67Ref;
+            k67Ref.Design(10.0);
+            for (std::size_t i = 0; i < 17; ++i)
+                CHECK(std::fabs(oversampling::kKaiser67Beta10Taps[i] - k67Ref.taps[16 - i]) < 1.0e-15);
 
             using MonoChain = oversampling::KaiserHalfbandDecimatorChain<17, 3, double, 1>;
             using StereoChain = oversampling::KaiserHalfbandDecimatorChain<17, 3, math::Double2, 1>;

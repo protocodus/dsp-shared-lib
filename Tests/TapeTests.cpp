@@ -5605,6 +5605,51 @@ void CheckVarispeedT90()
     }
 }
 
+// T93: TapeMachine stereo VU meter meets ANSI C16.5 / IEC 60268-17 ballistics
+// (true 2.15 Hz Q=0.615 via Dynamics/VuMeter.h, fixing the legacy 5 Hz clamp):
+// 99 % rise in 0.300 s and 1.0..1.5 % overshoot on a 0 VU (-18 dBFS) 1 kHz burst.
+void CheckVuBallisticsT93()
+{
+    for (double fs : { 48000.0, 96000.0 })
+    {
+        Parameters p = QuietParameters();
+        p.path = SignalPath::Thru;
+        const MachinePtr tape = MakeMachine(fs, p);
+        const double zeroVuRms = std::pow(10.0, -18.0 / 20.0);
+        const double peakAmp = zeroVuRms * std::sqrt(2.0);
+        const int totalSamples = static_cast<int>(1.0 * fs);
+        constexpr int kBlock = 64;
+        std::array<float, kBlock> bufL {}, bufR {};
+        int reach99Sample = -1;
+        double maxVuDbL = -150.0;
+        double maxVuDbR = -150.0;
+        const double db99 = 20.0 * std::log10(0.99);
+        for (int offset = 0; offset < totalSamples; offset += kBlock)
+        {
+            const int n = std::min(kBlock, totalSamples - offset);
+            for (int i = 0; i < n; ++i)
+            {
+                const float s = static_cast<float>(peakAmp * std::sin(2.0 * kPi * 1000.0 * static_cast<double>(offset + i) / fs));
+                bufL[static_cast<std::size_t>(i)] = s;
+                bufR[static_cast<std::size_t>(i)] = s;
+            }
+            tape->ProcessStereo(bufL.data(), bufR.data(), n);
+            const double vuL = tape->VuDecibelsLeft();
+            const double vuR = tape->VuDecibelsRight();
+            if (reach99Sample < 0 && vuL >= db99)
+                reach99Sample = offset + n;
+            maxVuDbL = std::max(maxVuDbL, vuL);
+            maxVuDbR = std::max(maxVuDbR, vuR);
+        }
+        const double riseSec = static_cast<double>(reach99Sample) / fs;
+        const double overshootPct = 100.0 * (std::pow(10.0, maxVuDbL / 20.0) - 1.0);
+        CHECK(riseSec >= 0.285 && riseSec <= 0.315);
+        CHECK(overshootPct >= 0.5 && overshootPct <= 2.0);
+        CHECK(std::fabs(tape->VuDecibelsLeft()) < 0.05);
+        CHECK(std::fabs(tape->VuDecibelsRight() - tape->VuDecibelsLeft()) < 1.0e-6);
+    }
+}
+
 } // namespace
 
 int main()
@@ -5698,5 +5743,6 @@ int main()
     CheckVarispeedT90();
     CheckTapeSheetT91();
     CheckDeckDocumentsT92();
+    CheckVuBallisticsT93();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Tape");
 }

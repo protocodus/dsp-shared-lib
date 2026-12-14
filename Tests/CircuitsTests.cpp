@@ -777,6 +777,38 @@ void TransformerCoreAndHysteresisChecks()
     const m::Double2 rest = ironSym.Process(m::Double2::Splat(0.0));
     CHECK(rest[0] == 0.0 && rest[1] == 0.0 && ironSym.FluxMagnitude() == 0.0);
 
+    // Small-signal 1st-order HPF corner verification at cornerHz = 10 Hz vs 1000 Hz.
+    {
+        auto measureSmallSignalGain = [&](double freqHz) {
+            cir::IronPair probe;
+            probe.Configure(symSpec, 48000.0, 0.0, 3);
+            probe.Reset();
+            const double amp = 1.0e-4;
+            const int cyclesSettle = 6;
+            const int cyclesMeas = 4;
+            const int samplesPerCycle = static_cast<int>(48000.0 / freqHz);
+            const int settleN = cyclesSettle * samplesPerCycle;
+            const int measN = cyclesMeas * samplesPerCycle;
+            double re = 0.0, im = 0.0;
+            for (int n = 0; n < settleN + measN; ++n)
+            {
+                const double w = 2.0 * 3.14159265358979323846 * freqHz * n / 48000.0;
+                const double y = probe.Process(m::Double2::Splat(amp * std::sin(w)))[0];
+                if (n >= settleN)
+                {
+                    re += y * std::cos(w);
+                    im += y * std::sin(w);
+                }
+            }
+            return std::hypot(re, im) / (0.5 * measN * amp);
+        };
+        const double gainCorner = measureSmallSignalGain(10.0);
+        const double gainPass = measureSmallSignalGain(1000.0);
+        const double expectedCorner = 1.0 / std::sqrt(2.0); // |H(j wc)| = -3.0103 dB
+        CHECK(std::fabs(gainCorner - expectedCorner) < 1.0e-3);
+        CHECK(std::fabs(gainPass - 1.0) < 1.0e-3);
+    }
+
     // Measure 2nd & 3rd harmonic at 30 Hz driven near knee, and verify ProcessBlock parity.
     constexpr int kN = 16000; // 10 full cycles of 30 Hz at 48 kHz
     std::array<m::Double2, 256> blk {};

@@ -749,8 +749,16 @@ private:
 };
 
 // Two-lane modulated fractional delay with O(1) LazyRing reset, bit-exact
-// integer tap path at rest (`ProcessInteger`), and selectable 4-point Hermite
-// or 16- / 32-tap Kaiser-windowed sinc interpolation (~420 KB: heap-allocate).
+// integer tap path at rest (`ProcessInteger`), and three selectable
+// interpolators: 4-point Hermite, and Kaiser-windowed sinc of 16 and 32 taps
+// (~420 KB: heap-allocate).
+//
+// The 16-tap table has 128 phases and the 32-tap one 256: with linear
+// interpolation between phases that puts the table's own error near -80 and
+// -92 dB, under each window's stopband, and keeps the two tables to 164 KB.
+// Kaiser beta 6 (16 taps: 63 dB, flat to 0.37 fs) and 8 (32 taps: 81 dB,
+// flat to 0.42 fs) trade passband for image rejection [estimate].
+//
 // Promoted from Tape/TapeTransport.h::TransportDelay.
 class TransportDelay
 {

@@ -218,6 +218,13 @@ when the better copy changes its sound), and delete the product's copy.
 | `Testing/` | `ParameterMatrix.h`, `FuzzHarness.h`, `PresetDemoRenderer.h` | the Rack repo's `Tools/portfolio/`, copied into every product |
 | `Scripts/` | `update_readme_blocks.py`, `validate-plugins.sh` | the Rack repo's `Tools/portfolio/`, copied into every product |
 
+Remaining Tape-internal / consolidation follow-ups:
+
+| Part | Where it belongs | Today in |
+| --- | --- | --- |
+| `QuadratureOsc` (rate/phase stateful quadrature oscillator wrapper) | `Oscillators/Quadrature.h` | `Tape/TapeTransport.h` |
+| Compressor unification (`FeedForwardCompressor`, `OutputStage`'s compressor, `BassAmp`'s optical/VCA compressor) | `Dynamics/Compressor.h`: promoted standalone alongside `OutputStage.h` and `BassAmp.h`; consolidating all three into one parameterized compressor remains follow-up work | `Dynamics/Compressor.h`, `Dynamics/OutputStage.h`, `Amps/BassAmp.h` |
+
 > **Scope & invariants:** Rack-only Jukebox SDK glue (`FadeForMute`, 100 ms key-only lamp tracker, `Snapshot` rewind, `cvGateInhibited_` / pitch-before-gate CV coalescing, and `Tests/HostMock/Jukebox.h`) belongs in `reason-rack-extension/Examples/Common/`, not `ProtocodusDSP`. All promoted modules preserve `ProtocodusDSP`'s zero-`<vector>`, zero-`<cmath>` (plus zero-`<cstring>` via `Builtins.h` `__builtin_mem*` wrappers), and `alignof <= 8` invariants.
 
 ## Using it in a product
@@ -373,6 +380,7 @@ C library on this machine.
 | 0.92.0 | Retaper Overdrive and Distortion in the guitar rigs and bass heads. The drive pot and preamp input now share the guitar gain sweep. Ease both ends of a speaker fade when switching heads or cabinets. |
 | 0.91.0 | Add buffered RC input and stereo mic shelves in `Rigs/AmpStage.h` with guitar and bass component values and smoothed controls. |
 | 0.89.1 | Prepare the reachable amp clocks at setup so a pending quality change can finish after release without settling tube circuits on the audio thread. |
+| 0.95.0 | Core math/SIMD, filter/halfband, and Tape-internal promotions (106 headers across 19 active folders): added `Math/WrightOmega.h` (`WrightOmega(double)` to `<= 1e-15`) and replaced `Semiconductors/Diode.h::DiodeModel::Prepare`'s 100-step bisection with WrightOmega + analytic slope `w / (r * (1 + w))` (**66.9x faster** setup: `11,780 us` -> `176 us` per 4096-point table; currents match within `8.9e-16 A` on 1N4148 / `8.5e-14 A` on R3000 while eliminating reverse-bias slope cancellation at `-5 V`, `9.1e-24` -> exact `6.3e-56`); added `MonotonicLerp` and `LowestBit(uint64_t)` to `Math/Builtins.h`, and table-free `Exp2Fast`/`PowFast` plus `Double2` `Pow`/`Log10`/dB helpers to `Math/FastMath.h` & `Math/Simd.h`; extended `Filters/OnePole.h` with `OnePoleT<T>`, `OnePoleSection::Settle`, and `OnePoleSectionPair`, and `Oversampling/LinearPhaseHalfband.h` with `UpsampleInterpolatedFirst`, `kKaiser67Beta10Taps`, and `KaiserHalfbandDecimatorChain`; promoted `Dynamics/VuMeter.h`, `Dynamics/Compressor.h`, `Circuits/Transformer.h`, `Control/Drift.h` (plus `UnitDrift2`, `PhysiologicalTremor`, `Wander`/`WanderPair`, `CubicSplineDrift`), and `Filters/DelayLine.h::{LazyRing, TransportDelay}` with backward-compatible `Tape/*.h` delegation/aliases. **Bug fix (VU readout moves; audio bit-identical):** `TapeMachine`'s VU meter (`VuDecibelsLeft`/`Right`) previously clamped its ballistics corner to 5 Hz via `TapeLoss.h::Biquad::SetLowPass`; `Dynamics/VuMeter.h` now designs the true ANSI C16.5 / IEC 60268-17 2.15 Hz Q=0.615 corner (99% rise in 0.300 s, 1.24% overshoot, verified by `TapeTests` T93). |
 
 ## References
 
