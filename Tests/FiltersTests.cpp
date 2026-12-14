@@ -15,6 +15,7 @@
 #include "ProtocodusDSP/Filters/Hilbert.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Filters/OrificeFlow.h"
+#include "ProtocodusDSP/Filters/OtaLadder.h"
 #include "ProtocodusDSP/Filters/OtaSvf.h"
 #include "ProtocodusDSP/Filters/ReleaseTouch.h"
 #include "ProtocodusDSP/Filters/Repluck.h"
@@ -5091,6 +5092,134 @@ int main()
         const double nan = std::numeric_limits<double>::quiet_NaN();
         const math::Double2 safeNan = delay->Process(math::Double2::Splat(0.25), math::Double2::Of(nan, -10.0));
         CHECK(std::isfinite(safeNan[0]) && std::isfinite(safeNan[1]));
+    }
+
+    // Wave 2 Step 2.2a: Filters/OtaLadder.h (OtaCascade)
+    {
+        static_assert(alignof(filters::OtaCascade) <= 8, "OtaCascade alignment <= 8");
+
+        // 1. Spectral factor & adaptive tableau escalation.
+        CHECK(std::fabs(filters::OtaCascade::ClosedLoopSpectralFactor(0.0) - 1.0) < 1.0e-15);
+        CHECK(std::fabs(filters::OtaCascade::ClosedLoopSpectralFactor(8.0)
+                        - filters::OtaCascade::kMaximumClosedLoopSpectralFactor) < 1.0e-12);
+        CHECK(filters::OtaCascade::PlanTableau(filters::OtaLadderSolverMode::Rk4Single, 0.2, 0.0)
+              == filters::OtaCascade::Tableau::Rk4Full);
+        CHECK(filters::OtaCascade::PlanTableau(filters::OtaLadderSolverMode::Rk4Single, 1.4, 2.0)
+              == filters::OtaCascade::Tableau::Rk4Half);
+        CHECK(filters::OtaCascade::PlanTableau(filters::OtaLadderSolverMode::Rk4Single, 2.5, 6.0)
+              == filters::OtaCascade::Tableau::MersonHalf);
+        CHECK(filters::OtaCascade::PlanTableau(filters::OtaLadderSolverMode::Rk4Single,
+                                               std::numeric_limits<double>::quiet_NaN(), 0.0)
+              == filters::OtaCascade::Tableau::MersonHalf);
+
+        // 2. Small-signal 4-pole transfer function: H(jw) = 1 / ((1 + j*f/fc)^4 + k).
+        const double fs = 96000.0;
+        const double fc = 1000.0;
+        const double omega = 2.0 * 3.14159265358979323846 * fc / fs;
+        auto measureGain = [&](double freqHz, double fb, filters::OtaLadderTanhMode mode) {
+            filters::OtaCascade ladder;
+            ladder.Reset();
+            const double amp = 1.0e-4;
+            const int settle = 2400;
+            const int meas = 4800; // exact integer cycles for 500, 1000, 2000, 4000 Hz at 96 kHz
+            double re = 0.0, im = 0.0;
+            for (int n = 0; n < settle + meas; ++n)
+            {
+                const double ph = 2.0 * 3.14159265358979323846 * freqHz * n / fs;
+                const double y = ladder.Process(amp * std::sin(ph), omega, fb, 1.0, nullptr, mode);
+                if (n >= settle)
+                {
+                    re += y * std::cos(ph);
+                    im += y * std::sin(ph);
+                }
+            }
+            return std::hypot(re, im) / (0.5 * meas * amp);
+        };
+        for (double f : { 500.0, 1000.0, 2000.0, 4000.0 })
+        {
+            const double r = f / fc;
+            const std::complex<double> p(1.0, r);
+            const double expectedOpen = 1.0 / std::abs(p * p * p * p);
+            const double expectedRes = 1.0 / std::abs(p * p * p * p + 2.0);
+            const double gotOpen = measureGain(f, 0.0, filters::OtaLadderTanhMode::Fast);
+            const double gotRes = measureGain(f, 2.0, filters::OtaLadderTanhMode::Fast);
+            CHECK(std::fabs(gotOpen - expectedOpen) / expectedOpen < 2.0e-3);
+            CHECK(std::fabs(gotRes - expectedRes) / expectedRes < 3.0e-3);
+        }
+
+        // 3. Fast (Double2 TanhFast) vs Exact (math::Tanh) parity under nonlinear drive.
+        filters::OtaCascade fastL, exactL;
+        fastL.Reset();
+        exactL.Reset();
+        double maxModeDiff = 0.0;
+        for (int n = 0; n < 512; ++n)
+        {
+            const double x = 0.8 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * n / fs);
+            const double yf = fastL.Process(x, omega, 3.0, 1.0, nullptr, filters::OtaLadderTanhMode::Fast);
+            const double ye = exactL.Process(x, omega, 3.0, 1.0, nullptr, filters::OtaLadderTanhMode::Exact);
+            maxModeDiff = std::fmax(maxModeDiff, std::fabs(yf - ye));
+        }
+        CHECK(maxModeDiff < 1.0e-5);
+
+        // 4. Self-oscillation above k = 4.0 produces bounded oscillation, and Merson stays stable at 0.9*pi.
+        filters::OtaCascade osc;
+        osc.Reset();
+        double peakOsc = 0.0;
+        for (int n = 0; n < 8000; ++n)
+        {
+            const double kick = (n == 0) ? 1.0e-3 : 0.0;
+            const double y = osc.Process(kick, omega, 4.6, 1.0);
+            CHECK(std::isfinite(y));
+            if (n >= 6000)
+                peakOsc = std::fmax(peakOsc, std::fabs(y));
+        }
+        CHECK(peakOsc > 0.1 && peakOsc < 4.0);
+
+        // Extreme omega cap (0.9*pi) + high feedback escalates to MersonHalf and stays bounded.
+        filters::OtaCascade stress;
+        stress.Reset();
+        for (int n = 0; n < 512; ++n)
+        {
+            const double y = stress.Process(n == 0 ? 1.0 : 0.0, filters::OtaCascade::kMaximumOmegaStep, 7.5, 1.0);
+            CHECK(std::isfinite(y) && std::fabs(y) < 10.0);
+        }
+        CHECK(stress.LastTableau() == filters::OtaCascade::Tableau::MersonHalf);
+
+        // 5. Early effect breaks odd symmetry (creates H2); without it odd symmetry holds exactly.
+        filters::OtaCascade symPos, symNeg, earlyPos, earlyNeg;
+        symPos.Reset(); symNeg.Reset();
+        earlyPos.Reset(); earlyNeg.Reset();
+        earlyPos.earlyEffectAmount = 0.12;
+        earlyNeg.earlyEffectAmount = 0.12;
+        double symErr = 0.0, earlyAsym = 0.0;
+        for (int n = 0; n < 256; ++n)
+        {
+            const double x = 0.6 * std::sin(2.0 * 3.14159265358979323846 * 300.0 * n / fs);
+            const double sp = symPos.Process(x, omega, 1.5, 1.0);
+            const double sn = symNeg.Process(-x, omega, 1.5, 1.0);
+            const double ep = earlyPos.Process(x, omega, 1.5, 1.0);
+            const double en = earlyNeg.Process(-x, omega, 1.5, 1.0);
+            symErr = std::fmax(symErr, std::fabs(sp + sn));
+            earlyAsym = std::fmax(earlyAsym, std::fabs(ep + en));
+        }
+        CHECK(symErr < 1.0e-12);
+        CHECK(earlyAsym > 1.0e-3);
+
+        // 6. ControlTrajectory, StageNoise, Retime, and hostile state recovery.
+        filters::OtaCascade trajL;
+        trajL.Reset();
+        filters::OtaCascade::ControlTrajectory traj {};
+        traj.omegaStep.fill(omega);
+        traj.feedback.fill(1.0);
+        traj.headroom.fill(1.0);
+        trajL.SetStageNoise({ 1.0e-5, -1.0e-5, 0.5e-5, -0.5e-5 });
+        const double yt = trajL.Process(0.2, omega, 1.0, 1.0, &traj);
+        CHECK(std::isfinite(yt));
+        trajL.Retime(omega, 0.5 * omega);
+        CHECK(std::isfinite(trajL.Process(0.2, 0.5 * omega, 1.0, 1.0)));
+        trajL.state[0] = std::numeric_limits<double>::quiet_NaN();
+        CHECK(trajL.Process(0.1, omega, 1.0, 1.0) == 0.0);
+        CHECK(std::isfinite(trajL.Process(0.1, omega, 1.0, 1.0)));
     }
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");

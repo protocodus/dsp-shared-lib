@@ -1,6 +1,6 @@
 # Protocodus DSP Catalog (`v0.95.0`)
 
-Reference guide for choosing, placing, and integrating the 106 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 108 headers across 20 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -41,6 +41,7 @@ Reference guide for choosing, placing, and integrating the 106 headers across 19
 | Wideband 90-degree quadrature analytic signal `(inPhase, quadrature)` and ripple-free instantaneous envelope (`Double2` polyphase allpass) | `Filters/Hilbert.h` | `AnalyticSample`, `HilbertTransformer` (`Process`, `Envelope`, `Clear`) |
 | FP64/FP32 TPT one-pole, FOH ramp-invariant low-pass, DF-II shelves/emphasis/reciprocal (scalar & `Double2`), Nyquist-matched poles, Vicanek difference-form LP, DC blocker, and rate scaling | `Filters/OnePole.h` | `OnePoleT<T>`, `OnePole`, `OnePolePair`, `OnePoleFoh`, `OnePoleSection`, `OnePoleSectionPair`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `VicanekOnePolePair`, `DcBlocker`, `BilinearPoleRemap`, `RestoreOnePoleState`, `DesignZeroFreeMatchedPole`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance` |
 | Solve Bernoulli flow with a linear load | `Filters/OrificeFlow.h` | `OrificeFlow` |
+| Continuous-time 4-pole nonlinear OTA ladder ODE (spectral-radius-adaptive RK4/Merson, causal cubic input, `Double2` `TanhFast`, Early effect, stage mismatch) | `Filters/OtaLadder.h` | `OtaCascade`, `OtaLadderSolverMode`, `OtaLadderTanhMode` |
 | Nonlinear trapezoidal 2-integrator OTA SVF (`tanh` Newton + bracketed fallback, prewarp decramping, `Double2` `ProcessPair` & `TanhEstrin` `ProcessQuad`) | `Filters/OtaSvf.h` | `OtaSvfNetwork`, `OtaSvfOutputs`, `OtaSvf` (`Process`, `ProcessPair`, `ProcessQuad`) |
 | Finger lifts with persistent waveguide arrivals | `Filters/ReleaseTouch.h` | `ReleaseEnvelope`, `ReleaseTouch`, `ReleaseTravel` |
 | Condition a ringing string and add a new release at its current period | `Filters/Repluck.h` | `RepluckCycle`, `RepluckGain` |
@@ -69,12 +70,13 @@ Reference guide for choosing, placing, and integrating the 106 headers across 19
 | Difference-form 1st/2nd-order Thiran maximally-flat fractional-delay allpass (`H(1) = 1`) | `Filters/Thiran.h` | `Thiran1<T>`, `Thiran2<T>`, `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, `Thiran2PhaseLag` |
 | Zero-delay topology-preserving SVF with core bands and multi-mode trapezoidal EQ sections (`float`, `double`, `Double2`, folded `TptSvfFoldedQuad`) safe for audio-rate sweeps | `Filters/TptStateVariable.h` | `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>`, `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>`, `TptSvfFoldedSection<T>`, `TptSvfFoldedQuad` |
 
-### Control & Oversampling (`protocodus::dsp::control`, `protocodus::dsp::oversampling`)
+### Control, Envelopes & Oversampling (`protocodus::dsp::control`, `protocodus::dsp::envelopes`, `protocodus::dsp::oversampling`)
 
 | When to choose | Header | Key symbols |
 |---|---|---|
 | Normalized `0..1` <-> physical unit mapping (`Linear`, `Log`, `Stepped`, `Sigmoid`) | `Control/ControlCurve.h` | `ControlCurve`, `ControlRange`, `Sigmoid`, `InverseSigmoid`, `FromNormalized`, `ToNormalized` |
 | Smooth stochastic drift, Ornstein-Uhlenbeck / leaky-integral modulators, unit-RMS 2-pole drift, physiological tremor, `Double2` wander, and $C^2$ cubic B-spline modulators | `Control/Drift.h` | `OuProcess`, `LeakyIntegral`, `UnitDrift2`, `PhysiologicalTremor`, `Wander`, `WanderPair`, `CubicSplineDriftT<Streams>`, `CubicSplineDrift` |
+| Exact RC capacitor ADSR (continuous retrigger, configurable headroom, finite silence floor, optional current-limited `tanh` attack) & analytical RC sample-and-hold trajectories | `Envelopes/AnalogAdsr.h` | `AnalogAdsr`, `AnalogAdsrCoefficients`, `LogSinh`, `AsinhExp`, `RcHoldTrajectory`, `RcHoldConfig`, `RcSampleHold` |
 | Limit the gain change per sample, including immediate reversals | `Control/Smoother.h` | `Slew(value, target, step)` advances a scalar. `ApplySlewedGain(channels, frames, gain, target, step)` updates gain before multiplying the planar channels. |
 | Parameter ramps, settling glides, 3-pole S-curves, triangular FIR smoothers, quintic eases, and pending crossfaders | `Control/Smoother.h` | `LinearRamp`, `LinearRampT<Sample>`, `OnePoleSmoother`, `SettlingGlide`, `BatchGlide`, `TriangularSmoother<MaxHalfLength>`, `QuinticStep`, `QuinticDerivative`, `QuinticGlide`, `PendingCrossfader<T>` |
 | 20 kHz bandwidth from 44.1 kHz with 31 host samples of delay at 2× and 4× | `Oversampling/LinearPhaseHalfband.h` | `Kaiser31::Decimator<4, math::Double2> filter` and `Kaiser31::Prepare(filter, factor)`. At 1× the caller handles alignment. |
