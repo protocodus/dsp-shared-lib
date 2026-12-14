@@ -4,12 +4,18 @@
 
 #include "Check.h"
 
+#include "ProtocodusDSP/Control/Arpeggiator.h"
 #include "ProtocodusDSP/Control/ControlCurve.h"
+#include "ProtocodusDSP/Control/CrossfadeCurves.h"
 #include "ProtocodusDSP/Control/Drift.h"
 #include "ProtocodusDSP/Control/Smoother.h"
+#include "ProtocodusDSP/Control/StereoRouter.h"
+#include "ProtocodusDSP/Control/Temperament.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <vector>
 
@@ -32,6 +38,9 @@ void CheckAlignment()
     static_assert(alignof(control::Wander) <= 8, "Wander alignment > 8");
     static_assert(alignof(control::WanderPair) <= 8, "WanderPair alignment > 8");
     static_assert(alignof(control::CubicSplineDrift) <= 8, "CubicSplineDrift alignment > 8");
+    static_assert(alignof(control::TemperamentSpec) <= 8, "TemperamentSpec alignment > 8");
+    static_assert(alignof(control::CrossfadeGains) <= 8, "CrossfadeGains alignment > 8");
+    static_assert(alignof(control::Arpeggiator) <= 8, "Arpeggiator alignment > 8");
 }
 
 void CheckLinearRamp()
@@ -622,6 +631,693 @@ void CheckDriftSuite()
     }
 }
 
+void CheckTemperaments()
+{
+    // Compile-time constexpr evaluation check.
+    constexpr double pythG = control::TemperamentCentsForPitchClass(control::HistoricalTemperament::Pythagorean, 7);
+    constexpr double scatter0 = control::KeyScatter(1, 60);
+    constexpr double equalOff = control::MalletOffsetCents(control::MalletScale::Equal, 60);
+    static_assert(pythG < 0.0, "Pythagorean G re A=0 must be flat vs 12-TET");
+    static_assert(scatter0 >= -3.0 && scatter0 < 3.0, "KeyScatter must lie in [-3, 3)");
+    static_assert(equalOff == 0.0, "Equal mallet scale must be 0 cents");
+
+    const double pythFifthCents = 1200.0 * std::log2(1.5) - 700.0;
+    const double syntonicComma = 1200.0 * std::log2(81.0 / 80.0);
+    const double pythComma = 12.0 * pythFifthCents;
+    CHECK(std::fabs(control::kPythagoreanFifthCents - pythFifthCents) < 1.0e-12);
+    CHECK(std::fabs(control::kSyntonicCommaCents - syntonicComma) < 1.0e-12);
+
+    // Every historical temperament keeps A (pc 9, MIDI 69, piano key 48) at 0.0 cents.
+    for (int t = 0; t < control::kHistoricalTemperamentCount; ++t)
+    {
+        const auto temp = static_cast<control::HistoricalTemperament>(t);
+        CHECK(control::TemperamentCentsForPitchClass(temp, 9) == 0.0);
+        CHECK(control::TemperamentCentsForMidiNote(temp, 69) == 0.0);
+        CHECK(control::TemperamentCentsForPianoKey(temp, 48) == 0.0);
+        CHECK(control::TemperamentFrequencyRatio(temp, 69) == 1.0);
+        // Piano key 0 is A0 == MIDI 21; check wrap and negative pitch classes.
+        for (int key = 0; key < 88; ++key)
+        {
+            CHECK(control::TemperamentCentsForPianoKey(temp, key)
+                  == control::TemperamentCentsForMidiNote(temp, key + 21));
+        }
+        for (int pc = -24; pc <= 24; ++pc)
+        {
+            const int norm = ((pc % 12) + 12) % 12;
+            CHECK(control::TemperamentCentsForPitchClass(temp, pc)
+                  == control::TemperamentCentsForPitchClass(temp, norm));
+        }
+    }
+
+    // Out-of-range enum falls back to Equal (0 cents).
+    CHECK(control::TemperamentCentsForPitchClass(static_cast<control::HistoricalTemperament>(-1), 0) == 0.0);
+    CHECK(control::TemperamentCentsForPitchClass(static_cast<control::HistoricalTemperament>(99), 0) == 0.0);
+
+    // Independent ratio verification for 5-limit Just Intonation (relative to C).
+    const double justRatios[12] = {
+        1.0, 16.0 / 15.0, 9.0 / 8.0, 6.0 / 5.0, 5.0 / 4.0, 4.0 / 3.0,
+        45.0 / 32.0, 3.0 / 2.0, 8.0 / 5.0, 5.0 / 3.0, 9.0 / 5.0, 15.0 / 8.0
+    };
+    const double aShift = 1200.0 * std::log2(5.0 / 3.0) - 900.0;
+    for (int pc = 0; pc < 12; ++pc)
+    {
+        const double expected = (1200.0 * std::log2(justRatios[pc]) - 100.0 * pc) - aShift;
+        const double actual = control::TemperamentCentsForPitchClass(control::HistoricalTemperament::Just, pc);
+        CHECK(std::fabs(actual - expected) < 1.0e-11);
+        const double ratio = control::TemperamentFrequencyRatio(control::HistoricalTemperament::Just, 60 + pc);
+        CHECK(std::fabs(ratio - std::pow(2.0, actual / 1200.0)) < 1.0e-13);
+    }
+
+    // Helper: size of tempered fifth (pc -> (pc + 7) % 12) relative to 700 cents.
+    const auto fifthDev = [](control::HistoricalTemperament temp, int pc) {
+        return control::TemperamentCentsForPitchClass(temp, pc + 7)
+            - control::TemperamentCentsForPitchClass(temp, pc);
+    };
+    const auto majorThirdDev = [](control::HistoricalTemperament temp, int pc) {
+        return control::TemperamentCentsForPitchClass(temp, pc + 4)
+            - control::TemperamentCentsForPitchClass(temp, pc);
+    };
+
+    // Quarter-comma meantone: 8 pure 5:4 major thirds (C, G, D, A, E, F, Bb, Eb).
+    const double pureMajorThirdDev = 1200.0 * std::log2(5.0 / 4.0) - 400.0;
+    for (int pc : { 0, 7, 2, 9, 4, 5, 10, 3 })
+    {
+        CHECK(std::fabs(majorThirdDev(control::HistoricalTemperament::QuarterCommaMeantone, pc)
+                        - pureMajorThirdDev) < 1.0e-11);
+    }
+    // Pythagorean: 11 pure fifths (all except G#->Eb wolf).
+    for (int pc = 0; pc < 12; ++pc)
+    {
+        if (pc == 8) // G# -> Eb wolf
+            CHECK(std::fabs(fifthDev(control::HistoricalTemperament::Pythagorean, pc) - (-11.0 * pythFifthCents)) < 1.0e-11);
+        else
+            CHECK(std::fabs(fifthDev(control::HistoricalTemperament::Pythagorean, pc) - pythFifthCents) < 1.0e-11);
+    }
+    // Werckmeister III: C-G, G-D, D-A, B-F# narrowed by 1/4 PC; others pure.
+    for (int pc = 0; pc < 12; ++pc)
+    {
+        const bool narrowed = (pc == 0 || pc == 7 || pc == 2 || pc == 11);
+        const double expected = narrowed ? (pythFifthCents - 0.25 * pythComma) : pythFifthCents;
+        CHECK(std::fabs(fifthDev(control::HistoricalTemperament::WerckmeisterIII, pc) - expected) < 1.0e-11);
+    }
+    // Kirnberger III: pure C-E major third and schisma F#-C# fifth.
+    CHECK(std::fabs(majorThirdDev(control::HistoricalTemperament::KirnbergerIII, 0) - pureMajorThirdDev) < 1.0e-11);
+    const double schisma = pythComma - syntonicComma;
+    CHECK(std::fabs(fifthDev(control::HistoricalTemperament::KirnbergerIII, 6) - (pythFifthCents - schisma)) < 1.0e-11);
+    // Vallotti: 6 fifths F-C-G-D-A-E-B narrowed by 1/6 PC; 6 pure.
+    for (int pc = 0; pc < 12; ++pc)
+    {
+        const bool narrowed = (pc == 5 || pc == 0 || pc == 7 || pc == 2 || pc == 9 || pc == 4);
+        const double expected = narrowed ? (pythFifthCents - pythComma / 6.0) : pythFifthCents;
+        CHECK(std::fabs(fifthDev(control::HistoricalTemperament::Vallotti, pc) - expected) < 1.0e-11);
+    }
+    // Kellner: 5 fifths C-G-D-A-E and B-F# narrowed by 1/5 PC; 7 pure.
+    for (int pc = 0; pc < 12; ++pc)
+    {
+        const bool narrowed = (pc == 0 || pc == 7 || pc == 2 || pc == 9 || pc == 11);
+        const double expected = narrowed ? (pythFifthCents - pythComma / 5.0) : pythFifthCents;
+        CHECK(std::fabs(fifthDev(control::HistoricalTemperament::Kellner, pc) - expected) < 1.0e-11);
+    }
+    // Young No. 2: 6 fifths C-G-D-A-E-B-F# narrowed by 1/6 PC; 6 pure.
+    for (int pc = 0; pc < 12; ++pc)
+    {
+        const bool narrowed = (pc == 0 || pc == 7 || pc == 2 || pc == 9 || pc == 4 || pc == 11);
+        const double expected = narrowed ? (pythFifthCents - pythComma / 6.0) : pythFifthCents;
+        CHECK(std::fabs(fifthDev(control::HistoricalTemperament::Young, pc) - expected) < 1.0e-11);
+    }
+
+    // Traditional mallet scales: verify Equal, Timbila Hz measurements, Valimba Hz measurements,
+    // octave repetition outside measured range, monotonic chromatic runs, and KeyScatter stats.
+    for (int n = 0; n < 128; ++n)
+    {
+        CHECK(control::MalletOffsetCents(control::MalletScale::Equal, n) == 0.0);
+        CHECK(control::MalletFrequencyRatio(control::MalletScale::Equal, n) == 1.0);
+    }
+
+    // Chopi timbila (Tracey 1948): 252, 276, 304, 336, 368, 408, 456, 504 Hz on white keys C..B.
+    const double timbilaHz[7] = { 252.0, 276.0, 304.0, 336.0, 368.0, 408.0, 456.0 };
+    const int whitePcs[7] = { 0, 2, 4, 5, 7, 9, 11 };
+    for (int i = 0; i < 7; ++i)
+    {
+        const double measuredCents = 1200.0 * std::log2(timbilaHz[i] / 252.0);
+        const double tableCents = control::MalletPitchClassCents(control::MalletScale::ChopiTimbila)[static_cast<std::size_t>(whitePcs[i])];
+        CHECK(std::fabs(tableCents - measuredCents) < 0.25); // table matches Tracey's published rounded cents within 0.25 c
+    }
+
+    // Sena valimba (Tracey 1991): verify 21 measured degree keys on C3..B5 (MIDI 48..83) and octave repeat.
+    const double valimbaHz[21] = {
+        128, 146, 162, 178, 194, 220, 240, 267, 295, 328, 356,
+        388, 420, 480, 524, 584, 640, 712, 776, 864, 912
+    };
+    int valIdx = 0;
+    for (int n = 48; n <= 83; ++n)
+    {
+        if (control::IsMalletDegreeKey(control::MalletScale::Valimba, n))
+        {
+            const double expected = 1200.0 * std::log2(valimbaHz[valIdx] / 128.0) - 100.0 * (n - 48);
+            const double actual = control::MalletOffsetCents(control::MalletScale::Valimba, n);
+            CHECK(std::fabs(actual - expected) < 0.15);
+            ++valIdx;
+        }
+    }
+    CHECK(valIdx == 21);
+    // Beyond measured range, exact octave repetition holds.
+    CHECK(control::MalletOffsetCents(control::MalletScale::Valimba, 48 - 12)
+          == control::MalletOffsetCents(control::MalletScale::Valimba, 48));
+    CHECK(control::MalletOffsetCents(control::MalletScale::Valimba, 83 + 24)
+          == control::MalletOffsetCents(control::MalletScale::Valimba, 83));
+
+    // Monotonicity on chromatic runs across all 7 scales (including non-degree linear interpolation).
+    for (int s = 0; s < control::kMalletScaleCount; ++s)
+    {
+        const auto scale = static_cast<control::MalletScale>(s);
+        double prevPitch = -1.0e9;
+        for (int n = 24; n <= 96; ++n)
+        {
+            const double pitch = 100.0 * n + control::MalletOffsetCents(scale, n);
+            CHECK(std::isfinite(pitch));
+            CHECK(pitch > prevPitch);
+            prevPitch = pitch;
+        }
+        // Guard extreme note numbers against overflow/infinite loops.
+        CHECK(std::isfinite(control::MalletOffsetCents(scale, std::numeric_limits<int>::min())));
+        CHECK(std::isfinite(control::MalletOffsetCents(scale, std::numeric_limits<int>::max())));
+    }
+
+    // KeyScatter statistical properties (sum of 3 uniforms on [-1, 1) -> mean 0, SD 1, range [-3, 3)).
+    double sum = 0.0;
+    double sumSq = 0.0;
+    int count = 0;
+    for (int s = 0; s < 16; ++s)
+    {
+        for (int n = 0; n < 128; ++n)
+        {
+            const double v = control::KeyScatter(s, n);
+            CHECK(v >= -3.0 && v < 3.0);
+            CHECK(v == control::KeyScatter(s, n)); // deterministic
+            sum += v;
+            sumSq += v * v;
+            ++count;
+        }
+    }
+    const double mean = sum / count;
+    const double sd = std::sqrt(sumSq / count - mean * mean);
+    CHECK(std::fabs(mean) < 0.08);
+    CHECK(std::fabs(sd - 1.0) < 0.08);
+}
+
+void CheckCrossfadeCurves()
+{
+    using control::CrossfadeCurveType;
+    using control::CrossfadeGains;
+    using control::CrossfadeMixMode;
+
+    // Exact endpoints and symmetry across all curves and mix modes.
+    for (int c = 0; c < static_cast<int>(control::kCrossfadeCurveTypeCount); ++c)
+    {
+        const auto type = static_cast<CrossfadeCurveType>(c);
+        for (auto mode : { CrossfadeMixMode::Normal, CrossfadeMixMode::ConstantPower, CrossfadeMixMode::ConstantGain })
+        {
+            const CrossfadeGains g0 = control::EvaluateCrossfade(0.0, type, -1.0, 0.25, 0.0, false, mode, 0.0);
+            const CrossfadeGains g1 = control::EvaluateCrossfade(1.0, type, -1.0, 0.25, 0.0, false, mode, 0.0);
+            CHECK(g0.a == 1.0 && g0.b == 0.0);
+            CHECK(g1.a == 0.0 && g1.b == 1.0);
+
+            for (int i = 1; i < 20; ++i)
+            {
+                const double x = static_cast<double>(i) / 20.0;
+                const CrossfadeGains ga = control::EvaluateCrossfade(x, type, -1.0, 0.25, 0.0, false, mode, 0.0);
+                const CrossfadeGains gb = control::EvaluateCrossfade(1.0 - x, type, -1.0, 0.25, 0.0, false, mode, 0.0);
+                CHECK(std::fabs(ga.a - gb.b) < 1.0e-12);
+                CHECK(std::fabs(ga.b - gb.a) < 1.0e-12);
+                if (mode == CrossfadeMixMode::ConstantPower)
+                    CHECK(std::fabs(ga.a * ga.a + ga.b * ga.b - 1.0) < 1.0e-12);
+                if (mode == CrossfadeMixMode::ConstantGain)
+                    CHECK(std::fabs(ga.a + ga.b - 1.0) < 1.0e-12);
+            }
+        }
+    }
+
+    // Closed-form canonical laws.
+    for (int i = 0; i <= 100; ++i)
+    {
+        const double x = static_cast<double>(i) / 100.0;
+        const CrossfadeGains ep = control::EvaluateCrossfade(x, CrossfadeCurveType::EqualPower, -1.0, 0.0, 0.0, false);
+        CHECK(std::fabs(ep.a * ep.a + ep.b * ep.b - 1.0) < 1.0e-12);
+        const CrossfadeGains rc = control::EvaluateCrossfade(x, CrossfadeCurveType::RaisedCosine, -1.0, 0.0, 0.0, false);
+        CHECK(std::fabs(rc.a + rc.b - 1.0) < 1.0e-12);
+        const CrossfadeGains ps = control::EvaluateCrossfade(x, CrossfadeCurveType::PowerS, -1.0, 0.0, 0.0, false);
+        CHECK(std::fabs(ps.a * ps.a + ps.b * ps.b - 1.0) < 1.0e-12);
+        const double dj = control::SymmetricalCrossfadeCurve(CrossfadeCurveType::DjPlateau, x);
+        if (x >= 0.5)
+            CHECK(dj == 1.0);
+    }
+
+    // Skew warp: skew == 0 is exact, skew == +1 puts midpoint at x = 0.25 (r = 1/3),
+    // skew == -1 puts midpoint at x = 0.75 (r = 3).
+    const CrossfadeGains noSkew = control::ApplySkewWarp(0.3, 0.0, true);
+    CHECK(noSkew.a == 0.7 && noSkew.b == 0.3);
+    const CrossfadeGains posSkew = control::ApplySkewWarp(0.25, 1.0, true);
+    CHECK(std::fabs(posSkew.a - 0.5) < 1.0e-12 && std::fabs(posSkew.b - 0.5) < 1.0e-12);
+    const CrossfadeGains negSkew = control::ApplySkewWarp(0.75, -1.0, true);
+    CHECK(std::fabs(negSkew.a - 0.5) < 1.0e-12 && std::fabs(negSkew.b - 0.5) < 1.0e-12);
+
+    // Tension warp identity: ApplyTension(y, k) + ApplyTension(1 - y, -k) == 1.
+    CHECK(control::ApplyTension(0.37, 0.0) == 0.37);
+    for (double k : { -1.0, -0.5, 0.25, 0.85, 1.0 })
+    {
+        double prev = -1.0;
+        for (int i = 0; i <= 50; ++i)
+        {
+            const double y = static_cast<double>(i) / 50.0;
+            const double v = control::ApplyTension(y, k);
+            CHECK(v >= prev);
+            prev = v;
+            CHECK(std::fabs(v + control::ApplyTension(1.0 - y, -k) - 1.0) < 1.0e-12);
+        }
+    }
+
+    // Fritsch-Carlson PCHIP morph: exact integer anchors, zero overshoot, C1 smooth across knots.
+    for (int tIdx = 1; tIdx < 20; ++tIdx)
+    {
+        const double t = static_cast<double>(tIdx) / 20.0;
+        double anchors[control::kCrossfadeSelectableCurveCount];
+        for (std::size_t k = 0; k < control::kCrossfadeSelectableCurveCount; ++k)
+        {
+            anchors[k] = control::ApplyTension(control::SymmetricalCrossfadeCurve(control::kCrossfadeMorphOrder[k], t), 0.15);
+            const double atKnot = control::InterpolateMorphCurve(static_cast<double>(k), t, 0.15);
+            CHECK(std::fabs(atKnot - anchors[k]) < 1.0e-14);
+        }
+        for (std::size_t seg = 0; seg + 1 < control::kCrossfadeSelectableCurveCount; ++seg)
+        {
+            const double lo = std::fmin(anchors[seg], anchors[seg + 1]);
+            const double hi = std::fmax(anchors[seg], anchors[seg + 1]);
+            for (int j = 1; j < 10; ++j)
+            {
+                const double mp = static_cast<double>(seg) + static_cast<double>(j) / 10.0;
+                const double val = control::InterpolateMorphCurve(mp, t, 0.15);
+                CHECK(val >= lo - 1.0e-12 && val <= hi + 1.0e-12);
+            }
+        }
+        // C1 continuity across interior knots m = 1, 2, 3.
+        const double h = 1.0e-6;
+        for (int knot = 1; knot <= 3; ++knot)
+        {
+            const double y0 = control::InterpolateMorphCurve(knot, t, 0.15);
+            const double leftSlope = (y0 - control::InterpolateMorphCurve(knot - h, t, 0.15)) / h;
+            const double rightSlope = (control::InterpolateMorphCurve(knot + h, t, 0.15) - y0) / h;
+            CHECK(std::fabs(leftSlope - rightSlope) < 1.0e-4);
+        }
+    }
+
+    // Shaped crossfade parity with EvaluateCrossfade(curveMorph < 0, Shaped).
+    for (double x : { 0.15, 0.5, 0.85 })
+    {
+        const CrossfadeGains a = control::EvaluateShapedCrossfade(x, 0.6, -0.3, CrossfadeMixMode::ConstantPower, 0.2);
+        const CrossfadeGains b = control::EvaluateCrossfade(
+            x, CrossfadeCurveType::Shaped, -1.0, 0.6, -0.3, true, CrossfadeMixMode::ConstantPower, 0.2);
+        CHECK(a.a == b.a && a.b == b.b);
+    }
+
+    // NaN / Inf sanitization.
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const CrossfadeGains gNan = control::EvaluateCrossfade(qnan, CrossfadeCurveType::EqualPower, qnan, qnan, qnan, true, CrossfadeMixMode::ConstantPower, qnan);
+    CHECK(std::isfinite(gNan.a) && std::isfinite(gNan.b));
+    const CrossfadeGains gInf = control::EvaluateCrossfade(inf, CrossfadeCurveType::PowerS, inf, inf, -inf, true, CrossfadeMixMode::ConstantGain, inf);
+    CHECK(gInf.a == 1.0 && gInf.b == 0.0); // non-finite position falls back to 0.0
+    const CrossfadeGains gClampHi = control::EvaluateCrossfade(2.5, CrossfadeCurveType::PowerS, -1.0, 0.0, 0.0, false);
+    CHECK(gClampHi.a == 0.0 && gClampHi.b == 1.0);
+    CHECK(std::isfinite(control::InterpolateMorphCurve(qnan, 0.5, qnan)));
+    const CrossfadeGains normBlend = control::NormalizeCrossfadeGains({ 0.5, 0.5 }, 0.8, 0.8);
+    CHECK(std::isfinite(normBlend.a) && std::isfinite(normBlend.b) && normBlend.a > 0.0);
+}
+
+struct MockDelayParams
+{
+    float gain0 = 1.0f;
+    float gain1 = 1.0f;
+    int latency = 0;
+};
+
+template <int MaxLatency>
+class MockStereoProcessor
+{
+public:
+    void Prepare(double /*sampleRate*/) noexcept { Reset(); }
+
+    void Reset() noexcept
+    {
+        pos_ = 0;
+        filled_ = 0;
+        ++resetCount;
+    }
+
+    void ProcessLinked(const float* inL, const float* inR,
+                       const float* /*keyL*/, const float* /*keyR*/,
+                       float* outL, float* outR, int frames, const MockDelayParams& p) noexcept
+    {
+        ++linkedCalls;
+        Run(inL, inR, outL, outR, frames, p.gain0, p.gain0, p.latency);
+    }
+
+    void ProcessDual(const float* in0, const float* in1,
+                     const float* /*key0*/, const float* /*key1*/,
+                     float* out0, float* out1, int frames, const MockDelayParams& p,
+                     bool active0, bool active1) noexcept
+    {
+        ++dualCalls;
+        Run(in0, in1, out0, out1, frames, active0 ? p.gain0 : 1.0f, active1 ? p.gain1 : 1.0f, p.latency);
+    }
+
+    int resetCount = 0;
+    int linkedCalls = 0;
+    int dualCalls = 0;
+
+private:
+    static constexpr int kCap = MaxLatency > 0 ? MaxLatency : 1;
+
+    void Run(const float* in0, const float* in1, float* out0, float* out1,
+             int frames, float g0, float g1, int lat) noexcept
+    {
+        if (lat <= 0)
+        {
+            for (int i = 0; i < frames; ++i)
+            {
+                out0[i] = in0[i] * g0;
+                out1[i] = in1[i] * g1;
+            }
+            return;
+        }
+        for (int i = 0; i < frames; ++i)
+        {
+            float d0 = 0.0f;
+            float d1 = 0.0f;
+            if (filled_ < lat)
+                ++filled_;
+            else
+            {
+                d0 = ring_[0][pos_];
+                d1 = ring_[1][pos_];
+            }
+            ring_[0][pos_] = in0[i];
+            ring_[1][pos_] = in1[i];
+            if (++pos_ == lat)
+                pos_ = 0;
+            out0[i] = d0 * g0;
+            out1[i] = d1 * g1;
+        }
+    }
+
+    float ring_[2][kCap] {};
+    int pos_ = 0;
+    int filled_ = 0;
+};
+
+void CheckStereoRouter()
+{
+    using Router = control::StereoRouter<MockStereoProcessor<32>, 32, 64>;
+    static_assert(alignof(Router) <= 8, "StereoRouter alignment > 8");
+
+    // 1. Exact bit-for-bit dry-delta M/S nulling with latency == 32.
+    {
+        Router router;
+        router.Prepare(48000.0, 32, 0.002); // 96-sample fade
+        constexpr int kN = 256;
+        float inL[kN], inR[kN], outL[kN], outR[kN];
+        for (int i = 0; i < kN; ++i)
+        {
+            // Non-power-of-two float values that expose 0.5 ULP M/S roundoff without dry-delta.
+            inL[i] = std::sin(0.11f * static_cast<float>(i)) * 0.731f + 0.1234567f;
+            inR[i] = std::cos(0.17f * static_cast<float>(i)) * 0.419f - 0.0987654f;
+        }
+        MockDelayParams unity { 1.0f, 1.0f, 32 };
+        for (auto mode : { control::StereoRoutingMode::Mid, control::StereoRoutingMode::Side, control::StereoRoutingMode::DualMS })
+        {
+            router.Reset();
+            router.Process(inL, inR, outL, outR, kN, unity, mode, true);
+            for (int i = 0; i < 32; ++i)
+                CHECK(outL[i] == 0.0f && outR[i] == 0.0f);
+            for (int i = 32; i < kN; ++i)
+            {
+                CHECK(outL[i] == inL[i - 32]);
+                CHECK(outR[i] == inR[i - 32]);
+            }
+        }
+    }
+
+    // 2. Mode isolation: Mid modifies only M, Side modifies only S.
+    {
+        Router router;
+        router.Prepare(48000.0, 0, 0.0);
+        constexpr int kN = 64;
+        float inL[kN], inR[kN], outL[kN], outR[kN];
+        for (int i = 0; i < kN; ++i)
+        {
+            inL[i] = 0.8f;
+            inR[i] = 0.2f; // M = 0.5, S = 0.3
+        }
+        MockDelayParams halve { 0.5f, 0.5f, 0 };
+        router.Process(inL, inR, outL, outR, kN, halve, control::StereoRoutingMode::Mid, true);
+        for (int i = 0; i < kN; ++i)
+        {
+            // New M = 0.25, S = 0.3 -> L = 0.55, R = -0.05
+            CHECK(std::fabs(outL[i] - 0.55f) < 1.0e-6f);
+            CHECK(std::fabs(outR[i] - (-0.05f)) < 1.0e-6f);
+        }
+        router.Reset();
+        router.Process(inL, inR, outL, outR, kN, halve, control::StereoRoutingMode::Side, true);
+        for (int i = 0; i < kN; ++i)
+        {
+            // M = 0.5, New S = 0.15 -> L = 0.65, R = 0.35
+            CHECK(std::fabs(outL[i] - 0.65f) < 1.0e-6f);
+            CHECK(std::fabs(outR[i] - 0.35f) < 1.0e-6f);
+        }
+    }
+
+    // 3. Latency-matched warmup + linear click-free crossfade + queued mode switch.
+    {
+        Router router;
+        router.Prepare(48000.0, 16, 0.001); // latency = 16, fadeLength = 48
+        CHECK(router.LatencySamples() == 16);
+        CHECK(router.FadeLengthSamples() == 48);
+
+        MockDelayParams p { 0.5f, 0.25f, 16 };
+        constexpr int kStep = 16;
+        constexpr int kFade = 48;
+        float inL[kFade], inR[kFade], outL[kFade], outR[kFade];
+        for (int i = 0; i < kFade; ++i)
+        {
+            inL[i] = 1.0f;
+            inR[i] = 0.0f;
+        }
+        // Prime Linked mode (gain0 = 0.5 -> L=0.5, R=0.0).
+        router.Process(inL, inR, outL, outR, kStep, p, control::StereoRoutingMode::Linked);
+        router.Process(inL, inR, outL, outR, kStep, p, control::StereoRoutingMode::Linked);
+        CHECK(std::fabs(outL[15] - 0.5f) < 1.0e-6f && std::fabs(outR[15] - 0.0f) < 1.0e-6f);
+
+        // Request DualMS (M = 0.5*0.5=0.25, S = 0.5*0.25=0.125 -> L = 0.375, R = 0.125).
+        // First 16 samples are warmup: output remains exact Linked (0.5, 0.0), then fade starts.
+        router.Process(inL, inR, outL, outR, kStep, p, control::StereoRoutingMode::DualMS);
+        CHECK(router.IsFading() && !router.IsWarming());
+        for (int i = 0; i < kStep; ++i)
+            CHECK(std::fabs(outL[i] - 0.5f) < 1.0e-6f && std::fabs(outR[i] - 0.0f) < 1.0e-6f);
+
+        // Queue Side mode mid-fade; verify active fade finishes smoothly, then Side starts warming.
+        float prevL = 0.5f;
+        router.Process(inL, inR, outL, outR, kFade, p, control::StereoRoutingMode::Side);
+        for (int i = 0; i < kFade; ++i)
+        {
+            CHECK(std::fabs(outL[i] - prevL) < 0.01f); // monotonic linear step, no click
+            prevL = outL[i];
+        }
+        CHECK(std::fabs(outL[kFade - 1] - 0.375f) < 1.0e-5f);
+        CHECK(std::fabs(outR[kFade - 1] - 0.125f) < 1.0e-5f);
+        CHECK(router.ActiveMode() == control::StereoRoutingMode::DualMS);
+        CHECK(router.IsWarming() && router.StandbyMode() == control::StereoRoutingMode::Side);
+    }
+
+    // 4. In-place safety, NaN sanitization, and O(1) Reset() equivalence.
+    {
+        Router outOfPlace;
+        Router inPlace;
+        outOfPlace.Prepare(48000.0, 8, 0.001);
+        inPlace.Prepare(48000.0, 8, 0.001);
+        constexpr int kN = 128;
+        float srcL[kN], srcR[kN], oL[kN], oR[kN], ipL[kN], ipR[kN];
+        for (int i = 0; i < kN; ++i)
+        {
+            srcL[i] = (i == 10) ? std::numeric_limits<float>::quiet_NaN() : 0.3f * std::sin(0.2f * i);
+            srcR[i] = (i == 20) ? std::numeric_limits<float>::infinity() : 0.4f * std::cos(0.15f * i);
+            ipL[i] = srcL[i];
+            ipR[i] = srcR[i];
+        }
+        MockDelayParams p { 0.8f, 0.6f, 8 };
+        outOfPlace.Process(srcL, srcR, oL, oR, 40, p, control::StereoRoutingMode::Linked);
+        outOfPlace.Process(srcL + 40, srcR + 40, oL + 40, oR + 40, kN - 40, p, control::StereoRoutingMode::DualMS);
+        inPlace.Process(ipL, ipR, ipL, ipR, 40, p, control::StereoRoutingMode::Linked);
+        inPlace.Process(ipL + 40, ipR + 40, ipL + 40, ipR + 40, kN - 40, p, control::StereoRoutingMode::DualMS);
+        for (int i = 0; i < kN; ++i)
+        {
+            CHECK(std::isfinite(oL[i]) && std::isfinite(oR[i]));
+            CHECK(oL[i] == ipL[i] && oR[i] == ipR[i]);
+        }
+
+        // O(1) Reset clears dry ring lazily without reading stale samples.
+        outOfPlace.Reset();
+        float zeros[16] {};
+        float rL[16] {}, rR[16] {};
+        outOfPlace.Process(zeros, zeros, rL, rR, 16, MockDelayParams { 1.0f, 1.0f, 8 }, control::StereoRoutingMode::DualMS);
+        for (int i = 0; i < 16; ++i)
+            CHECK(rL[i] == 0.0f && rR[i] == 0.0f);
+    }
+}
+
+void CheckArpeggiator()
+{
+    using control::ArpEvent;
+    using control::Arpeggiator;
+    using control::ArpMode;
+    using control::ArpParams;
+
+    // 1. Verify Up, Down, UpDown, Played, and multi-octave sequencing.
+    const auto collectSteps = [](ArpMode mode, int range, int steps) {
+        Arpeggiator arp;
+        arp.Prepare(48000.0);
+        arp.Reset(42u);
+        arp.SetTempo(120.0);
+        ArpParams p;
+        p.on = true;
+        p.mode = mode;
+        p.range = range;
+        p.rate = 5; // 1/16 -> 6000 samples at 48 kHz, 120 BPM
+        p.gate = 50;
+        arp.Configure(p);
+        // Play chord out of pitch order: E4 (64), C4 (60), G4 (67).
+        arp.NoteOn(64, 90);
+        arp.NoteOn(60, 100);
+        arp.NoteOn(67, 80);
+
+        std::vector<int> notes;
+        while (static_cast<int>(notes.size()) < steps)
+        {
+            const int wait = arp.TicksUntilEvent();
+            CHECK(wait >= 0 && wait <= 6000);
+            const ArpEvent ev = arp.Advance(wait);
+            if (ev.onNote >= 0)
+                notes.push_back(ev.onNote);
+        }
+        return notes;
+    };
+
+    CHECK((collectSteps(ArpMode::Up, 0, 6) == std::vector<int>{ 60, 64, 67, 60, 64, 67 }));
+    CHECK((collectSteps(ArpMode::Down, 0, 6) == std::vector<int>{ 67, 64, 60, 67, 64, 60 }));
+    CHECK((collectSteps(ArpMode::UpDown, 0, 8) == std::vector<int>{ 60, 64, 67, 64, 60, 64, 67, 64 }));
+    CHECK((collectSteps(ArpMode::Played, 0, 6) == std::vector<int>{ 64, 60, 67, 64, 60, 67 }));
+    CHECK((collectSteps(ArpMode::Up, 1, 6) == std::vector<int>{ 60, 64, 67, 72, 76, 79 }));
+
+    // Deterministic Random mode across Reset(seed).
+    {
+        const auto r1 = collectSteps(ArpMode::Random, 2, 16);
+        const auto r2 = collectSteps(ArpMode::Random, 2, 16);
+        CHECK(r1 == r2);
+        bool allSame = true;
+        for (std::size_t i = 1; i < r1.size(); ++i)
+            if (r1[i] != r1[0])
+                allSame = false;
+        CHECK(!allSame);
+    }
+
+    // 2. Drift-free fractional-tick tempo accuracy across sample rates and awkward BPM.
+    for (double sr : { 44100.0, 48000.0, 88200.0, 96000.0, 192000.0 })
+    {
+        Arpeggiator arp;
+        arp.Prepare(sr);
+        arp.Reset(1u);
+        const double bpm = 127.3;
+        arp.SetTempo(bpm);
+        ArpParams p;
+        p.on = true;
+        p.mode = ArpMode::Up;
+        p.rate = 4; // 1/8T (1/3 beat) -> non-integer ticks at every rate
+        p.gate = 75;
+        arp.Configure(p);
+        arp.NoteOn(60, 100);
+
+        const double exactStep = sr * (60.0 / bpm) * (1.0 / 3.0);
+        CHECK(std::fabs(arp.StepTicks() - exactStep) < 1.0e-9);
+
+        std::int64_t elapsed = 0;
+        int onEvents = 0;
+        int offEvents = 0;
+        constexpr int kTargetSteps = 400;
+        while (onEvents < kTargetSteps)
+        {
+            const int wait = arp.TicksUntilEvent();
+            CHECK(wait >= 0);
+            const ArpEvent ev = arp.Advance(wait);
+            elapsed += wait;
+            if (ev.offNote >= 0)
+                ++offEvents;
+            if (ev.onNote >= 0)
+                ++onEvents;
+        }
+        // Step 0 fires at t = 0, step (kTargetSteps - 1) fires at (kTargetSteps - 1) * exactStep.
+        const double expectedSamples = static_cast<double>(kTargetSteps - 1) * exactStep;
+        CHECK(std::fabs(static_cast<double>(elapsed) - expectedSamples) <= 1.5);
+        CHECK(offEvents == kTargetSteps - 1);
+    }
+
+    // 3. Hold, sustain, ReleaseHold, gate == 100% legato, pool overflow, and sanitization.
+    {
+        Arpeggiator arp;
+        arp.Prepare(std::numeric_limits<double>::quiet_NaN());
+        CHECK(arp.SampleRate() == 48000.0);
+        arp.SetTempo(std::numeric_limits<double>::infinity());
+        CHECK(arp.Tempo() == 120.0);
+
+        ArpParams p;
+        p.on = true;
+        p.hold = true;
+        p.gate = 100;
+        p.rate = 5;
+        arp.Configure(p);
+        arp.NoteOn(60, 100, false);
+        arp.NoteOff(60, false); // latched by hold
+        CHECK(arp.Count() == 1 && arp.Active());
+
+        const ArpEvent first = arp.Advance(0);
+        CHECK(first.onNote == 60 && first.onVel == 100 && arp.PlayingNote() == 60);
+        // Gate == 100%: next event is the next step (no earlier gate-off).
+        const int stepWait = arp.TicksUntilEvent();
+        CHECK(stepWait == 6000);
+        const ArpEvent next = arp.Advance(stepWait);
+        CHECK(next.offNote == 60 && next.onNote == 60);
+
+        // ReleaseHold drops unheld latched note and returns playingNote.
+        CHECK(arp.ReleaseHold() == 60);
+        CHECK(arp.Count() == 0 && !arp.Active());
+
+        // Sustain holds notes while down, releases when lifted (hold off).
+        p.hold = false;
+        arp.Configure(p, true);
+        arp.NoteOn(62, 110, true);
+        arp.NoteOff(62, true);
+        CHECK(arp.Count() == 1);
+        arp.SetSustain(false);
+        CHECK(arp.Count() == 0);
+
+        // Pool overflow: inserting 34 distinct notes evicts oldest and keeps kMaxHeldNotes (32).
+        for (int i = 0; i < 34; ++i)
+            arp.NoteOn(30 + i, 100, false);
+        CHECK(arp.Count() == Arpeggiator::kMaxHeldNotes);
+
+        // Negative advance ticks guarded cleanly.
+        const ArpEvent negEv = arp.Advance(-10);
+        CHECK(negEv.onNote == 32); // oldest two (30, 31) evicted, lowest remaining is 32
+    }
+}
+
 } // namespace
 
 int main()
@@ -637,5 +1333,9 @@ int main()
     CheckPendingCrossfader();
     CheckControlCurves();
     CheckDriftSuite();
+    CheckTemperaments();
+    CheckCrossfadeCurves();
+    CheckStereoRouter();
+    CheckArpeggiator();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Control");
 }
