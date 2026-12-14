@@ -12,17 +12,18 @@
 //
 // Features:
 //   - 4 quality presets (base kernel taps for ratio >= 1; stretched by 1/ratio
-//     when downsampling, capped at MaxTaps):
-//       * Draft     (16-tap,  beta=5.0,  ~54 dB Kaiser stopband)
-//       * Normal    (32-tap,  beta=8.0,  ~81 dB Kaiser stopband)
-//       * High      (64-tap,  beta=10.5, ~104 dB Kaiser stopband)
-//       * Mastering (128-tap, beta=12.5, ~122 dB Kaiser stopband)
-//     For high-ratio downsampling (e.g. 96k/192k -> 44.1k Mastering) without
-//     stopband-depth scaling, instantiate with MaxTaps >= ceil(taps / ratio)
-//     (e.g. MaxTaps = 512 or 560). When desired taps exceed MaxTaps, Kaiser beta
-//     is automatically scaled down to preserve the tier's transition bandwidth
-//     (trading stopband depth gracefully instead of collapsing passband), and
-//     IsKernelTruncated() reports true.
+//     when downsampling, capped at MaxTaps). The listed stopband figures apply
+//     when untruncated, i.e. MaxTaps >= ceil_even(baseTaps / ratio):
+//       * Draft     (16 base taps,  beta=5.0,  ~54 dB untruncated Kaiser stopband)
+//       * Normal    (32 base taps,  beta=8.0,  ~81 dB untruncated Kaiser stopband)
+//       * High      (64 base taps,  beta=10.5, ~104 dB untruncated Kaiser stopband)
+//       * Mastering (128 base taps, beta=12.5, ~122 dB untruncated Kaiser stopband)
+//     For high-ratio downsampling (e.g. MaxTaps = 560 for Mastering at
+//     192k -> 44.1k) without capping, size MaxTaps >= ceil_even(baseTaps / ratio).
+//     When desired taps exceed MaxTaps, Kaiser beta saturates monotonically
+//     along the tier curve for the achievable output-rate tap budget
+//     (MaxTaps * min(1, ratio)), preserving monotone passband and worst-case
+//     stopband across Draft..Mastering, and IsKernelTruncated() reports true.
 //   - Exact integer rational phase stepping when L = outRate / gcd(in, out) <= Phases
 //     (44.1k <-> 48k, 44.1k <-> 88.2k, 44.1k <-> 96k, 192k -> 44.1k, 48k <-> 96k/192k),
 //     plus linear sub-phase interpolation across uniform polyphase branches for
@@ -47,10 +48,10 @@ namespace protocodus::dsp::oversampling {
 
 enum class ResamplerQuality
 {
-    Draft,     // 16 base taps,  beta = 5.0  (~54 dB Kaiser stopband)
-    Normal,    // 32 base taps,  beta = 8.0  (~81 dB Kaiser stopband)
-    High,      // 64 base taps,  beta = 10.5 (~104 dB Kaiser stopband)
-    Mastering, // 128 base taps, beta = 12.5 (~122 dB Kaiser stopband)
+    Draft,     // 16 base taps,  beta = 5.0  (~54 dB untruncated Kaiser stopband; requires MaxTaps >= ceil_even(16/ratio))
+    Normal,    // 32 base taps,  beta = 8.0  (~81 dB untruncated Kaiser stopband; requires MaxTaps >= ceil_even(32/ratio))
+    High,      // 64 base taps,  beta = 10.5 (~104 dB untruncated Kaiser stopband; requires MaxTaps >= ceil_even(64/ratio))
+    Mastering, // 128 base taps, beta = 12.5 (~122 dB untruncated Kaiser stopband; requires MaxTaps >= ceil_even(128/ratio))
 };
 
 struct ResamplerQualitySpec
@@ -113,6 +114,47 @@ namespace detail {
         return 1.0;
     const double arg = math::kPi * x;
     return math::Sin(arg) / arg;
+}
+
+// Monotone piecewise-linear mapping from achievable output-rate tap budget
+// (4 -> 0.0, 16 -> 5.0, 32 -> 8.0, 64 -> 10.5, 128 -> 12.5) to Kaiser beta,
+// matching QualitySpec() exactly at every tier knot.
+[[nodiscard]] constexpr double ResamplerBetaForBaseTaps(double baseTaps) noexcept
+{
+    if (baseTaps <= 4.0)
+        return 0.0;
+    if (baseTaps <= 16.0)
+        return 5.0 * (baseTaps - 4.0) / 12.0;
+    if (baseTaps <= 32.0)
+        return 5.0 + 3.0 * (baseTaps - 16.0) / 16.0;
+    if (baseTaps <= 64.0)
+        return 8.0 + 2.5 * (baseTaps - 32.0) / 32.0;
+    if (baseTaps <= 128.0)
+        return 10.5 + 2.0 * (baseTaps - 64.0) / 64.0;
+    return 12.5;
+}
+
+// Exact inverse of Kaiser (1974) beta(A) formula returning stopband attenuation A (dB) >= 21.
+[[nodiscard]] inline double ResamplerKaiserAttenFromBeta(double beta) noexcept
+{
+    if (!math::IsFinite(beta) || beta <= 0.0)
+        return 21.0;
+    // Kaiser transition at A = 50 dB: beta(50) = 0.1102 * (50 - 8.7) = 4.55126.
+    if (beta >= 4.55126)
+        return beta / 0.1102 + 8.7;
+    double lo = 21.0;
+    double hi = 50.0;
+    for (int iter = 0; iter < 24; ++iter)
+    {
+        const double mid = 0.5 * (lo + hi);
+        const double d = mid - 21.0;
+        const double b = 0.5842 * math::Pow(d, 0.4) + 0.07886 * d;
+        if (b < beta)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return 0.5 * (lo + hi);
 }
 
 template <typename Sample>
@@ -479,13 +521,13 @@ private:
         const double safeNyq = math::Clamp(nyqRatio, kMinRatio, 1.0);
         // Smith (2002) bandlimited downsampling: stretch kernel span by 1/ratio
         // so the transition bandwidth remains constant relative to output Nyquist.
-        // When the stretched span exceeds MaxTaps, keep the tier's target
-        // transition bandwidth by scaling Kaiser attenuation/beta down to fit
-        // activeTaps_ (gracefully trading stopband depth instead of collapsing
-        // the passband or inverting quality tiers). Under extreme downsampling
-        // ratios on a small MaxTaps where even rectangular beta = 0 cannot fit
-        // inside nyqRatio, ComputeCutoffNyq clamps at 0.01 * nyqRatio and the
-        // stopband widens past output Nyquist.
+        // When the stretched span exceeds MaxTaps, map the achievable output-rate
+        // tap budget (MaxTaps * safeNyq) monotonically along the Kaiser tier curve
+        // so higher tiers saturate smoothly at the best-possible MaxTaps filter
+        // (preserving BOTH passband and worst-case stopband monotonicity across
+        // Draft..Mastering). Under extreme downsampling ratios on a small MaxTaps
+        // where even rectangular beta = 0 cannot fit inside nyqRatio,
+        // ComputeCutoffNyq clamps at 0.01 * nyqRatio and stopband widens past Nyquist.
         const double stretched = (safeNyq < 1.0)
             ? (static_cast<double>(spec.taps) / safeNyq)
             : static_cast<double>(spec.taps);
@@ -501,26 +543,18 @@ private:
             taps = 4u;
         activeTaps_ = taps;
 
-        // Kaiser (1974) stopband attenuation A (dB) for the preset's beta.
-        const double aSpec = (spec.beta > 0.0) ? (spec.beta / 0.1102 + 8.7) : 21.0;
         if (!truncated_)
         {
             beta_ = spec.beta;
-            effectiveAttenDb_ = aSpec;
         }
         else
         {
-            const double scale = static_cast<double>(activeTaps_ - 1u)
-                               / static_cast<double>(desiredTaps_ - 1u);
-            const double aEff = 8.0 + (aSpec - 8.0) * scale;
-            effectiveAttenDb_ = math::Max(21.0, aEff);
-            if (aEff > 50.0)
-                beta_ = 0.1102 * (aEff - 8.7);
-            else if (aEff >= 21.0)
-                beta_ = 0.5842 * math::Pow(aEff - 21.0, 0.4) + 0.07886 * (aEff - 21.0);
-            else
-                beta_ = 0.0;
+            const double effectiveBaseTaps = math::Min(
+                static_cast<double>(spec.taps),
+                static_cast<double>(MaxTaps) * safeNyq);
+            beta_ = math::Min(spec.beta, detail::ResamplerBetaForBaseTaps(effectiveBaseTaps));
         }
+        effectiveAttenDb_ = detail::ResamplerKaiserAttenFromBeta(beta_);
     }
 
     [[nodiscard]] double ComputeCutoffNyq(double nyqRatio) const noexcept
@@ -734,7 +768,7 @@ private:
     std::uint64_t rationalM_ = 1u;
     std::uint64_t phaseNum_ = 0u;
     std::size_t activeTaps_ = (MaxTaps >= 64u) ? 64u : MaxTaps;
-    std::size_t desiredTaps_ = 64u;
+    std::size_t desiredTaps_ = (MaxTaps >= 64u) ? 64u : MaxTaps;
     std::size_t write_ = 0u;
     std::size_t validSamples_ = 0u;
     std::size_t silentSamples_ = kRingSize;
