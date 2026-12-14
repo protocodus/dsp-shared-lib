@@ -5650,6 +5650,61 @@ void CheckVuBallisticsT93()
     }
 }
 
+void CheckTapeBiquadShelfAdversarial()
+{
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+
+    for (double fs : { 8000.0, 48000.0, 192000.0 })
+    {
+        // High slope > 1 + high gain used to produce negative Sqrt radicand (NaN Q -> flat gain).
+        for (double slope : { 1.5, 2.0, 4.0, 10.0 })
+            for (double gainDb : { 24.0, -24.0, 36.0, -36.0 })
+            {
+                Biquad ls, hs;
+                ls.SetLowShelf(fs, 200.0, gainDb, slope);
+                hs.SetHighShelf(fs, 2000.0, gainDb, slope);
+                for (const Biquad& b : { ls, hs })
+                {
+                    CHECK(std::isfinite(b.b0) && std::isfinite(b.b1) && std::isfinite(b.b2)
+                          && std::isfinite(b.a1) && std::isfinite(b.a2));
+                    // Must actually be a frequency-selective shelf, not degraded flat gain (a1 == 0, a2 == 0).
+                    CHECK(std::fabs(b.a1) > 1.0e-6 || std::fabs(b.a2) > 1.0e-6);
+                    // Jury stability for 2nd-order IIR: |a2| < 1 and |a1| < 1 + a2.
+                    CHECK(std::fabs(b.a2) < 1.0);
+                    CHECK(std::fabs(b.a1) < 1.0 + b.a2);
+                }
+                // Run impulse through both filters and ensure bounded finite decay.
+                for (int n = 0; n < 512; ++n)
+                {
+                    const double x = (n == 0) ? 1.0 : 0.0;
+                    const double yL = ls.Process(x);
+                    const double yH = hs.Process(x);
+                    CHECK(std::isfinite(yL) && std::isfinite(yH));
+                }
+            }
+
+        // Non-finite / non-positive parameters must yield finite unity coefficients.
+        for (double bad : { nan, inf, -inf })
+        {
+            Biquad b;
+            b.SetLowShelf(fs, 200.0, bad, 1.0);
+            CHECK(b.b0 == 1.0 && b.b1 == 0.0 && b.b2 == 0.0 && b.a1 == 0.0 && b.a2 == 0.0);
+            b.SetHighShelf(fs, bad, 6.0, 1.0);
+            if (std::isnan(bad))
+                CHECK(b.b0 == 1.0 && b.a1 == 0.0);
+            else
+                CHECK(std::isfinite(b.b0) && std::isfinite(b.a1) && std::isfinite(b.a2));
+            b.SetLowShelf(bad, 200.0, 6.0, 1.0);
+            CHECK(b.b0 == 1.0 && b.a1 == 0.0);
+        }
+        Biquad badSlope;
+        badSlope.SetLowShelf(fs, 200.0, 12.0, nan);
+        CHECK(std::isfinite(badSlope.b0) && std::isfinite(badSlope.a1) && std::isfinite(badSlope.a2));
+        CHECK(std::fabs(badSlope.a2) < 1.0 && std::fabs(badSlope.a1) < 1.0 + badSlope.a2);
+    }
+}
+
 } // namespace
 
 int main()
@@ -5744,5 +5799,6 @@ int main()
     CheckTapeSheetT91();
     CheckDeckDocumentsT92();
     CheckVuBallisticsT93();
+    CheckTapeBiquadShelfAdversarial();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Tape");
 }

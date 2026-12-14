@@ -68,10 +68,23 @@ private:
 
     void SetShelf(filters::Shape shape, double fs, double freq, double gainDb, double slope) noexcept
     {
+        if (!(fs > 0.0) || !math::IsFinite(fs) || !(freq == freq) || !math::IsFinite(gainDb))
+        {
+            SetCoefficients({});
+            return;
+        }
         const double a = math::DecibelsToGain(gainDb * 0.5);
-        slope = math::Max(0.1, slope);
-        const double q = 1.0 / math::Sqrt((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0);
-        SetCoefficients(filters::DesignShelfFromAmplitude(shape, math::Clamp(freq, 5.0, fs * 0.45), q, a, fs));
+        if (!math::IsFinite(a) || !(a > 0.0))
+        {
+            SetCoefficients({});
+            return;
+        }
+        slope = math::Max(slope, 0.1);
+        const double radicand = (a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0;
+        const double q = 1.0 / math::Sqrt(math::Max(radicand, 1.0e-12));
+        const double hi = fs * 0.45;
+        const double lo = math::Min(5.0, hi);
+        SetCoefficients(filters::DesignShelfFromAmplitude(shape, math::Clamp(freq, lo, hi), q, a, fs));
     }
 };
 

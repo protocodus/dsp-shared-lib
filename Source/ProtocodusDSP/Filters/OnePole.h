@@ -216,13 +216,20 @@ struct OnePoleSection
 
     void SetHighShelf(double fs, double freq, double gainDb) noexcept
     {
-        if (!(fs > 0.0))
+        if (!(fs > 0.0) || !math::IsFinite(fs) || !(freq == freq) || !math::IsFinite(gainDb))
         {
             SetUnity();
             return;
         }
         const double a = math::DecibelsToGain(gainDb);
-        const double wc = math::Tan(math::kPi * math::Clamp(freq, 5.0, fs * 0.45) / fs);
+        if (!math::IsFinite(a) || !(a > 0.0))
+        {
+            SetUnity();
+            return;
+        }
+        const double hi = fs * 0.45;
+        const double lo = math::Min(0.05, hi);
+        const double wc = math::Tan(math::kPi * math::Clamp(freq, lo, hi) / fs);
         const double sqrtA = math::Sqrt(a);
         const double denom = 1.0 + sqrtA * wc;
         b0 = (a + sqrtA * wc) / denom;
@@ -232,13 +239,20 @@ struct OnePoleSection
 
     void SetLowShelf(double fs, double freq, double gainDb) noexcept
     {
-        if (!(fs > 0.0))
+        if (!(fs > 0.0) || !math::IsFinite(fs) || !(freq == freq) || !math::IsFinite(gainDb))
         {
             SetUnity();
             return;
         }
         const double a = math::DecibelsToGain(gainDb);
-        const double wc = math::Tan(math::kPi * math::Clamp(freq, 5.0, fs * 0.45) / fs);
+        if (!math::IsFinite(a) || !(a > 0.0))
+        {
+            SetUnity();
+            return;
+        }
+        const double hi = fs * 0.45;
+        const double lo = math::Min(0.05, hi);
+        const double wc = math::Tan(math::kPi * math::Clamp(freq, lo, hi) / fs);
         const double sqrtA = math::Sqrt(a);
         const double denom = sqrtA + wc;
         b0 = (sqrtA + a * wc) / denom;
@@ -248,12 +262,14 @@ struct OnePoleSection
 
     void SetLowPass(double fs, double freq) noexcept
     {
-        if (!(fs > 0.0))
+        if (!(fs > 0.0) || !math::IsFinite(fs) || !(freq == freq))
         {
             SetUnity();
             return;
         }
-        const double wc = math::Tan(math::kPi * math::Clamp(freq, 5.0, fs * 0.45) / fs);
+        const double hi = fs * 0.45;
+        const double lo = math::Min(0.05, hi);
+        const double wc = math::Tan(math::kPi * math::Clamp(freq, lo, hi) / fs);
         const double d = 1.0 + wc;
         b0 = wc / d;
         b1 = b0;
@@ -262,12 +278,14 @@ struct OnePoleSection
 
     void SetHighPass(double fs, double freq) noexcept
     {
-        if (!(fs > 0.0))
+        if (!(fs > 0.0) || !math::IsFinite(fs) || !(freq == freq))
         {
             SetUnity();
             return;
         }
-        const double wc = math::Tan(math::kPi * math::Clamp(freq, 5.0, fs * 0.45) / fs);
+        const double hi = fs * 0.45;
+        const double lo = math::Min(0.05, hi);
+        const double wc = math::Tan(math::kPi * math::Clamp(freq, lo, hi) / fs);
         const double d = 1.0 + wc;
         b0 = 1.0 / d;
         b1 = -b0;
@@ -276,12 +294,15 @@ struct OnePoleSection
 
     void SetDcBlocker(double fs, double cutoffHz = 5.0) noexcept
     {
-        if (!(fs > 0.0))
+        if (!(fs > 0.0) || !math::IsFinite(fs) || !(cutoffHz > 0.0) || !math::IsFinite(cutoffHz))
         {
             SetUnity();
             return;
         }
-        const double r = math::Exp(-math::kTwoPi * cutoffHz / fs);
+        const double hi = fs * 0.45;
+        const double lo = math::Min(0.05, hi);
+        const double clampedHz = math::Clamp(cutoffHz, lo, hi);
+        const double r = math::Clamp(math::Exp(-math::kTwoPi * clampedHz / fs), 0.0, 1.0 - 1.0e-12);
         b0 = (1.0 + r) * 0.5;
         b1 = -b0;
         a1 = -r;
@@ -292,13 +313,17 @@ struct OnePoleSection
     // band that matters follows the analog curve closer when warped inside it.
     void SetPreEmphasisPoleZero(double fs, double fz, double fp, double warpHz = 0.0) noexcept
     {
-        if (!(fs > 0.0) || !(fz > 0.0) || !(fp > 0.0))
+        if (!(fs > 0.0) || !math::IsFinite(fs) || !(fz > 0.0) || !math::IsFinite(fz)
+            || !(fp > 0.0) || !math::IsFinite(fp))
         {
             SetUnity();
             return;
         }
-        const double f0 = warpHz > 0.0 ? warpHz : math::Sqrt(math::Max(1.0, fz) * math::Max(1.0, fp));
-        const double fClamped = math::Clamp(f0, 5.0, fs * 0.45);
+        const double f0 = (warpHz > 0.0 && math::IsFinite(warpHz))
+                        ? warpHz : math::Sqrt(math::Max(1.0, fz) * math::Max(1.0, fp));
+        const double hi = fs * 0.45;
+        const double lo = math::Min(0.05, hi);
+        const double fClamped = math::Clamp(f0, lo, hi);
         const double alpha = (math::kTwoPi * fClamped) / math::Tan(math::kPi * fClamped / fs);
         const double wz = math::kTwoPi * fz;
         const double wp = math::kTwoPi * fp;

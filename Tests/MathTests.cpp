@@ -2859,6 +2859,58 @@ void LfsrJumpChecks()
     }
 }
 
+void PowAndBuiltinsAdversarial()
+{
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const float fNan = std::numeric_limits<float>::quiet_NaN();
+    const float fInf = std::numeric_limits<float>::infinity();
+
+    // IEEE-754 Pow edge cases: Pow(0, NaN) -> NaN, Pow(1, +-Inf/NaN) -> 1.0, Pow(NaN, 0) -> 1.0.
+    CHECK(std::isnan(m::Pow(0.0, nan)));
+    CHECK(std::isnan(m::Pow(0.0, -nan)));
+    CHECK(m::Pow(0.0, 2.0) == 0.0);
+    CHECK(m::Pow(0.0, -2.0) == inf);
+    CHECK(m::Pow(0.0, inf) == 0.0);
+    CHECK(m::Pow(0.0, -inf) == inf);
+    CHECK(m::Pow(0.0, 0.0) == 1.0);
+    CHECK(m::Pow(1.0, inf) == 1.0);
+    CHECK(m::Pow(1.0, -inf) == 1.0);
+    CHECK(m::Pow(1.0, nan) == 1.0);
+    CHECK(m::Pow(nan, 0.0) == 1.0);
+    CHECK(m::Pow(inf, 0.0) == 1.0);
+    CHECK(m::Pow(2.0, inf) == inf);
+    CHECK(m::Pow(2.0, -inf) == 0.0);
+    CHECK(m::Pow(0.5, inf) == 0.0);
+    CHECK(m::Pow(0.5, -inf) == inf);
+    CHECK(std::isnan(m::Pow(2.0, nan)));
+    CHECK(std::isnan(m::Pow(nan, 2.0)));
+
+    // Double2::Pow edge cases must match scalar Pow lane-for-lane.
+    {
+        const m::Double2 r0 = m::Pow(m::Double2::Of(1.0, 0.0), m::Double2::Of(inf, nan));
+        CHECK(r0[0] == 1.0 && std::isnan(r0[1]));
+        const m::Double2 r1 = m::Pow(m::Double2::Of(1.0, 1.0), m::Double2::Of(-inf, nan));
+        CHECK(r1[0] == 1.0 && r1[1] == 1.0);
+        const m::Double2 r2 = m::Pow(m::Double2::Of(2.0, 0.5), m::Double2::Of(inf, inf));
+        CHECK(r2[0] == inf && r2[1] == 0.0);
+        const m::Double2 r3 = m::Pow(m::Double2::Of(0.0, 1.0), m::Double2::Of(-nan, -inf));
+        CHECK(std::isnan(r3[0]) && r3[1] == 1.0);
+        const m::Double2 r4 = m::Pow(m::Double2::Of(1.0, 2.5), m::Double2::Of(3.0, -1.5));
+        CHECK(r4[0] == 1.0 && std::fabs(r4[1] - m::Pow(2.5, -1.5)) < 1.0e-14);
+    }
+
+    // FlushTiny & NarrowAbove NaN / Inf / negative threshold parity.
+    CHECK(m::BitsOf(m::FlushTiny(nan, 1.0e-18)) == 0ull);
+    CHECK(m::FlushTiny(inf, 1.0e-18) == inf && m::FlushTiny(-inf, 1.0e-18) == -inf);
+    CHECK(m::NarrowAbove(nan, 1.0e-20f) == 0.0f);
+    CHECK(m::NarrowAbove(1.0, fNan) == 0.0f);
+    CHECK(m::NarrowAbove(inf, 1.0e-20f) == fInf);
+    CHECK(m::NarrowAbove(-inf, 1.0e-20f) == -fInf);
+    CHECK(m::NarrowAbove(inf, fInf) == 0.0f);
+    CHECK(m::NarrowAbove(0.25, -1.0f) == 0.25f);
+}
+
 } // namespace
 
 int main()
@@ -2888,5 +2940,6 @@ int main()
     MonotonicLerpAndLowestBit();
     VectorPowAndDecibelHelpers();
     LfsrJumpChecks();
+    PowAndBuiltinsAdversarial();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }

@@ -6369,5 +6369,156 @@ int main()
         CHECK(filters::SolveCompensatedIntonation(badAction, -1.0, kAxial, kPress, 21).openMetres == 0.0);
     }
 
+    // Wave 6 adversarial hardening: OnePoleSection sub-5 Hz stability & DcBlocker guards.
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        for (double fs : { 8000.0, 48000.0, 192000.0 })
+        {
+            filters::OnePoleSection lp1, lp5, hp1, hp5, ls1, ls5, hs1, hs5;
+            lp1.SetLowPass(fs, 1.0);
+            lp5.SetLowPass(fs, 5.0);
+            const double wc1 = std::tan(kPi * 1.0 / fs);
+            CHECK(std::fabs(lp1.b0 - wc1 / (1.0 + wc1)) < 1.0e-12);
+            CHECK(std::fabs(lp1.b0 - lp5.b0) > 1.0e-6);
+
+            hp1.SetHighPass(fs, 0.5);
+            hp5.SetHighPass(fs, 5.0);
+            const double wcHp = std::tan(kPi * 0.5 / fs);
+            CHECK(std::fabs(hp1.b0 - 1.0 / (1.0 + wcHp)) < 1.0e-12);
+            CHECK(std::fabs(hp1.b0 - hp5.b0) > 1.0e-6);
+
+            ls1.SetLowShelf(fs, 1.0, 6.0);
+            ls5.SetLowShelf(fs, 5.0, 6.0);
+            CHECK(std::fabs(ls1.a1 - ls5.a1) > 1.0e-6);
+
+            hs1.SetHighShelf(fs, 1.0, -6.0);
+            hs5.SetHighShelf(fs, 5.0, -6.0);
+            CHECK(std::fabs(hs1.a1 - hs5.a1) > 1.0e-6);
+
+            // SetDcBlocker: invalid / non-positive / non-finite cutoffs must remain strictly stable (|a1| < 1).
+            for (double badHz : { 0.0, -5.0, -1.0e-6, nan, inf, -inf })
+            {
+                filters::OnePoleSection dc;
+                dc.SetDcBlocker(fs, badHz);
+                CHECK(std::isfinite(dc.b0) && std::isfinite(dc.b1) && std::isfinite(dc.a1));
+                CHECK(std::fabs(dc.a1) < 1.0);
+            }
+            filters::OnePoleSection dcValid;
+            dcValid.SetDcBlocker(fs, 2.0);
+            const double expectedR = std::exp(-2.0 * kPi * 2.0 / fs);
+            CHECK(std::fabs(-dcValid.a1 - expectedR) < 1.0e-12);
+            CHECK(dcValid.a1 > -1.0 && dcValid.a1 <= 0.0);
+
+            // Non-finite parameters fall back cleanly to finite unity.
+            filters::OnePoleSection bad;
+            bad.SetLowPass(fs, nan);
+            CHECK(bad.b0 == 1.0 && bad.b1 == 0.0 && bad.a1 == 0.0);
+            bad.SetHighPass(nan, 100.0);
+            CHECK(bad.b0 == 1.0 && bad.b1 == 0.0 && bad.a1 == 0.0);
+            bad.SetLowShelf(fs, 100.0, nan);
+            CHECK(bad.b0 == 1.0 && bad.b1 == 0.0 && bad.a1 == 0.0);
+            bad.SetHighShelf(fs, 100.0, inf);
+            CHECK(bad.b0 == 1.0 && bad.b1 == 0.0 && bad.a1 == 0.0);
+            bad.SetPreEmphasisPoleZero(fs, nan, 1000.0);
+            CHECK(bad.b0 == 1.0 && bad.b1 == 0.0 && bad.a1 == 0.0);
+        }
+    }
+
+    // Wave 6 adversarial hardening: OtaSvfNetwork Set* before Configure() & NaN/Inf recovery.
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+
+        // 1. SetResonance / SetDamping before Configure() must not divide by zero or produce NaN.
+        filters::OtaSvfNetwork preNet;
+        preNet.SetResonance(0.5);
+        CHECK(std::isfinite(preNet.damping) && std::isfinite(preNet.qBand) && std::isfinite(preNet.effectiveDamping));
+        preNet.SetResonance(nan);
+        CHECK(std::isfinite(preNet.damping) && std::isfinite(preNet.qBand) && std::isfinite(preNet.effectiveDamping));
+        preNet.SetDamping(0.4);
+        CHECK(std::isfinite(preNet.damping) && std::isfinite(preNet.qBand) && std::isfinite(preNet.effectiveDamping));
+        preNet.SetDamping(nan);
+        CHECK(std::isfinite(preNet.damping) && std::isfinite(preNet.qBand) && std::isfinite(preNet.effectiveDamping));
+
+        // Unconfigured network processing must return finite zero without poisoning state.
+        filters::OtaSvf unconfA, unconfB;
+        const auto uo = unconfA.ProcessOutputs(0.5, 1000.0, preNet);
+        CHECK(std::isfinite(uo.high) && std::isfinite(uo.band) && std::isfinite(uo.low) && std::isfinite(uo.lowDecramped));
+        double pOut0 = 1.0, pOut1 = 1.0;
+        filters::OtaSvf::ProcessPair(unconfA, unconfB, 0.5, -0.5, 1000.0, 2000.0, false, preNet, pOut0, pOut1);
+        CHECK(std::isfinite(pOut0) && std::isfinite(pOut1));
+
+        // Re-configuring after pre-Configure SetResonance must recompute network terms cleanly.
+        preNet.SetResonance(0.75);
+        preNet.Configure(48000.0);
+        preNet.SetResonance(0.75);
+        filters::OtaSvfNetwork refNet;
+        refNet.Configure(48000.0);
+        refNet.SetResonance(0.75);
+        CHECK(preNet.damping == refNet.damping && preNet.qBand == refNet.qBand
+              && preNet.effectiveDamping == refNet.effectiveDamping);
+
+        // 2. Single NaN / +-Inf / hot-spike injection into ProcessOutputs, ProcessPair, ProcessQuad
+        //    followed by clean audio at 8 kHz and 192 kHz must recover to strictly finite output.
+        for (double fs : { 8000.0, 48000.0, 192000.0 })
+        {
+            filters::OtaSvfNetwork net;
+            net.Configure(fs);
+            net.SetResonance(0.8);
+
+            // Scalar ProcessOutputs recovery + Reset() bit-equivalence.
+            filters::OtaSvf f, fresh;
+            (void)f.ProcessOutputs(nan, 1000.0, net);
+            (void)f.ProcessOutputs(inf, nan, net);
+            (void)f.ProcessOutputs(-inf, inf, net);
+            for (int n = 0; n < 512; ++n)
+            {
+                const double x = 0.5 * std::sin(2.0 * kPi * 440.0 * n / fs);
+                const auto o = f.ProcessOutputs(x, 1200.0, net);
+                CHECK(std::isfinite(o.high) && std::isfinite(o.band) && std::isfinite(o.low) && std::isfinite(o.lowDecramped));
+            }
+            f.Reset();
+            for (int n = 0; n < 64; ++n)
+            {
+                const double x = 0.4 * std::sin(2.0 * kPi * 330.0 * n / fs);
+                const auto o1 = f.ProcessOutputs(x, 900.0, net);
+                const auto o2 = fresh.ProcessOutputs(x, 900.0, net);
+                CHECK(o1.lowDecramped == o2.lowDecramped && o1.high == o2.high);
+            }
+
+            // ProcessPair recovery.
+            filters::OtaSvf pa, pb;
+            double o0 = 0.0, o1 = 0.0;
+            filters::OtaSvf::ProcessPair(pa, pb, nan, inf, 1000.0, nan, false, net, o0, o1);
+            CHECK(std::isfinite(o0) && std::isfinite(o1));
+            for (int n = 0; n < 256; ++n)
+            {
+                const double x = 0.5 * std::sin(2.0 * kPi * 500.0 * n / fs);
+                filters::OtaSvf::ProcessPair(pa, pb, x, -x, 1500.0, 2000.0, false, net, o0, o1);
+                CHECK(std::isfinite(o0) && std::isfinite(o1));
+            }
+
+            // ProcessQuad recovery.
+            filters::OtaSvf q[4];
+            filters::OtaSvf* const qPtrs[4] { &q[0], &q[1], &q[2], &q[3] };
+            const double badSrc[4] { nan, inf, -inf, 0.5 };
+            const double badFreq[4] { 1000.0, nan, 1500.0, inf };
+            double qOut[4] {};
+            filters::OtaSvf::ProcessQuad(qPtrs, badSrc, badFreq, false, net, qOut);
+            for (int k = 0; k < 4; ++k)
+                CHECK(std::isfinite(qOut[k]));
+            for (int n = 0; n < 128; ++n)
+            {
+                const double s = 0.4 * std::sin(2.0 * kPi * 400.0 * n / fs);
+                const double src[4] { s, -s, 0.5 * s, -0.5 * s };
+                const double freq[4] { 1000.0, 1200.0, 1400.0, 1600.0 };
+                filters::OtaSvf::ProcessQuad(qPtrs, src, freq, false, net, qOut);
+                for (int k = 0; k < 4; ++k)
+                    CHECK(std::isfinite(qOut[k]));
+            }
+        }
+    }
+
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");
 }

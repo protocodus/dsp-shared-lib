@@ -367,10 +367,14 @@ inline double Log1p(double u) noexcept
 // every x, infinity and NaN included, as in C.
 inline double Pow(double x, double y) noexcept
 {
-    if (y == 0.0)
+    if (y == 0.0 || x == 1.0)
         return 1.0;
     if (x == 0.0)
-        return y > 0.0 ? 0.0 : (y == 0.0 ? 1.0 : detail::kInfinity);
+    {
+        if (y != y)
+            return y;
+        return y > 0.0 ? 0.0 : detail::kInfinity;
+    }
     return Exp2(y * Log2(x));
 }
 

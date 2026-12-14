@@ -51,25 +51,40 @@ struct OtaSvfNetwork
                    double feedResistance = kDefaultFeedResistance) noexcept
     {
         fs = sampleRate > 0.0 && math::IsFinite(sampleRate) ? sampleRate : 48000.0;
-        conductance = sourceConductance + kFeedbackConductance;
-        referenceConductance = referenceSourceConductance + kFeedbackConductance;
-        ratio = sourceConductance / conductance;
+        const double safeSourceG = math::IsFinite(sourceConductance) && sourceConductance >= 0.0
+                                 ? sourceConductance : kDefaultSourceConductance;
+        const double safeRefG = math::IsFinite(referenceSourceConductance) && referenceSourceConductance >= 0.0
+                              ? referenceSourceConductance : kDefaultSourceConductance;
+        conductance = safeSourceG + kFeedbackConductance;
+        referenceConductance = safeRefG + kFeedbackConductance;
+        ratio = safeSourceG / conductance;
         qBlend = conductance / (conductance + 2.0 * fs * kFeedbackCapacitance);
-        sourceBlend = sourceConductance / (sourceConductance + 2.0 * fs * kSourceCapacitance);
+        sourceBlend = safeSourceG / (safeSourceG + 2.0 * fs * kSourceCapacitance);
         divisor = 1.0 - qBlend * ratio * sourceBlend;
-        const bool hasFeed = integratorCapacitance > 0.0 && feedResistance > 0.0;
+        const bool hasFeed = math::IsFinite(integratorCapacitance) && integratorCapacitance > 0.0
+                          && math::IsFinite(feedResistance) && feedResistance > 0.0;
         linear = hasFeed ? (1.0 / (2.0 * fs * integratorCapacitance * feedResistance)) : 0.0;
         frequencyFloor = hasFeed ? (1.0 / (math::kTwoPi * integratorCapacitance * feedResistance)) : 0.0;
-        sourceInput = conductance / (sourceConductance + 2.0 * fs * kSourceCapacitance);
+        sourceInput = conductance / (safeSourceG + 2.0 * fs * kSourceCapacitance);
         resonanceReady = false;
     }
 
     // Normalized resonance in [0, 1]: d = 2 * 10^(-resonance), matching Q = 0.5..5.
     void SetResonance(double value) noexcept
     {
-        const double clamped = math::Clamp(value, 0.0, 1.0);
+        const double safeValue = math::IsFinite(value) ? value : 0.0;
+        const double clamped = math::Clamp(safeValue, 0.0, 1.0);
         if (resonanceReady && clamped == resonance)
             return;
+        if (!(conductance > 0.0) || !(divisor > 0.0))
+        {
+            damping = 2.0 * math::Exp10(-clamped);
+            qBand = 0.0;
+            effectiveDamping = damping;
+            resonance = clamped;
+            resonanceReady = false;
+            return;
+        }
         damping = 2.0 * math::Exp10(-clamped) * referenceConductance / conductance;
         qBand = qBlend * (2.0 - damping - 2.0 * ratio * sourceBlend) / divisor;
         effectiveDamping = (2.0 * (1.0 - qBlend) + qBlend * damping) / divisor;
@@ -80,7 +95,17 @@ struct OtaSvfNetwork
     // Direct damping (1/Q) control for general SVF usage.
     void SetDamping(double dampingValue) noexcept
     {
-        const double d = math::Max(1.0e-4, dampingValue);
+        const double safeD = math::IsFinite(dampingValue) ? dampingValue : 2.0;
+        const double d = math::Max(safeD, 1.0e-4);
+        if (!(conductance > 0.0) || !(divisor > 0.0))
+        {
+            damping = d;
+            qBand = 0.0;
+            effectiveDamping = d;
+            resonance = -math::Log10(math::Clamp(0.5 * d, 0.05, 1.0));
+            resonanceReady = false;
+            return;
+        }
         damping = d * referenceConductance / conductance;
         qBand = qBlend * (2.0 - damping - 2.0 * ratio * sourceBlend) / divisor;
         effectiveDamping = (2.0 * (1.0 - qBlend) + qBlend * damping) / divisor;
@@ -138,7 +163,13 @@ struct OtaSvf
 
     double NonlinearGain(double frequency, const OtaSvfNetwork& network) noexcept
     {
-        const double cutoff = math::Clamp(frequency, 0.0, kPrewarpCeiling * network.fs);
+        if (!(network.fs > 0.0) || !math::IsFinite(network.fs))
+        {
+            cachedDecramp = 0.0;
+            return 0.0;
+        }
+        const double safeFreq = frequency == frequency ? frequency : 0.0;
+        const double cutoff = math::Clamp(safeFreq, 0.0, kPrewarpCeiling * network.fs);
         if (cutoff != cachedCutoff || network.fs != cachedRate || network.damping != cachedDamping)
         {
             const double knee = kPrewarpKnee * network.fs;
@@ -163,6 +194,13 @@ struct OtaSvf
 
     OtaSvfOutputs ProcessOutputs(double sourceVoltage, double frequency, const OtaSvfNetwork& network) noexcept
     {
+        if (!(network.fs > 0.0) || !math::IsFinite(network.fs) || !(network.divisor > 0.0))
+            return {};
+        if (!math::IsFinite(sourceVoltage))
+            sourceVoltage = 0.0;
+        if (!(frequency == frequency))
+            frequency = 0.0;
+
         const double ratio = network.ratio;
         const double qBlend = network.qBlend;
         const double sourceBlend = network.sourceBlend;
@@ -205,10 +243,21 @@ struct OtaSvf
         const double z = qConstant + network.qBand * b;
         const double h = z - 2.0 * b - l;
         const double y = (1.0 - sourceBlend) * sy + sourceBlend * (-z + 2.0 * b) + network.sourceInput * input;
-        sb = 2.0 * b - sb;
-        sl = 2.0 * l - sl;
-        sz = 2.0 * z - sz;
-        sy = 2.0 * y - sy;
+        const double nextSb = 2.0 * b - sb;
+        const double nextSl = 2.0 * l - sl;
+        const double nextSz = 2.0 * z - sz;
+        const double nextSy = 2.0 * y - sy;
+        if (!math::IsFinite(b) || !math::IsFinite(l) || !math::IsFinite(h)
+            || !math::IsFinite(nextSb) || !math::IsFinite(nextSl)
+            || !math::IsFinite(nextSz) || !math::IsFinite(nextSy))
+        {
+            Reset();
+            return {};
+        }
+        sb = nextSb;
+        sl = nextSl;
+        sz = nextSz;
+        sy = nextSy;
         previousB = b;
         return { h, b, l, l - decramp * h };
     }
@@ -237,6 +286,20 @@ struct OtaSvf
                             bool highPass, const OtaSvfNetwork& network,
                             double& firstOut, double& secondOut) noexcept
     {
+        if (!(network.fs > 0.0) || !math::IsFinite(network.fs) || !(network.divisor > 0.0))
+        {
+            firstOut = 0.0;
+            secondOut = 0.0;
+            return;
+        }
+        if (!math::IsFinite(firstSource))
+            firstSource = 0.0;
+        if (!math::IsFinite(secondSource))
+            secondSource = 0.0;
+        if (!(firstFrequency == firstFrequency))
+            firstFrequency = 0.0;
+        if (!(secondFrequency == secondFrequency))
+            secondFrequency = 0.0;
         if (firstFrequency <= network.frequencyFloor || secondFrequency <= network.frequencyFloor)
         {
             firstOut = first.Process(firstSource, firstFrequency, highPass, network);
@@ -329,20 +392,37 @@ struct OtaSvf
         const math::Double2 nextSl = 2.0 * l - sl;
         const math::Double2 nextSz = 2.0 * z - sz;
         const math::Double2 nextSy = 2.0 * y - sy;
-        first.sb = nextSb[0];
-        second.sb = nextSb[1];
-        first.sl = nextSl[0];
-        second.sl = nextSl[1];
-        first.sz = nextSz[0];
-        second.sz = nextSz[1];
-        first.sy = nextSy[0];
-        second.sy = nextSy[1];
-        first.previousB = b[0];
-        second.previousB = b[1];
-
         const math::Double2 out = highPass ? h : (l - decramp * h);
-        firstOut = out[0];
-        secondOut = out[1];
+        if (!math::IsFinite(nextSb[0]) || !math::IsFinite(nextSl[0])
+            || !math::IsFinite(nextSz[0]) || !math::IsFinite(nextSy[0]) || !math::IsFinite(out[0]))
+        {
+            first.Reset();
+            firstOut = 0.0;
+        }
+        else
+        {
+            first.sb = nextSb[0];
+            first.sl = nextSl[0];
+            first.sz = nextSz[0];
+            first.sy = nextSy[0];
+            first.previousB = b[0];
+            firstOut = out[0];
+        }
+        if (!math::IsFinite(nextSb[1]) || !math::IsFinite(nextSl[1])
+            || !math::IsFinite(nextSz[1]) || !math::IsFinite(nextSy[1]) || !math::IsFinite(out[1]))
+        {
+            second.Reset();
+            secondOut = 0.0;
+        }
+        else
+        {
+            second.sb = nextSb[1];
+            second.sl = nextSl[1];
+            second.sz = nextSz[1];
+            second.sy = nextSy[1];
+            second.previousB = b[1];
+            secondOut = out[1];
+        }
     }
 
     static math::Double2 ProcessPair(OtaSvf& first, OtaSvf& second,
@@ -365,15 +445,27 @@ struct OtaSvf
                             const OtaSvfNetwork& network,
                             double* out) noexcept
     {
-        const bool low0 = frequency[0] <= network.frequencyFloor || frequency[1] <= network.frequencyFloor;
-        const bool low1 = frequency[2] <= network.frequencyFloor || frequency[3] <= network.frequencyFloor;
+        if (!(network.fs > 0.0) || !math::IsFinite(network.fs) || !(network.divisor > 0.0))
+        {
+            out[0] = out[1] = out[2] = out[3] = 0.0;
+            return;
+        }
+        double safeSource[4];
+        double safeFreq[4];
+        for (int i = 0; i < 4; ++i)
+        {
+            safeSource[i] = math::IsFinite(source[i]) ? source[i] : 0.0;
+            safeFreq[i] = (frequency[i] == frequency[i]) ? frequency[i] : 0.0;
+        }
+        const bool low0 = safeFreq[0] <= network.frequencyFloor || safeFreq[1] <= network.frequencyFloor;
+        const bool low1 = safeFreq[2] <= network.frequencyFloor || safeFreq[3] <= network.frequencyFloor;
         if (low0 || low1)
         {
             auto runActivePair = [&](int offset) noexcept {
                 PairSolve p;
                 BeginPair(p, *filters[offset], *filters[offset + 1],
-                          source[offset], source[offset + 1],
-                          frequency[offset], frequency[offset + 1], network);
+                          safeSource[offset], safeSource[offset + 1],
+                          safeFreq[offset], safeFreq[offset + 1], network);
                 const double effectiveDamping = network.effectiveDamping;
                 const double linear = network.linear;
                 do
@@ -383,12 +475,12 @@ struct OtaSvf
                 EndPairEstrin(p, highPass, network, out[offset], out[offset + 1]);
             };
             if (low0)
-                ProcessPair(*filters[0], *filters[1], source[0], source[1], frequency[0], frequency[1],
+                ProcessPair(*filters[0], *filters[1], safeSource[0], safeSource[1], safeFreq[0], safeFreq[1],
                             highPass, network, out[0], out[1]);
             else
                 runActivePair(0);
             if (low1)
-                ProcessPair(*filters[2], *filters[3], source[2], source[3], frequency[2], frequency[3],
+                ProcessPair(*filters[2], *filters[3], safeSource[2], safeSource[3], safeFreq[2], safeFreq[3],
                             highPass, network, out[2], out[3]);
             else
                 runActivePair(2);
@@ -396,8 +488,8 @@ struct OtaSvf
         }
         PairSolve x;
         PairSolve y;
-        BeginPair(x, *filters[0], *filters[1], source[0], source[1], frequency[0], frequency[1], network);
-        BeginPair(y, *filters[2], *filters[3], source[2], source[3], frequency[2], frequency[3], network);
+        BeginPair(x, *filters[0], *filters[1], safeSource[0], safeSource[1], safeFreq[0], safeFreq[1], network);
+        BeginPair(y, *filters[2], *filters[3], safeSource[2], safeSource[3], safeFreq[2], safeFreq[3], network);
         const double effectiveDamping = network.effectiveDamping;
         const double linear = network.linear;
         do
@@ -553,19 +645,37 @@ private:
         const math::Double2 nextSl = vTwo * l - p.sl;
         const math::Double2 nextSz = vTwo * z - p.sz;
         const math::Double2 nextSy = vTwo * y - p.sy;
-        first.sb = nextSb[0];
-        second.sb = nextSb[1];
-        first.sl = nextSl[0];
-        second.sl = nextSl[1];
-        first.sz = nextSz[0];
-        second.sz = nextSz[1];
-        first.sy = nextSy[0];
-        second.sy = nextSy[1];
-        first.previousB = b[0];
-        second.previousB = b[1];
         const math::Double2 out = highPass ? h : math::MulSub(l, p.decramp, h);
-        firstOut = out[0];
-        secondOut = out[1];
+        if (!math::IsFinite(nextSb[0]) || !math::IsFinite(nextSl[0])
+            || !math::IsFinite(nextSz[0]) || !math::IsFinite(nextSy[0]) || !math::IsFinite(out[0]))
+        {
+            first.Reset();
+            firstOut = 0.0;
+        }
+        else
+        {
+            first.sb = nextSb[0];
+            first.sl = nextSl[0];
+            first.sz = nextSz[0];
+            first.sy = nextSy[0];
+            first.previousB = b[0];
+            firstOut = out[0];
+        }
+        if (!math::IsFinite(nextSb[1]) || !math::IsFinite(nextSl[1])
+            || !math::IsFinite(nextSz[1]) || !math::IsFinite(nextSy[1]) || !math::IsFinite(out[1]))
+        {
+            second.Reset();
+            secondOut = 0.0;
+        }
+        else
+        {
+            second.sb = nextSb[1];
+            second.sl = nextSl[1];
+            second.sz = nextSz[1];
+            second.sy = nextSy[1];
+            second.previousB = b[1];
+            secondOut = out[1];
+        }
     }
 
     double SettledLow(double b, double tanhArgument, double tanhValue,

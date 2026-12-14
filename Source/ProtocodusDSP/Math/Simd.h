@@ -1530,8 +1530,8 @@ inline Double2 Exp2Fast(Double2 y) noexcept
 
 inline Double2 Pow(Double2 x, Double2 y) noexcept
 {
-    if (x.v[0] > 0.0 && x.v[0] < detail::kInfinity && y.v[0] != 0.0
-        && x.v[1] > 0.0 && x.v[1] < detail::kInfinity && y.v[1] != 0.0)
+    if (x.v[0] > 0.0 && x.v[0] < detail::kInfinity && IsFinite(y.v[0]) && y.v[0] != 0.0
+        && x.v[1] > 0.0 && x.v[1] < detail::kInfinity && IsFinite(y.v[1]) && y.v[1] != 0.0)
     {
         return Exp2(y * Log2(x));
     }
