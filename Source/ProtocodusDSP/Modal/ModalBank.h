@@ -536,7 +536,7 @@ private:
             silent_ = false;
         }
 
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUS_DSP_SCALAR_LANES)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUSDSP_SCALAR_LANES)
         if constexpr (Lanes == 8)
         {
             if (useAvx2Fma_)
@@ -815,7 +815,7 @@ private:
         }
     }
 
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUS_DSP_SCALAR_LANES)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUSDSP_SCALAR_LANES)
     template <bool Precise, bool QuadOutputs>
     __attribute__((target("avx2,fma"))) void StepAvx2(const double* force, double& outLeft, double& outRight,
                                                       double& outLeftQuad, double& outRightQuad,

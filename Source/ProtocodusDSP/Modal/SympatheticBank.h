@@ -78,6 +78,10 @@ public:
         double outputGain = 1.0;
         double backGain = 0.0;
         double endGain = 0.0;
+        // When true, drives along the real axis (lag = -1 + 0i, matching Keyra's
+        // duplex-scale slots) instead of the complex pole lag z_p / (1 - z_p).
+        // Preserved across RetuneSlot().
+        bool realAxisDrive = false;
     };
 
     SympatheticBank() noexcept { ClearAll(); }
@@ -93,7 +97,9 @@ public:
             inGain_[r] = math::Float4::Splat(0.0f);
             outGain_[r] = math::Float4::Splat(0.0f);
             endGain_[r] = math::Float4::Splat(0.0f);
+            duplexDrive_[r] = math::Float4::Splat(0.0f);
             flushMin_[r] = math::Float4::Splat(1.0e-18f);
+            realAxisMask_[r] = 0u;
         }
         groupActive_.fill(false);
         activeGroupCount_ = 0;
@@ -143,6 +149,11 @@ public:
         double ti = 0.0;
         double lr = 0.0;
         double li = 0.0;
+        const std::uint8_t laneBit = static_cast<std::uint8_t>(1u << lane);
+        if (params.realAxisDrive)
+            realAxisMask_[row] = static_cast<std::uint8_t>(realAxisMask_[row] | laneBit);
+        else
+            realAxisMask_[row] = static_cast<std::uint8_t>(realAxisMask_[row] & ~laneBit);
         if (hz > 0.0)
         {
             const double r = math::Exp(-6.907755278982137 / (t60 * fs));
@@ -152,7 +163,15 @@ public:
             math::SinCos(w, s, c);
             tr = r * c;
             ti = r * s;
-            ComputeComplexPoleLag(tr, ti, lr, li);
+            if (params.realAxisDrive)
+            {
+                lr = -1.0;
+                li = 0.0;
+            }
+            else
+            {
+                ComputeComplexPoleLag(tr, ti, lr, li);
+            }
         }
 
         RowCoeff& cf = coeffs_[row];
@@ -167,6 +186,7 @@ public:
         SetLane(inGain_[row], lane, static_cast<float>(inG));
         SetLane(outGain_[row], lane, static_cast<float>(outG));
         SetLane(endGain_[row], lane, static_cast<float>(endG));
+        SetLane(duplexDrive_[row], lane, (hz > 0.0) ? static_cast<float>(inG * outG) : 0.0f);
         SetLane(flushMin_[row], lane, static_cast<float>(1.0e-18 * math::Abs(outG)));
     }
 
@@ -195,6 +215,7 @@ public:
         double ti = 0.0;
         double lr = 0.0;
         double li = 0.0;
+        const bool realAxis = (realAxisMask_[row] & static_cast<std::uint8_t>(1u << lane)) != 0u;
         if (hz > 0.0)
         {
             const double r = math::Exp(-6.907755278982137 / (t60 * fs));
@@ -204,7 +225,15 @@ public:
             math::SinCos(w, s, c);
             tr = r * c;
             ti = r * s;
-            ComputeComplexPoleLag(tr, ti, lr, li);
+            if (realAxis)
+            {
+                lr = -1.0;
+                li = 0.0;
+            }
+            else
+            {
+                ComputeComplexPoleLag(tr, ti, lr, li);
+            }
         }
 
         const double inG = static_cast<double>(inGain_[row][lane]);
@@ -218,6 +247,7 @@ public:
         SetLane(cf.lagInIm, lane, static_cast<float>(li * inG * outG));
         SetLane(ec.re, lane, static_cast<float>(lr * endG * outG));
         SetLane(ec.im, lane, static_cast<float>(li * endG * outG));
+        SetLane(duplexDrive_[row], lane, (hz > 0.0) ? static_cast<float>(inG * outG) : 0.0f);
     }
 
     // Directly inject complex phasor amplitude (scaled by outputGain internally)
@@ -371,8 +401,10 @@ public:
         EnsureGroupEpoch(group);
 
         const std::size_t endSlot = math::Min(firstSlot + count, SlotsPerGroup);
-        RowState* stRow = states_.data() + group * SlotsPerGroup;
-        const RowCoeff* cfRow = coeffs_.data() + group * SlotsPerGroup;
+        const std::size_t base = group * SlotsPerGroup;
+        RowState* stRow = states_.data() + base;
+        const RowCoeff* cfRow = coeffs_.data() + base;
+        const math::Float4* dupRow = duplexDrive_.data() + base;
         const math::Float4 safeDrive = Sanitize4(duplexDrive);
 
         math::Float4 sum0 = math::Float4::Splat(0.0f);
@@ -381,7 +413,9 @@ public:
         {
             RowState& m = stRow[r];
             const RowCoeff& c = cfRow[r];
-            const math::Float4 re = math::MulSub(math::MulSub(c.turnRe * m.re, c.turnIm, m.im), c.lagInRe, safeDrive);
+            // Real-axis duplex excitation: matches Keyra's bankLagRe = -1.f,
+            // injecting -(-inG * outG) * drive = +(inG * outG) * drive on re.
+            const math::Float4 re = math::MulAdd(math::MulSub(c.turnRe * m.re, c.turnIm, m.im), dupRow[r], safeDrive);
             const math::Float4 im = math::MulAdd(c.turnIm * m.re, c.turnRe, m.im);
             m.re = re;
             m.im = im;
@@ -456,7 +490,9 @@ private:
     std::array<math::Float4, kTotalRows> inGain_ {};
     std::array<math::Float4, kTotalRows> outGain_ {};
     std::array<math::Float4, kTotalRows> endGain_ {};
+    std::array<math::Float4, kTotalRows> duplexDrive_ {};
     std::array<math::Float4, kTotalRows> flushMin_ {};
+    std::array<std::uint8_t, kTotalRows> realAxisMask_ {};
     std::array<std::uint32_t, MaxGroups> groupEpoch_ {};
     std::array<bool, MaxGroups> groupActive_ {};
     std::size_t activeGroupCount_ = 0;

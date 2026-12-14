@@ -984,6 +984,51 @@ void PickupNetworkResponseAndBackgroundTracking()
             CHECK(std::fabs(mag - 0.70710678) < 0.02);
         CHECK(std::isfinite(cover.Process(std::numeric_limits<double>::quiet_NaN())));
     }
+
+    // 4. PickupNetwork edge cases: NaN/Inf sanitization, all coils disconnected, mid-note switch continuity.
+    {
+        SwitchBusPickupNetwork<3, 2> swNet;
+        SwitchBusPickupNetwork<3, 2>::Configuration swCfg {};
+        swCfg.coilConnected = { true, false, false };
+        swCfg.toneConnected = { true, false };
+        swCfg.volumeRotation = 1.0;
+        CHECK(swNet.Prepare(48000.0, swCfg));
+        for (int i = 0; i < 200; ++i)
+        {
+            const double e = std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / 48000.0);
+            const double emf[3] = { e, e, e };
+            CHECK(std::isfinite(swNet.Process(emf)));
+        }
+        // Switch mid-note to neck+middle without spikes or non-finite output.
+        swCfg.coilConnected = { true, true, false };
+        CHECK(swNet.Configure(swCfg));
+        for (int i = 200; i < 400; ++i)
+        {
+            const double e = std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / 48000.0);
+            const double emf[3] = { e, e, e };
+            const double y = swNet.Process(emf);
+            CHECK(std::isfinite(y) && std::fabs(y) < 10.0);
+        }
+        // All coils disconnected: 0.1 uF tone cap + cable decay cleanly to silence (tau ~ 45 ms).
+        swCfg.coilConnected = { false, false, false };
+        CHECK(swNet.Configure(swCfg));
+        double yMute = 0.0;
+        for (int i = 0; i < 30000; ++i)
+        {
+            const double emf[3] = { 1.0, 1.0, 1.0 };
+            yMute = swNet.Process(emf);
+        }
+        CHECK(std::isfinite(yMute) && std::fabs(yMute) < 1.0e-6);
+        // NaN/Inf inputs stay finite.
+        swCfg.coilConnected = { true, false, false };
+        CHECK(swNet.Configure(swCfg));
+        const double badEmf[3] = {
+            std::numeric_limits<double>::quiet_NaN(),
+            std::numeric_limits<double>::infinity(),
+            -std::numeric_limits<double>::infinity()
+        };
+        CHECK(std::isfinite(swNet.Process(badEmf)));
+    }
 }
 
 void PiezoChargeAmpExactResponseAndOverload()
@@ -1058,6 +1103,22 @@ void PiezoChargeAmpExactResponseAndOverload()
         amp.Reset();
         amp.FlushTiny();
         CHECK(amp.HasNoSubnormalState());
+
+        // Slew-rate overload (below +/-14 V rail) enforces |dv/dt| <= slewRate and recovers cleanly.
+        ReferenceChargeAmp::Components slewParts = parts;
+        slewParts.slewVoltsPerSecond = 2.0e4; // 20 V/ms -> 0.417 V/sample at 48 kHz
+        CHECK(amp.Configure(48000.0, patch, slewParts));
+        const double maxStep = slewParts.slewVoltsPerSecond / 48000.0;
+        // 4 uC step would jump to -4 V without slew limit (< 14 V rail), hitting slew cap instead.
+        const double ySlew0 = amp.ProcessCharge(4.0e-6);
+        CHECK(std::isfinite(ySlew0));
+        CHECK(std::fabs(ySlew0) <= maxStep + 1.0e-9);
+        CHECK(std::fabs(ySlew0) >= maxStep * 0.99);
+        // Release charge and confirm smooth recovery back to 0.
+        double yRec = ySlew0;
+        for (int i = 0; i < 20000; ++i)
+            yRec = amp.ProcessCharge(0.0);
+        CHECK(std::isfinite(yRec) && std::fabs(yRec) < 1.0e-3);
     }
 }
 

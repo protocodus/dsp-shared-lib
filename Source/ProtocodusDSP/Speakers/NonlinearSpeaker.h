@@ -253,13 +253,19 @@ public:
 
     math::Double2 ProcessSample(math::Double2 input, math::Double2 coneDisplacement) noexcept
     {
+        const math::Double2 safeIn = math::Double2::Of(
+            math::IsFinite(input[0]) ? input[0] : 0.0,
+            math::IsFinite(input[1]) ? input[1] : 0.0);
+        const math::Double2 safeDisp = math::Double2::Of(
+            math::IsFinite(coneDisplacement[0]) ? coneDisplacement[0] : 0.0,
+            math::IsFinite(coneDisplacement[1]) ? coneDisplacement[1] : 0.0);
         const math::Double2 one = math::Double2::Splat(1.0);
         const math::Double2 d = math::Clamp(
-            math::Double2::Splat(0.5) - math::Double2::Splat(coeff_) * coneDisplacement,
+            math::Double2::Splat(0.5) - math::Double2::Splat(coeff_) * safeDisp,
             math::Double2::Splat(0.12),
             math::Double2::Splat(0.88));
         const math::Double2 a = (one - d) / (one + d);
-        math::Double2 out = input;
+        math::Double2 out = safeIn;
         for (int s = 0; s < stages_; ++s)
         {
             const math::Double2 y = a * (out - y_[s]) + x_[s];
@@ -327,11 +333,11 @@ public:
 
     math::Double2 ProcessSample(math::Double2 input) noexcept
     {
-        if (leanFactor_ <= 0.0)
-            return input;
         const math::Double2 safeIn = math::Double2::Of(
             math::IsFinite(input[0]) ? input[0] : 0.0,
             math::IsFinite(input[1]) ? input[1] : 0.0);
+        if (leanFactor_ <= 0.0)
+            return safeIn;
         const math::Double2 rawSlope = (safeIn - prev_) * math::Double2::Splat(leanFactor_);
         const math::Double2 slope = rawSlope / (math::Double2::Splat(1.0)
             + math::Abs(rawSlope) * math::Double2::Splat(invShock_));

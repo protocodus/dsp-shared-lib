@@ -1209,6 +1209,18 @@ void FretboardAdmittanceCachedMatchesContinuousAndDelay()
     cached.Move(badPush, outV);
     for (int s = 0; s < 4; ++s)
         CHECK(std::isfinite(outV[s]));
+
+    // Low sample-rate floor clamped to 8 kHz so fallback hz = 200 stays stable.
+    FretboardAdmittance<4, 4> lowFsNeck;
+    lowFsNeck.Prepare(100.0, specs);
+    for (int i = 0; i < 64; ++i)
+    {
+        lowFsNeck.BeginContinuous();
+        lowFsNeck.Arrive(ports[0], z[0], (i == 0) ? 1.0f : 0.0f);
+        lowFsNeck.MoveContinuous();
+    }
+    const float vLow = lowFsNeck.VelocityAt(ports[0]);
+    CHECK(std::isfinite(vLow) && std::fabs(vLow) < 10.0f);
 }
 
 void SympatheticBankCoastActiveDuplexAndRetune()
@@ -1295,6 +1307,62 @@ void SympatheticBankCoastActiveDuplexAndRetune()
     protocodus::dsp::math::Float4 sZ {}, bZ {};
     activeBank.ProcessGroupCoast(0, 6, sZ, bZ);
     CHECK(sZ[0] == 0.0f && bZ[0] == 0.0f);
+
+    // 5. Duplex exact Keyra real-axis (-1) impulse gain: high-Q and cos(w) == r.
+    {
+        SympatheticBank<1, 4> dupBank;
+        constexpr double kPi = 3.14159265358979323846;
+        // Lane 0: high-Q duplex (2800 Hz, T60 = 2.0 s)
+        // Lane 1: exact cos(w) == r point (T60 = 0.01 s -> r = exp(-6.907755/(0.01*fs)))
+        const double rCrit = std::exp(-6.907755278982137 / (0.01 * fs));
+        const double fCrit = std::acos(rCrit) * fs / (2.0 * kPi);
+        const double freqs[2] = { 2800.0, fCrit };
+        const double t60s[2] = { 2.0, 0.01 };
+        const double inG = 0.75;
+        const double outG = 1.25;
+        for (std::size_t lane = 0; lane < 2; ++lane)
+        {
+            SympatheticBank<1, 4>::SlotParams sp {};
+            sp.frequencyHz = freqs[lane];
+            sp.t60Seconds = t60s[lane];
+            sp.inputGain = inG;
+            sp.outputGain = outG;
+            sp.realAxisDrive = true;
+            dupBank.ConfigureSlot(0, lane, 0, fs, sp);
+        }
+        // Sample 0: unit impulse on real axis -> im[0] == 0, re[0] == inG * outG.
+        protocodus::dsp::math::Float4 y0 {}, y1 {};
+        dupBank.ProcessGroupDuplex(0, 0, 1, protocodus::dsp::math::Float4::Splat(1.0f), y0);
+        CHECK(std::fabs(y0[0]) < 1.0e-7f && std::fabs(y0[1]) < 1.0e-7f);
+        // Sample 1: rotated once -> im[1] == r * sin(w) * inG * outG (Keyra exact).
+        dupBank.ProcessGroupDuplex(0, 0, 1, protocodus::dsp::math::Float4::Splat(0.0f), y1);
+        for (std::size_t lane = 0; lane < 2; ++lane)
+        {
+            const double r = std::exp(-6.907755278982137 / (t60s[lane] * fs));
+            const double w = 2.0 * kPi * freqs[lane] / fs;
+            const double expected = r * std::sin(w) * inG * outG;
+            CHECK(std::fabs(static_cast<double>(y1[lane]) - expected) < 1.0e-5 * std::fabs(expected));
+        }
+
+        // Verify realAxisDrive survives RetuneSlot and matches in ProcessGroupActive too.
+        dupBank.Reset();
+        dupBank.RetuneSlot(0, 1, 0, fs, fCrit, 0.01);
+        protocodus::dsp::math::Float4 act0 {}, act1 {}, back {};
+        dupBank.ProcessGroupActive(0, 1, protocodus::dsp::math::Float4::Splat(1.0f), act0, back);
+        dupBank.ProcessGroupActive(0, 1, protocodus::dsp::math::Float4::Splat(0.0f), act1, back);
+        const double expectedCrit = rCrit * std::sin(std::acos(rCrit)) * inG * outG;
+        CHECK(std::fabs(static_cast<double>(act1[1]) - expectedCrit) < 1.0e-5 * expectedCrit);
+
+        // NaN/Inf drive sanitization + FlushGroup silences tiny state.
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        protocodus::dsp::math::Float4 nanOut {};
+        dupBank.ProcessGroupDuplex(0, 0, 1, protocodus::dsp::math::Float4::Of(qnan, pinf, -pinf, 0.0f), nanOut);
+        CHECK(std::isfinite(nanOut[0]) && std::isfinite(nanOut[1]) && std::isfinite(nanOut[2]));
+        dupBank.Reset();
+        dupBank.AddState(0, 0, 0, 1.0e-22f, 1.0e-22f);
+        CHECK(dupBank.FlushGroup(0, 1));
+    }
 }
 
 void ModalBankParityPartitionMatchesUnpartitioned()
@@ -1373,7 +1441,15 @@ void BridgeMatrixSimdDispatchParity()
 {
     auto checkSize = [](auto sizeTag) {
         constexpr std::size_t N = decltype(sizeTag)::value;
-        BridgeMatrix<N> mat {};
+        // Place BridgeMatrix at an 8-byte-only offset (not 16/32-byte aligned)
+        // to verify unaligned AVX2/FMA loads & stores never fault.
+        struct alignas(32) MisalignedHolder
+        {
+            double pad = 0.0;
+            BridgeMatrix<N> mat {};
+        };
+        MisalignedHolder holder {};
+        BridgeMatrix<N>& mat = holder.mat;
         typename BridgeMatrix<N>::Vector v {};
         for (std::size_t i = 0; i < N; ++i)
         {
@@ -1390,7 +1466,14 @@ void BridgeMatrixSimdDispatchParity()
             CHECK(std::fabs(dOut[i] - ref[i]) < 1.0e-13);
         }
     };
+    checkSize(std::integral_constant<std::size_t, 1> {});
+    checkSize(std::integral_constant<std::size_t, 2> {});
+    checkSize(std::integral_constant<std::size_t, 3> {});
+    checkSize(std::integral_constant<std::size_t, 4> {});
+    checkSize(std::integral_constant<std::size_t, 5> {});
     checkSize(std::integral_constant<std::size_t, 6> {});
+    checkSize(std::integral_constant<std::size_t, 7> {});
+    checkSize(std::integral_constant<std::size_t, 8> {});
     checkSize(std::integral_constant<std::size_t, 10> {});
     checkSize(std::integral_constant<std::size_t, 11> {});
 }

@@ -418,15 +418,19 @@ void CheckUnilateralFretObstacle()
             const double dt = 1.0 / rates[r];
             const int n = static_cast<int>(std::llround(0.015 * rates[r]));
             double impulse = 0.0;
+            double netEnergyDelta = 0.0;
             for (int i = 0; i < n; ++i)
             {
                 const double t = (i + 0.5) * dt;
                 const double v = 1.4 * std::sin(2.0 * math::kPi * 80.0 * t);
                 const double dv = obs.Step(v);
                 CHECK(dv <= 0.0);
+                // Travelling-wave passivity: reflected correction reduces wave energy.
+                netEnergyDelta += 2.0 * s.characteristicImpedance * (v + 0.5 * dv) * dv * dt;
                 impulse += -dv * dt;
             }
             CHECK(impulse > 0.0);
+            CHECK(netEnergyDelta < 0.0);
             impulses[r] = impulse;
         }
         for (int r = 0; r < 3; ++r)

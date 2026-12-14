@@ -25,7 +25,7 @@ enum class BridgeSimd { Portable, Avx2, Avx2Fma };
 // (freestanding CPUID/XGETBV check, zero load-time globals).
 inline BridgeSimd DetectBridgeSimd() noexcept
 {
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUS_DSP_SCALAR_LANES)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUSDSP_SCALAR_LANES)
     if (math::HasAvx2Fma())
         return BridgeSimd::Avx2Fma;
     if (math::HasAvx2())
@@ -110,18 +110,26 @@ struct BridgeMatrix
         return out;
     }
 
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUS_DSP_SCALAR_LANES)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUSDSP_SCALAR_LANES)
     // AVX2 four-wide column multiply without FMA (bit-identical rounding to
     // ApplyColumns<BridgeProducts::Separate> when caller verifies HasAvx2()).
-    __attribute__((target("avx2,no-fma"))) Vector ApplyColumnsAvx2(const Vector& v) const noexcept
+    // On GCC built with -mfma/-march=x86-64-v3, keep file target FMA enabled
+    // and disable contraction instead of target("no-fma") so helpers inline cleanly.
+#if defined(__GNUC__) && !defined(__clang__) && defined(__FMA__)
+    __attribute__((target("avx2"), optimize("fp-contract=off")))
+#else
+    __attribute__((target("avx2,no-fma")))
+#endif
+    Vector ApplyColumnsAvx2(const Vector& v) const noexcept
     {
         typedef double V __attribute__((vector_size(32), aligned(8), may_alias));
-        static_assert(alignof(V) == 8, "BridgeMatrix requires 8-byte aligned SIMD loads");
+        typedef double V2 __attribute__((vector_size(16), aligned(8), may_alias));
+        static_assert(alignof(V) == 8 && alignof(V2) == 8, "BridgeMatrix requires 8-byte aligned SIMD loads");
         constexpr std::size_t wide = N / 4;
         constexpr bool hasPair = (N % 4) >= 2;
         constexpr bool hasTail = (N % 2) != 0;
         V r[wide > 0 ? wide : 1] {};
-        math::Double2 pair = math::Double2::Splat(0.0);
+        V2 pair {};
         double tail = 0.0;
         for (std::size_t j = 0; j < N; ++j)
         {
@@ -138,7 +146,12 @@ struct BridgeMatrix
                 }
             }
             if constexpr (hasPair)
-                pair += math::Double2::Load(row + 4 * wide) * math::Double2::Splat(s);
+            {
+                V2 col2 {};
+                math::MemCopy(&col2, row + 4 * wide, sizeof(V2));
+                const V2 v2 { s, s };
+                pair += col2 * v2;
+            }
             if constexpr (hasTail)
             {
                 const double product = row[N - 1] * s;
@@ -149,7 +162,7 @@ struct BridgeMatrix
         if constexpr (wide > 0)
             math::MemCopy(out.data(), r, wide * sizeof(V));
         if constexpr (hasPair)
-            pair.Store(out.data() + 4 * wide);
+            math::MemCopy(out.data() + 4 * wide, &pair, sizeof(V2));
         if constexpr (hasTail)
             out[N - 1] = tail;
         return out;
@@ -160,13 +173,14 @@ struct BridgeMatrix
     __attribute__((target("avx2,fma"))) Vector ApplyColumnsAvx2Fma(const Vector& v) const noexcept
     {
         typedef double V __attribute__((vector_size(32), aligned(8), may_alias));
-        static_assert(alignof(V) == 8, "BridgeMatrix requires 8-byte aligned SIMD loads");
+        typedef double V2 __attribute__((vector_size(16), aligned(8), may_alias));
+        static_assert(alignof(V) == 8 && alignof(V2) == 8, "BridgeMatrix requires 8-byte aligned SIMD loads");
         constexpr std::size_t wide = N / 4;
         constexpr bool hasPair = (N % 4) >= 2;
         constexpr bool hasTail = (N % 2) != 0;
         V r[wide > 0 ? wide : 1] {};
-        math::Double2 pair = math::Double2::Splat(0.0);
-        double tail = 0.0;
+        V2 pair {};
+        V2 tailVec {};
         for (std::size_t j = 0; j < N; ++j)
         {
             const double* row = m[j].data();
@@ -182,17 +196,26 @@ struct BridgeMatrix
                 }
             }
             if constexpr (hasPair)
-                pair = math::MulAdd(pair, math::Double2::Load(row + 4 * wide), math::Double2::Splat(s));
+            {
+                V2 col2 {};
+                math::MemCopy(&col2, row + 4 * wide, sizeof(V2));
+                const V2 v2 { s, s };
+                pair = __builtin_ia32_vfmaddpd(col2, v2, pair);
+            }
             if constexpr (hasTail)
-                tail += row[N - 1] * s;
+            {
+                const V2 colT { row[N - 1], 0.0 };
+                const V2 vT { s, 0.0 };
+                tailVec = __builtin_ia32_vfmaddpd(colT, vT, tailVec);
+            }
         }
         Vector out {};
         if constexpr (wide > 0)
             math::MemCopy(out.data(), r, wide * sizeof(V));
         if constexpr (hasPair)
-            pair.Store(out.data() + 4 * wide);
+            math::MemCopy(out.data() + 4 * wide, &pair, sizeof(V2));
         if constexpr (hasTail)
-            out[N - 1] = tail;
+            out[N - 1] = tailVec[0];
         return out;
     }
 #endif
@@ -201,7 +224,7 @@ struct BridgeMatrix
     // On non-x86-64 or scalar-lanes builds, Avx2 maps to Separate and Avx2Fma to MultiplyAdd.
     Vector ApplyColumnsDispatch(const Vector& v, BridgeSimd simd) const noexcept
     {
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUS_DSP_SCALAR_LANES)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUSDSP_SCALAR_LANES)
         if (simd == BridgeSimd::Avx2Fma)
             return ApplyColumnsAvx2Fma(v);
         if (simd == BridgeSimd::Avx2)

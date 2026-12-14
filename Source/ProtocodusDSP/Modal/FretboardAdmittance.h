@@ -97,7 +97,9 @@ public:
 
     void Prepare(double sampleRate, const std::array<NeckResonanceSpec, ModeCount>& specs) noexcept
     {
-        const double fs = (math::IsFinite(sampleRate) && sampleRate > 1.0) ? sampleRate : 48000.0;
+        const double fs = (math::IsFinite(sampleRate) && sampleRate > 1.0)
+            ? math::Clamp(sampleRate, 8000.0, 1536000.0)
+            : 48000.0;
         for (std::size_t k = 0; k < ModeCount; ++k)
         {
             const double hz = (math::IsFinite(specs[k].hz) && specs[k].hz > 1.0 && specs[k].hz < 0.495 * fs)

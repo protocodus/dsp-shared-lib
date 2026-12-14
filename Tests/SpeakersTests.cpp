@@ -550,12 +550,48 @@ void NonlinearSpeakerPhysicsChecks()
         for (int i = 0; i < 24000; ++i)
             tail = std::fabs(drv.ProcessSample(math::Double2::Splat(0.0))[0]);
         CHECK(tail < 1.0e-6);
+
+        // Lossless midpoint-potential energy conservation (coilDirectShare = 1, qe = qm = 1e14).
+        speakers::KlippelDriverConfig lossless {};
+        lossless.resonanceHz = 90.0;
+        lossless.qe = 1.0e14;
+        lossless.qm = 1.0e14;
+        lossless.coilDirectShare = 1.0;
+        lossless.forceReach = 1.0e9;
+        lossless.stiffReach = 1.3;
+        lossless.forceOffset = 0.0;
+        lossless.coilExcursionMod = 0.0;
+        lossless.reluctanceCoeff = 0.0;
+        speakers::KlippelDriverPair losslessDrv;
+        losslessDrv.Prepare(96000.0, lossless);
+        // Kick once (need 2 steps so midpoint u_ returns to 0), then let ring freely with zero input.
+        (void)losslessDrv.ProcessSample(math::Double2::Splat(200.0));
+        (void)losslessDrv.ProcessSample(math::Double2::Splat(0.0));
+        const double invR2 = 1.0 / (lossless.stiffReach * lossless.stiffReach);
+        auto mechanicalEnergy = [&]() {
+            const double x = losslessDrv.Displacement()[0];
+            const double v = losslessDrv.Velocity()[0];
+            const double x2 = x * x;
+            // Potential U(x) = w0^2 * (0.5 * x^2 + 0.25 * x^4 / R^2) matching
+            // restoring force w0^2 * x * (1 + x^2 / R^2).
+            const double omega = 2.0 * kPi * lossless.resonanceHz;
+            return 0.5 * v * v + omega * omega * (0.5 * x2 + 0.25 * x2 * x2 * invR2);
+        };
+        const double e0 = mechanicalEnergy();
+        CHECK(e0 > 1.0e-6);
+        for (int i = 0; i < 2000; ++i)
+            (void)losslessDrv.ProcessSample(math::Double2::Splat(0.0));
+        const double e1 = mechanicalEnergy();
+        CHECK(std::fabs(e1 - e0) < 1.0e-9 * e0);
     }
 
-    // 3. ConeDopplerCascade: unit allpass magnitude & rate-invariant stage scaling.
+    // 3. ConeDopplerCascade: unit allpass magnitude, physical delay invariance, & NaN recovery.
     {
-        for (double fs : { 48000.0, 96000.0, 192000.0 })
+        double measuredDelayUs[3] {};
+        const double rates[3] = { 48000.0, 96000.0, 192000.0 };
+        for (int r = 0; r < 3; ++r)
         {
+            const double fs = rates[r];
             speakers::ConeDopplerCascade dop;
             dop.Prepare(fs, 0.0025, 1.6);
             CHECK(dop.Stages() == static_cast<int>(fs / 48000.0 + 0.5));
@@ -573,7 +609,44 @@ void NonlinearSpeakerPhysicsChecks()
             }
             const double mag = std::hypot(re, im) / (n / 4.0);
             CHECK(std::fabs(mag - 1.0) < 1.0e-3);
+
+            // Physical group delay shift between coneDisplacement = -0.8 and +0.8:
+            // Delta_t = 2 * 0.8 * (0.0025 / 343) / 1.6 = 7.2886 us across rates.
+            auto measurePhaseDelayUs = [&](double disp) {
+                dop.Reset();
+                const double fTest = 1000.0;
+                const int m = static_cast<int>(0.02 * fs);
+                double pRe = 0.0, pIm = 0.0;
+                for (int i = 0; i < m; ++i)
+                {
+                    const double ph = 2.0 * kPi * fTest * i / fs;
+                    const auto y = dop.ProcessSample(math::Double2::Splat(std::cos(ph)), math::Double2::Splat(disp));
+                    if (i >= m / 2)
+                    {
+                        pRe += y[0] * std::cos(ph);
+                        pIm -= y[0] * std::sin(ph);
+                    }
+                }
+                const double phaseRad = std::atan2(pIm, pRe);
+                return (-phaseRad / (2.0 * kPi * fTest)) * 1.0e6;
+            };
+            measuredDelayUs[r] = measurePhaseDelayUs(-0.8) - measurePhaseDelayUs(0.8);
+            const double expectedShiftUs = (2.0 * 0.8 * 0.0025 / 343.0 / 1.6) * 1.0e6;
+            CHECK(std::fabs(measuredDelayUs[r] - expectedShiftUs) < 0.15);
         }
+        CHECK(std::fabs(measuredDelayUs[0] - measuredDelayUs[2]) < 0.1);
+
+        // NaN/Inf on either input or coneDisplacement must not poison filter state.
+        speakers::ConeDopplerCascade dopNan;
+        dopNan.Prepare(48000.0, 0.0025, 1.6);
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        const double pinf = std::numeric_limits<double>::infinity();
+        const auto bad1 = dopNan.ProcessSample(math::Double2::Of(qnan, pinf), math::Double2::Of(0.5, qnan));
+        CHECK(std::isfinite(bad1[0]) && std::isfinite(bad1[1]));
+        const auto after1 = dopNan.ProcessSample(math::Double2::Splat(0.25), math::Double2::Splat(0.0));
+        const auto after2 = dopNan.ProcessSample(math::Double2::Splat(0.25), math::Double2::Splat(0.0));
+        CHECK(std::isfinite(after1[0]) && std::isfinite(after1[1]));
+        CHECK(std::isfinite(after2[0]) && std::isfinite(after2[1]));
     }
 
     // 4. HornThroatShock: zero DC, Beranek 2nd harmonic scaling across 48/96/192 kHz, shock cap.
@@ -625,6 +698,14 @@ void NonlinearSpeakerPhysicsChecks()
         spk.Reset();
         const auto z = spk.ProcessSample(math::Double2::Splat(0.0));
         CHECK(z[0] == 0.0 && z[1] == 0.0);
+
+        // Disabled HornThroatShock passthrough still sanitizes NaN/Inf.
+        speakers::HornThroatShock disabledHorn;
+        disabledHorn.Prepare(48000.0, 0.0);
+        CHECK(!disabledHorn.Enabled());
+        const auto dBad = disabledHorn.ProcessSample(math::Double2::Of(
+            std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()));
+        CHECK(dBad[0] == 0.0 && dBad[1] == 0.0);
     }
 }
 
