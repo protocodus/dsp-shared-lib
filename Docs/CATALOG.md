@@ -1,6 +1,6 @@
 # Protocodus DSP Catalog (`v0.95.0`)
 
-Reference guide for choosing, placing, and integrating the 112 headers across 21 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 113 headers across 21 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -39,6 +39,7 @@ Reference guide for choosing, placing, and integrating the 112 headers across 21
 | Difference over a reference period at varying sample rates | `Filters/FixedDerivative.h` | `FixedDerivative<MaxDelaySamples>` takes the sample rate divided by the reference rate. Use `ProcessAcrossRelease` for a level change or `ProcessAcrossStep` to preserve the preceding slope. |
 | Sliding friction and transverse contact waves | `Filters/FretFriction.h` | `FretFriction`, `FretFriction::Rates` |
 | Wideband 90-degree quadrature analytic signal `(inPhase, quadrature)` and ripple-free instantaneous envelope (`Double2` polyphase allpass) | `Filters/Hilbert.h` | `AnalyticSample`, `HilbertTransformer` (`Process`, `Envelope`, `Clear`) |
+| Classical high-order IIR prototypes (Butterworth, Chebyshev I/II, Elliptic, Bessel, Legendre) across LP/HP/BP/BS/Shelves with distributed-gain SOS cascades | `Filters/IirDesign.h` | `IirFamily`, `IirResponse`, `BesselNorm`, `IirSpec`, `BiquadCoefficients`, `IirSosLayout`, `IirCascade`, `SosBank`, `IirStereoCascade`, `DesignIir`, `DesignButterworth`, `DesignChebyshevI`, `DesignChebyshevII`, `DesignElliptic`, `DesignBessel`, `DesignLegendre` |
 | FP64/FP32 TPT one-pole, FOH ramp-invariant low-pass, DF-II shelves/emphasis/reciprocal (scalar & `Double2`), Nyquist-matched poles, Vicanek difference-form LP, DC blocker, and rate scaling | `Filters/OnePole.h` | `OnePoleT<T>`, `OnePole`, `OnePolePair`, `OnePoleFoh`, `OnePoleSection`, `OnePoleSectionPair`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `VicanekOnePolePair`, `DcBlocker`, `BilinearPoleRemap`, `RestoreOnePoleState`, `DesignZeroFreeMatchedPole`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance` |
 | Solve Bernoulli flow with a linear load | `Filters/OrificeFlow.h` | `OrificeFlow` |
 | Continuous-time 4-pole nonlinear OTA ladder ODE (spectral-radius-adaptive RK4/Merson, causal cubic input, `Double2` `TanhFast`, Early effect, stage mismatch) | `Filters/OtaLadder.h` | `OtaCascade`, `OtaLadderSolverMode`, `OtaLadderTanhMode` |

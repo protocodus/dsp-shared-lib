@@ -13,6 +13,7 @@
 #include "ProtocodusDSP/Filters/FixedDerivative.h"
 #include "ProtocodusDSP/Filters/FretFriction.h"
 #include "ProtocodusDSP/Filters/Hilbert.h"
+#include "ProtocodusDSP/Filters/IirDesign.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Filters/OrificeFlow.h"
 #include "ProtocodusDSP/Filters/OtaLadder.h"
@@ -5220,6 +5221,545 @@ int main()
         trajL.state[0] = std::numeric_limits<double>::quiet_NaN();
         CHECK(trajL.Process(0.1, omega, 1.0, 1.0) == 0.0);
         CHECK(std::isfinite(trajL.Process(0.1, omega, 1.0, 1.0)));
+    }
+
+    // Wave 2 Step 2.1 (Commit 1): Classical IIR Prototype Designer (Filters/IirDesign.h).
+    {
+        using namespace filters;
+        static_assert(alignof(BiquadCoefficients) <= 8);
+        static_assert(alignof(IirSosLayout<kIirMaxSections>) <= 8);
+        static_assert(alignof(IirCascade<kIirMaxSections>) <= 8);
+        static_assert(alignof(IirStereoCascade<kIirMaxSections>) <= 8);
+
+        // Independent std::complex frequency response evaluator directly on Biquad sections.
+        auto evalStd = [](const IirSosLayout<kIirMaxSections>& layout, double fNorm) -> std::complex<double> {
+            const double w = 2.0 * kPi * fNorm;
+            const std::complex<double> z1 = std::polar(1.0, -w);
+            const std::complex<double> z2 = std::polar(1.0, -2.0 * w);
+            std::complex<double> total(1.0, 0.0);
+            for (std::size_t i = 0; i < layout.numSections; ++i)
+            {
+                const Biquad& s = layout.sections[i];
+                const std::complex<double> num = s.b0 + s.b1 * z1 + s.b2 * z2;
+                const std::complex<double> den = 1.0 + s.a1 * z1 + s.a2 * z2;
+                total *= num / den;
+            }
+            return total;
+        };
+        auto magDb = [&](const IirSosLayout<kIirMaxSections>& layout, double hz, double sr) -> double {
+            const double m = std::abs(evalStd(layout, hz / sr));
+            return m > 1.0e-300 ? 20.0 * std::log10(m) : -6000.0;
+        };
+
+        constexpr double sr = 48000.0;
+        constexpr double fc = 2400.0;
+        constexpr double bw = 1200.0;
+        const double halfPowerDb = -10.0 * std::log10(2.0); // -3.0102999566 dB
+
+        // 1. Butterworth: orders 1..8 across LP, HP, BP, BS, LowShelf, HighShelf, BandShelf.
+        for (int order = 1; order <= 8; ++order)
+        {
+            const auto lp = DesignButterworth(IirResponse::LowPass, order, sr, fc);
+            CHECK(lp.valid && lp.order == order && lp.AllPolesStable(1.0));
+            CHECK(std::abs(evalStd(lp, 0.0) - 1.0) < 1.0e-11);
+            CHECK(std::abs(evalStd(lp, 0.5)) < 1.0e-11);
+            CHECK(std::abs(magDb(lp, fc, sr) - halfPowerDb) < 1.0e-9);
+            // Check exact closed-form bilinear Butterworth response across frequency sweep + monotonicity.
+            const double tanFc = std::tan(kPi * fc / sr);
+            double prevMag = 2.0;
+            for (int k = 1; k < 100; ++k)
+            {
+                const double f = 0.49 * (static_cast<double>(k) / 100.0);
+                const double m = std::abs(evalStd(lp, f));
+                const double mInternal = lp.Magnitude(f);
+                CHECK(std::abs(m - mInternal) < 1.0e-12);
+                const double ratio = std::tan(kPi * f) / tanFc;
+                const double expected = 1.0 / std::sqrt(1.0 + std::pow(ratio, 2.0 * order));
+                CHECK(std::abs(m - expected) < 1.0e-9);
+                CHECK(m <= prevMag + 1.0e-12);
+                prevMag = m;
+            }
+
+            const auto hp = DesignButterworth(IirResponse::HighPass, order, sr, fc);
+            CHECK(hp.valid && hp.order == order && hp.AllPolesStable(1.0));
+            CHECK(std::abs(evalStd(hp, 0.0)) < 1.0e-11);
+            CHECK(std::abs(std::abs(evalStd(hp, 0.5)) - 1.0) < 1.0e-11);
+            CHECK(std::abs(magDb(hp, fc, sr) - halfPowerDb) < 1.0e-9);
+            prevMag = -1.0;
+            for (int k = 1; k < 100; ++k)
+            {
+                const double f = 0.49 * (static_cast<double>(k) / 100.0);
+                const double m = std::abs(evalStd(hp, f));
+                const double ratio = tanFc / std::tan(kPi * f);
+                const double expected = 1.0 / std::sqrt(1.0 + std::pow(ratio, 2.0 * order));
+                CHECK(std::abs(m - expected) < 1.0e-9);
+                CHECK(m >= prevMag - 1.0e-12);
+                prevMag = m;
+            }
+
+            const auto bp = DesignButterworth(IirResponse::BandPass, order, sr, fc, bw);
+            CHECK(bp.valid && bp.order == 2 * order && bp.AllPolesStable(1.0));
+            CHECK(std::abs(evalStd(bp, 0.0)) < 1.0e-11);
+            CHECK(std::abs(evalStd(bp, 0.5)) < 1.0e-11);
+            const double w1 = 2.0 * kPi * (fc - 0.5 * bw) / sr;
+            const double w2 = 2.0 * kPi * (fc + 0.5 * bw) / sr;
+            const double fGeo = std::acos(std::cos(0.5 * (w1 + w2)) / std::cos(0.5 * (w2 - w1))) / (2.0 * kPi);
+            CHECK(std::abs(std::abs(evalStd(bp, fGeo)) - 1.0) < 1.0e-9);
+            CHECK(std::abs(magDb(bp, fc - 0.5 * bw, sr) - halfPowerDb) < 1.0e-7);
+            CHECK(std::abs(magDb(bp, fc + 0.5 * bw, sr) - halfPowerDb) < 1.0e-7);
+
+            const auto bs = DesignButterworth(IirResponse::BandStop, order, sr, fc, bw);
+            CHECK(bs.valid && bs.order == 2 * order && bs.AllPolesStable(1.0));
+            CHECK(std::abs(std::abs(evalStd(bs, 0.0)) - 1.0) < 1.0e-10);
+            CHECK(std::abs(std::abs(evalStd(bs, 0.5)) - 1.0) < 1.0e-10);
+            CHECK(std::abs(evalStd(bs, fGeo)) < 1.0e-10);
+            CHECK(std::abs(magDb(bs, fc - 0.5 * bw, sr) - halfPowerDb) < 1.0e-7);
+            CHECK(std::abs(magDb(bs, fc + 0.5 * bw, sr) - halfPowerDb) < 1.0e-7);
+
+            for (double gDb : { 12.0, -12.0 })
+            {
+                const auto ls = DesignButterworth(IirResponse::LowShelf, order, sr, fc, 0.0, gDb);
+                CHECK(ls.valid && ls.AllPolesStable(1.0));
+                CHECK(std::abs(magDb(ls, 0.0, sr) - gDb) < 1.0e-8);
+                CHECK(std::abs(magDb(ls, 0.5 * sr, sr)) < 1.0e-8);
+                CHECK(std::abs(magDb(ls, fc, sr) - 0.5 * gDb) < 1.0e-8);
+
+                const auto hs = DesignButterworth(IirResponse::HighShelf, order, sr, fc, 0.0, gDb);
+                CHECK(hs.valid && hs.AllPolesStable(1.0));
+                CHECK(std::abs(magDb(hs, 0.0, sr)) < 1.0e-8);
+                CHECK(std::abs(magDb(hs, 0.5 * sr, sr) - gDb) < 1.0e-8);
+                CHECK(std::abs(magDb(hs, fc, sr) - 0.5 * gDb) < 1.0e-8);
+
+                const auto bsh = DesignButterworth(IirResponse::BandShelf, order, sr, fc, bw, gDb);
+                CHECK(bsh.valid && bsh.AllPolesStable(1.0));
+                CHECK(std::abs(magDb(bsh, 0.0, sr)) < 1.0e-8);
+                CHECK(std::abs(magDb(bsh, 0.5 * sr, sr)) < 1.0e-8);
+                CHECK(std::abs(magDb(bsh, fGeo * sr, sr) - gDb) < 1.0e-7);
+                CHECK(std::abs(magDb(bsh, fc - 0.5 * bw, sr) - 0.5 * gDb) < 1.0e-6);
+                CHECK(std::abs(magDb(bsh, fc + 0.5 * bw, sr) - 0.5 * gDb) < 1.0e-6);
+            }
+        }
+
+        // 2. Chebyshev Type I: equiripple passband bounds, exact edge, monotonic stopband, shelves.
+        constexpr double chebRipple = 1.0;
+        for (int order = 1; order <= 8; ++order)
+        {
+            const auto lp = DesignChebyshevI(IirResponse::LowPass, order, sr, fc, chebRipple);
+            CHECK(lp.valid && lp.order == order && lp.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(lp, fc, sr) - (-chebRipple)) < 1.0e-7);
+            CHECK(std::abs(magDb(lp, 0.0, sr) - ((order & 1) ? 0.0 : -chebRipple)) < 1.0e-7);
+            double maxPass = -1000.0, minPass = 1000.0;
+            for (int k = 0; k <= 120; ++k)
+            {
+                const double hz = fc * (static_cast<double>(k) / 120.0);
+                const double db = magDb(lp, hz, sr);
+                maxPass = std::max(maxPass, db);
+                minPass = std::min(minPass, db);
+            }
+            CHECK(maxPass <= 1.0e-6 && minPass >= -chebRipple - 1.0e-6);
+            // Monotonic stopband above fc.
+            double prevDb = magDb(lp, fc, sr);
+            for (int k = 1; k <= 40; ++k)
+            {
+                const double hz = fc + (0.48 * sr - fc) * (static_cast<double>(k) / 40.0);
+                const double db = magDb(lp, hz, sr);
+                CHECK(db <= prevDb + 1.0e-7);
+                prevDb = db;
+            }
+
+            const auto hp = DesignChebyshevI(IirResponse::HighPass, order, sr, fc, chebRipple);
+            CHECK(hp.valid && hp.AllPolesStable(1.0));
+            CHECK(std::abs(evalStd(hp, 0.0)) < 1.0e-10);
+            CHECK(std::abs(magDb(hp, fc, sr) - (-chebRipple)) < 1.0e-7);
+            for (int k = 0; k <= 80; ++k)
+            {
+                const double hz = fc + (0.5 * sr - fc) * (static_cast<double>(k) / 80.0);
+                const double db = magDb(hp, hz, sr);
+                CHECK(db <= 1.0e-6 && db >= -chebRipple - 1.0e-6);
+            }
+
+            const auto bp = DesignChebyshevI(IirResponse::BandPass, order, sr, fc, chebRipple, bw);
+            CHECK(bp.valid && bp.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(bp, fc - 0.5 * bw, sr) - (-chebRipple)) < 1.0e-6);
+            CHECK(std::abs(magDb(bp, fc + 0.5 * bw, sr) - (-chebRipple)) < 1.0e-6);
+
+            const auto bs = DesignChebyshevI(IirResponse::BandStop, order, sr, fc, chebRipple, bw);
+            CHECK(bs.valid && bs.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(bs, fc - 0.5 * bw, sr) - (-chebRipple)) < 1.0e-6);
+            CHECK(std::abs(magDb(bs, fc + 0.5 * bw, sr) - (-chebRipple)) < 1.0e-6);
+
+            for (double gDb : { 12.0, -9.0 })
+            {
+                const auto ls = DesignChebyshevI(IirResponse::LowShelf, order, sr, fc, 0.8, 0.0, gDb);
+                CHECK(ls.valid && ls.AllPolesStable(1.0));
+                CHECK(std::abs(magDb(ls, 0.5 * sr, sr)) < 1.0e-7);
+                const double loBound = gDb > 0.0 ? (gDb - 0.8 - 1.0e-5) : (gDb - 1.0e-5);
+                const double hiBound = gDb > 0.0 ? (gDb + 1.0e-5) : (gDb + 0.8 + 1.0e-5);
+                for (int k = 0; k <= 60; ++k)
+                {
+                    const double db = magDb(ls, fc * (static_cast<double>(k) / 60.0), sr);
+                    CHECK(db >= loBound && db <= hiBound);
+                }
+
+                const auto hs = DesignChebyshevI(IirResponse::HighShelf, order, sr, fc, 0.8, 0.0, gDb);
+                CHECK(hs.valid && hs.AllPolesStable(1.0));
+                CHECK(std::abs(magDb(hs, 0.0, sr)) < 1.0e-7);
+
+                const auto bsh = DesignChebyshevI(IirResponse::BandShelf, order, sr, fc, 0.8, bw, gDb);
+                CHECK(bsh.valid && bsh.AllPolesStable(1.0));
+                CHECK(std::abs(magDb(bsh, 0.0, sr)) < 1.0e-7);
+                CHECK(std::abs(magDb(bsh, 0.5 * sr, sr)) < 1.0e-7);
+            }
+        }
+
+        // 3. Chebyshev Type II: monotonic passband, equiripple stopband <= -stopbandDb, Type II shelves.
+        constexpr double cheb2Stop = 40.0;
+        for (int order = 1; order <= 8; ++order)
+        {
+            const auto lp = DesignChebyshevII(IirResponse::LowPass, order, sr, fc, cheb2Stop);
+            CHECK(lp.valid && lp.order == order && lp.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(lp, 0.0, sr)) < 1.0e-8);
+            CHECK(std::abs(magDb(lp, fc, sr) - (-cheb2Stop)) < 1.0e-6);
+            // Passband below fc monotonically decreases from 0 dB to -stopbandDb.
+            double prevDb = 1.0;
+            for (int k = 0; k <= 40; ++k)
+            {
+                const double db = magDb(lp, fc * (static_cast<double>(k) / 40.0), sr);
+                CHECK(db <= prevDb + 1.0e-6);
+                prevDb = db;
+            }
+            // Stopband above fc never exceeds -stopbandDb.
+            for (int k = 0; k <= 120; ++k)
+            {
+                const double hz = fc + (0.5 * sr - fc) * (static_cast<double>(k) / 120.0);
+                CHECK(magDb(lp, hz, sr) <= -cheb2Stop + 1.0e-5);
+            }
+
+            const auto hp = DesignChebyshevII(IirResponse::HighPass, order, sr, fc, cheb2Stop);
+            CHECK(hp.valid && hp.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(hp, 0.5 * sr, sr)) < 1.0e-8);
+            CHECK(std::abs(magDb(hp, fc, sr) - (-cheb2Stop)) < 1.0e-6);
+            for (int k = 0; k <= 80; ++k)
+                CHECK(magDb(hp, fc * (static_cast<double>(k) / 80.0), sr) <= -cheb2Stop + 1.0e-5);
+
+            const auto bp = DesignChebyshevII(IirResponse::BandPass, order, sr, fc, cheb2Stop, bw);
+            CHECK(bp.valid && bp.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(bp, fc - 0.5 * bw, sr) - (-cheb2Stop)) < 1.0e-5);
+            CHECK(std::abs(magDb(bp, fc + 0.5 * bw, sr) - (-cheb2Stop)) < 1.0e-5);
+
+            const auto bs = DesignChebyshevII(IirResponse::BandStop, order, sr, fc, cheb2Stop, bw);
+            CHECK(bs.valid && bs.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(bs, fc - 0.5 * bw, sr) - (-cheb2Stop)) < 1.0e-5);
+            CHECK(std::abs(magDb(bs, fc + 0.5 * bw, sr) - (-cheb2Stop)) < 1.0e-5);
+
+            for (double gDb : { 12.0, -12.0 })
+            {
+                const auto ls = DesignChebyshevII(IirResponse::LowShelf, order, sr, fc, 0.5, 0.0, gDb);
+                CHECK(ls.valid && ls.AllPolesStable(1.0));
+                CHECK(std::abs(magDb(ls, 0.0, sr) - gDb) < 1.0e-7);
+                const double sLo = gDb > 0.0 ? -1.0e-5 : (-0.5 - 1.0e-5);
+                const double sHi = gDb > 0.0 ? (0.5 + 1.0e-5) : 1.0e-5;
+                for (int k = 0; k <= 80; ++k)
+                {
+                    const double hz = fc + (0.5 * sr - fc) * (static_cast<double>(k) / 80.0);
+                    const double db = magDb(ls, hz, sr);
+                    CHECK(db >= sLo && db <= sHi);
+                }
+
+                const auto hs = DesignChebyshevII(IirResponse::HighShelf, order, sr, fc, 0.5, 0.0, gDb);
+                CHECK(hs.valid && hs.AllPolesStable(1.0));
+                CHECK(std::abs(magDb(hs, 0.5 * sr, sr) - gDb) < 1.0e-7);
+
+                const auto bsh = DesignChebyshevII(IirResponse::BandShelf, order, sr, fc, 0.5, bw, gDb);
+                CHECK(bsh.valid && bsh.AllPolesStable(1.0));
+                const double w1s = 2.0 * kPi * (fc - 0.5 * bw) / sr;
+                const double w2s = 2.0 * kPi * (fc + 0.5 * bw) / sr;
+                const double fGeoS = std::acos(std::cos(0.5 * (w1s + w2s)) / std::cos(0.5 * (w2s - w1s))) / (2.0 * kPi);
+                CHECK(std::abs(magDb(bsh, fGeoS * sr, sr) - gDb) < 1.0e-6);
+            }
+        }
+
+        // 4. Elliptic (Cauer): simultaneous passband & stopband equiripple, sharper transition than Cheb I/II.
+        constexpr double ellipRp = 0.5;
+        constexpr double ellipRs = 50.0;
+        for (int order = 1; order <= 8; ++order)
+        {
+            const auto lp = DesignElliptic(IirResponse::LowPass, order, sr, fc, ellipRp, ellipRs);
+            CHECK(lp.valid && lp.order == order && lp.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(lp, fc, sr) - (-ellipRp)) < 1.0e-5);
+            for (int k = 0; k <= 100; ++k)
+            {
+                const double db = magDb(lp, fc * (static_cast<double>(k) / 100.0), sr);
+                CHECK(db <= 1.0e-5 && db >= -ellipRp - 1.0e-5);
+            }
+            if (order >= 3)
+            {
+                // Far stopband guaranteed below -ellipRs dB, and sharper than Chebyshev I at 1.5*fc.
+                CHECK(magDb(lp, 0.45 * sr, sr) <= -ellipRs + 1.0e-4);
+                const auto cheb1 = DesignChebyshevI(IirResponse::LowPass, order, sr, fc, ellipRp);
+                CHECK(magDb(lp, 1.5 * fc, sr) < magDb(cheb1, 1.5 * fc, sr));
+            }
+
+            const auto hp = DesignElliptic(IirResponse::HighPass, order, sr, fc, ellipRp, ellipRs);
+            CHECK(hp.valid && hp.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(hp, fc, sr) - (-ellipRp)) < 1.0e-5);
+
+            const auto bp = DesignElliptic(IirResponse::BandPass, order, sr, fc, ellipRp, ellipRs, bw);
+            CHECK(bp.valid && bp.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(bp, fc - 0.5 * bw, sr) - (-ellipRp)) < 1.0e-4);
+            CHECK(std::abs(magDb(bp, fc + 0.5 * bw, sr) - (-ellipRp)) < 1.0e-4);
+
+            const auto bs = DesignElliptic(IirResponse::BandStop, order, sr, fc, ellipRp, ellipRs, bw);
+            CHECK(bs.valid && bs.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(bs, fc - 0.5 * bw, sr) - (-ellipRp)) < 1.0e-4);
+            CHECK(std::abs(magDb(bs, fc + 0.5 * bw, sr) - (-ellipRp)) < 1.0e-4);
+
+            if (order >= 2)
+            {
+                const auto els = DesignElliptic(IirResponse::LowShelf, order, sr, fc, 0.5, 0.5, 0.0, 12.0);
+                CHECK(els.valid && els.AllPolesStable(1.0));
+                for (int k = 0; k <= 60; ++k)
+                {
+                    const double db = magDb(els, fc * (static_cast<double>(k) / 60.0), sr);
+                    CHECK(db >= 11.5 - 1.0e-4 && db <= 12.0 + 1.0e-4);
+                }
+                CHECK(magDb(els, 0.48 * sr, sr) >= -1.0e-4 && magDb(els, 0.48 * sr, sr) <= 0.5 + 1.0e-4);
+            }
+        }
+        // Elliptic selectivity-ratio override mode (xi = ws/wp = 1.4, order 6).
+        {
+            const auto ellipSel = DesignElliptic(IirResponse::LowPass, 6, sr, fc, 0.5, 0.0, 0.0, 0.0, 1.4);
+            CHECK(ellipSel.valid && ellipSel.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(ellipSel, fc, sr) - (-0.5)) < 1.0e-5);
+            const double fsEdge = std::atan(1.4 * std::tan(kPi * fc / sr)) * sr / kPi;
+            const double stopCeil = magDb(ellipSel, fsEdge, sr);
+            CHECK(stopCeil < -55.0);
+            for (int k = 0; k <= 60; ++k)
+            {
+                const double hz = fsEdge + (0.49 * sr - fsEdge) * (static_cast<double>(k) / 60.0);
+                CHECK(magDb(ellipSel, hz, sr) <= stopCeil + 1.0e-3);
+            }
+        }
+
+        // 5. Bessel (Thomson): -3 dB magnitude norm, delay norm, superior group-delay flatness, shelves.
+        for (int order = 1; order <= 8; ++order)
+        {
+            const auto lp = DesignBessel(IirResponse::LowPass, order, sr, fc);
+            CHECK(lp.valid && lp.order == order && lp.AllPolesStable(1.0));
+            CHECK(std::abs(evalStd(lp, 0.0) - 1.0) < 1.0e-10);
+            CHECK(std::abs(magDb(lp, fc, sr) - halfPowerDb) < 1.0e-6);
+            double prevMag = 2.0;
+            for (int k = 1; k <= 60; ++k)
+            {
+                const double m = std::abs(evalStd(lp, 0.48 * (static_cast<double>(k) / 60.0)));
+                CHECK(m <= prevMag + 1.0e-10);
+                prevMag = m;
+            }
+
+            const auto hp = DesignBessel(IirResponse::HighPass, order, sr, fc);
+            CHECK(hp.valid && hp.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(hp, fc, sr) - halfPowerDb) < 1.0e-6);
+
+            const auto bp = DesignBessel(IirResponse::BandPass, order, sr, fc, bw);
+            CHECK(bp.valid && bp.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(bp, fc - 0.5 * bw, sr) - halfPowerDb) < 1.0e-5);
+            CHECK(std::abs(magDb(bp, fc + 0.5 * bw, sr) - halfPowerDb) < 1.0e-5);
+
+            const auto bs = DesignBessel(IirResponse::BandStop, order, sr, fc, bw);
+            CHECK(bs.valid && bs.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(bs, fc - 0.5 * bw, sr) - halfPowerDb) < 1.0e-5);
+
+            // Bessel LowShelf including -12 dB cut (exercises paired real zeros at n=2!).
+            for (double gDb : { 12.0, -12.0 })
+            {
+                const auto ls = DesignBessel(IirResponse::LowShelf, order, sr, fc, 0.0, gDb);
+                CHECK(ls.valid && ls.AllPolesStable(1.0));
+                CHECK(std::abs(magDb(ls, 0.0, sr) - gDb) < 1.0e-7);
+                CHECK(std::abs(magDb(ls, 0.5 * sr, sr)) < 1.0e-7);
+
+                const auto hs = DesignBessel(IirResponse::HighShelf, order, sr, fc, 0.0, gDb);
+                CHECK(hs.valid && hs.AllPolesStable(1.0));
+                CHECK(std::abs(magDb(hs, 0.0, sr)) < 1.0e-7);
+                CHECK(std::abs(magDb(hs, 0.5 * sr, sr) - gDb) < 1.0e-7);
+            }
+        }
+        // Group-delay flatness check: 6th-order Bessel LP vs Butterworth & Chebyshev I across [0, 0.5*fc].
+        {
+            const auto bes = DesignBessel(IirResponse::LowPass, 6, sr, 2000.0);
+            const auto but = DesignButterworth(IirResponse::LowPass, 6, sr, 2000.0);
+            const auto ch1 = DesignChebyshevI(IirResponse::LowPass, 6, sr, 2000.0, 1.0);
+            auto gdSpan = [&](const IirSosLayout<kIirMaxSections>& l) {
+                double mn = 1.0e9, mx = -1.0e9;
+                for (int k = 0; k <= 50; ++k)
+                {
+                    const double fNorm = (1000.0 * static_cast<double>(k) / 50.0) / sr;
+                    const double gd = l.GroupDelaySamples(fNorm);
+                    mn = std::min(mn, gd);
+                    mx = std::max(mx, gd);
+                }
+                return mx - mn;
+            };
+            const double besSpan = gdSpan(bes);
+            const double butSpan = gdSpan(but);
+            const double ch1Span = gdSpan(ch1);
+            CHECK(besSpan < 0.15 * butSpan);
+            CHECK(besSpan < 0.05 * ch1Span);
+
+            // Delay-normalized Bessel DC group delay: d(tan(w/2)/f)/dw at w=0 is 1 / (2*tan(pi*fc/sr)).
+            const auto besDelay = DesignBessel(IirResponse::LowPass, 6, sr, 2000.0, 0.0, 0.0, BesselNorm::Delay);
+            CHECK(besDelay.valid && besDelay.AllPolesStable(1.0));
+            const double expectedDcDelay = 0.5 / std::tan(kPi * 2000.0 / sr);
+            CHECK(std::abs(besDelay.GroupDelaySamples(0.0) - expectedDcDelay) < 1.0e-9);
+        }
+
+        // 6. Legendre (Papoulis Optimum 'L'): monotonic rolloff, -3 dB cutoff, steeper than Butterworth.
+        for (int order = 1; order <= 8; ++order)
+        {
+            const auto lp = DesignLegendre(IirResponse::LowPass, order, sr, fc);
+            CHECK(lp.valid && lp.order == order && lp.AllPolesStable(1.0));
+            CHECK(std::abs(evalStd(lp, 0.0) - 1.0) < 1.0e-10);
+            CHECK(std::abs(magDb(lp, fc, sr) - halfPowerDb) < 1.0e-6);
+            double prevMag = 2.0;
+            for (int k = 1; k <= 80; ++k)
+            {
+                const double m = std::abs(evalStd(lp, 0.48 * (static_cast<double>(k) / 80.0)));
+                CHECK(m <= prevMag + 1.0e-10);
+                prevMag = m;
+            }
+            if (order >= 3)
+            {
+                const auto but = DesignButterworth(IirResponse::LowPass, order, sr, fc);
+                CHECK(magDb(lp, 2.0 * fc, sr) < magDb(but, 2.0 * fc, sr) - 1.0);
+            }
+
+            const auto hp = DesignLegendre(IirResponse::HighPass, order, sr, fc);
+            CHECK(hp.valid && hp.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(hp, fc, sr) - halfPowerDb) < 1.0e-6);
+
+            const auto bp = DesignLegendre(IirResponse::BandPass, order, sr, fc, bw);
+            CHECK(bp.valid && bp.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(bp, fc - 0.5 * bw, sr) - halfPowerDb) < 1.0e-5);
+
+            const auto bs = DesignLegendre(IirResponse::BandStop, order, sr, fc, bw);
+            CHECK(bs.valid && bs.AllPolesStable(1.0));
+            CHECK(std::abs(magDb(bs, fc - 0.5 * bw, sr) - halfPowerDb) < 1.0e-5);
+        }
+        // Unsupported Legendre shelf returns valid == false cleanly.
+        {
+            IirSpec badSpec {};
+            badSpec.family = IirFamily::Legendre;
+            badSpec.response = IirResponse::LowShelf;
+            badSpec.order = 4;
+            badSpec.gainDb = 6.0;
+            CHECK(!DesignIir(badSpec).valid);
+        }
+
+        // 7. Extreme edge cases & order-10 stability guards.
+        for (IirFamily fam : { IirFamily::Butterworth, IirFamily::ChebyshevI, IirFamily::ChebyshevII,
+                               IirFamily::Elliptic, IirFamily::Bessel, IirFamily::Legendre })
+        {
+            for (double extremeFc : { 10.0, 23500.0 })
+            {
+                IirSpec s {};
+                s.family = fam;
+                s.response = IirResponse::LowPass;
+                s.order = kIirMaxOrder;
+                s.sampleRate = sr;
+                s.cutoffHz = extremeFc;
+                s.rippleDb = 0.05;
+                s.stopbandDb = 80.0;
+                const auto l = DesignIir(s);
+                CHECK(l.valid && l.AllPolesStable(1.0));
+            }
+        }
+        // Invalid inputs and 0 dB shelf unity bypass.
+        {
+            IirSpec inv {};
+            inv.sampleRate = 0.0;
+            CHECK(!DesignIir(inv).valid);
+            inv.sampleRate = sr;
+            inv.cutoffHz = std::numeric_limits<double>::quiet_NaN();
+            CHECK(!DesignIir(inv).valid);
+            inv.cutoffHz = 1000.0;
+            inv.response = IirResponse::BandPass;
+            inv.widthHz = -10.0;
+            CHECK(!DesignIir(inv).valid);
+
+            const auto flatShelf = DesignButterworth(IirResponse::LowShelf, 6, sr, fc, 0.0, 0.0);
+            CHECK(flatShelf.valid && std::abs(evalStd(flatShelf, 0.0) - 1.0) < 1.0e-14);
+            CHECK(std::abs(evalStd(flatShelf, 0.25) - 1.0) < 1.0e-14);
+        }
+
+        // 8. Time-domain IirCascade (Process + in-place ProcessBlock + Retune) & IirStereoCascade DFT match.
+        {
+            const auto ellipBp = DesignElliptic(IirResponse::BandPass, 5, sr, 4000.0, 0.5, 50.0, 2000.0);
+            CHECK(ellipBp.valid && ellipBp.numSections == 5);
+
+            IirCascade<kIirMaxSections> mono;
+            IirCascade<kIirMaxSections> blockProc;
+            IirStereoCascade<kIirMaxSections> stereo;
+            mono.SetLayout(ellipBp, true);
+            blockProc.SetLayout(ellipBp, true);
+            stereo.SetLayout(ellipBp, true);
+
+            // 10th-order Elliptic BP has high-Q band-edge poles; 8192 samples lets the
+            // impulse tail decay below 1e-15 so the finite DFT matches H(e^{jw}) cleanly.
+            constexpr std::size_t kIrLen = 8192;
+            std::vector<double> impulse(kIrLen, 0.0);
+            impulse[0] = 1.0;
+            std::vector<double> irScalar(kIrLen, 0.0);
+            std::vector<double> irBlock = impulse; // test in-place ProcessBlock
+            blockProc.ProcessBlock(irBlock.data(), irBlock.data(), kIrLen);
+
+            for (std::size_t n = 0; n < kIrLen; ++n)
+            {
+                irScalar[n] = mono.Process(impulse[n]);
+                const math::Double2 st = stereo.Process(math::Double2::Of(impulse[n], -0.5 * impulse[n]));
+                CHECK(std::abs(irScalar[n] - irBlock[n]) < 1.0e-13);
+                CHECK(std::abs(st[0] - irScalar[n]) < 1.0e-14);
+                CHECK(std::abs(st[1] + 0.5 * irScalar[n]) < 1.0e-14);
+            }
+
+            // Independent DFT of the time-domain impulse response matches H(e^{jw}) across frequencies.
+            for (double testHz : { 500.0, 3000.0, 4000.0, 5000.0, 12000.0 })
+            {
+                const double w = 2.0 * kPi * testHz / sr;
+                std::complex<double> dft(0.0, 0.0);
+                for (std::size_t n = 0; n < kIrLen; ++n)
+                    dft += irScalar[n] * std::polar(1.0, -w * static_cast<double>(n));
+                const std::complex<double> analytic = evalStd(ellipBp, testHz / sr);
+                CHECK(std::abs(dft - analytic) < 1.0e-9);
+            }
+
+            // Discontinuous Retune stays finite and decays smoothly to zero.
+            const auto lowLp = DesignChebyshevI(IirResponse::LowPass, 6, sr, 400.0, 1.0);
+            mono.Retune(lowLp);
+            stereo.Retune(lowLp);
+            for (int n = 0; n < 512; ++n)
+            {
+                const double y = mono.Process(0.0);
+                const math::Double2 sy = stereo.Process(math::Double2::Splat(0.0));
+                CHECK(std::isfinite(y) && std::isfinite(sy[0]) && std::isfinite(sy[1]));
+            }
+
+            // Independent stereo lane layouts via SetLaneLayout.
+            const auto lpLane = DesignButterworth(IirResponse::LowPass, 4, sr, 1000.0);
+            const auto hpLane = DesignButterworth(IirResponse::HighPass, 4, sr, 3000.0);
+            stereo.Clear();
+            stereo.SetLaneLayout(0, lpLane, true);
+            stereo.SetLaneLayout(1, hpLane, true);
+            IirCascade<kIirMaxSections> mL, mR;
+            mL.SetLayout(lpLane, true);
+            mR.SetLayout(hpLane, true);
+            for (int n = 0; n < 128; ++n)
+            {
+                const double xL = std::sin(0.13 * n);
+                const double xR = std::cos(0.31 * n);
+                const math::Double2 y = stereo.Process(math::Double2::Of(xL, xR));
+                CHECK(std::abs(y[0] - mL.Process(xL)) < 1.0e-14);
+                CHECK(std::abs(y[1] - mR.Process(xR)) < 1.0e-14);
+            }
+        }
     }
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");

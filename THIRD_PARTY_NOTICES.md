@@ -30,3 +30,13 @@ equations that the code uses, and is credited beside the code that uses it.
   datasheet SBOS058B, supply the preamp topology and component limits in
   `Circuits/PiezoPreamp.h`. Manfred Zollner, *Physics of the Electric Guitar*,
   chapter 6, supplies the measured Ovation piezo element characteristics.
+- DSPFilters ("A Collection of Useful C++ Classes for Digital Signal
+  Processing"), Copyright (c) 2009 Vinnie Falco
+  (`https://github.com/vinniefalco/DSPFilters`), MIT License: analog prototype
+  pole/zero layouts, Laguerre complex polynomial root finder, Constantinides
+  s-to-z frequency transforms, and Papoulis Optimum 'L' Legendre polynomial
+  synthesis (after C. Bond / A. Papoulis, Proc. IRE 1959) adapted in
+  `Source/ProtocodusDSP/Filters/IirDesign.h`. Closed-form Landen-transformation
+  Jacobi elliptic synthesis and Type I/II/Elliptic shelving equations follow
+  S. J. Orfanidis (*Lecture Notes on Elliptic Filter Design*, 2005; *High-Order
+  Digital Parametric Equalizer Design*, 2005).
