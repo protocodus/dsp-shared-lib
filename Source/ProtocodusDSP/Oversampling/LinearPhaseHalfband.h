@@ -62,6 +62,20 @@ inline constexpr std::array<double, 4> kRemez17Taps {
     -0.067673764721470173, 0.30318643489593938
 };
 
+// N=67 Kaiser(beta=10.0) unit-DC half-band outer-to-inner odd taps (centre = 0.5,
+// kSideTaps = 17, half-length = 33; sum of taps = 0.25 -> exact unity DC gain).
+inline constexpr std::array<double, 17> kKaiser67Beta10Taps {
+    1.0504659003221069e-05, -4.521893593911909e-05,
+    0.0001293267870037002,  -0.0003021840651943429,
+    0.0006206439045440948,  -0.0011621873215216854,
+    0.002027972301100649,   -0.0033466728007569267,
+    0.005281299076718889,   -0.008043818455943862,
+    0.011928218641806413,   -0.017387438989911904,
+    0.025223348588358854,   -0.03711475556205441,
+    0.05742511414348507,    -0.10224944762694267,
+    0.317005295656244
+};
+
 // N=127 Kaiser(beta=8.6) unit-DC half-band outer-to-inner taps (centre = 0.5000013751398048).
 inline constexpr std::array<double, 32> kKaiser127Taps {
     -6.732595961083596e-06, 1.7627479519058662e-05,
@@ -467,6 +481,11 @@ public:
         return 2 * kOddTaps;
     }
 
+    static constexpr int HighRateDelayInterpolatedFirstSamples() noexcept
+    {
+        return kCentre;
+    }
+
     static constexpr int BaseRateDelaySamples() noexcept
     {
         return kOddTaps;
@@ -529,6 +548,95 @@ public:
 
     void Upsample(const Sample* inPerCh, Sample* firstPerCh, Sample* secondPerCh) noexcept
     {
+        UpsampleImpl<false>(inPerCh, firstPerCh, secondPerCh);
+    }
+
+    // Emits the interpolated (even-offset) sample first and the delayed centre
+    // sample second, giving high-rate delay kCentre = 2*kOddTaps - 1 (1 sample
+    // earlier than Upsample, matching Lamer's HalfbandInterpolator phase order).
+    template <int C = Channels, typename std::enable_if<C == 1, int>::type = 0>
+    void UpsampleInterpolatedFirst(Sample in, Sample& first, Sample& second) noexcept
+    {
+        UpsampleImpl<true>(&in, &first, &second);
+    }
+
+    void UpsampleInterpolatedFirst(const Sample* inPerCh, Sample* firstPerCh, Sample* secondPerCh) noexcept
+    {
+        UpsampleImpl<true>(inPerCh, firstPerCh, secondPerCh);
+    }
+
+    void UpsampleBlockInterpolatedFirst(const Sample* inInterleaved, Sample* outInterleaved, int inFrames) noexcept
+    {
+        if (inInterleaved == nullptr || outInterleaved == nullptr || inFrames <= 0)
+            return;
+        for (int i = 0; i < inFrames; ++i)
+        {
+            const Sample* in = inInterleaved + static_cast<std::size_t>(i) * Channels;
+            Sample* first = outInterleaved + static_cast<std::size_t>(2 * i) * Channels;
+            Sample* second = first + Channels;
+            UpsampleImpl<true>(in, first, second);
+        }
+    }
+
+    void UpsamplePlanarInterpolatedFirst(const Sample* const* inPerCh, Sample* const* outPerCh, int inFrames) noexcept
+    {
+        if (inPerCh == nullptr || outPerCh == nullptr || inFrames <= 0)
+            return;
+        Sample in[Channels] {};
+        Sample first[Channels] {};
+        Sample second[Channels] {};
+        for (int i = 0; i < inFrames; ++i)
+        {
+            for (int c = 0; c < Channels; ++c)
+                in[c] = inPerCh[c][i];
+            UpsampleImpl<true>(in, first, second);
+            const std::size_t hi = static_cast<std::size_t>(2 * i);
+            for (int c = 0; c < Channels; ++c)
+            {
+                outPerCh[c][hi] = first[c];
+                outPerCh[c][hi + 1] = second[c];
+            }
+        }
+    }
+
+    void UpsampleBlock(const Sample* inInterleaved, Sample* outInterleaved, int inFrames) noexcept
+    {
+        if (inInterleaved == nullptr || outInterleaved == nullptr || inFrames <= 0)
+            return;
+        for (int i = 0; i < inFrames; ++i)
+        {
+            const Sample* in = inInterleaved + static_cast<std::size_t>(i) * Channels;
+            Sample* first = outInterleaved + static_cast<std::size_t>(2 * i) * Channels;
+            Sample* second = first + Channels;
+            Upsample(in, first, second);
+        }
+    }
+
+    void UpsamplePlanar(const Sample* const* inPerCh, Sample* const* outPerCh, int inFrames) noexcept
+    {
+        if (inPerCh == nullptr || outPerCh == nullptr || inFrames <= 0)
+            return;
+        Sample in[Channels] {};
+        Sample first[Channels] {};
+        Sample second[Channels] {};
+        for (int i = 0; i < inFrames; ++i)
+        {
+            for (int c = 0; c < Channels; ++c)
+                in[c] = inPerCh[c][i];
+            Upsample(in, first, second);
+            const std::size_t hi = static_cast<std::size_t>(2 * i);
+            for (int c = 0; c < Channels; ++c)
+            {
+                outPerCh[c][hi] = first[c];
+                outPerCh[c][hi + 1] = second[c];
+            }
+        }
+    }
+
+private:
+    template <bool InterpolatedFirst>
+    void UpsampleImpl(const Sample* inPerCh, Sample* firstPerCh, Sample* secondPerCh) noexcept
+    {
         if (quietBypassEnabled_)
         {
             bool quiet = true;
@@ -579,8 +687,6 @@ public:
         {
             auto& ring = history_[static_cast<std::size_t>(c)];
             ring[static_cast<std::size_t>(w)] = ring[static_cast<std::size_t>(w + kSize)] = inPerCh[c];
-            firstPerCh[c] = detail::ScaleByTap<Sample>(
-                centreScale_, ring[static_cast<std::size_t>(baseIdx - kOddTaps)]);
             Sample sum {};
             for (int m = 1; m <= kOddTaps; ++m)
             {
@@ -588,46 +694,23 @@ public:
                                      + ring[static_cast<std::size_t>(baseIdx - (kOddTaps - m))];
                 sum += detail::ScaleByTap<Sample>(taps_[static_cast<std::size_t>(m - 1)], pairSum);
             }
-            secondPerCh[c] = detail::ScaleScalar(2.0, sum);
+            const Sample interp = detail::ScaleScalar(2.0, sum);
+            if constexpr (InterpolatedFirst)
+            {
+                firstPerCh[c] = interp;
+                secondPerCh[c] = detail::ScaleByTap<Sample>(
+                    centreScale_, ring[static_cast<std::size_t>(baseIdx - (kOddTaps - 1))]);
+            }
+            else
+            {
+                firstPerCh[c] = detail::ScaleByTap<Sample>(
+                    centreScale_, ring[static_cast<std::size_t>(baseIdx - kOddTaps)]);
+                secondPerCh[c] = interp;
+            }
         }
         write_ = (w + 1) & (kSize - 1);
     }
 
-    void UpsampleBlock(const Sample* inInterleaved, Sample* outInterleaved, int inFrames) noexcept
-    {
-        if (inInterleaved == nullptr || outInterleaved == nullptr || inFrames <= 0)
-            return;
-        for (int i = 0; i < inFrames; ++i)
-        {
-            const Sample* in = inInterleaved + static_cast<std::size_t>(i) * Channels;
-            Sample* first = outInterleaved + static_cast<std::size_t>(2 * i) * Channels;
-            Sample* second = first + Channels;
-            Upsample(in, first, second);
-        }
-    }
-
-    void UpsamplePlanar(const Sample* const* inPerCh, Sample* const* outPerCh, int inFrames) noexcept
-    {
-        if (inPerCh == nullptr || outPerCh == nullptr || inFrames <= 0)
-            return;
-        Sample in[Channels] {};
-        Sample first[Channels] {};
-        Sample second[Channels] {};
-        for (int i = 0; i < inFrames; ++i)
-        {
-            for (int c = 0; c < Channels; ++c)
-                in[c] = inPerCh[c][i];
-            Upsample(in, first, second);
-            const std::size_t hi = static_cast<std::size_t>(2 * i);
-            for (int c = 0; c < Channels; ++c)
-            {
-                outPerCh[c][hi] = first[c];
-                outPerCh[c][hi + 1] = second[c];
-            }
-        }
-    }
-
-private:
     std::array<Scalar, kOddTaps> taps_ {};
     Scalar centreScale_ = static_cast<Scalar>(1.0);
     std::array<std::array<Sample, 2 * kSize>, Channels> history_ {};
@@ -636,6 +719,152 @@ private:
     int quietFrames_ = 0;
     bool quietBypassEnabled_ = false;
     bool sleeping_ = false;
+};
+
+// Reusable N-stage (1x..2^MaxStages) linear-phase Kaiser halfband decimator chain
+// backed by KaiserHalfband2xN<OddTaps, Sample, Channels> (zero heap allocation,
+// alignof <= 8). For OddTaps = 17 (kKaiser67Beta10Taps), DelayFor(factor) gives
+// exact integer host-sample delays 0 / 16 / 24 / 28 for 1x / 2x / 4x / 8x.
+template <int OddTaps = 17, int MaxStages = 3, typename Sample = double, int Channels = 1>
+class KaiserHalfbandDecimatorChain
+{
+    static_assert(MaxStages >= 1 && MaxStages <= 6, "KaiserHalfbandDecimatorChain supports 1..6 stages");
+
+public:
+    using StageType = KaiserHalfband2xN<OddTaps, Sample, Channels>;
+    static constexpr int kOddTaps = OddTaps;
+    static constexpr int kMaxStages = MaxStages;
+    static constexpr int kChannels = Channels;
+
+    static constexpr int StagesFor(int factor) noexcept
+    {
+        int s = 0;
+        int f = 1;
+        while (s < MaxStages && (f << 1) <= factor)
+        {
+            f <<= 1;
+            ++s;
+        }
+        return s;
+    }
+
+    static constexpr double DelaySamples(int factor) noexcept
+    {
+        const int s = StagesFor(factor);
+        if (s <= 0)
+            return 0.0;
+        const double d = static_cast<double>(OddTaps - 1);
+        double total = 0.0;
+        double scale = 1.0;
+        for (int i = 0; i < s; ++i)
+        {
+            total += d * scale;
+            scale *= 0.5;
+        }
+        return total;
+    }
+
+    static constexpr int DelayFor(int factor) noexcept
+    {
+        return static_cast<int>(DelaySamples(factor));
+    }
+
+    void Design(double beta = 10.0) noexcept
+    {
+        for (auto& stage : stages_)
+            stage.Design(beta);
+    }
+
+    void LoadOuterToInnerTaps(const std::array<double, static_cast<std::size_t>(OddTaps)>& outerToInner,
+                              double centre = 0.5) noexcept
+    {
+        for (auto& stage : stages_)
+            stage.LoadOuterToInnerTaps(outerToInner, centre);
+    }
+
+    void Prepare(int factor) noexcept
+    {
+        activeStages_ = StagesFor(factor);
+        Reset();
+    }
+
+    void Reset() noexcept
+    {
+        for (auto& stage : stages_)
+            stage.Reset();
+    }
+
+    int ActiveStages() const noexcept { return activeStages_; }
+    int Factor() const noexcept { return 1 << activeStages_; }
+
+    StageType& Stage(int index) noexcept { return stages_[static_cast<std::size_t>(index)]; }
+    const StageType& Stage(int index) const noexcept { return stages_[static_cast<std::size_t>(index)]; }
+
+    // Decimate `outFrames * 2^activeStages` interleaved high-rate frames to
+    // `outFrames` base-rate frames in place with zero scratch memory.
+    void ProcessInPlace(Sample* bufferInterleaved, int outFrames) noexcept
+    {
+        if (activeStages_ <= 0 || bufferInterleaved == nullptr || outFrames <= 0)
+            return;
+        int hiFrames = outFrames << activeStages_;
+        for (int s = 0; s < activeStages_; ++s)
+        {
+            const int nextFrames = hiFrames >> 1;
+            stages_[static_cast<std::size_t>(s)].DecimateBlock(bufferInterleaved, bufferInterleaved, nextFrames);
+            hiFrames = nextFrames;
+        }
+    }
+
+    // Decimate `outFrames * 2^activeStages` interleaved high-rate frames from `in`
+    // into `out` without modifying `in` (safe even when `in == out`).
+    void Process(const Sample* inInterleaved, Sample* outInterleaved, int outFrames) noexcept
+    {
+        if (inInterleaved == nullptr || outInterleaved == nullptr || outFrames <= 0)
+            return;
+        if (activeStages_ <= 0)
+        {
+            if (inInterleaved != outInterleaved)
+            {
+                const std::size_t count = static_cast<std::size_t>(outFrames) * Channels;
+                for (std::size_t i = 0; i < count; ++i)
+                    outInterleaved[i] = inInterleaved[i];
+            }
+            return;
+        }
+        if (inInterleaved == outInterleaved)
+        {
+            ProcessInPlace(outInterleaved, outFrames);
+            return;
+        }
+        const int factor = 1 << activeStages_;
+        const std::size_t inStride = static_cast<std::size_t>(factor) * Channels;
+        constexpr std::size_t kScratchSize = (std::size_t(1) << (MaxStages > 1 ? MaxStages - 1 : 0)) * Channels;
+        Sample scratch[kScratchSize] {};
+        for (int f = 0; f < outFrames; ++f)
+        {
+            const Sample* src = inInterleaved + static_cast<std::size_t>(f) * inStride;
+            Sample* dst = outInterleaved + static_cast<std::size_t>(f) * Channels;
+            if (activeStages_ == 1)
+            {
+                stages_[0].Decimate(src, src + Channels, dst);
+            }
+            else
+            {
+                int n = factor >> 1;
+                stages_[0].DecimateBlock(src, scratch, n);
+                for (int s = 1; s + 1 < activeStages_; ++s)
+                {
+                    n >>= 1;
+                    stages_[static_cast<std::size_t>(s)].DecimateBlock(scratch, scratch, n);
+                }
+                stages_[static_cast<std::size_t>(activeStages_ - 1)].Decimate(scratch, scratch + Channels, dst);
+            }
+        }
+    }
+
+private:
+    std::array<StageType, static_cast<std::size_t>(MaxStages)> stages_ {};
+    int activeStages_ = 0;
 };
 
 // Arbitrary integer-factor Kaiser-windowed sinc FIR decimator (factor in 1..MaxFactor).

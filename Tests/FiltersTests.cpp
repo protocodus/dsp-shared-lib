@@ -4905,5 +4905,114 @@ int main()
     ZeroAndTinyGainsStayFiniteAndStable();
     BiquadPairMatchesScalarAndFlushesDenormals();
     Wave1FilterExtensions();
+
+    // Step 1.2b: OnePoleT<float> and OnePoleSectionPair (Double2 independent lanes).
+    {
+        static_assert(alignof(filters::OnePoleT<float>) <= 8 && sizeof(filters::OnePoleT<float>) == 8,
+                      "OnePoleT<float> compact alignment");
+        static_assert(alignof(filters::OnePoleSectionPair) <= 8, "OnePoleSectionPair alignment <= 8");
+
+        // OnePoleT<float>: ComputeGain, Low/High/Allpass/Shelf, external-gain Low(x, G), parity with double.
+        for (double fs : { 44100.0, 48000.0, 96000.0, 192000.0 })
+        {
+            const double fc = 1200.0;
+            const float g = filters::OnePoleT<float>::ComputeGain(fc, fs);
+            const double tanRef = std::tan(3.14159265358979323846 * fc / fs);
+            const float expectedG = static_cast<float>(tanRef / (1.0 + tanRef));
+            CHECK(std::fabs(g - expectedG) < 1.0e-6f);
+
+            filters::OnePoleT<float> fPole, fExtPole;
+            filters::OnePole dPole;
+            fPole.Set(fc, fs);
+            dPole.Set(fc, fs);
+            double sumSq = 0.0;
+            const int n = static_cast<int>(fs * 0.05);
+            const int start = n / 2;
+            for (int i = 0; i < n; ++i)
+            {
+                const double xD = std::sin(2.0 * 3.14159265358979323846 * fc * i / fs);
+                const float xF = static_cast<float>(xD);
+                const float yF = fPole.Low(xF);
+                const float yExt = fExtPole.Low(xF, g);
+                const double yD = dPole.Low(xD);
+                CHECK(yF == yExt);
+                CHECK(std::fabs(static_cast<double>(yF) - yD) < 2.0e-5);
+                if (i >= start)
+                    sumSq += static_cast<double>(yF) * static_cast<double>(yF);
+            }
+            const double magAtFc = std::sqrt(2.0 * sumSq / (n - start));
+            CHECK(std::fabs(magAtFc - 0.7071067811865475) < 0.01);
+
+            // Complementary Low + High == x and Reset().
+            filters::OnePoleT<float> fCompA, fCompB;
+            fCompA.Set(fc, fs);
+            fCompB.Set(fc, fs);
+            for (int i = 0; i < 64; ++i)
+            {
+                const float x = static_cast<float>(std::cos(0.17 * i));
+                CHECK(std::fabs((fCompA.Low(x) + fCompB.High(x)) - x) < 1.0e-6f);
+            }
+            fCompA.Reset();
+            CHECK(fCompA.s == 0.0f);
+            fCompA.s = 1.0e-25f;
+            fCompA.Flush();
+            CHECK(fCompA.s == 0.0f);
+        }
+
+        // OnePoleSectionPair: independent per-lane coefficients vs scalar OnePoleSection + Settle().
+        constexpr double fs = 48000.0;
+        filters::OnePoleSectionPair pairLp, pairHp, pairShelf;
+        filters::OnePoleSection sLp0, sLp1, sHp0, sHp1, sSh0, sSh1;
+        pairLp.SetLowPass(fs, 350.0, 4200.0);
+        sLp0.SetLowPass(fs, 350.0);
+        sLp1.SetLowPass(fs, 4200.0);
+        pairHp.SetHighPass(fs, 80.0, 1500.0);
+        sHp0.SetHighPass(fs, 80.0);
+        sHp1.SetHighPass(fs, 1500.0);
+        pairShelf.SetHighShelf(fs, 1000.0, 4.5, 3000.0, -3.5);
+        sSh0.SetHighShelf(fs, 1000.0, 4.5);
+        sSh1.SetHighShelf(fs, 3000.0, -3.5);
+
+        for (int i = 0; i < 256; ++i)
+        {
+            const double x0 = std::sin(0.11 * i) + 0.3 * std::cos(0.47 * i);
+            const double x1 = std::cos(0.07 * i) - 0.4 * std::sin(0.61 * i);
+            const math::Double2 x = math::Double2::Of(x0, x1);
+            const math::Double2 yLp = pairLp.Process(x);
+            const math::Double2 yHp = pairHp.Process(x);
+            const math::Double2 ySh = pairShelf.Process(x);
+            CHECK(std::fabs(yLp[0] - sLp0.Process(x0)) < 1.0e-14);
+            CHECK(std::fabs(yLp[1] - sLp1.Process(x1)) < 1.0e-14);
+            CHECK(std::fabs(yHp[0] - sHp0.Process(x0)) < 1.0e-14);
+            CHECK(std::fabs(yHp[1] - sHp1.Process(x1)) < 1.0e-14);
+            CHECK(std::fabs(ySh[0] - sSh0.Process(x0)) < 1.0e-14);
+            CHECK(std::fabs(ySh[1] - sSh1.Process(x1)) < 1.0e-14);
+        }
+
+        // Settle() places TDF-II state at exact DC equilibrium (zero startup transient).
+        const math::Double2 dc = math::Double2::Of(1.25, -0.75);
+        pairLp.Settle(dc);
+        const math::Double2 lpSs = pairLp.Process(dc);
+        CHECK(std::fabs(lpSs[0] - dc[0]) < 1.0e-14 && std::fabs(lpSs[1] - dc[1]) < 1.0e-14);
+        pairHp.Settle(dc);
+        const math::Double2 hpSs = pairHp.Process(dc);
+        CHECK(std::fabs(hpSs[0]) < 1.0e-14 && std::fabs(hpSs[1]) < 1.0e-14);
+
+        filters::OnePoleSectionPair pairLs;
+        pairLs.SetLowShelf(fs, 200.0, 6.0, 500.0, -6.0);
+        pairLs.Settle(dc);
+        const math::Double2 lsSs = pairLs.Process(dc);
+        CHECK(std::fabs(lsSs[0] - dc[0] * std::pow(10.0, 6.0 / 20.0)) < 1.0e-12);
+        CHECK(std::fabs(lsSs[1] - dc[1] * std::pow(10.0, -6.0 / 20.0)) < 1.0e-12);
+
+        pairLp.SetUnity();
+        pairLp.Reset();
+        const math::Double2 pass = pairLp.ProcessNoFlush(dc);
+        CHECK(pass[0] == dc[0] && pass[1] == dc[1]);
+        pairLp.z1 = math::Double2::Of(1.0e-120, -1.0e-120);
+        pairLp.Flush();
+        CHECK(pairLp.z1[0] == 0.0 && pairLp.z1[1] == 0.0);
+    }
+
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");
 }

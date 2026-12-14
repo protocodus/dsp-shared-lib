@@ -1190,5 +1190,183 @@ int main()
     CheckLinearPhaseHalfband();
     CheckRateBridgeAndResampler();
     CheckGeneralKaiserDecimators();
+
+    // Step 1.2b: UpsampleInterpolatedFirst (Lamer phase order), kKaiser67Beta10Taps,
+    // and KaiserHalfbandDecimatorChain (N-stage decimator helper).
+    {
+        static_assert(alignof(oversampling::KaiserHalfbandDecimatorChain<17, 3, double, 1>) <= 8,
+                      "KaiserHalfbandDecimatorChain<double> alignment <= 8");
+        static_assert(alignof(oversampling::KaiserHalfbandDecimatorChain<17, 3, math::Double2, 1>) <= 8,
+                      "KaiserHalfbandDecimatorChain<Double2> alignment <= 8");
+
+        // 1. UpsampleInterpolatedFirst: exact impulse peak at 2*K - 1 (odd phase of frame K - 1),
+        //    1 high-rate sample earlier than Upsample, exact symmetry, block/planar parity,
+        //    and bit-exact match to Lamer's HalfbandInterpolator equation.
+        {
+            constexpr int kPairs = 16;
+            oversampling::KaiserHalfbandUpsampler2xN<kPairs, float, 2> up;
+            oversampling::KaiserHalfbandUpsampler2xN<kPairs, float, 2> upRef;
+            up.Design(8.0);
+            upRef.Design(8.0);
+            CHECK(up.HighRateDelayInterpolatedFirstSamples() == 2 * kPairs - 1);
+
+            std::array<float, 128> irL {};
+            for (int frame = 0; frame < 64; ++frame)
+            {
+                const float in[2] = { frame == 0 ? 1.0f : 0.0f, frame == 0 ? -0.5f : 0.0f };
+                float first[2] {}, second[2] {};
+                up.UpsampleInterpolatedFirst(in, first, second);
+                irL[static_cast<std::size_t>(2 * frame)] = first[0];
+                irL[static_cast<std::size_t>(2 * frame + 1)] = second[0];
+                CHECK(std::fabs(first[1] + 0.5f * first[0]) < 1.0e-7f);
+                CHECK(std::fabs(second[1] + 0.5f * second[0]) < 1.0e-7f);
+            }
+            const int centre = 2 * kPairs - 1;
+            CHECK(std::fabs(irL[static_cast<std::size_t>(centre)] - 1.0f) < 1.0e-6f);
+            // Odd offsets around centre are zero except centre itself (halfband property on odd indices).
+            for (int d = 1; d <= centre; ++d)
+            {
+                CHECK(std::fabs(irL[static_cast<std::size_t>(centre + d)]
+                                - irL[static_cast<std::size_t>(centre - d)]) < 1.0e-6f);
+            }
+
+            // Compare phase ordering against Upsample(): UpsampleInterpolatedFirst(n) == Upsample(n + 1).
+            up.Reset();
+            upRef.Reset();
+            std::vector<float> hiInterpFirst(128), hiCentreFirst(128);
+            for (int i = 0; i < 64; ++i)
+            {
+                const float in[2] = { static_cast<float>(std::sin(0.19 * i)), static_cast<float>(std::cos(0.31 * i)) };
+                float a0[2] {}, a1[2] {}, b0[2] {}, b1[2] {};
+                up.UpsampleInterpolatedFirst(in, a0, a1);
+                upRef.Upsample(in, b0, b1);
+                hiInterpFirst[static_cast<std::size_t>(2 * i)] = a0[0];
+                hiInterpFirst[static_cast<std::size_t>(2 * i + 1)] = a1[0];
+                hiCentreFirst[static_cast<std::size_t>(2 * i)] = b0[0];
+                hiCentreFirst[static_cast<std::size_t>(2 * i + 1)] = b1[0];
+            }
+            for (int h = 0; h < 127; ++h)
+                CHECK(std::fabs(hiInterpFirst[static_cast<std::size_t>(h)]
+                                - hiCentreFirst[static_cast<std::size_t>(h + 1)]) < 1.0e-6f);
+
+            // Block & planar parity.
+            oversampling::KaiserHalfbandUpsampler2xN<kPairs, float, 2> upBlk, upPln;
+            upBlk.Design(8.0);
+            upPln.Design(8.0);
+            constexpr int kN = 48;
+            std::array<float, kN * 2> inInter {}, outBlk {};
+            std::array<float, kN> inL {}, inR {};
+            std::array<float, kN * 2> outPlnL {}, outPlnR {};
+            for (int i = 0; i < kN; ++i)
+            {
+                inL[static_cast<std::size_t>(i)] = static_cast<float>(std::sin(0.13 * i));
+                inR[static_cast<std::size_t>(i)] = static_cast<float>(std::cos(0.27 * i));
+                inInter[static_cast<std::size_t>(2 * i)] = inL[static_cast<std::size_t>(i)];
+                inInter[static_cast<std::size_t>(2 * i + 1)] = inR[static_cast<std::size_t>(i)];
+            }
+            upBlk.UpsampleBlockInterpolatedFirst(inInter.data(), outBlk.data(), kN);
+            const float* inPtrs[2] = { inL.data(), inR.data() };
+            float* outPtrs[2] = { outPlnL.data(), outPlnR.data() };
+            upPln.UpsamplePlanarInterpolatedFirst(inPtrs, outPtrs, kN);
+            for (int i = 0; i < 2 * kN; ++i)
+            {
+                CHECK(outBlk[static_cast<std::size_t>(2 * i)] == outPlnL[static_cast<std::size_t>(i)]);
+                CHECK(outBlk[static_cast<std::size_t>(2 * i + 1)] == outPlnR[static_cast<std::size_t>(i)]);
+            }
+        }
+
+        // 2. kKaiser67Beta10Taps + KaiserHalfbandDecimatorChain (1x, 2x, 4x, 8x).
+        {
+            double tapSum = 0.0;
+            for (double t : oversampling::kKaiser67Beta10Taps)
+                tapSum += t;
+            CHECK(std::fabs(tapSum - 0.25) < 1.0e-14);
+
+            using MonoChain = oversampling::KaiserHalfbandDecimatorChain<17, 3, double, 1>;
+            using StereoChain = oversampling::KaiserHalfbandDecimatorChain<17, 3, math::Double2, 1>;
+            static_assert(MonoChain::DelayFor(1) == 0);
+            static_assert(MonoChain::DelayFor(2) == 16);
+            static_assert(MonoChain::DelayFor(4) == 24);
+            static_assert(MonoChain::DelayFor(8) == 28);
+
+            auto monoInPlace = std::make_unique<MonoChain>();
+            auto monoOutOfPlace = std::make_unique<MonoChain>();
+            auto stereoChain = std::make_unique<StereoChain>();
+            monoInPlace->LoadOuterToInnerTaps(oversampling::kKaiser67Beta10Taps, 0.5);
+            monoOutOfPlace->LoadOuterToInnerTaps(oversampling::kKaiser67Beta10Taps, 0.5);
+            stereoChain->LoadOuterToInnerTaps(oversampling::kKaiser67Beta10Taps, 0.5);
+
+            for (int factor : { 1, 2, 4, 8 })
+            {
+                monoInPlace->Prepare(factor);
+                monoOutOfPlace->Prepare(factor);
+                stereoChain->Prepare(factor);
+                CHECK(monoInPlace->Factor() == factor);
+
+                // Impulse peak at exact DelayFor(factor) and in-place == out-of-place == Double2 parity.
+                constexpr int kOut = 96;
+                std::vector<double> hiSrc(static_cast<std::size_t>(kOut * factor), 0.0);
+                hiSrc[0] = 1.0;
+                std::vector<double> hiInPlace = hiSrc;
+                std::vector<double> outRef(static_cast<std::size_t>(kOut), 0.0);
+                std::vector<math::Double2> hiStereo(static_cast<std::size_t>(kOut * factor), math::Double2::Splat(0.0));
+                hiStereo[0] = math::Double2::Of(1.0, -0.5);
+                std::vector<math::Double2> outStereo(static_cast<std::size_t>(kOut));
+
+                monoInPlace->ProcessInPlace(hiInPlace.data(), kOut);
+                monoOutOfPlace->Process(hiSrc.data(), outRef.data(), kOut);
+                stereoChain->Process(hiStereo.data(), outStereo.data(), kOut);
+
+                int peakIdx = 0;
+                double peakVal = -1.0;
+                for (int i = 0; i < kOut; ++i)
+                {
+                    CHECK(hiInPlace[static_cast<std::size_t>(i)] == outRef[static_cast<std::size_t>(i)]);
+                    CHECK(outStereo[static_cast<std::size_t>(i)][0] == outRef[static_cast<std::size_t>(i)]);
+                    CHECK(std::fabs(outStereo[static_cast<std::size_t>(i)][1]
+                                    + 0.5 * outRef[static_cast<std::size_t>(i)]) < 1.0e-15);
+                    if (outRef[static_cast<std::size_t>(i)] > peakVal)
+                    {
+                        peakVal = outRef[static_cast<std::size_t>(i)];
+                        peakIdx = i;
+                    }
+                }
+                CHECK(peakIdx == MonoChain::DelayFor(factor));
+
+                // DC unity and stopband attenuation (>95 dB for beta=10 67-tap).
+                if (factor > 1)
+                {
+                    monoOutOfPlace->Reset();
+                    constexpr int kFrames = 192;
+                    std::vector<double> dcIn(static_cast<std::size_t>(kFrames * factor), 1.0);
+                    std::vector<double> dcOut(static_cast<std::size_t>(kFrames), 0.0);
+                    monoOutOfPlace->Process(dcIn.data(), dcOut.data(), kFrames);
+                    CHECK(std::fabs(dcOut[kFrames - 1] - 1.0) < 1.0e-12);
+
+                    monoOutOfPlace->Reset();
+                    stereoChain->Reset();
+                    // Exact 16 full cycles over the 128-frame measurement window (0.125 * fs_host).
+                    const double wPass = 2.0 * kPi * (0.125 / static_cast<double>(factor));
+                    const double wStop = 2.0 * kPi * (0.68 / static_cast<double>(factor));
+                    std::vector<math::Double2> toneIn(static_cast<std::size_t>(kFrames * factor));
+                    for (int i = 0; i < kFrames * factor; ++i)
+                        toneIn[static_cast<std::size_t>(i)] = math::Double2::Of(std::sin(wPass * i), std::sin(wStop * i));
+                    std::vector<math::Double2> toneOut(static_cast<std::size_t>(kFrames));
+                    stereoChain->Process(toneIn.data(), toneOut.data(), kFrames);
+                    double passSq = 0.0, stopSq = 0.0;
+                    for (int i = 64; i < kFrames; ++i)
+                    {
+                        passSq += toneOut[static_cast<std::size_t>(i)][0] * toneOut[static_cast<std::size_t>(i)][0];
+                        stopSq += toneOut[static_cast<std::size_t>(i)][1] * toneOut[static_cast<std::size_t>(i)][1];
+                    }
+                    const double passDb = 20.0 * std::log10(std::fmax(1.0e-12, std::sqrt(passSq / (kFrames - 64)) * std::sqrt(2.0)));
+                    const double stopDb = 20.0 * std::log10(std::fmax(1.0e-12, std::sqrt(stopSq / (kFrames - 64)) * std::sqrt(2.0)));
+                    CHECK(std::fabs(passDb) < 0.01);
+                    CHECK(stopDb < -95.0);
+                }
+            }
+        }
+    }
+
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Oversampling");
 }

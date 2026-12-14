@@ -1,11 +1,11 @@
 #pragma once
 
-// First-order filters, smoothers, and rate-scaling utilities in double
+// First-order filters, smoothers, and rate-scaling utilities in double/float
 // precision (and Double2 stereo pairs, alignof <= 8):
-// - OnePole / OnePolePair: Zavalishin TPT 1-pole (low, high, allpass, shelf)
-//   for modulation-safe live corners and FP64-state DC/coupling poles.
-// - OnePoleSection: transposed DF-II 1st-order IIR for arbitrary
-//   pole-zero designs, prewarped emphasis, and exact algebraic reciprocals.
+// - OnePoleT<T> / OnePole / OnePolePair: Zavalishin TPT 1-pole (low, high,
+//   allpass, shelf) for modulation-safe live corners and DC/coupling poles.
+// - OnePoleSection / OnePoleSectionPair: transposed DF-II 1st-order IIR for
+//   arbitrary pole-zero designs, prewarped emphasis, and exact reciprocals.
 // - MatchedPole / MatchedPolePair / MatchedPoleZero: Nyquist-matched
 //   1st-order magnitude fits following the analog prototype up to Nyquist.
 // - VicanekOnePole: Vicanek difference-form 1-pole low-pass preserving exact
@@ -18,93 +18,105 @@
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Simd.h"
 
+#include <type_traits>
+
 namespace protocodus::dsp::filters {
 
-// Zavalishin topology-preserving trapezoidal first-order filter.
-struct OnePole
+// Zavalishin topology-preserving trapezoidal first-order filter (float or double).
+template <typename T>
+struct OnePoleT
 {
-    double G = 0.0;
-    double s = 0.0;
+    static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>,
+                  "OnePoleT supports float and double");
+
+    T G = T(0);
+    T s = T(0);
+
+    static T ComputeGain(double hz, double rate,
+                         double minHz = 0.01, double maxRateFraction = 0.49) noexcept
+    {
+        if (!(rate > 0.0))
+            return T(0);
+        const double clampedHz = math::Clamp(hz, minHz, rate * maxRateFraction);
+        const double g = math::Tan(math::kPi * clampedHz / rate);
+        return static_cast<T>(g / (1.0 + g));
+    }
 
     void Set(double hz, double rate, double minHz = 0.01, double maxRateFraction = 0.49) noexcept
     {
-        if (!(rate > 0.0))
-        {
-            G = 0.0;
-            return;
-        }
-        const double clampedHz = math::Clamp(hz, minHz, rate * maxRateFraction);
-        const double g = math::Tan(math::kPi * clampedHz / rate);
-        G = g / (1.0 + g);
+        G = ComputeGain(hz, rate, minHz, maxRateFraction);
     }
 
-    void SetPrewarped(double g) noexcept
+    void SetPrewarped(T g) noexcept
     {
-        G = g / (1.0 + g);
+        G = g / (T(1) + g);
     }
 
-    void SetStep(double bigG) noexcept
+    void SetStep(T bigG) noexcept
     {
         G = bigG;
     }
 
-    void Reset() noexcept { s = 0.0; }
+    void Reset() noexcept { s = T(0); }
 
-    void Flush(double threshold = 1.0e-100) noexcept
+    void Flush(T threshold = std::is_same_v<T, float> ? static_cast<T>(1.0e-20f)
+                                                      : static_cast<T>(1.0e-100)) noexcept
     {
         if (math::Abs(s) < threshold)
-            s = 0.0;
+            s = T(0);
     }
 
-    static double StepLow(double x, double bigG, double& state) noexcept
+    static T StepLow(T x, T bigG, T& state) noexcept
     {
-        const double v = (x - state) * bigG;
-        const double y = v + state;
+        const T v = (x - state) * bigG;
+        const T y = v + state;
         state = math::FlushDenormal(y + v);
         return y;
     }
 
-    static double StepHigh(double x, double bigG, double& state) noexcept
+    static T StepHigh(T x, T bigG, T& state) noexcept
     {
         return x - StepLow(x, bigG, state);
     }
 
-    static double StepShelf(double x, double bigG, double& state,
-                            double lowGain, double highGain) noexcept
+    static T StepShelf(T x, T bigG, T& state, T lowGain, T highGain) noexcept
     {
-        const double low = StepLow(x, bigG, state);
-        const double high = x - low;
+        const T low = StepLow(x, bigG, state);
+        const T high = x - low;
         return highGain * high + lowGain * low;
     }
 
-    // FP64 TPT shelf stepped directly from prewarped tan(pi*fc/rate) with non-finite recovery.
-    static double ProcessShelfFromTan(double x, double& state, double g,
-                                      double lowGain, double highGain) noexcept
+    // TPT shelf stepped directly from prewarped tan(pi*fc/rate) with non-finite recovery.
+    static T ProcessShelfFromTan(T x, T& state, T g, T lowGain, T highGain) noexcept
     {
         if (!math::IsFinite(state))
-            state = 0.0;
-        const double v = (x - state) * g / (1.0 + g);
-        const double low = v + state;
-        const double nextState = low + v;
+            state = T(0);
+        const T v = (x - state) * g / (T(1) + g);
+        const T low = v + state;
+        const T nextState = low + v;
         if (!math::IsFinite(nextState))
         {
-            state = 0.0;
-            return 0.0;
+            state = T(0);
+            return T(0);
         }
         state = math::FlushDenormal(nextState);
-        const double high = x - low;
+        const T high = x - low;
         return highGain * high + lowGain * low;
     }
 
-    double Low(double x) noexcept { return StepLow(x, G, s); }
-    double High(double x) noexcept { return x - Low(x); }
-    double Allpass(double x) noexcept { return 2.0 * Low(x) - x; }
-    double Shelf(double x, double lowGain, double highGain) noexcept
+    T Low(T x) noexcept { return StepLow(x, G, s); }
+    T Low(T x, T bigG) noexcept { return StepLow(x, bigG, s); }
+    T High(T x) noexcept { return x - Low(x); }
+    T High(T x, T bigG) noexcept { return StepHigh(x, bigG, s); }
+    T Allpass(T x) noexcept { return T(2) * Low(x) - x; }
+    T Shelf(T x, T lowGain, T highGain) noexcept
     {
         return StepShelf(x, G, s, lowGain, highGain);
     }
-    double Process(double x) noexcept { return Low(x); }
+    T Process(T x) noexcept { return Low(x); }
 };
+
+using OnePole = OnePoleT<double>;
 
 // Two TPT one-pole channels stepped side by side in Double2 (alignof <= 8).
 struct OnePolePair
@@ -308,6 +320,137 @@ struct OnePoleSection
         b0 = invB0;
         b1 = other.a1 * invB0;
         a1 = other.b1 * invB0;
+    }
+
+    // Steady-state TDF-II delay register for constant DC input `x`.
+    void Settle(double x) noexcept
+    {
+        const double denom = 1.0 + a1;
+        const double ySs = math::Abs(denom) > 1.0e-15 ? ((b0 + b1) / denom) * x : 0.0;
+        z1 = math::FlushDenormal(b1 * x - a1 * ySs);
+    }
+};
+
+// Two transposed direct-form II first-order IIR sections stepped side by side
+// in Double2 with independent per-lane coefficients (alignof <= 8).
+struct OnePoleSectionPair
+{
+    math::Double2 b0 = math::Double2::Splat(1.0);
+    math::Double2 b1 = math::Double2::Splat(0.0);
+    math::Double2 a1 = math::Double2::Splat(0.0);
+    math::Double2 z1 = math::Double2::Splat(0.0);
+
+    void Reset() noexcept { z1 = math::Double2::Splat(0.0); }
+
+    void Flush(double threshold = 1.0e-100) noexcept
+    {
+        z1 = math::FlushTiny(z1, threshold);
+    }
+
+    void SetUnity() noexcept
+    {
+        b0 = math::Double2::Splat(1.0);
+        b1 = math::Double2::Splat(0.0);
+        a1 = math::Double2::Splat(0.0);
+    }
+
+    void SetCoefficients(const OnePoleSection& left, const OnePoleSection& right) noexcept
+    {
+        b0 = math::Double2::Of(left.b0, right.b0);
+        b1 = math::Double2::Of(left.b1, right.b1);
+        a1 = math::Double2::Of(left.a1, right.a1);
+    }
+
+    void SetCoefficients(const OnePoleSection& shared) noexcept
+    {
+        b0 = math::Double2::Splat(shared.b0);
+        b1 = math::Double2::Splat(shared.b1);
+        a1 = math::Double2::Splat(shared.a1);
+    }
+
+    void SetCoefficients(math::Double2 b0In, math::Double2 b1In, math::Double2 a1In) noexcept
+    {
+        b0 = b0In;
+        b1 = b1In;
+        a1 = a1In;
+    }
+
+    void SetLowPass(double fs, double leftFreq, double rightFreq) noexcept
+    {
+        OnePoleSection a, b;
+        a.SetLowPass(fs, leftFreq);
+        b.SetLowPass(fs, rightFreq);
+        SetCoefficients(a, b);
+    }
+
+    void SetLowPass(double fs, double freq) noexcept { SetLowPass(fs, freq, freq); }
+
+    void SetHighPass(double fs, double leftFreq, double rightFreq) noexcept
+    {
+        OnePoleSection a, b;
+        a.SetHighPass(fs, leftFreq);
+        b.SetHighPass(fs, rightFreq);
+        SetCoefficients(a, b);
+    }
+
+    void SetHighPass(double fs, double freq) noexcept { SetHighPass(fs, freq, freq); }
+
+    void SetLowShelf(double fs, double leftFreq, double leftGainDb,
+                     double rightFreq, double rightGainDb) noexcept
+    {
+        OnePoleSection a, b;
+        a.SetLowShelf(fs, leftFreq, leftGainDb);
+        b.SetLowShelf(fs, rightFreq, rightGainDb);
+        SetCoefficients(a, b);
+    }
+
+    void SetLowShelf(double fs, double freq, double gainDb) noexcept
+    {
+        SetLowShelf(fs, freq, gainDb, freq, gainDb);
+    }
+
+    void SetHighShelf(double fs, double leftFreq, double leftGainDb,
+                      double rightFreq, double rightGainDb) noexcept
+    {
+        OnePoleSection a, b;
+        a.SetHighShelf(fs, leftFreq, leftGainDb);
+        b.SetHighShelf(fs, rightFreq, rightGainDb);
+        SetCoefficients(a, b);
+    }
+
+    void SetHighShelf(double fs, double freq, double gainDb) noexcept
+    {
+        SetHighShelf(fs, freq, gainDb, freq, gainDb);
+    }
+
+    void SetDcBlocker(double fs, double cutoffHz = 5.0) noexcept
+    {
+        OnePoleSection s;
+        s.SetDcBlocker(fs, cutoffHz);
+        SetCoefficients(s);
+    }
+
+    // Steady-state TDF-II delay register for constant DC input `x`.
+    void Settle(math::Double2 x) noexcept
+    {
+        const math::Double2 denom = math::Double2::Splat(1.0) + a1;
+        const double y0 = math::Abs(denom[0]) > 1.0e-15 ? ((b0[0] + b1[0]) / denom[0]) * x[0] : 0.0;
+        const double y1 = math::Abs(denom[1]) > 1.0e-15 ? ((b0[1] + b1[1]) / denom[1]) * x[1] : 0.0;
+        z1 = math::FlushDenormal(math::MulSub(b1 * x, a1, math::Double2::Of(y0, y1)));
+    }
+
+    math::Double2 Process(math::Double2 x) noexcept
+    {
+        const math::Double2 y = math::MulAdd(z1, b0, x);
+        z1 = math::FlushDenormal(math::MulSub(b1 * x, a1, y));
+        return y;
+    }
+
+    math::Double2 ProcessNoFlush(math::Double2 x) noexcept
+    {
+        const math::Double2 y = math::MulAdd(z1, b0, x);
+        z1 = math::MulSub(b1 * x, a1, y);
+        return y;
     }
 };
 
