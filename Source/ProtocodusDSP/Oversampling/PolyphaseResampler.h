@@ -11,15 +11,23 @@
 //     sub-phase linear interpolation and automatic downsampling cutoff scaling).
 //
 // Features:
-//   - 4 quality presets: Draft (16-tap, beta=5.0, ~70 dB), Normal (32-tap,
-//     beta=8.0, ~100 dB), High (64-tap, beta=10.5, ~125 dB), Mastering (128-tap,
-//     beta=12.5, ~145 dB).
+//   - 4 quality presets (base kernel taps for ratio >= 1; stretched by 1/ratio
+//     when downsampling, capped at MaxTaps):
+//       * Draft     (16-tap,  beta=5.0,  ~54 dB Kaiser stopband)
+//       * Normal    (32-tap,  beta=8.0,  ~81 dB Kaiser stopband)
+//       * High      (64-tap,  beta=10.5, ~104 dB Kaiser stopband)
+//       * Mastering (128-tap, beta=12.5, ~122 dB Kaiser stopband)
+//     For high-ratio downsampling (e.g. 96k/192k -> 44.1k Mastering) without
+//     transition-band widening, instantiate with MaxTaps >= ceil(taps / ratio)
+//     (e.g. MaxTaps = 512 or 560).
 //   - Exact integer rational phase stepping when L = outRate / gcd(in, out) <= Phases
 //     (44.1k <-> 48k, 44.1k <-> 88.2k, 44.1k <-> 96k, 192k -> 44.1k, 48k <-> 96k/192k),
 //     plus linear sub-phase interpolation across uniform polyphase branches for
-//     irrational ratios and smooth click-free live varispeed SetRatio().
+//     irrational ratios and smooth click-free live varispeed via PrepareVarispeed()
+//     + O(1) SetRatio().
 //   - Automatic anti-aliasing lowpass cutoff scaling min(1.0, outRate / inRate)
-//     shifted by half the Kaiser transition band to prevent Nyquist aliasing.
+//     shifted by half the Kaiser transition band (computed against output Nyquist
+//     from the stretched active kernel span) to prevent Nyquist aliasing.
 //   - Mirrored power-of-two input ring for zero-branch SIMD dot products,
 //     O(1) lazy Reset(), NaN/+-Inf sanitization, zero heap allocations, alignof <= 8.
 
@@ -36,10 +44,10 @@ namespace protocodus::dsp::oversampling {
 
 enum class ResamplerQuality
 {
-    Draft,     // 16 taps, beta = 5.0  (~70 dB stopband)
-    Normal,    // 32 taps, beta = 8.0  (~100 dB stopband)
-    High,      // 64 taps, beta = 10.5 (~125 dB stopband)
-    Mastering, // 128 taps, beta = 12.5 (~145 dB stopband)
+    Draft,     // 16 base taps,  beta = 5.0  (~54 dB Kaiser stopband)
+    Normal,    // 32 base taps,  beta = 8.0  (~81 dB Kaiser stopband)
+    High,      // 64 base taps,  beta = 10.5 (~104 dB Kaiser stopband)
+    Mastering, // 128 base taps, beta = 12.5 (~122 dB Kaiser stopband)
 };
 
 struct ResamplerQualitySpec
@@ -210,18 +218,22 @@ public:
         const double safeIn = (math::IsFinite(inRate) && inRate > 0.0) ? inRate : 48000.0;
         const double safeOut = (math::IsFinite(outRate) && outRate > 0.0) ? outRate : 48000.0;
 
-        quality_ = quality;
-        ConfigureQuality(quality);
-
-        ratio_ = math::Clamp(safeOut / safeIn, kMinRatio, kMaxRatio);
+        const double rawRatio = safeOut / safeIn;
+        ratio_ = math::Clamp(rawRatio, kMinRatio, kMaxRatio);
         step_ = 1.0 / ratio_;
-        cutoffNyq_ = ComputeCutoffNyq(math::Min(1.0, ratio_));
 
-        // Check for exact integer rational rate pair with L <= Phases.
+        quality_ = quality;
+        const double nyqRatio = math::Min(1.0, ratio_);
+        ConfigureQuality(quality, nyqRatio);
+        cutoffNyq_ = ComputeCutoffNyq(nyqRatio);
+
+        // Check for exact integer rational rate pair with L <= Phases and ratio
+        // within [kMinRatio, kMaxRatio] so exact L/M matches clamped ratio_.
         bool useExact = false;
         std::uint64_t lVal = 1u;
         std::uint64_t mVal = 1u;
-        if (safeIn >= 1.0 && safeIn <= 1.0e7 && safeOut >= 1.0 && safeOut <= 1.0e7)
+        if (rawRatio >= kMinRatio && rawRatio <= kMaxRatio
+            && safeIn >= 1.0 && safeIn <= 1.0e7 && safeOut >= 1.0 && safeOut <= 1.0e7)
         {
             const double inRounded = math::Round(safeIn);
             const double outRounded = math::Round(safeOut);
@@ -267,9 +279,6 @@ public:
                           double initialRatio = 1.0,
                           double minRatioCutoff = 1.0) noexcept
     {
-        quality_ = quality;
-        ConfigureQuality(quality);
-
         const double safeRatio = (math::IsFinite(initialRatio) && initialRatio > 0.0)
                                      ? math::Clamp(initialRatio, kMinRatio, kMaxRatio)
                                      : 1.0;
@@ -279,7 +288,10 @@ public:
 
         ratio_ = safeRatio;
         step_ = 1.0 / ratio_;
-        cutoffNyq_ = ComputeCutoffNyq(math::Min(1.0, math::Min(ratio_, safeCut)));
+        quality_ = quality;
+        const double nyqRatio = math::Min(1.0, math::Min(ratio_, safeCut));
+        ConfigureQuality(quality, nyqRatio);
+        cutoffNyq_ = ComputeCutoffNyq(nyqRatio);
         exactRational_ = false;
         rationalL_ = 1u;
         rationalM_ = 1u;
@@ -289,30 +301,22 @@ public:
         Clear();
     }
 
-    // Live varispeed ratio update (outRate / inRate, e.g. 0.25 .. 4.0) without
-    // resetting history or clicking. O(1) when already in uniform/varispeed mode.
-    // Safe if called before Prepare().
-    void SetRatio(double newRatio) noexcept
+    // Strictly O(1) audio-thread-safe live varispeed ratio update (outRate / inRate,
+    // e.g. 0.25 .. 4.0) without resetting history or rebuilding polyphase tables.
+    // Returns false without altering state if `newRatio` is invalid or if the
+    // resampler was prepared in exact-rational mode (call `PrepareVarispeed()`
+    // at setup time when live ratio modulation is needed). Safe before Prepare().
+    bool SetRatio(double newRatio) noexcept
     {
         if (!math::IsFinite(newRatio) || newRatio <= 0.0)
-            return;
+            return false;
+        if (prepared_ && exactRational_)
+            return false;
+
         const double clamped = math::Clamp(newRatio, kMinRatio, kMaxRatio);
         ratio_ = clamped;
         step_ = 1.0 / clamped;
-
-        if (!prepared_)
-            return;
-
-        if (exactRational_)
-        {
-            // Seamlessly hand off exact rational phase to continuous phase without
-            // clearing ring history.
-            phase_ = static_cast<double>(phaseNum_) / static_cast<double>(rationalL_);
-            exactRational_ = false;
-            rationalL_ = 1u;
-            rationalM_ = 1u;
-            BuildUniformTable();
-        }
+        return true;
     }
 
     // O(1) audio-thread-safe state reset (lazy valid-sample horizon; bit-exact
@@ -463,10 +467,22 @@ public:
     }
 
 private:
-    void ConfigureQuality(ResamplerQuality quality) noexcept
+    void ConfigureQuality(ResamplerQuality quality, double nyqRatio) noexcept
     {
         const ResamplerQualitySpec spec = QualitySpec(quality);
-        std::size_t taps = math::Min(spec.taps, MaxTaps);
+        const double safeNyq = math::Clamp(nyqRatio, kMinRatio, 1.0);
+        // Smith (2002) bandlimited downsampling: stretch kernel span by 1/ratio
+        // so the transition bandwidth remains constant relative to output Nyquist.
+        // Capped at MaxTaps; if stretched > MaxTaps, transition band widens
+        // proportionally while keeping stopband attenuation at output Nyquist.
+        const double stretched = (safeNyq < 1.0)
+            ? (static_cast<double>(spec.taps) / safeNyq)
+            : static_cast<double>(spec.taps);
+        std::size_t taps = MaxTaps;
+        if (stretched < static_cast<double>(MaxTaps))
+            taps = static_cast<std::size_t>(math::Ceil(stretched * 0.5)) * 2u;
+        if (taps > MaxTaps)
+            taps = MaxTaps;
         taps &= ~std::size_t(1u);
         if (taps < 4u)
             taps = 4u;
@@ -476,13 +492,15 @@ private:
 
     [[nodiscard]] double ComputeCutoffNyq(double nyqRatio) const noexcept
     {
-        // Kaiser stopband attenuation A (dB) and half-transition width in units
-        // of input Nyquist (0.5 * inRate).
+        // Kaiser stopband attenuation A (dB) and half-transition width computed
+        // relative to output Nyquist (nyqRatio in units of input Nyquist 0.5*inRate):
+        //   halfTransOutNyq = (A - 8) / (2.285 * 2*pi * (activeTaps - 1) * nyqRatio)
+        //   cutoffInputNyq  = nyqRatio * (1 - halfTransOutNyq) = nyqRatio - halfTransInputNyq
         const double approxA = (beta_ > 0.0) ? (beta_ / 0.1102 + 8.7) : 21.0;
-        const double halfTransNyq =
+        const double halfTransInputNyq =
             (approxA - 8.0) / (2.285 * math::kTwoPi * static_cast<double>(activeTaps_ - 1u));
-        const double shifted = nyqRatio - halfTransNyq;
-        return math::Clamp(shifted, 0.5 * nyqRatio, nyqRatio);
+        const double shifted = nyqRatio - halfTransInputNyq;
+        return math::Clamp(shifted, 0.01 * nyqRatio, nyqRatio);
     }
 
     void BuildPhaseRow(double frac, double invI0Beta, Coeff* dst) const noexcept

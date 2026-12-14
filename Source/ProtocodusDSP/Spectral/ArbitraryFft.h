@@ -59,7 +59,6 @@ public:
 
     ArbitraryFft() noexcept
     {
-        fft_.Prepare();
         Prepare(MaxSize);
     }
 
@@ -236,7 +235,7 @@ public:
 private:
     ComplexFft<T, kPaddedSize> fft_ {};
     std::size_t size_ = 0;
-    bool fftPrepared_ = true;
+    bool fftPrepared_ = false;
 
     std::array<T, MaxSize> chirpCos_ {};
     std::array<T, MaxSize> chirpSin_ {};

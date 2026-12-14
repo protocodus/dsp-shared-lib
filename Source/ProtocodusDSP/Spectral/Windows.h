@@ -56,9 +56,8 @@ inline double BuildCosineSum3(T* out, std::size_t size, bool periodic,
         return 0.0;
     if (size == 1)
     {
-        const double w = periodic ? (a0 - a1 + a2) : 1.0;
-        out[0] = static_cast<T>(w);
-        return w;
+        out[0] = static_cast<T>(1.0);
+        return 1.0;
     }
     const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
     double sum = 0.0;
@@ -82,9 +81,8 @@ inline double BuildCosineSum4(T* out, std::size_t size, bool periodic,
         return 0.0;
     if (size == 1)
     {
-        const double w = periodic ? (a0 - a1 + a2 - a3) : 1.0;
-        out[0] = static_cast<T>(w);
-        return w;
+        out[0] = static_cast<T>(1.0);
+        return 1.0;
     }
     const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
     double sum = 0.0;
@@ -109,9 +107,8 @@ inline double BuildCosineSum5(T* out, std::size_t size, bool periodic,
         return 0.0;
     if (size == 1)
     {
-        const double w = periodic ? (a0 - a1 + a2 - a3 + a4) : 1.0;
-        out[0] = static_cast<T>(w);
-        return w;
+        out[0] = static_cast<T>(1.0);
+        return 1.0;
     }
     const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
     double sum = 0.0;
@@ -151,9 +148,8 @@ inline double BuildBartlettWindow(T* out, std::size_t size, bool periodic = true
         return 0.0;
     if (size == 1)
     {
-        const double w = periodic ? 0.0 : 1.0;
-        out[0] = static_cast<T>(w);
-        return w;
+        out[0] = static_cast<T>(1.0);
+        return 1.0;
     }
     const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
     double sum = 0.0;
@@ -161,6 +157,85 @@ inline double BuildBartlettWindow(T* out, std::size_t size, bool periodic = true
     {
         const double phi = static_cast<double>(i) * invDenom;
         const double w = math::Max(0.0, 1.0 - math::Abs(2.0 * phi - 1.0));
+        out[i] = static_cast<T>(w);
+        sum += w;
+    }
+    return sum;
+}
+
+// Periodic or symmetric Hann window: 0.5 * (1 - cos(2*pi*i / denom)).
+// Canonical implementation shared by Fft.h and BuildWindow(WindowType::Hann).
+// Returns the sum of the window samples.
+template <typename T>
+inline double BuildHannWindow(T* out, std::size_t size, bool periodic = true) noexcept
+{
+    if (out == nullptr || size == 0)
+        return 0.0;
+    if (size == 1)
+    {
+        out[0] = static_cast<T>(1.0);
+        return 1.0;
+    }
+    const double denom = periodic ? static_cast<double>(size) : static_cast<double>(size - 1);
+    double sum = 0.0;
+    for (std::size_t i = 0; i < size; ++i)
+    {
+        double s = 0.0;
+        double c = 1.0;
+        math::SinCosTurns(static_cast<double>(i) / denom, s, c);
+        const double w = 0.5 * (1.0 - c);
+        out[i] = static_cast<T>(w);
+        sum += w;
+    }
+    return sum;
+}
+
+// Square-root Hann window: amplitude * sin(pi * i / denom).
+// For 8x WOLA COLA (sum_{m=0..7} w[n + m*N/8]^2 == 1.0), pass amplitude = 0.5 and periodic = true.
+// Canonical implementation shared by Fft.h and BuildWindow(WindowType::SqrtHann).
+// Returns the sum of the window samples.
+template <typename T>
+inline double BuildSqrtHannWindow(T* out, std::size_t size, double amplitude = 1.0, bool periodic = true) noexcept
+{
+    if (out == nullptr || size == 0)
+        return 0.0;
+    if (size == 1)
+    {
+        out[0] = static_cast<T>(amplitude);
+        return amplitude;
+    }
+    const double denom = periodic ? static_cast<double>(size) : static_cast<double>(size - 1);
+    double sum = 0.0;
+    for (std::size_t i = 0; i < size; ++i)
+    {
+        const double w = amplitude * math::SinTurns(0.5 * static_cast<double>(i) / denom);
+        out[i] = static_cast<T>(w);
+        sum += w;
+    }
+    return sum;
+}
+
+// Causal-skewed Hann window: sin(pi * u^(ln(0.5)/ln(uPeak)))^exponent with u = (i + 0.5)/N.
+// Peaking near recent samples (e.g. uPeak = 0.76, exponent = 2.0) lowers detection latency
+// while retaining Hann sidelobe rejection. Returns the sum of the window samples.
+template <typename T>
+inline double BuildSkewedHannWindow(T* out, std::size_t size, double uPeak = 0.76, double exponent = 2.0) noexcept
+{
+    if (out == nullptr || size == 0)
+        return 0.0;
+    if (size == 1)
+    {
+        out[0] = static_cast<T>(1.0);
+        return 1.0;
+    }
+    const double peak = math::Clamp(uPeak, 1.0e-6, 1.0 - 1.0e-6);
+    const double skewPow = math::Log(0.5) / math::Log(peak);
+    double sum = 0.0;
+    for (std::size_t i = 0; i < size; ++i)
+    {
+        const double u = (static_cast<double>(i) + 0.5) / static_cast<double>(size);
+        const double s = math::Max(0.0, math::SinTurns(0.5 * math::Pow(u, skewPow)));
+        const double w = (exponent == 2.0) ? (s * s) : (s > 0.0 ? math::Pow(s, exponent) : 0.0);
         out[i] = static_cast<T>(w);
         sum += w;
     }
@@ -195,36 +270,38 @@ inline double BuildBlackmanHarris4Window(T* out, std::size_t size, bool periodic
     return detail::BuildCosineSum4(out, size, periodic, 0.35875, 0.48829, 0.14128, 0.01168);
 }
 
-// 4-term Blackman-Nuttall window (Nuttall 1981, Table 1 / Eq. 34): -98.17 dB
-// peak sidelobe. Returns sum of samples.
+// 4-term Blackman-Nuttall window (Nuttall 1981, Table 1 / Eq. 34, minimum
+// 4-term sidelobe window with w(0) = 3.6e-4 and -98.17 dB peak sidelobe).
+// Returns sum of samples.
 template <typename T>
 inline double BuildBlackmanNuttall4Window(T* out, std::size_t size, bool periodic = true) noexcept
 {
-    // [spec] Nuttall (1981), Table 1 (minimum 4-term window with continuous
-    // first derivative, -98.17 dB peak sidelobe).
+    // [spec] Nuttall (1981), Table 1 (minimum 4-term Blackman-Nuttall, -98.17 dB peak sidelobe).
     return detail::BuildCosineSum4(out, size, periodic, 0.3635819, 0.4891775, 0.1365995, 0.0106411);
 }
 
 // 5-term Flat-Top window for exact sinusoidal amplitude measurement
-// (Heinzel et al. 2002 / ISO 18431-2 / D'Antona & Ferrero): scalloping loss
-// < 0.01 dB, peak sidelobe ~-93 dB. Returns sum of samples.
+// (ISO 18431-2 / MATLAB `flattopwin`, normalized to peak = 1.0, coherent gain
+// ~0.21558): scalloping loss < 0.015 dB, peak sidelobe ~-93 dB. Returns sum of samples.
 template <typename T>
 inline double BuildFlatTopWindow(T* out, std::size_t size, bool periodic = true) noexcept
 {
-    // [spec] 5-term flat-top window coefficients (peak = 1.0, coherent gain ~0.21558).
+    // [spec] ISO 18431-2 / MATLAB flattopwin 5-term coefficients (peak = 1.0).
     return detail::BuildCosineSum5(out, size, periodic,
                                    0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368);
 }
 
 // Kaiser-Bessel window (Kaiser 1974 / Harris 1978, Eq. 47) using
-// Math/FastMath.h::BesselI0. `beta` is clamped to [0, 700] (non-finite -> 0).
-// Returns sum of samples.
+// Math/FastMath.h::BesselI0. `beta` is clamped to [0, 700] (non-finite or < 0
+// defaults to 8.6, matching BuildWindow(WindowType::Kaiser)). Returns sum of samples.
 template <typename T>
 inline double BuildKaiserWindow(T* out, std::size_t size, double beta, bool periodic = true) noexcept
 {
     if (out == nullptr || size == 0)
         return 0.0;
-    const double safeBeta = math::IsFinite(beta) ? math::Clamp(beta, 0.0, detail::kMaxKaiserBeta) : 0.0;
+    const double safeBeta = (math::IsFinite(beta) && beta >= 0.0)
+        ? math::Min(beta, detail::kMaxKaiserBeta)
+        : detail::kDefaultKaiserBeta;
     if (size == 1)
     {
         out[0] = static_cast<T>(1.0);
@@ -258,12 +335,11 @@ inline double BuildTukeyWindow(T* out, std::size_t size, double alpha, bool peri
         return BuildRectangularWindow(out, size);
     if (size == 1)
     {
-        const double w = periodic ? 0.0 : 1.0;
-        out[0] = static_cast<T>(w);
-        return w;
+        out[0] = static_cast<T>(1.0);
+        return 1.0;
     }
     if (safeAlpha >= 1.0)
-        return detail::BuildCosineSum3(out, size, periodic, 0.5, 0.5, 0.0);
+        return BuildHannWindow(out, size, periodic);
 
     const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
     const double halfAlpha = 0.5 * safeAlpha;
@@ -301,25 +377,9 @@ inline double BuildWindow(WindowType type, T* out, std::size_t size,
     case WindowType::Bartlett:
         return BuildBartlettWindow(out, size, periodic);
     case WindowType::Hann:
-        return detail::BuildCosineSum3(out, size, periodic, 0.5, 0.5, 0.0);
+        return BuildHannWindow(out, size, periodic);
     case WindowType::SqrtHann:
-    {
-        if (size == 1)
-        {
-            const double w = periodic ? 0.0 : 1.0;
-            out[0] = static_cast<T>(w);
-            return w;
-        }
-        const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
-        double sum = 0.0;
-        for (std::size_t i = 0; i < size; ++i)
-        {
-            const double w = math::SinTurns(0.5 * static_cast<double>(i) * invDenom);
-            out[i] = static_cast<T>(w);
-            sum += w;
-        }
-        return sum;
-    }
+        return BuildSqrtHannWindow(out, size, 1.0, periodic);
     case WindowType::Hamming:
         return BuildHammingWindow(out, size, periodic);
     case WindowType::Blackman:

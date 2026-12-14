@@ -3328,14 +3328,17 @@ void SimdTranscendentals()
             CHECK(FloatUlps(lgSub[1], std::log2(static_cast<double>(1.0e-42f))) <= 4.5);
             CHECK(lgSub[2] == 0.0f && lgSub[3] == 1.0f);
 
-            // Tanh / TanhFast edges (mixed small, large, +-Inf, NaN, -0.0f)
+            // Tanh / TanhFast edges (all-small -0.0f sign preservation + mixed small/large/Inf/NaN)
+            const m::Float4 thSmall = m::Tanh(m::Float4::Of(-0.0f, 0.0f, -0.25f, 0.25f));
+            CHECK(SameBits(thSmall[0], -0.0f) && SameBits(thSmall[1], 0.0f));
+            CHECK(FloatUlps(thSmall[2], std::tanh(-0.25)) <= 2.5 && FloatUlps(thSmall[3], std::tanh(0.25)) <= 2.5);
             const m::Float4 thMix = m::Tanh(m::Float4::Of(-0.0f, 0.25f, fInf, fNan));
             CHECK(SameBits(thMix[0], -0.0f) && FloatUlps(thMix[1], std::tanh(0.25)) <= 3.0);
             CHECK(thMix[2] == 1.0f && std::isnan(thMix[3]));
             const m::Float4 thNeg = m::Tanh(m::Float4::Of(-fInf, -12.0f, 12.0f, 0.0f));
             CHECK(thNeg[0] == -1.0f && thNeg[1] == -1.0f && thNeg[2] == 1.0f && SameBits(thNeg[3], 0.0f));
             const m::Float4 thfMix = m::TanhFast(m::Float4::Of(-fInf, fInf, fNan, -0.0f));
-            CHECK(thfMix[0] == -1.0f && thfMix[1] == 1.0f && std::isnan(thfMix[2]) && thfMix[3] == 0.0f);
+            CHECK(thfMix[0] == -1.0f && thfMix[1] == 1.0f && std::isnan(thfMix[2]) && SameBits(thfMix[3], -0.0f));
             const m::Float4 thfMed = m::TanhFast(m::Float4::Of(1.5f, -2.5f, 3.5f, -4.5f));
             const m::Float4 thfMedIn = m::Float4::Of(1.5f, -2.5f, 3.5f, -4.5f);
             for (int k = 0; k < 4; ++k)
@@ -3373,6 +3376,16 @@ void SimdTranscendentals()
             CHECK(std::fabs(a2E[1] + m::detail::kPiF) < 1.0e-6f);
             CHECK(std::fabs(a2E[2] - 0.25f * m::detail::kPiF) < 1.0e-6f);
             CHECK(std::isnan(a2E[3]));
+
+            // Float4 Atan2 subnormals must never produce NaN (safe under FTZ/DAZ too)
+            const m::Float4 a2SubY = m::Float4::Of(1.0e-40f, 0.0f, -fDenorm, fDenorm);
+            const m::Float4 a2SubX = m::Float4::Of(1.0e-40f, 1.0e-40f, -fDenorm, 0.0f);
+            const m::Float4 a2Sub = m::Atan2(a2SubY, a2SubX);
+            for (int k = 0; k < 4; ++k)
+            {
+                CHECK(std::isfinite(a2Sub[k]));
+                CHECK(std::fabs(a2Sub[k] - m::Atan2(a2SubY[k], a2SubX[k])) < 1.0e-5f);
+            }
 
             // Decibels / Power helpers
             const m::Float4 dbP = m::DecibelsToPower(m::Float4::Of(0.0f, 10.0f, -10.0f, 20.0f));

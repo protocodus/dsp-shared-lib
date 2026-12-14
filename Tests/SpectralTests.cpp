@@ -1103,9 +1103,36 @@ void WindowsMatchHarrisNuttallSidelobesAndMetrics()
     for (std::size_t i = 0; i < kWinN; ++i)
         CHECK(std::fabs(buf[i] - 2.0 * w[i]) < 1.0e-14);
 
-    double single = -1.0;
-    CHECK(spectral::BuildWindow(spectral::WindowType::BlackmanHarris4, &single, 1, false) == 1.0);
-    CHECK(single == 1.0);
+    // Canonical Hann/SqrtHann parity between BuildWindow and BuildHannWindow/BuildSqrtHannWindow
+    std::array<double, kWinN> wDirect {};
+    for (bool per : {true, false})
+    {
+        CHECK(spectral::BuildWindow(spectral::WindowType::Hann, w.data(), kWinN, per)
+              == spectral::BuildHannWindow(wDirect.data(), kWinN, per));
+        for (std::size_t i = 0; i < kWinN; ++i)
+            CHECK(w[i] == wDirect[i]);
+        CHECK(spectral::BuildWindow(spectral::WindowType::SqrtHann, w.data(), kWinN, per)
+              == spectral::BuildSqrtHannWindow(wDirect.data(), kWinN, 1.0, per));
+        for (std::size_t i = 0; i < kWinN; ++i)
+            CHECK(w[i] == wDirect[i]);
+    }
+    // Aligned NaN beta handling between BuildKaiserWindow and BuildWindow(Kaiser)
+    spectral::BuildKaiserWindow(w.data(), kWinN, std::numeric_limits<double>::quiet_NaN(), true);
+    spectral::BuildWindow(spectral::WindowType::Kaiser, wDirect.data(), kWinN, true, std::numeric_limits<double>::quiet_NaN());
+    for (std::size_t i = 0; i < kWinN; ++i)
+        CHECK(w[i] == wDirect[i]);
+
+    // All 11 window types return 1.0 (ENBW == 1.0) for size == 1 in both periodic & symmetric modes
+    for (spectral::WindowType wt : allTypes)
+    {
+        for (bool per : {true, false})
+        {
+            double single = -1.0;
+            CHECK(spectral::BuildWindow(wt, &single, 1, per) == 1.0);
+            CHECK(single == 1.0);
+            CHECK(std::fabs(spectral::EquivalentNoiseBandwidth(&single, 1) - 1.0) < 1.0e-14);
+        }
+    }
     CHECK(spectral::BuildWindow<double>(spectral::WindowType::Hann, nullptr, 16) == 0.0);
     const double nanBuf[2] = {std::numeric_limits<double>::quiet_NaN(), 1.0};
     CHECK(std::isfinite(spectral::CoherentGain(nanBuf, 2)));
@@ -1244,6 +1271,19 @@ void GoertzelMatchesDirectDtftIntegerAndFractionalBins()
     CHECK(math::IsFinite(pair.Result(0)) && math::IsFinite(pair.Result(1)));
     pair.Reset();
     CHECK(pair.IsSilent());
+
+    // 4. Multiples of fs wrap normFreq into [-0.5, 0.5] so SinCosTurns(normFreq * N) stays accurate.
+    spectral::GoertzelDetector baseDyadic, wrapped;
+    baseDyadic.Prepare(48000.0, 1500.0); // 1500 / 48000 = 1/32 (exact dyadic fraction)
+    wrapped.Prepare(48000.0, 1500.0 + 16.0 * 48000.0);
+    CHECK(std::fabs(wrapped.NormalizedFrequency()) <= 0.5);
+    CHECK(wrapped.NormalizedFrequency() == baseDyadic.NormalizedFrequency());
+    baseDyadic.ProcessBlock(mono.data(), kLen);
+    wrapped.ProcessBlock(mono.data(), kLen);
+    CHECK(wrapped.Result() == baseDyadic.Result());
+    wrapped.SetNormalizedFrequency(1000.0 / 48000.0 + 100000.0);
+    CHECK(std::fabs(wrapped.NormalizedFrequency()) <= 0.5);
+    CHECK(std::fabs(wrapped.NormalizedFrequency() - (1000.0 / 48000.0)) < 1.0e-10);
 
     std::printf("Spectral: GoertzelDetector & GoertzelDetectorPair verified\n");
 }
@@ -1413,9 +1453,28 @@ void MdctMatchesDirectMatrixAndTdacPerfectReconstruction(double tolerance)
             CHECK(std::isfinite(static_cast<double>(v)));
 
         mdct->Reset();
+        CHECK(mdct->IsSilent());
         const auto afterReset = runStream(*mdct);
+        CHECK(!mdct->IsSilent());
+
+        // Post-pulse silence re-entry: drains back to IsSilent() == true within 2 zero hops.
+        std::array<T, kHop> zeroHop {};
+        std::array<T, kHop> drainBins {};
+        std::array<T, kHop> drainOut {};
+        mdct->ForwardHop(zeroHop.data(), drainBins.data());
+        mdct->InverseHop(drainBins.data(), drainOut.data());
+        mdct->ForwardHop(zeroHop.data(), drainBins.data());
+        mdct->InverseHop(drainBins.data(), drainOut.data());
+        CHECK(mdct->IsSilent());
+        // Subsequent zero hop produces exact zero output.
+        mdct->ForwardHop(zeroHop.data(), drainBins.data());
+        mdct->InverseHop(drainBins.data(), drainOut.data());
+        for (T v : drainOut)
+            CHECK(v == T(0));
+
         auto fresh = std::make_unique<spectral::Mdct<T, BlockSize>>();
         fresh->Prepare(winType, 4.0);
+        CHECK(fresh->IsSilent());
         const auto fromFresh = runStream(*fresh);
         for (std::size_t n = 0; n < kTotal; ++n)
             CHECK(afterReset[n] == fromFresh[n]);
@@ -1552,14 +1611,26 @@ void NonUniformConvolverMatchesDirectConvolution(double tolerance)
     for (std::size_t n = 0; n < kSignalLen; ++n)
         CHECK(std::fabs(static_cast<double>(out[n]) - ref[n]) < tolerance);
 
-    // 2. Adversarial NaN / Inf / +36 dBFS injection + finite recovery + O(1) Reset() bit-exactness.
+    // 2. Adversarial NaN / Inf / +36 dBFS / 1e20 spike injection + full FDL drain -> exact 0.0 when IsSilent().
     CHECK(std::isfinite(static_cast<double>(conv->ProcessSample(std::numeric_limits<T>::quiet_NaN()))));
     CHECK(std::isfinite(static_cast<double>(conv->ProcessSample(std::numeric_limits<T>::infinity()))));
     CHECK(std::isfinite(static_cast<double>(conv->ProcessSample(-std::numeric_limits<T>::infinity()))));
     CHECK(std::isfinite(static_cast<double>(conv->ProcessSample(static_cast<T>(64.0))))); // +36 dBFS
-    for (std::size_t n = 0; n < kIrLen + 64; ++n)
+    CHECK(std::isfinite(static_cast<double>(conv->ProcessSample(static_cast<T>(1.0e20)))));
+    CHECK(!conv->IsSilent());
+    // Must stay non-silent until full multi-tier FDL drain completes (>= (P_t + 2) * B_t).
+    const std::size_t horizon = conv->SilenceHorizonSamples();
+    CHECK(horizon >= kIrLen);
+    for (std::size_t n = 0; n + 1 < horizon; ++n)
+    {
         CHECK(std::isfinite(static_cast<double>(conv->ProcessSample(T(0)))));
+        CHECK(!conv->IsSilent());
+    }
+    CHECK(conv->ProcessSample(T(0)) == T(0));
     CHECK(conv->IsSilent()); // Post-pulse silence re-entry!
+    // Once IsSilent() is true, zero input must emit exact 0.0 (zero FFT FDL leakage!).
+    for (std::size_t n = 0; n < 128; ++n)
+        CHECK(conv->ProcessSample(T(0)) == T(0));
 
     // Reset() must be bit-identical to a freshly prepared instance.
     conv->Reset();

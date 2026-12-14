@@ -231,9 +231,9 @@ inline bool ExecuteFiltFilt(const BiquadCoefficients* sections, std::size_t numS
         (void)StepCascade(stages, numSections, xPad);
     }
 
-    // Maintain full double precision across the forward->backward handoff for
-    // float buffers by writing forward output to out[], while keeping the
-    // forward-filtered right pad in rightScratch[] in double precision.
+    // Filter forward pass internally in double precision and store into out[]
+    // (quantized to float when Sample == float), while keeping the forward-filtered
+    // right-pad reflection in rightScratch[] in double precision.
     for (std::size_t n = 0; n < length; ++n)
     {
         const double y = StepCascade(stages, numSections, ReadSanitized(in, n));

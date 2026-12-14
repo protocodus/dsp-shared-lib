@@ -2179,7 +2179,7 @@ inline Float4 Tanh(Float4 x) noexcept
         Float4 q = z + 1.12811678491632931402e2f;
         q = MulAdd(Float4::Splat(2.23548839060100448583e3f), q, z);
         q = MulAdd(Float4::Splat(4.84406305325125486048e3f), q, z);
-        return MulAdd(x, x * z, p / q);
+        return Copysign(MulAdd(x, x * z, p / q), x);
     }
     const Int4 isNan = x != x;
     const Float4 a = Abs(x);
@@ -2356,7 +2356,9 @@ inline Float4 Atan2(Float4 y, Float4 x) noexcept
     const UInt4 by = BitsOf(ay);
     const Int4 finX = bx < UInt4::Splat(0x7f800000u);
     const Int4 finY = by < UInt4::Splat(0x7f800000u);
-    const Int4 nz = (bx | by) != UInt4::Splat(0u);
+    // Use floating-point compares so subnormals flushed to zero under FTZ/DAZ
+    // take the scalar edge path instead of dividing 0/0 -> NaN.
+    const Int4 nz = (ax > Float4::Splat(0.0f)) | (ay > Float4::Splat(0.0f));
     const Int4 gap = AsInt4(by >> 23) - AsInt4(bx >> 23);
     const Int4 fast = finX & finY & nz & (gap >= Int4::Splat(-30)) & (gap <= Int4::Splat(30));
     if (AllTrue(fast))

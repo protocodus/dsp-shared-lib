@@ -207,6 +207,7 @@ public:
     static constexpr std::size_t kBins = BlockSize / 2;
     static constexpr std::size_t kQuarter = BlockSize / 4;
     static constexpr double kDefaultKbdAlpha = 4.0; // [spec] MPEG-2 AAC long-block KBD alpha
+    static constexpr double kSilenceThreshold = 1.0e-12; // [estimate] streaming hop silence floor
 
     Mdct() noexcept { Prepare(MdctWindow::Sine, kDefaultKbdAlpha); }
 
@@ -240,6 +241,8 @@ public:
     {
         hasPrevIn_ = false;
         hasPrevOut_ = false;
+        prevInSilent_ = true;
+        prevOutSilent_ = true;
     }
 
     // Setup-time physical zeroing of overlap buffers.
@@ -317,13 +320,17 @@ public:
 
         for (std::size_t n = 0; n < kHopSize; ++n)
             frameScratch_[n] = hasPrevIn_ ? prevIn_[n] : T(0);
+        bool hopActive = false;
         for (std::size_t n = 0; n < kHopSize; ++n)
         {
             const T v = math::IsFinite(hopIn[n]) ? hopIn[n] : T(0);
             frameScratch_[kHopSize + n] = v;
             prevIn_[n] = v;
+            if (math::Abs(static_cast<double>(v)) > kSilenceThreshold)
+                hopActive = true;
         }
         hasPrevIn_ = true;
+        prevInSilent_ = !hopActive;
 
         Forward(frameScratch_.data(), mdctOut, true);
     }
@@ -338,14 +345,23 @@ public:
 
         Inverse(mdctIn, frameScratch_.data(), true);
 
+        bool tailActive = false;
         for (std::size_t n = 0; n < kHopSize; ++n)
         {
             const T prev = hasPrevOut_ ? prevOut_[n] : T(0);
             hopOut[n] = prev + frameScratch_[n];
-            prevOut_[n] = frameScratch_[kHopSize + n];
+            const T tail = frameScratch_[kHopSize + n];
+            prevOut_[n] = tail;
+            if (math::Abs(static_cast<double>(tail)) > kSilenceThreshold)
+                tailActive = true;
         }
         hasPrevOut_ = true;
+        prevOutSilent_ = !tailActive;
     }
+
+    // True when both analysis and synthesis overlap histories are silent
+    // (drains within at most 2 consecutive all-zero streaming hops).
+    bool IsSilent() const noexcept { return prevInSilent_ && prevOutSilent_; }
 
     const T* Window() const noexcept { return window_.data(); }
     MdctWindow WindowType() const noexcept { return windowType_; }
@@ -429,6 +445,8 @@ private:
     double kbdAlpha_ = kDefaultKbdAlpha;
     bool hasPrevIn_ = false;
     bool hasPrevOut_ = false;
+    bool prevInSilent_ = true;
+    bool prevOutSilent_ = true;
 
     std::array<T, kQuarter> twCos_ {};
     std::array<T, kQuarter> twSin_ {};

@@ -109,11 +109,13 @@ public:
     }
 
     // Set normalized frequency directly in cycles/sample (e.g. k / N for
-    // arbitrary integer or fractional bin k). Does not require a sample rate.
+    // arbitrary integer or fractional bin k). Wrapped to [-0.5, 0.5] so
+    // SinCosTurns(normFreq * N) never loses phase precision.
     void SetNormalizedFrequency(double cyclesPerSample) noexcept
     {
         hasTargetHz_ = false;
-        normFreq_ = math::IsFinite(cyclesPerSample) ? cyclesPerSample : 0.0;
+        const double raw = math::IsFinite(cyclesPerSample) ? cyclesPerSample : 0.0;
+        normFreq_ = raw - math::Round(raw);
         if (sampleRate_ > 0.0)
             targetFreqHz_ = normFreq_ * sampleRate_;
         UpdateTrig();
@@ -214,6 +216,9 @@ public:
         return Result();
     }
 
+    // True when accumulator resonator state (s_, d_) is within kSilenceThreshold
+    // (immediately after Reset() or all-zero input; because Goertzel is an undamped
+    // block accumulator, call Reset() between analysis blocks to clear stored energy).
     bool IsSilent() const noexcept
     {
         return math::Abs(s_) <= kSilenceThreshold && math::Abs(d_) <= kSilenceThreshold;
@@ -228,9 +233,14 @@ private:
     void UpdateCoefficientsFromHz() noexcept
     {
         if (sampleRate_ > 0.0)
-            normFreq_ = targetFreqHz_ / sampleRate_;
+        {
+            const double raw = targetFreqHz_ / sampleRate_;
+            normFreq_ = raw - math::Round(raw);
+        }
         else
+        {
             normFreq_ = 0.0;
+        }
         UpdateTrig();
     }
 
@@ -302,13 +312,14 @@ public:
         UpdateCoefficientsFromHz();
     }
 
-    // Set normalized frequencies directly in cycles/sample for lanes 0 and 1.
+    // Set normalized frequencies directly in cycles/sample for lanes 0 and 1
+    // (wrapped to [-0.5, 0.5] to preserve SinCosTurns phase precision).
     void SetNormalizedFrequencies(double normFreq0, double normFreq1) noexcept
     {
         hasTargetHz_ = false;
-        const double f0 = math::IsFinite(normFreq0) ? normFreq0 : 0.0;
-        const double f1 = math::IsFinite(normFreq1) ? normFreq1 : 0.0;
-        normFreq_ = math::Double2::Of(f0, f1);
+        const double r0 = math::IsFinite(normFreq0) ? normFreq0 : 0.0;
+        const double r1 = math::IsFinite(normFreq1) ? normFreq1 : 0.0;
+        normFreq_ = math::Double2::Of(r0 - math::Round(r0), r1 - math::Round(r1));
         if (sampleRate_ > 0.0)
             targetFreqHz_ = normFreq_ * math::Double2::Splat(sampleRate_);
         UpdateTrig();
@@ -444,6 +455,8 @@ public:
             p[1] > 0.0 ? math::Sqrt(p[1]) : 0.0);
     }
 
+    // True when both lanes' undamped accumulator states are within kSilenceThreshold
+    // (after Reset() or zero input; call Reset() between analysis blocks).
     bool IsSilent() const noexcept
     {
         return math::Abs(s_[0]) <= kSilenceThreshold && math::Abs(s_[1]) <= kSilenceThreshold &&
@@ -459,9 +472,16 @@ private:
     void UpdateCoefficientsFromHz() noexcept
     {
         if (sampleRate_ > 0.0)
-            normFreq_ = targetFreqHz_ * math::Double2::Splat(1.0 / sampleRate_);
+        {
+            const double invFs = 1.0 / sampleRate_;
+            const double r0 = targetFreqHz_[0] * invFs;
+            const double r1 = targetFreqHz_[1] * invFs;
+            normFreq_ = math::Double2::Of(r0 - math::Round(r0), r1 - math::Round(r1));
+        }
         else
+        {
             normFreq_ = math::Double2::Splat(0.0);
+        }
         UpdateTrig();
     }
 

@@ -1340,11 +1340,15 @@ void CompanderG711Checks()
     for (int c = 0x7F; c > 0x00; --c)
         CHECK(cir::MuLawDecode(static_cast<std::uint8_t>(c - 1)) < cir::MuLawDecode(static_cast<std::uint8_t>(c)));
 
-    // 2. Exact ITU-T G.711 Table 1a/1b A-law reference codepoints (13-bit linear)
+    // 2. Exact ITU-T G.711 Table 1a/1b A-law reference codepoints (13-bit linear,
+    //    one's-complement negative magnitude matching ITU-T G.191 / Sun g711.c)
     CHECK(cir::ALawEncode(0) == 0xD5u && cir::ALawDecode(0xD5u) == 1);
     CHECK(cir::ALawEncode(-1) == 0x55u && cir::ALawDecode(0x55u) == -1);
+    CHECK(cir::ALawEncode(-2) == 0x55u && cir::ALawEncode(-3) == 0x54u);
     CHECK(cir::ALawEncode(31) == 0xDAu && cir::ALawDecode(0xDAu) == 31);
+    CHECK(cir::ALawEncode(-32) == 0x5Au && cir::ALawDecode(0x5Au) == -31);
     CHECK(cir::ALawEncode(32) == 0xC5u && cir::ALawDecode(0xC5u) == 33);
+    CHECK(cir::ALawEncode(-33) == 0x45u && cir::ALawDecode(0x45u) == -33);
     CHECK(cir::ALawEncode(64) == 0xF5u && cir::ALawDecode(0xF5u) == 66);
     CHECK(cir::ALawEncode(4095) == 0xAAu && cir::ALawDecode(0xAAu) == 4032);
     CHECK(cir::ALawEncode(-4095) == 0x2Au && cir::ALawDecode(0x2Au) == -4032);

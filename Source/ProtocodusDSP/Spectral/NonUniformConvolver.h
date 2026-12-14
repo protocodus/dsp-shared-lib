@@ -277,6 +277,7 @@ public:
         {
             impulseLength_ = 0;
             headLen_ = 0;
+            silenceHorizon_ = 0;
             tier0_.LoadSlice(nullptr, 0);
             tier1_.LoadSlice(nullptr, 0);
             tier2_.LoadSlice(nullptr, 0);
@@ -327,6 +328,18 @@ public:
             tier2_.LoadSlice(nullptr, 0);
         }
 
+        // Worst-case FDL + overlap-save drain across all active FFT tiers:
+        // an impulse entering tier t at pos=0 stays in prevIn for 1 block,
+        // enters the FDL of P_t blocks, and drains outBuf 1 block later -> (P_t + 2) * B_t.
+        std::size_t drain = impulseLength_;
+        if (tier0_.IsActive())
+            drain = math::Max(drain, (tier0_.PartitionCount() + 2) * kTier0Block);
+        if (tier1_.IsActive())
+            drain = math::Max(drain, (tier1_.PartitionCount() + 2) * kTier1Block);
+        if (tier2_.IsActive())
+            drain = math::Max(drain, (tier2_.PartitionCount() + 2) * kTier2Block);
+        silenceHorizon_ = drain;
+
         Reset();
         return true;
     }
@@ -337,7 +350,7 @@ public:
     {
         headWr_ = 0;
         headFilled_ = 0;
-        silenceRun_ = impulseLength_;
+        silenceRun_ = silenceHorizon_;
         tier0_.Reset();
         tier1_.Reset();
         tier2_.Reset();
@@ -362,7 +375,7 @@ public:
         const T x = math::IsFinite(input) ? input : T(0);
         if (math::Abs(static_cast<double>(x)) > kSilenceThreshold)
             silenceRun_ = 0;
-        else if (silenceRun_ < impulseLength_)
+        else if (silenceRun_ < silenceHorizon_)
             ++silenceRun_;
 
         // Direct FIR head [0, headLen_) with lazy horizon tracking.
@@ -404,7 +417,8 @@ public:
             output[i] = ProcessSample(input[i]);
     }
 
-    bool IsSilent() const noexcept { return impulseLength_ == 0 || silenceRun_ >= impulseLength_; }
+    bool IsSilent() const noexcept { return impulseLength_ == 0 || silenceRun_ >= silenceHorizon_; }
+    std::size_t SilenceHorizonSamples() const noexcept { return silenceHorizon_; }
     std::size_t ImpulseLength() const noexcept { return impulseLength_; }
     std::size_t Tier0Partitions() const noexcept { return tier0_.PartitionCount(); }
     std::size_t Tier1Partitions() const noexcept { return tier1_.PartitionCount(); }
@@ -416,6 +430,7 @@ private:
     std::size_t headLen_ = 0;
     std::size_t headWr_ = 0;
     std::size_t headFilled_ = 0;
+    std::size_t silenceHorizon_ = 0;
     std::size_t silenceRun_ = 0;
 
     std::array<T, BaseBlock> headIr_ {};

@@ -1682,8 +1682,13 @@ int main()
             for (const auto [inRate, outRate] : delayPairs)
             {
                 src->Prepare(inRate, outRate, oversampling::ResamplerQuality::High);
-                CHECK(src->GroupDelayInputSamples() == 32.0);
-                CHECK(std::fabs(src->GroupDelayOutputSamples() - 32.0 * (outRate / inRate)) < 1.0e-12);
+                const double expectedInDelay = 0.5 * static_cast<double>(src->ActiveTaps());
+                if (outRate < inRate)
+                    CHECK(src->ActiveTaps() > 64u);
+                else
+                    CHECK(src->ActiveTaps() == 64u);
+                CHECK(src->GroupDelayInputSamples() == expectedInDelay);
+                CHECK(std::fabs(src->GroupDelayOutputSamples() - expectedInDelay * (outRate / inRate)) < 1.0e-12);
 
                 constexpr std::size_t kIn = 512u;
                 constexpr std::size_t kImp = 160u;
@@ -1733,41 +1738,79 @@ int main()
                 CHECK(snrDb >= tc.minSnrDb);
             }
 
-            // 3b. Downsampling alias rejection: 48k -> 44.1k, 96k -> 44.1k, 192k -> 44.1k.
-            struct AliasCase { double inRate; double outRate; double passHz; double stopHz; double minRejDb; };
-            const AliasCase aliasCases[] = {
-                { 48000.0,  44100.0, 8000.0, 23200.0, 110.0 },
-                { 96000.0,  44100.0, 8000.0, 32000.0, 118.0 },
-                { 192000.0, 44100.0, 8000.0, 45000.0, 118.0 },
-            };
-            for (const auto ac : aliasCases)
+            // 3b. Downsampling passband (18-20 kHz) & near-Nyquist alias rejection
+            //     (22.05-26 kHz) across {48k, 96k, 192k} -> 44.1k for all 4 quality tiers.
+            //     Instantiate with MaxTaps=560 so even 192k->44.1k Mastering gets the
+            //     full stretched kernel (ceil(128 / (44100/192000)) = 558 taps).
             {
-                src->Prepare(ac.inRate, ac.outRate, oversampling::ResamplerQuality::Mastering);
-                CHECK(src->IsExactRational());
-                constexpr std::size_t kIn = 8192u;
-                std::vector<double> inPass(kIn), inStop(kIn);
-                for (std::size_t i = 0; i < kIn; ++i)
+                auto downSrc = std::make_unique<oversampling::PolyphaseResampler<double, 560, 256>>();
+                struct DownTierSpec
                 {
-                    inPass[i] = std::sin(2.0 * kPi * (ac.passHz / ac.inRate) * static_cast<double>(i));
-                    inStop[i] = std::sin(2.0 * kPi * (ac.stopHz / ac.inRate) * static_cast<double>(i));
+                    oversampling::ResamplerQuality q;
+                    double passHz;
+                    double maxPassDropDb;
+                    double stopHz;
+                    double minStopRejDb;
+                };
+                const DownTierSpec downTiers[] = {
+                    { oversampling::ResamplerQuality::Draft,     12000.0, 0.20, 22200.0,  50.0 },
+                    { oversampling::ResamplerQuality::Normal,    14000.0, 0.15, 22200.0,  76.0 },
+                    { oversampling::ResamplerQuality::High,      17000.0, 0.10, 22200.0,  98.0 },
+                    { oversampling::ResamplerQuality::Mastering, 18500.0, 0.05, 22200.0, 118.0 },
+                };
+                for (const double inRate : { 48000.0, 96000.0, 192000.0 })
+                {
+                    const double outRate = 44100.0;
+                    for (const auto dt : downTiers)
+                    {
+                        downSrc->Prepare(inRate, outRate, dt.q);
+                        CHECK(downSrc->IsExactRational());
+                        const std::size_t kIn = (inRate >= 192000.0) ? 16384u : 8192u;
+                        const std::size_t margin = static_cast<std::size_t>(
+                            std::ceil(static_cast<double>(downSrc->ActiveTaps()) * (outRate / inRate))) + 32u;
+
+                        std::vector<double> inPass(kIn), inStop(kIn), inStop2(kIn);
+                        const double stop2Hz = std::min(26000.0, 0.48 * inRate);
+                        for (std::size_t i = 0; i < kIn; ++i)
+                        {
+                            inPass[i] = std::sin(2.0 * kPi * (dt.passHz / inRate) * static_cast<double>(i));
+                            inStop[i] = std::sin(2.0 * kPi * (dt.stopHz / inRate) * static_cast<double>(i));
+                            inStop2[i] = std::sin(2.0 * kPi * (stop2Hz / inRate) * static_cast<double>(i));
+                        }
+
+                        std::vector<double> outBuf(downSrc->MaxOutputFrames(kIn), 0.0);
+                        const auto cPass = downSrc->Process(inPass.data(), kIn, outBuf.data(), outBuf.size());
+                        double mag = 0.0, resid = 0.0;
+                        fitSine(outBuf, margin, cPass.produced - margin, dt.passHz / outRate, mag, resid);
+                        CHECK(std::fabs(20.0 * std::log10(std::max(mag, 1.0e-15))) <= dt.maxPassDropDb);
+
+                        // Also verify 19.5 kHz & 20 kHz passband on Mastering (previously collapsed to -18/-44 dB!)
+                        if (dt.q == oversampling::ResamplerQuality::Mastering)
+                        {
+                            downSrc->Reset();
+                            std::vector<double> in195(kIn);
+                            for (std::size_t i = 0; i < kIn; ++i)
+                                in195[i] = std::sin(2.0 * kPi * (19500.0 / inRate) * static_cast<double>(i));
+                            const auto c195 = downSrc->Process(in195.data(), kIn, outBuf.data(), outBuf.size());
+                            double m195 = 0.0, r195 = 0.0;
+                            fitSine(outBuf, margin, c195.produced - margin, 19500.0 / outRate, m195, r195);
+                            CHECK(std::fabs(20.0 * std::log10(std::max(m195, 1.0e-15))) < 0.25);
+                        }
+
+                        for (const auto& sIn : { inStop, inStop2 })
+                        {
+                            downSrc->Reset();
+                            const auto cStop = downSrc->Process(sIn.data(), kIn, outBuf.data(), outBuf.size());
+                            double sum2 = 0.0;
+                            const std::size_t start = margin, end = cStop.produced - margin;
+                            for (std::size_t i = start; i < end; ++i)
+                                sum2 += outBuf[i] * outBuf[i];
+                            const double rmsStop = std::sqrt(sum2 / static_cast<double>(end - start));
+                            const double rejDb = -20.0 * std::log10(std::max(rmsStop / (1.0 / std::sqrt(2.0)), 1.0e-16));
+                            CHECK(rejDb >= dt.minStopRejDb);
+                        }
+                    }
                 }
-
-                std::vector<double> outPass(src->MaxOutputFrames(kIn), 0.0);
-                const auto cPass = src->Process(inPass.data(), kIn, outPass.data(), outPass.size());
-                double mag = 0.0, resid = 0.0;
-                fitSine(outPass, 256u, cPass.produced - 128u, ac.passHz / ac.outRate, mag, resid);
-                CHECK(std::fabs(20.0 * std::log10(std::max(mag, 1.0e-15))) < 0.01);
-
-                src->Reset();
-                std::vector<double> outStop(src->MaxOutputFrames(kIn), 0.0);
-                const auto cStop = src->Process(inStop.data(), kIn, outStop.data(), outStop.size());
-                double sum2 = 0.0;
-                const std::size_t start = 256u, end = cStop.produced - 128u;
-                for (std::size_t i = start; i < end; ++i)
-                    sum2 += outStop[i] * outStop[i];
-                const double rmsStop = std::sqrt(sum2 / static_cast<double>(end - start));
-                const double rejDb = -20.0 * std::log10(std::max(rmsStop / (1.0 / std::sqrt(2.0)), 1.0e-16));
-                CHECK(rejDb >= ac.minRejDb);
             }
 
             // 3c. Upsampling image rejection: 44.1k -> 96k (exact) and 44.1k -> 192k (interpolated).
@@ -1893,7 +1936,7 @@ int main()
                 // Smoothly sweep ratio across 0.25 .. 4.0 via log-cosine trajectory.
                 const double t = static_cast<double>(b) / static_cast<double>(kBlocks - 1u);
                 const double ratio = std::pow(2.0, 2.0 * std::sin(2.0 * kPi * t)); // [0.25, 4.0]
-                src->SetRatio(ratio);
+                CHECK(src->SetRatio(ratio));
                 for (std::size_t i = 0; i < kBlockIn; ++i, ++sampleIdx)
                     in[i] = std::sin(2.0 * kPi * (fTone / inRate) * static_cast<double>(sampleIdx));
                 const auto c = src->Process(in.data(), kBlockIn, out.data(), out.size());
@@ -1915,20 +1958,18 @@ int main()
             CHECK(maxAmp <= 1.05);
             CHECK(maxJump < 0.26);
 
-            // Also test live handoff from exact rational Prepare(44100, 48000) -> SetRatio(1.25) without click.
+            // Exact-rational mode refuses SetRatio() (returns false, no audio-thread table rebuild).
             src->Prepare(44100.0, 48000.0, oversampling::ResamplerQuality::High);
             CHECK(src->IsExactRational());
-            std::vector<double> steadyIn(256u);
-            for (std::size_t i = 0; i < 256u; ++i)
-                steadyIn[i] = std::sin(2.0 * kPi * (500.0 / 44100.0) * static_cast<double>(i));
-            std::vector<double> partA(512u), partB(512u);
-            const auto cA = src->Process(steadyIn.data(), 128u, partA.data(), partA.size());
-            src->SetRatio(1.25);
+            const double origRatio = src->Ratio();
+            CHECK(!src->SetRatio(1.25));
+            CHECK(src->IsExactRational());
+            CHECK(src->Ratio() == origRatio);
+
+            // Extreme rate pairs outside [kMinRatio, kMaxRatio] stay consistent with clamped Ratio().
+            src->Prepare(1.0, 100.0, oversampling::ResamplerQuality::Draft);
             CHECK(!src->IsExactRational());
-            const auto cB = src->Process(steadyIn.data() + 128u, 128u, partB.data(), partB.size());
-            CHECK(cA.produced > 64u && cB.produced > 64u);
-            // Continuity across the exact->interpolated handoff boundary!
-            CHECK(std::fabs(partB[0] - partA[cA.produced - 1u]) < 0.15);
+            CHECK(src->Ratio() == src->kMaxRatio);
         }
 
         // 6. Double2 stereo vs scalar parity + float resampler parity.

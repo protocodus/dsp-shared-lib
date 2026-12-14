@@ -4,9 +4,10 @@
 // decorrelated reverberation excitation:
 //
 // 1. PinkNoise — Paul Kellet's published music-dsp 1/f (-3 dB/oct) parallel
-//    first-order filter banks (Accurate 7-pole/7-state +/-0.05 dB over
-//    20 Hz..20 kHz, and Economy 3-pole +/-0.5 dB), analytically normalized to
-//    unit RMS via exact Parseval impulse-response energy, seeded with either
+//    first-order filter banks (poles tuned for 44.1/48 kHz: Accurate 7-pole/7-state
+//    +/-0.05 dB over 20 Hz..20 kHz, and Economy 3-pole +/-0.5 dB; at other rates
+//    the -3 dB/oct passband scales proportionally with fs), analytically normalized
+//    to unit RMS via exact Parseval impulse-response energy, seeded with either
 //    SplitMix64 (`Random`) or `XorShift32Noise`.
 // 2. BrownNoise — sample-rate-invariant leaky integrator (-6 dB/oct above a
 //    configurable DC-bleed pole) normalized to stationary unit RMS across
@@ -113,18 +114,18 @@ public:
         const double w = IsFinite(white) ? white : 0.0;
         if (mode_ == PinkMode::Economy)
         {
-            b0_ = 0.99765 * b0_ + w * 0.0990460;
-            b1_ = 0.96300 * b1_ + w * 0.2965164;
-            b2_ = 0.57000 * b2_ + w * 1.0526913;
+            b0_ = FlushDenormal(0.99765 * b0_ + w * 0.0990460);
+            b1_ = FlushDenormal(0.96300 * b1_ + w * 0.2965164);
+            b2_ = FlushDenormal(0.57000 * b2_ + w * 1.0526913);
             const double raw = b0_ + b1_ + b2_ + w * 0.1848;
             return raw * detail::kPinkEconomyInvRmsBipolar;
         }
-        b0_ = 0.99886 * b0_ + w * 0.0555179;
-        b1_ = 0.99332 * b1_ + w * 0.0750759;
-        b2_ = 0.96900 * b2_ + w * 0.1538520;
-        b3_ = 0.86650 * b3_ + w * 0.3104856;
-        b4_ = 0.55000 * b4_ + w * 0.5329522;
-        b5_ = -0.7616 * b5_ - w * 0.0168980;
+        b0_ = FlushDenormal(0.99886 * b0_ + w * 0.0555179);
+        b1_ = FlushDenormal(0.99332 * b1_ + w * 0.0750759);
+        b2_ = FlushDenormal(0.96900 * b2_ + w * 0.1538520);
+        b3_ = FlushDenormal(0.86650 * b3_ + w * 0.3104856);
+        b4_ = FlushDenormal(0.55000 * b4_ + w * 0.5329522);
+        b5_ = FlushDenormal(-0.7616 * b5_ - w * 0.0168980);
         const double raw = b0_ + b1_ + b2_ + b3_ + b4_ + b5_ + b6_ + w * 0.5362;
         b6_ = w * 0.115926;
         return raw * detail::kPinkAccurateInvRmsBipolar;

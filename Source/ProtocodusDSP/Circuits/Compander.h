@@ -74,9 +74,11 @@ constexpr double kALawDefaultA = 87.6;    // spec: ITU-T G.711 continuous A
 [[nodiscard]] constexpr std::uint8_t ALawEncode(std::int16_t pcm13) noexcept
 {
     const bool positive = pcm13 >= 0;
+    // ITU-T G.711 Table 1b / G.191 one's-complement magnitude for negative 13-bit
+    // PCM (-1 -> 0, -2 -> 1, ..., -4096 -> 4095); unsigned negation avoids UB on INT16_MIN.
     std::uint32_t mag = positive
         ? static_cast<std::uint32_t>(static_cast<std::int32_t>(pcm13))
-        : (0u - static_cast<std::uint32_t>(static_cast<std::int32_t>(pcm13)));
+        : ((0u - static_cast<std::uint32_t>(static_cast<std::int32_t>(pcm13))) - 1u);
     if (mag > static_cast<std::uint32_t>(kALawClip))
         mag = static_cast<std::uint32_t>(kALawClip);
 

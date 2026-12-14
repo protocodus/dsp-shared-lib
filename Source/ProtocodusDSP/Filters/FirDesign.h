@@ -59,12 +59,14 @@ namespace detail {
     return math::Sin(arg) / arg;
 }
 
+// Matches Spectral/Windows.h::detail::kMaxKaiserBeta so FastMath::BesselI0 stays strictly finite.
+constexpr double kMaxKaiserBeta = 700.0;
+
 [[nodiscard]] inline double SanitizeKaiserBeta(double beta) noexcept
 {
     if (!math::IsFinite(beta) || beta <= 0.0)
         return 0.0;
-    // FastMath::BesselI0 is accurate up to 713.98 before double overflow.
-    return math::Min(beta, 700.0);
+    return math::Min(beta, kMaxKaiserBeta);
 }
 
 [[nodiscard]] inline double FirWindowAt(FirWindow window, std::size_t index, std::size_t numTaps,

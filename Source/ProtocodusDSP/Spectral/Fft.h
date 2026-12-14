@@ -12,6 +12,7 @@
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Spectral/Windows.h"
 
 #include <array>
 #include <cstddef>
@@ -681,79 +682,5 @@ private:
     std::array<double, MaxSize> twIm_ {};
     std::array<double, MaxSize> twImInv_ {};
 };
-
-// Periodic or symmetric Hann window: 0.5 * (1 - cos(2*pi*i / denom)).
-// Returns the sum of the window samples.
-template <typename T>
-inline double BuildHannWindow(T* out, std::size_t size, bool periodic = true) noexcept
-{
-    if (out == nullptr || size == 0)
-        return 0.0;
-    if (size == 1)
-    {
-        const double w = periodic ? 0.0 : 1.0;
-        out[0] = static_cast<T>(w);
-        return w;
-    }
-    const double denom = periodic ? static_cast<double>(size) : static_cast<double>(size - 1);
-    double sum = 0.0;
-    for (std::size_t i = 0; i < size; ++i)
-    {
-        double s = 0.0;
-        double c = 1.0;
-        math::SinCosTurns(static_cast<double>(i) / denom, s, c);
-        const double w = 0.5 * (1.0 - c);
-        out[i] = static_cast<T>(w);
-        sum += w;
-    }
-    return sum;
-}
-
-// Square-root Hann window: amplitude * sin(pi * i / denom).
-// For 8x WOLA COLA (sum_{m=0..7} w[n + m*N/8]^2 == 1.0), pass amplitude = 0.5 and periodic = true.
-// Returns the sum of the window samples.
-template <typename T>
-inline double BuildSqrtHannWindow(T* out, std::size_t size, double amplitude = 1.0, bool periodic = true) noexcept
-{
-    if (out == nullptr || size == 0)
-        return 0.0;
-    if (size == 1)
-    {
-        const double w = periodic ? 0.0 : amplitude;
-        out[0] = static_cast<T>(w);
-        return w;
-    }
-    const double denom = periodic ? static_cast<double>(size) : static_cast<double>(size - 1);
-    double sum = 0.0;
-    for (std::size_t i = 0; i < size; ++i)
-    {
-        const double w = amplitude * math::SinTurns(0.5 * static_cast<double>(i) / denom);
-        out[i] = static_cast<T>(w);
-        sum += w;
-    }
-    return sum;
-}
-
-// Causal-skewed Hann window: sin(pi * u^(ln(0.5)/ln(uPeak)))^exponent with u = (i + 0.5)/N.
-// Peaking near recent samples (e.g. uPeak = 0.76, exponent = 2.0) lowers detection latency
-// while retaining Hann sidelobe rejection. Returns the sum of the window samples.
-template <typename T>
-inline double BuildSkewedHannWindow(T* out, std::size_t size, double uPeak = 0.76, double exponent = 2.0) noexcept
-{
-    if (out == nullptr || size == 0)
-        return 0.0;
-    const double peak = math::Clamp(uPeak, 1.0e-6, 1.0 - 1.0e-6);
-    const double skewPow = math::Log(0.5) / math::Log(peak);
-    double sum = 0.0;
-    for (std::size_t i = 0; i < size; ++i)
-    {
-        const double u = (static_cast<double>(i) + 0.5) / static_cast<double>(size);
-        const double s = math::Max(0.0, math::SinTurns(0.5 * math::Pow(u, skewPow)));
-        const double w = (exponent == 2.0) ? (s * s) : (s > 0.0 ? math::Pow(s, exponent) : 0.0);
-        out[i] = static_cast<T>(w);
-        sum += w;
-    }
-    return sum;
-}
 
 } // namespace protocodus::dsp::spectral
