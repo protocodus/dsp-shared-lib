@@ -49,6 +49,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 - **Binaural head/torso geometry, rigid-sphere near-field ILD & room/mic geometry**: `Spatial/HeadModel.h`, `Spatial/NearField.h`, `Spatial/RoomGeometry.h`
 - **Guitar amp spring tank** — `Reverbs/SpringReverb.h` (`SpringReverb`, `SpringReverbSized<Capacity>`)
 - **Analog magnetic tape machine** (mastering to full degradation; 5 machines, 4 speeds, 4 formulations, Eco/Studio/Master tiers): `Tape/TapeMachine.h` (includes `TapeSpecs.h`, `TapeLoss.h`, `TapeHysteresis.h`, `TapeTransport.h`); specification in `Docs/TAPE_MODEL.md`
+- **Exact 64-bit integer master clocks, cycle dividers & rational ratio stepping**: `Timing/RationalClock.h` (`RationalClock`, `ClockDivider`, `RationalRatioStepper`, `Gcd64`, `ApproximateRationalRate`)
 
 ## Complete 66-Header Index (by Folder)
 
@@ -60,6 +61,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Math/FastMath.h`: `Exp2`, `Exp2Fast`, `Exp`, `Expm1`, `Log`, `Log2`, `Log2Fast`, `Log1p`, `Log10`, `Exp10`, `Pow`, `PowFast`, `Softplus`, `Tanh`, `TanhFast`, `TanhEstrin`, `Sinh`, `Asinh`, `Atanh`, `Asin`, `Acos`, `Atan`, `Atan2`, `Cbrt`, `Hypot`, `Erfc`, `BesselI0`, `Sin`, `Cos`, `SinCos`, `SinTurns`, `CosTurns`, `SinCosTurns`, `SinTurnsFast`, `CosTurnsFast`, `Tan`, `DecibelsToGain`, `GainToDecibels`, `GainToDecibelsFast`, `DecibelsToPower`, `PowerToDecibels`, `PowerToDecibelsFast`, `float` overloads (`Exp2`, `Exp`, `Log`, `Log2`, `SinCos`, `Atan2`), `LogParts`.
   - `Math/FastMathTables.h` (`detail`): generated `constexpr` tables for `FastMath.h` (`kExp2Table`, `kLogTable`, `kLog2Table`, `kTanhFastFine`, `kTanhFastTail`).
   - `Math/HermiteTable.h`: `HermiteTable<Size>` (cubic Hermite LUT storing `{value, slope}`, scalar `Evaluate` & `Double2` `EvaluatePair`).
+  - `Math/Lfsr.h`: `LfsrJumpT<Powers>`, `LfsrJump` (`constexpr` O(log k) GF(2) affine matrix-squaring jump-ahead for <=31-bit XOR/XNOR LFSRs).
   - `Math/RandomBits.h`: `Mix32`, `XorShift32`, `Lcg32` (scalar or `UInt4`). Use `XorShift32Noise` for a stored 32-bit stream with zero mapped to seed one, `Unit`, `Bipolar` and `BipolarSum3`. `SignedXorShift32` and `SignedXorShift32Sum3` advance a caller-owned state, repair zero after the step and convert the signed word to float.
   - `Math/Random.h`: `BoxMullerNoise` (two words per clipped normal), `Random` (SplitMix64 `Uniform`, `Bipolar`, ziggurat `Gaussian`, clamped `BoundedGaussian`, `Skip`, `FromState`), `BoundedGaussianOf`, `Ziggurat` (`Ziggurat::Gaussian` / `Sample` accepting any 64-bit uniform bit generator), `ZigguratProposal`.
   - `Math/LinearAlgebra.h`: `SolveLinearSystem` for square real systems with an absolute pivot floor, `Inverse` for nonsingular real or complex matrices, `GivensQrSolver<MaxCols>` (stack-allocated streaming Givens-QR solver with weighted rows and `AddRidge` regularization, `alignof <= 8`).
@@ -76,6 +78,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Filters/DelayLine.h`: `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `Lagrange7TapPair`, `DelayInterpolation`, `DelayLine<T, Capacity>` (`float`, `double`, `Double2`), `LazyRing<T, Capacity>`, `TransportDelay`, `KaiserSincTable<Taps, Phases>`, `CrossfadeTap`.
   - `Filters/FixedDerivative.h` computes a fractional-delay difference in `FixedDerivative<MaxDelaySamples>`. Supply a rate ratio to `Process`, `ProcessAcrossRelease` or `ProcessAcrossStep`.
   - `Filters/FretFriction.h`: `FretFriction` normalizes a moving RC band to the requested force RMS. Prepare `Rates` once per sample rate. Each string owns its pressure, noise filter and leaky displacement. Use `Launch` to queue both polarizations after optional winding colour.
+  - `Filters/HannSincDesign.h`: `NormalizedSinc`, `DesignHannSincTaps<TapCount>` (DC-unity Hann-windowed sinc fractional-delay FIR tap designer).
   - `Filters/Hilbert.h`: `AnalyticSample`, `HilbertTransformer` (17th-order elliptic halfband polyphase quadrature network).
   - `Filters/IirDesign.h`: `IirFamily` (`Butterworth`, `ChebyshevI`, `ChebyshevII`, `Elliptic`, `Bessel`, `Legendre`), `IirResponse` (`LowPass`, `HighPass`, `BandPass`, `BandStop`, `LowShelf`, `HighShelf`, `BandShelf`), `BesselNorm`, `IirSpec`, `BiquadCoefficients`, `IirSosLayout`, `IirCascade`, `SosBank`, `IirStereoCascade`, `DesignIir`, `DesignButterworth`, `DesignChebyshevI`, `DesignChebyshevII`, `DesignElliptic`, `DesignBessel`, `DesignLegendre`.
   - `Filters/OnePole.h`: `OnePoleT<T>`, `OnePole`, `OnePolePair`, `OnePoleFoh`, `OnePoleSection`, `OnePoleSectionPair`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `VicanekOnePolePair`, `DcBlocker`, `BilinearPoleRemap`, `RestoreOnePoleState`, `DesignZeroFreeMatchedPole`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance`.
@@ -128,6 +131,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Dynamics/StereoPeakGuard.h`: `PeakRecovery` (`Decay`, `Increment`), `StereoPeakGuard<PeakRecovery>`.
   - `Dynamics/VuMeter.h`: `VuMeterT<T>`, `VuMeter`, `VuMeterPair`, `kDefaultZeroVuDbfs` (ANSI C16.5 / IEC 60268-17 2.15 Hz Q=0.615 VU ballistics).
 - **`Circuits/`** (`protocodus::dsp::circuits`; BLAMP table in `detail`)
+  - `Circuits/DacQuantizer.h`: `NextDitherU32`, `StoreTruncated`, `StoreStochasticZeroDeadzone` (scalar & `Double2` 0.5-LSB absorbing zero deadzone), `QuantizeUniform`, `QuantizeGainRanging` (+6 dB/step PGA), `GuardQuantBits`, `QuantizeCoeff8`, `R2rLadderTable` (zero-mean R-2R MSB DNL), `ConvertDacClean18`, `ConvertDacColored18`, `ConvertDacCleanQ23To18`, `ConvertDacColoredQ23To18`.
   - `Circuits/LinearCircuit.h`: `Taper` (`Linear`, `Audio`, `ReverseAudio`), `TaperFraction`, `PairedRows<Rows, Columns>`, `LinearCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs>`.
   - `Circuits/PickupNetwork.h`: `CoilSpec`, `PickupNetworkLoad`, `CoverEddyFilter`, `FeedFromX`, `SwitchBusPickupNetwork<MaxCoils, MaxTones>` (with disconnected-coil tank tracking), `DualVolumePickupNetwork`, reference specs (`kVintageSingleCoilSpec`, `kSplitCoilBassSpec`, `kDualCoilBass*`).
   - `Circuits/PiezoChargeAmp.h`: `ReferencePVDFPatch`, `ReferenceChargeAmp` (exact 2x2 matrix-exponential PVDF + OPA1642 charge amp with rail/slew KCL recovery).
@@ -213,6 +217,8 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Spatial/HeadModel.h`: `Vec3`, `kAhead`, `kSpeedOfSound`, `Direction`, `Spread`, `Head`, `MakeHead`, `EarPath`, `ComputeEarPath`, `SpreadingFrom`, `HeadShadowAlpha`, `HeadShadowDiffuseAlpha`, `HeadShadowFlatIncidence`, `HeadShadowCornerHz`, `TorsoReflection`, `ComputeTorsoReflection`, `TorsoShadowAlpha`, `TorsoShadowCornerHz`.
   - `Spatial/NearField.h`: `NearFieldCue`, `NearField`, `NearField::Filter` (rigid-sphere trilinear ILD/spectral/arrival compensation relative to 1.2 m; table in `Spatial/NearFieldData.h`).
   - `Spatial/RoomGeometry.h`: `ShoeboxRoom`, `MakeShoeboxRoom`, `MakeScaledShoeboxRoom`, `ClampedRoomSource`, `ClampRoomSource`, `FirstOrderImageSources`, `DiffuseCoherenceHz`, `DiffuseFieldSettings`, `ComputeDiffuseField`, `Plane`, `FirstOrderMicPair`.
+- **`Timing/`** (`protocodus::dsp::timing`)
+  - `Timing/RationalClock.h`: `Gcd64`, `RationalRate`, `ReduceRational`, `ApproximateRationalRate`, `RationalRatioStepper`, `RationalClock` (0.01 ppm crystal trim, bidirectional sub-sample `Position`/`CycleAtPosition`), `ClockDivider` (O(1) `CatchUp`), `EarliestCycle`.
 
 ## Documentation Map
 

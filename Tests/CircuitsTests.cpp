@@ -4,6 +4,7 @@
 
 #include "Check.h"
 
+#include "ProtocodusDSP/Circuits/DacQuantizer.h"
 #include "ProtocodusDSP/Circuits/LinearCircuit.h"
 #include "ProtocodusDSP/Circuits/PickupNetwork.h"
 #include "ProtocodusDSP/Circuits/PiezoChargeAmp.h"
@@ -1060,6 +1061,182 @@ void PiezoChargeAmpExactResponseAndOverload()
     }
 }
 
+void DacQuantizerChecks()
+{
+    namespace cir = protocodus::dsp::circuits;
+    namespace m = protocodus::dsp::math;
+
+    static_assert(alignof(cir::R2rLadderTable) <= 8, "R2rLadderTable alignment > 8");
+    static_assert(cir::GuardQuantBits(16, 2) == 18);
+    static_assert(cir::GuardQuantBits(0, 2) == 0);
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+
+    // 1. StoreTruncated & StoreTruncatedPair: truncation toward zero + clamping + NaN guard.
+    {
+        constexpr double kScale = 256.0;
+        constexpr double kInv = 1.0 / kScale;
+        CHECK(cir::StoreTruncated(3.9 * kInv, kScale) == 3.0 * kInv);
+        CHECK(cir::StoreTruncated(-3.9 * kInv, kScale) == -3.0 * kInv);
+        CHECK(cir::StoreTruncated(-0.9 * kInv, kScale) == 0.0); // never sticks at -1 LSB
+        CHECK(cir::StoreTruncated(5.0, kScale) == 1.0 - kInv);
+        CHECK(cir::StoreTruncated(-5.0, kScale) == -1.0);
+        CHECK(cir::StoreTruncated(nan, kScale) == 0.0);
+        CHECK(cir::StoreTruncated(inf, kScale) == 0.0);
+
+        const m::Double2 pair = cir::StoreTruncatedPair(
+            m::Double2::Of(2.75 * kInv, -4.9 * kInv), kScale, kInv, -1.0, 1.0 - kInv);
+        CHECK(pair[0] == 2.0 * kInv && pair[1] == -4.0 * kInv);
+    }
+
+    // 2. StoreStochasticZeroDeadzone: absorbing 0.5-LSB zero deadzone + unbiased mean.
+    {
+        constexpr double kScale = 256.0;
+        constexpr double kInv = 1.0 / kScale;
+        std::uint32_t rng = 0x12345678u;
+
+        // Inside 0.5-LSB deadzone: exact zero for all draws.
+        for (int i = 0; i < 1000; ++i)
+        {
+            CHECK(cir::StoreStochasticZeroDeadzone(0.49 * kInv, kScale, rng) == 0.0);
+            CHECK(cir::StoreStochasticZeroDeadzone(-0.49 * kInv, kScale, rng) == 0.0);
+        }
+
+        // Outside deadzone: unbiased expected value E[Q(x)] == x on both + and - sides.
+        constexpr int kDraws = 65536;
+        for (double target : { 3.37 * kInv, -7.81 * kInv, 0.75 * kInv, -0.75 * kInv })
+        {
+            double sum = 0.0;
+            for (int i = 0; i < kDraws; ++i)
+            {
+                const double q = cir::StoreStochasticZeroDeadzone(target, kScale, rng);
+                CHECK(q >= -1.0 && q <= 1.0 - kInv);
+                sum += q;
+            }
+            const double mean = sum / static_cast<double>(kDraws);
+            CHECK(std::fabs(mean - target) < 0.015 * kInv);
+        }
+
+        // Endpoint safety: at hi with u near 1, never exceeds hi.
+        CHECK(cir::StoreStochasticZeroDeadzone(1.0 - kInv, kScale, kInv, -1.0, 1.0 - kInv, 0.999999) <= 1.0 - kInv);
+        CHECK(cir::StoreStochasticZeroDeadzone(nan, kScale, rng) == 0.0);
+
+        // Paired Double2 stochastic rounding matches scalar contract.
+        std::uint32_t rngPair = 0x9e3779b9u;
+        const m::Double2 deadPair = cir::StoreStochasticZeroDeadzonePair(
+            m::Double2::Of(0.25 * kInv, -0.25 * kInv), kScale, kInv, -1.0, 1.0 - kInv, rngPair);
+        CHECK(deadPair[0] == 0.0 && deadPair[1] == 0.0);
+    }
+
+    // 3. Uniform & Gain-Ranging PGA quantizers (+6 dB/step).
+    {
+        constexpr double kScale = 2048.0; // 12-bit signed
+        constexpr double kInv = 1.0 / kScale;
+
+        bool clipped = false;
+        CHECK(cir::QuantizeUniform(0.5, kScale, kInv, clipped) == 0.5 && !clipped);
+        CHECK(cir::QuantizeUniform(1.5, kScale, kInv, clipped) == (kScale - 1.0) * kInv && clipped);
+        CHECK(cir::QuantizeUniform(-1.5, kScale, kInv, clipped) == -1.0 && clipped);
+        CHECK(cir::QuantizeUniform(nan, kScale, kInv, clipped) == 0.0 && !clipped);
+
+        // Gain-ranging 3 ranges: thresholds 0.5, 0.25, 0.125 -> ranges 0, 1, 2, 3.
+        int range = -1;
+        CHECK(std::fabs(cir::QuantizeGainRanging(0.75, kScale, kInv, 3, range, clipped) - 0.75) < kInv);
+        CHECK(range == 0 && !clipped);
+        (void)cir::QuantizeGainRanging(0.35, kScale, kInv, 3, range, clipped);
+        CHECK(range == 1 && !clipped);
+        (void)cir::QuantizeGainRanging(0.18, kScale, kInv, 3, range, clipped);
+        CHECK(range == 2 && !clipped);
+
+        // At low amplitude (< 0.125), 3-range PGA gives 8x finer quantization step (range 3).
+        const double lowX = 0.05 + 0.375 * kInv; // between 12-bit uniform codes
+        const double qUni = cir::QuantizeUniform(lowX, kScale, kInv);
+        const double qPga = cir::QuantizeGainRanging(lowX, kScale, kInv, 3, range, clipped);
+        CHECK(range == 3 && !clipped);
+        CHECK(std::fabs(qPga - lowX) < std::fabs(qUni - lowX));
+        CHECK(std::fabs(qPga - lowX) <= 0.5 * kInv / 8.0 + 1.0e-15);
+
+        // General loop (ranges == 4) engages range 4 below 0.0625.
+        (void)cir::QuantizeGainRanging(0.03, kScale, kInv, 4, range, clipped);
+        CHECK(range == 4);
+
+        // PGA resistor tolerance shifts ranges 1..3 slightly (~0.02%) and leaves range 0 exact.
+        const double q0Clean = cir::QuantizeGainRanging(0.75, kScale, kInv, 3, false);
+        const double q0Tol = cir::QuantizeGainRanging(0.75, kScale, kInv, 3, true);
+        CHECK(q0Clean == q0Tol);
+        const double q2Clean = cir::QuantizeGainRanging(0.20, kScale, kInv, 3, false);
+        const double q2Tol = cir::QuantizeGainRanging(0.20, kScale, kInv, 3, true);
+        CHECK(std::fabs(q2Tol - q2Clean) < 1.0e-3);
+
+        // Signed 8-bit coefficient quantization (1/512 below 0.25, 1/128 at/above 0.25).
+        CHECK(cir::QuantizeCoeff8(0.125 + 1.0 / 512.0) == 0.125 + 1.0 / 512.0);
+        CHECK(cir::QuantizeCoeff8(0.5 + 1.0 / 128.0) == 0.5 + 1.0 / 128.0);
+        CHECK(cir::QuantizeCoeff8(nan) == 0.0);
+    }
+
+    // 4. R-2R MSB DNL ladder table + Clean / Colored 18-bit & Q23 DAC converters.
+    {
+        for (int bits : { 12, 16, 18, 24 })
+        {
+            cir::R2rLadderTable ladder;
+            const double dnlLsb = 0.75;
+            ladder.Build(0xA5A55A5Au, dnlLsb, bits);
+            CHECK(ladder.error[128] == 0.0); // exact zero error at code zero
+            double sum = 0.0;
+            double peak = 0.0;
+            for (double e : ladder.error)
+            {
+                sum += e;
+                peak = std::fmax(peak, std::fabs(e));
+            }
+            const double fullScale = static_cast<double>(1u << (bits - 1));
+            CHECK(std::fabs(sum / 256.0) < 1.0e-16); // exact zero mean across all 256 segments
+            CHECK(std::fabs(peak - dnlLsb / fullScale) < 1.0e-15);
+        }
+
+        // Zero DNL or NaN produces exact zero table.
+        cir::R2rLadderTable flat;
+        flat.Build(42u, 0.0, 18);
+        for (double e : flat.error)
+            CHECK(e == 0.0);
+        flat.Build(42u, nan, 18);
+        for (double e : flat.error)
+            CHECK(e == 0.0);
+
+        // Clean 18-bit round-halves-to-even + clamping + NaN safety.
+        constexpr double kLsb18 = 1.0 / 131072.0;
+        CHECK(cir::ConvertDacClean18(0.0) == 0.0);
+        CHECK(cir::ConvertDacClean18(0.5 * kLsb18) == 0.0);         // tie to even (0)
+        CHECK(cir::ConvertDacClean18(1.5 * kLsb18) == 2.0 * kLsb18); // tie to even (2)
+        CHECK(cir::ConvertDacClean18(-1.5 * kLsb18) == -2.0 * kLsb18);
+        CHECK(cir::ConvertDacClean18(2.0) == 131071.0 * kLsb18);
+        CHECK(cir::ConvertDacClean18(-2.0) == -1.0);
+        CHECK(cir::ConvertDacClean18(nan) == 0.0);
+        CHECK(cir::ConvertDacClean18(inf) == 0.0);
+
+        // Colored 18-bit: symmetric 1-LSB absorbing zero deadzone + ladder DNL.
+        cir::R2rLadderTable ladder;
+        ladder.Build(0x13579BDFu, 0.5, 18);
+        CHECK(cir::ConvertDacColored18(0.99 * kLsb18, ladder) == 0.0);
+        CHECK(cir::ConvertDacColored18(-0.99 * kLsb18, ladder) == 0.0);
+        CHECK(cir::ConvertDacColored18(nan, ladder) == 0.0);
+        const double colPos = cir::ConvertDacColored18(0.5, ladder);
+        const int segPos = (65536 + 131072) >> 10;
+        CHECK(std::fabs(colPos - (0.5 + ladder.Lookup(segPos))) < 1.0e-15);
+
+        // Q23 fixed-point framing (including INT32_MIN UB-free safety).
+        CHECK(cir::ConvertDacCleanQ23To18(0) == 0.0);
+        CHECK(cir::ConvertDacCleanQ23To18(64) == kLsb18);
+        CHECK(cir::ConvertDacCleanQ23To18(-64) == -kLsb18);
+        CHECK(cir::ConvertDacCleanQ23To18(std::numeric_limits<std::int32_t>::min()) == -1.0);
+        CHECK(cir::ConvertDacColoredQ23To18(63, ladder) == 0.0);
+        CHECK(cir::ConvertDacColoredQ23To18(-63, ladder) == 0.0);
+        CHECK(std::fabs(cir::ConvertDacColoredQ23To18(std::numeric_limits<std::int32_t>::min(), ladder)
+                        - (-1.0 + ladder.Lookup(0))) < 1.0e-15);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1085,5 +1262,6 @@ int main()
     TransformerCoreAndHysteresisChecks();
     PickupNetworkResponseAndBackgroundTracking();
     PiezoChargeAmpExactResponseAndOverload();
+    DacQuantizerChecks();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Circuits");
 }

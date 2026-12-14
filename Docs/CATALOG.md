@@ -17,6 +17,8 @@ Reference guide for choosing, placing, and integrating the 127 headers across 22
 | High-throughput transcendental math, waveshaping, dB conversion (`double` + `float` overloads) | `Math/FastMath.h` | `Exp2`, `Exp2Fast`, `Exp`, `Expm1`, `Log`, `Log2`, `Log2Fast`, `Log1p`, `Log10`, `Exp10`, `Pow`, `PowFast`, `Softplus`, `Tanh`, `TanhFast`, `TanhEstrin`, `Sinh`, `Asinh`, `Atanh`, `Asin`, `Acos`, `Atan`, `Atan2`, `Cbrt`, `Hypot`, `Erfc`, `BesselI0`, `Sin`, `Cos`, `SinCos`, `SinTurns`, `CosTurns`, `SinCosTurns`, `SinTurnsFast`, `CosTurnsFast`, `Tan`, `DecibelsToGain`, `GainToDecibels`, `GainToDecibelsFast`, `DecibelsToPower`, `PowerToDecibels`, `PowerToDecibelsFast`, `LogParts` |
 | Internal `constexpr` lookup tables backing `FastMath.h` (`math::detail`) | `Math/FastMathTables.h` | `kExp2Table`, `kLogTable`, `kLog2Table`, `kTanhFastFine`, `kTanhFastTail` |
 | Smooth $C^1$ cubic Hermite lookup table evaluated for `{value, slope}` at runtime | `Math/HermiteTable.h` | `HermiteTable<Size>` |
+| Compile-time O(log k) GF(2) affine matrix-squaring jump-ahead for <= 31-bit XOR/XNOR LFSR noise generators | `Math/Lfsr.h` | `LfsrStepFn`, `LfsrJumpT<Powers>`, `LfsrJump` |
+| `constexpr` O(log k) GF(2) affine matrix-squaring jump-ahead for <=31-bit XOR/XNOR LFSR noise generators | `Math/Lfsr.h` | `LfsrJumpT<Powers>`, `LfsrJump`, `LfsrStepFn` |
 | Reproduce a seeded noise stream or a counter hash | `Math/RandomBits.h` | `Mix32` mixes one word. Assign the result of `XorShift32` or `Lcg32` back to the state. Only the latter accepts `UInt4`. `XorShift32Noise` owns one seed for unit, bipolar and three-draw sums. `SignedXorShift32` and `SignedXorShift32Sum3` update a caller-owned word for signed float draws. |
 | Two-word clipped Box–Muller noise or an existing SplitMix64 counter | `Math/Random.h` | `BoxMullerNoise` with `Seed`, `Bipolar`, `ClippedGaussian`. Use `Random::FromState` for a raw counter. |
 | Deterministic SplitMix64 uniform/bipolar PRNG + decoupled ziggurat Gaussian noise with O(1) `Skip(n)` | `Math/Random.h` | `Random`, `BoundedGaussianOf`, `Ziggurat` (`Gaussian`, `Sample`), `ZigguratProposal` |
@@ -39,6 +41,8 @@ Reference guide for choosing, placing, and integrating the 127 headers across 22
 | Fixed-storage fractional delay line (`float`, `double`, `Double2`), O(1)-reset `LazyRing`, `TransportDelay` (stereo Hermite / 16- / 32-tap Kaiser-sinc modulated delay), polynomial & Kaiser-sinc interpolation + smoothstep tap crossfader | `Filters/DelayLine.h` | `DelayLine<T, Capacity>`, `LazyRing<T, Capacity>`, `TransportDelay`, `DelayInterpolation`, `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `Lagrange7TapPair`, `KaiserSincTable<Taps, Phases>`, `CrossfadeTap` |
 | Difference over a reference period at varying sample rates | `Filters/FixedDerivative.h` | `FixedDerivative<MaxDelaySamples>` takes the sample rate divided by the reference rate. Use `ProcessAcrossRelease` for a level change or `ProcessAcrossStep` to preserve the preceding slope. |
 | Sliding friction and transverse contact waves | `Filters/FretFriction.h` | `FretFriction`, `FretFriction::Rates` |
+| Normalized Hann-windowed sinc fractional-delay FIR tap designer (unit DC gain, exact integer delta) | `Filters/HannSincDesign.h` | `NormalizedSinc`, `DesignHannSincTaps<TapCount>` |
+| DC-normalized Hann-windowed sinc fractional-delay FIR kernel designer | `Filters/HannSincDesign.h` | `NormalizedSinc`, `DesignHannSincTaps<TapCount>` |
 | Wideband 90-degree quadrature analytic signal `(inPhase, quadrature)` and ripple-free instantaneous envelope (`Double2` polyphase allpass) | `Filters/Hilbert.h` | `AnalyticSample`, `HilbertTransformer` (`Process`, `Envelope`, `Clear`) |
 | Classical high-order IIR prototypes (Butterworth, Chebyshev I/II, Elliptic, Bessel, Legendre) across LP/HP/BP/BS/Shelves with distributed-gain SOS cascades | `Filters/IirDesign.h` | `IirFamily`, `IirResponse`, `BesselNorm`, `IirSpec`, `BiquadCoefficients`, `IirSosLayout`, `IirCascade`, `SosBank`, `IirStereoCascade`, `DesignIir`, `DesignButterworth`, `DesignChebyshevI`, `DesignChebyshevII`, `DesignElliptic`, `DesignBessel`, `DesignLegendre` |
 | FP64/FP32 TPT one-pole, FOH ramp-invariant low-pass, DF-II shelves/emphasis/reciprocal (scalar & `Double2`), Nyquist-matched poles, Vicanek difference-form LP, DC blocker, and rate scaling | `Filters/OnePole.h` | `OnePoleT<T>`, `OnePole`, `OnePolePair`, `OnePoleFoh`, `OnePoleSection`, `OnePoleSectionPair`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `VicanekOnePolePair`, `DcBlocker`, `BilinearPoleRemap`, `RestoreOnePoleState`, `DesignZeroFreeMatchedPole`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance` |
@@ -115,6 +119,7 @@ Reference guide for choosing, placing, and integrating the 127 headers across 22
 | Exact bilinear (trapezoidal) state-space solver for any RLC + transformer + pot network with charge preservation and O(1) DC steady state | `Circuits/LinearCircuit.h` | `Taper` (`Linear`, `Audio`, `ReverseAudio`), `TaperFraction`, `PairedRows<Rows, Columns>`, `LinearCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs>` |
 | Impedance-scaled (`Z0 = sqrt(L/C)`) passive 1–3 coil guitar/bass pickup + pot + cable state-space network with disconnected-coil tank tracking & cover eddy filter | `Circuits/PickupNetwork.h` | `CoilSpec`, `PickupNetworkLoad`, `CoverEddyFilter`, `FeedFromX`, `SwitchBusPickupNetwork`, `DualVolumePickupNetwork` |
 | Exact 2x2 matrix-exponential PVDF piezo film + dominant-pole op-amp charge amplifier with rail/slew KCL overload recovery | `Circuits/PiezoChargeAmp.h` | `ReferencePVDFPatch`, `ReferenceChargeAmp` |
+| Fixed-point truncation, branchless 0.5-LSB zero-deadzone stochastic rounding, +6 dB/step PGA gain-ranging quantizers, and deterministic zero-mean R-2R MSB DNL ladder | `Circuits/DacQuantizer.h` | `StoreTruncated`, `StoreStochasticZeroDeadzone`, `QuantizeUniform`, `QuantizeGainRanging`, `GuardQuantBits`, `QuantizeCoeff8`, `R2rLadderTable`, `ConvertDacClean18`, `ConvertDacColored18`, `ConvertDacCleanQ23To18`, `ConvertDacColoredQ23To18` |
 | Ramp-invariant continuous-to-discrete solver (`expm` Padé-13) for stiff pickup/switch/cable networks with zero Nyquist ringing | `Circuits/StateSpaceCircuit.h` | `MatrixExpPade13<MaxN>`, `StateSpaceCircuit<MaxStates, MaxInputs, MaxOutputs>` |
 | Jiles-Atherton magnetic core hysteresis (`Rk2`/`Rk4`/`Nr4`/`Nr8` solvers) and 2x sub-stepped coupling transformer magnetising branch | `Circuits/Transformer.h` | `HysteresisSolver`, `HysteresisCoreSpec`, `IronSpec`, `Langevin`, `HysteresisPair`, `IronPair` |
 | Open-circuit piezo transducer + cable + bootstrapped OPA2134 DI preamp with 7-sample BLAMP rail clipping (`GatedPiezoPreamp` quiet gate) | `Circuits/PiezoPreamp.h` | `PiezoPreamp`, `GatedPiezoPreamp` (`latencySamples = 7`) |
@@ -213,6 +218,18 @@ Reference guide for choosing, placing, and integrating the 127 headers across 22
 | Spherical head creeping-wave ear path, Brown & Duda head shadow, and Algazi snowman torso reflection & shadow | `Spatial/HeadModel.h` | `Vec3`, `Direction`, `Spread`, `Head`, `MakeHead`, `ComputeEarPath`, `SpreadingFrom`, `HeadShadowAlpha`, `HeadShadowDiffuseAlpha`, `ComputeTorsoReflection`, `TorsoShadowAlpha` |
 | Rigid-sphere near-field ILD, spectral tilt, and arrival-time compensation relative to 1.2 m | `Spatial/NearField.h` | `NearFieldCue`, `NearField`, `NearField::Filter` |
 | Shoebox 6 first-order image sources, Eyring RT60 + Hopkins-Stryker diffuse field, Lindevald-Benade binaural coherence, tilted `Plane`, and `FirstOrderMicPair` coherence | `Spatial/RoomGeometry.h` | `ShoeboxRoom`, `MakeShoeboxRoom`, `MakeScaledShoeboxRoom`, `ClampRoomSource`, `FirstOrderImageSources`, `DiffuseCoherenceHz`, `ComputeDiffuseField`, `Plane`, `FirstOrderMicPair` |
+
+### Timing (`namespace protocodus::dsp::timing`)
+
+| When to choose | Header | Key symbols |
+|---|---|---|
+| Drift-free 64-bit integer master-clock-to-host-sample timebase (0.01 ppm trim, bidirectional sub-sample `Position`), O(1) catch-up cycle divider, and GCD-reduced rational ratio stepping | `Timing/RationalClock.h` | `Gcd64`, `RationalRate`, `ReduceRational`, `ApproximateRationalRate`, `RationalRatioStepper`, `RationalClock`, `ClockDivider`, `EarliestCycle` |
+
+### Timing (`namespace protocodus::dsp::timing`)
+
+| When to choose | Header | Key symbols |
+|---|---|---|
+| Drift-free 64-bit integer master-clock timebase (0.01 ppm crystal trim, bidirectional sub-sample `Position`), O(1) `ClockDivider::CatchUp`, `Gcd64`, and rational ratio stepping | `Timing/RationalClock.h` | `Gcd64`, `RationalRate`, `ReduceRational`, `ApproximateRationalRate`, `RationalRatioStepper`, `RationalClock`, `ClockDivider`, `EarliestCycle` |
 
 ---
 

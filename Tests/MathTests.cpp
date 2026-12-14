@@ -8,6 +8,7 @@
 #include "ProtocodusDSP/Math/ConstexprMath.h"
 #include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Lfsr.h"
 #include "ProtocodusDSP/Math/LinearAlgebra.h"
 #include "ProtocodusDSP/Math/NoiseCurve.h"
 #include "ProtocodusDSP/Math/Random.h"
@@ -2762,6 +2763,102 @@ void VectorPowAndDecibelHelpers()
     CHECK(std::isinf(l10Edge[0]) && l10Edge[0] < 0.0 && std::isnan(l10Edge[1]));
 }
 
+constexpr std::uint32_t Step2a03Long(std::uint32_t s) noexcept
+{
+    const std::uint32_t fb = (s ^ (s >> 1)) & 1u;
+    return (s >> 1) | (fb << 14);
+}
+
+constexpr std::uint32_t Step2a03Short(std::uint32_t s) noexcept
+{
+    const std::uint32_t fb = (s ^ (s >> 6)) & 1u;
+    return (s >> 1) | (fb << 14);
+}
+
+// Affine (XNOR) 16-bit LFSR: step(0) != 0, exercising homogeneous bit-31 constant handling.
+constexpr std::uint32_t StepAffineXnor16(std::uint32_t s) noexcept
+{
+    const std::uint32_t fb = (~(s ^ (s >> 2) ^ (s >> 3) ^ (s >> 5))) & 1u;
+    return ((s >> 1) | (fb << 15)) & 0xffffu;
+}
+
+// Maximal-length 31-bit LFSR: x^31 + x^28 + 1 (period 2^31 - 1).
+constexpr std::uint32_t StepMaximal31(std::uint32_t s) noexcept
+{
+    const std::uint32_t fb = (s ^ (s >> 3)) & 1u;
+    return (s >> 1) | (fb << 30);
+}
+
+void LfsrJumpChecks()
+{
+    static_assert(alignof(m::LfsrJump) <= 8, "LfsrJump alignment > 8");
+
+    // Compile-time construction proves constexpr / zero load-time globals.
+    static constexpr m::LfsrJump kJumpLong(Step2a03Long);
+    static constexpr m::LfsrJump kJumpShort(Step2a03Short);
+    static constexpr m::LfsrJump kJumpXnor(StepAffineXnor16);
+    static constexpr m::LfsrJump kJump31(StepMaximal31);
+    static constexpr m::LfsrJumpT<8> kJump31Small(StepMaximal31);
+
+    // 1. 15-bit NES 2A03 long mode (period 32767 = 2^15 - 1).
+    {
+        std::uint32_t s = 1u;
+        for (std::uint64_t k = 0; k <= 4096; ++k)
+        {
+            CHECK(kJumpLong.Advance(1u, k) == s);
+            s = Step2a03Long(s);
+        }
+        // Full maximal period returns to starting state; 2^31 - 1 jumps stay exact.
+        CHECK(kJumpLong.Advance(1u, 32767ull) == 1u);
+        CHECK(kJumpLong.Advance(0x5a3du, 32767ull * 1000000ull) == 0x5a3du);
+        CHECK(kJumpLong.StepOnce(0x1234u) == Step2a03Long(0x1234u));
+    }
+
+    // 2. 15-bit NES 2A03 short mode (93-step cycle containing seed 1).
+    {
+        std::uint32_t s = 1u;
+        for (std::uint64_t k = 0; k <= 500; ++k)
+        {
+            CHECK(kJumpShort.Advance(1u, k) == s);
+            s = Step2a03Short(s);
+        }
+        CHECK(kJumpShort.Advance(1u, 93ull) == 1u);
+        CHECK(kJumpShort.Advance(1u, 93ull * 999999999ull + 17ull) == kJumpShort.Advance(1u, 17ull));
+    }
+
+    // 3. Affine XNOR 16-bit register (nonzero step(0) exercises bit 31).
+    {
+        CHECK(StepAffineXnor16(0u) != 0u);
+        std::uint32_t s = 0u;
+        for (std::uint64_t k = 0; k <= 4096; ++k)
+        {
+            CHECK(kJumpXnor.Advance(0u, k) == s);
+            s = StepAffineXnor16(s);
+        }
+        // Full maximal XNOR period 2^16 - 1 = 65535 (all-ones is fixed point).
+        CHECK(kJumpXnor.Advance(0u, 65535ull) == 0u);
+        CHECK(kJumpXnor.Advance(0xffffu, 1234567ull) == 0xffffu);
+    }
+
+    // 4. 31-bit maximal LFSR (period 2^31 - 1) + dynamic squaring past 2^kPowers.
+    {
+        constexpr std::uint32_t kSeed = 0x54321abcu;
+        std::uint32_t s = kSeed;
+        for (std::uint64_t k = 0; k <= 2048; ++k)
+        {
+            CHECK(kJump31.Advance(kSeed, k) == s);
+            CHECK(kJump31Small.Advance(kSeed, k) == s);
+            s = StepMaximal31(s);
+        }
+        constexpr std::uint64_t kPeriod31 = (1ull << 31) - 1ull;
+        CHECK(kJump31.Advance(kSeed, kPeriod31) == kSeed);
+        CHECK(kJump31Small.Advance(kSeed, kPeriod31) == kSeed);
+        // Huge 64-bit jump well past 2^40 (2^50 * kPeriod31 wraps to exact seed).
+        CHECK(kJump31.Advance(kSeed, kPeriod31 * 1000000000ull + 1234ull) == kJump31.Advance(kSeed, 1234ull));
+        CHECK(kJump31Small.Advance(kSeed, kPeriod31 * 1000000000ull + 1234ull) == kJump31.Advance(kSeed, 1234ull));
+    }
+}
+
 } // namespace
 
 int main()
@@ -2790,5 +2887,6 @@ int main()
     WrightOmegaChecks();
     MonotonicLerpAndLowestBit();
     VectorPowAndDecibelHelpers();
+    LfsrJumpChecks();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }

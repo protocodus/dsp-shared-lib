@@ -13,6 +13,7 @@
 #include "ProtocodusDSP/Filters/DelayLine.h"
 #include "ProtocodusDSP/Filters/FixedDerivative.h"
 #include "ProtocodusDSP/Filters/FretFriction.h"
+#include "ProtocodusDSP/Filters/HannSincDesign.h"
 #include "ProtocodusDSP/Filters/Hilbert.h"
 #include "ProtocodusDSP/Filters/IirDesign.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
@@ -6160,6 +6161,79 @@ int main()
         eq.Settle();
         eq.SetCrossoverFrequencies(150.0, 3000.0);
         CHECK(eq.LowCutoffHz() == 150.0 && eq.HighCutoffHz() == 3000.0);
+    }
+
+    // HannSincDesign: normalized sinc, exact Kronecker delta, DC unity, symmetry,
+    // fractional-delay sinusoid accuracy, and NaN/Inf/huge-delay safety.
+    {
+        CHECK(filters::NormalizedSinc(0.0) == 1.0);
+        CHECK(std::fabs(filters::NormalizedSinc(1.0)) < 1.0e-14);
+        CHECK(std::fabs(filters::NormalizedSinc(-3.0)) < 1.0e-14);
+        CHECK(std::fabs(filters::NormalizedSinc(0.5) - 2.0 / math::kPi) < 1.0e-14);
+        CHECK(filters::NormalizedSinc(std::numeric_limits<double>::quiet_NaN()) == 0.0);
+        CHECK(filters::NormalizedSinc(std::numeric_limits<double>::infinity()) == 0.0);
+
+        // Exact Kronecker delta on integer delays.
+        float taps8[8] {};
+        CHECK(filters::DesignHannSincTaps<8>(5.0, taps8) == 5);
+        for (int i = 0; i < 8; ++i)
+            CHECK(taps8[i] == (i == 3 ? 1.0f : 0.0f));
+
+        CHECK(filters::DesignHannSincTaps<8>(-3.0, taps8) == -3);
+        for (int i = 0; i < 8; ++i)
+            CHECK(taps8[i] == (i == 3 ? 1.0f : 0.0f));
+
+        // Half-sample symmetry & DC unity.
+        CHECK(filters::DesignHannSincTaps<8>(4.5, taps8) == 4);
+        double sum8 = 0.0;
+        for (int i = 0; i < 8; ++i)
+        {
+            sum8 += taps8[i];
+            CHECK(std::fabs(taps8[i] - taps8[7 - i]) < 1.0e-6f);
+        }
+        CHECK(std::fabs(sum8 - 1.0) < 1.0e-6);
+
+        // 16-tap double & float fractional-delay accuracy against analytical delayed sine.
+        for (double frac : { 0.1, 0.25, 0.5, 0.75, 0.9 })
+        {
+            constexpr int kTaps = 16;
+            double dtaps[kTaps] {};
+            float ftaps[kTaps] {};
+            const double delay = 10.0 + frac;
+            CHECK(filters::DesignHannSincTaps<kTaps>(delay, dtaps) == 10);
+            CHECK(filters::DesignHannSincTaps<kTaps>(delay, ftaps) == 10);
+
+            double dsum = 0.0;
+            for (int i = 0; i < kTaps; ++i)
+                dsum += dtaps[i];
+            CHECK(std::fabs(dsum - 1.0) < 1.0e-14);
+
+            // Evaluate FIR on sin(w * n) at w = 0.1 * pi (5% of sample rate).
+            const double w = 0.1 * math::kPi;
+            const int n0 = 40;
+            double outD = 0.0;
+            double outF = 0.0;
+            constexpr int kCenter = kTaps / 2 - 1;
+            for (int tap = 0; tap < kTaps; ++tap)
+            {
+                const int idx = n0 - 10 - (tap - kCenter);
+                const double s = std::sin(w * static_cast<double>(idx));
+                outD += dtaps[tap] * s;
+                outF += static_cast<double>(ftaps[tap]) * s;
+            }
+            const double expected = std::sin(w * (static_cast<double>(n0) - delay));
+            // 16-tap Hann-windowed sinc theoretical truncation error at w = 0.1*pi peaks at ~1.13e-4 (frac = 0.5).
+            CHECK(std::fabs(outD - expected) < 2.0e-4);
+            CHECK(std::fabs(outF - expected) < 2.0e-4);
+        }
+
+        // NaN / Inf / out-of-range sanitization + null pointer guard.
+        CHECK(filters::DesignHannSincTaps<8>(std::numeric_limits<double>::quiet_NaN(), taps8) == 0);
+        CHECK(taps8[3] == 1.0f && taps8[0] == 0.0f);
+        CHECK(filters::DesignHannSincTaps<8>(std::numeric_limits<double>::infinity(), taps8) == 0);
+        CHECK(taps8[3] == 1.0f);
+        CHECK(filters::DesignHannSincTaps<8>(1.0e20, taps8) == 1000000000);
+        CHECK(filters::DesignHannSincTaps<8>(1.5, static_cast<float*>(nullptr)) == 0);
     }
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");
