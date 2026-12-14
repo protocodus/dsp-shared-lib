@@ -1,6 +1,6 @@
 # Protocodus DSP Catalog (`v0.97.1`)
 
-Reference guide for choosing, placing, and integrating the 145 headers across 24 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 146 headers across 24 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -162,7 +162,8 @@ Reference guide for choosing, placing, and integrating the 145 headers across 24
 | Measured studio microphone capsule (polar pattern, proximity lift, off-axis tilt, bounded 2nd harmonic, >10 Pa high-SPL transformer saturation) | `Microphones/Microphone.h` | `MicrophoneParameters`, `Microphone`, `kDpa4006A`, `kSchoepsMk4`, `kSchoepsMk2S`, `kNeumannM150`, `kTelefunkenElaM251E`, `kShureSm57`, `kRoyerR121`, `kNeumannU87Ai`, `kLargeBassDynamic`, `kHighSplFetCondenser` |
 | Relative cardioid/first-order proximity filter for moving microphones (Zadvitskiy DAGA 2024, exact unity at reference distance) | `Microphones/ProximityMotion.h` | `ProximityMotion` (`CardioidPole`, `Pole`, `Configure`, `ConfigureFromPoles`) |
 | Integrated amp + cabinet (open/closed/ported) + dual-mic + living-room processor | `Rigs/AmpRig.h` | `Amp` (`HotRod`, `BritishCrunch`, `CaliforniaLead`, `Bass*`), `Cabinet`, `AmpControls`, `kMicrophoneTypes` (`10`), `kMicrophoneList`, `MicPlacement`, `AmpRig`. `AmpRig::ProcessWithRoomSend` returns the summed capsule pressure after on/off fades and before mixing. `AmpRig::MicOutputGains` includes signed volume, pan and fade. Legacy `MicRoutingGains` excludes volume magnitude. |
-| Turnkey stereo host-rate amp/cab stage with auto 2x Kaiser oversampling (`DelaySamples()`), 16-sample circuit slew, delay-aligned bypass, amp and cabinet dry/wet mix (`ampBlend`, `cabBlend`) with dry polarity switches | `Rigs/AmpStage.h` | `AmpStageConfig`, `AmpStageSettings`, `AmpStage` (`DelaySamples`) |
+| Turnkey stereo host-rate amp/cab stage with auto 2x Kaiser oversampling (`DelaySamples()`), 16-sample circuit slew, delay-aligned bypass, amp and cabinet dry/wet mix (`ampBlend`, `cabBlend`) with dry polarity switches, and optional pre-fader DI/amp/cabinet taps | `Rigs/AmpStage.h` | `StereoTap`, `AmpTaps`, `AmpStageConfig`, `AmpStageSettings`, `AmpStage` (`DelaySamples`) |
+| Separate pre-fader recording buffers for stage, string microphone, and open-circuit pickup coil voltages with independent anti-alias decimation | `Rigs/InstrumentTaps.h` | `InstrumentTaps`, `PickupRecorder` |
 
 ### Reverbs & Tape (`protocodus::dsp::reverbs`, `protocodus::dsp::tape`)
 

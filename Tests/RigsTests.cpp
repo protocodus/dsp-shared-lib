@@ -9,6 +9,7 @@
 
 #include "ProtocodusDSP/Rigs/AmpRig.h"
 #include "ProtocodusDSP/Rigs/AmpStage.h"
+#include "ProtocodusDSP/Rigs/InstrumentTaps.h"
 
 #include <algorithm>
 #include <chrono>
@@ -2908,6 +2909,37 @@ void ActiveToneResponse()
     }
 }
 
+void PickupTaps()
+{
+    using Filter = protocodus::dsp::oversampling::KaiserHalfband2xN<8, float, 1>;
+    Filter f;
+    f.Design();
+    rigs::PickupRecorder<2, Filter, Filter> recorder;
+    recorder.Prepare(f, f);
+    float neck[2] {}, bridge[2] {};
+    rigs::InstrumentTaps taps {};
+    taps.pickups[0].left = neck;
+    taps.pickups[2].right = bridge;
+    auto outputs = taps.Offset(1).Coils<2>(false, true);
+    CHECK(recorder.Begin(outputs));
+    const float coils[2] {0.25f, -0.5f};
+    recorder.Push(outputs, 0, 0, 1, coils);
+    CHECK(neck[0] == 0 && neck[1] == 0.25f && bridge[1] == -0.5f);
+    for (int factor : {2, 4})
+    {
+        for (int i = 0; i < 128; ++i)
+            for (int sub = 0; sub < factor; ++sub)
+                recorder.Push(outputs, 0, sub, factor, coils);
+        CHECK(std::abs(neck[1] - 0.25f) < 1e-4 && std::abs(bridge[1] + 0.5f) < 1e-4);
+        CHECK(!recorder.Begin({}));
+        CHECK(recorder.Begin(outputs));
+        const float zero[2] {};
+        for (int sub = 0; sub < factor; ++sub)
+            recorder.Push(outputs, 0, sub, factor, zero);
+        CHECK(neck[1] == 0 && bridge[1] == 0);
+    }
+}
+
 void ParallelAmpOutputs()
 {
     rigs::AmpStageConfig config;
@@ -2936,15 +2968,15 @@ void ParallelAmpOutputs()
         s.doubleMode = dual;
         s.oversampling = factor;
         s.on = s.cabinetOn = true;
-        const auto render = [&](rigs::AmpOutputMixer mixer) {
+        const auto render = [&](rigs::AmpOutputMixer mixer, rigs::AmpTaps taps = {}) {
             s.mixer = mixer;
             stage->SetSettings(s);
             stage->Reset();
             std::vector<float> v(2 * n);
             if (dual)
-                stage->ProcessDual(x.data(), y.data(), v.data(), v.data() + n, n);
+                stage->ProcessDual(x.data(), y.data(), v.data(), v.data() + n, n, {}, {}, taps);
             else
-                stage->Process(x.data(), v.data(), v.data() + n, n);
+                stage->Process(x.data(), v.data(), v.data() + n, n, {}, taps);
             return v;
         };
         const auto di = render({true, 1, 0, 0});
@@ -2952,6 +2984,15 @@ void ParallelAmpOutputs()
         const auto cab = render({true, 0, 0, 1});
         const auto mix = render({true, 0.5, 0.25, 0.75});
         const auto serial = render({});
+        std::vector<float> raw(2*n), head(2*n), speaker(2*n);
+        const rigs::AmpTaps taps {{raw.data(), raw.data()+n}, {head.data(), head.data()+n},
+                                  {speaker.data(), speaker.data()+n}};
+        CHECK(serial == render({}, taps));
+        CHECK(head == amp && speaker == cab);
+        CHECK(mix == render({true, 0.5, 0.25, 0.75}, taps));
+        CHECK(head == amp && speaker == cab);
+        for (int i = 0; i < n; ++i)
+            CHECK(raw[i] == x[i] && raw[i+n] == (dual ? y[i] : x[i]));
         const int delay = stage->DelaySamples();
         double ampEnergy = 0.0, cabEnergy = 0.0;
         for (int i = 0; i < 2 * n; ++i)
@@ -3044,6 +3085,7 @@ int main()
     CommercialReleaseFixesTests();
     AmpAndCabinetMix();
     ActiveToneResponse();
+    PickupTaps();
     ParallelAmpOutputs();
     for (int factor : {1, 2, 4})
         CabinetBypassPreservesAmpBlend(factor);
