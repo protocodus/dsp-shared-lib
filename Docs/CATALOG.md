@@ -185,6 +185,7 @@ Reference guide for choosing, placing, and integrating the 114 headers across 21
 | Project two mechanical drives through complex poles onto stereo outputs | `Modal/ForceMomentBank.h` | `ForceMomentMode`, `ForceMomentBank`, `ForceMomentTier`, `WideResidueOrder` |
 | Conjugate-pole response and top-octave spectral continuation | `Modal/Radiation.h` | `AccumulateRadiation`, `ContinueRadiation` |
 | Retune the A0 and T1 modes from box geometry and top material | `Modal/StringBody.h` | `BodyGeometry`, `MorphStringBody`, `BodyShapeMorph`, `NearestModeDetune`, `PlayerLoadedQ` |
+| Nonlinear contact mechanics: implicit 2-layer Hertz + Hunt-Crossley mallet, 2-layer Stulov piano-hammer unison solver (rank-1 Sherman-Morrison `Double2`), and unilateral Hunt-Crossley fret-crown obstacle | `Physics/HertzContact.h` | `MalletContact`, `StulovFeltShape`, `EvaluateTwoLayerStulovFelt`, `StulovUnisonContact`, `UnilateralFretObstacle` |
 
 ---
 

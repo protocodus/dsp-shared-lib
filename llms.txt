@@ -40,6 +40,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 - **Piezo transducer DI + rail clipping (BLAMP)**: `Circuits/PiezoPreamp.h`
 - **Tabulated ADAA1/ADAA2 waveshaping, algebraic/cubic soft clipping, residual ADAA1, & BLEP/BLAMP antialiasing**: `Waveshapers/AdaaShaper.h`, `Waveshapers/SoftClip.h`, `Oscillators/Blep.h`
 - **SoA SIMD modal resonator bank & rate-invariant retuning**: `Modal/ModalBank.h`
+- **Nonlinear contact mechanics (mallet, Stulov piano hammer, unilateral fret obstacle)**: `Physics/HertzContact.h` (`MalletContact`, `StulovUnisonContact`, `EvaluateTwoLayerStulovFelt`, `UnilateralFretObstacle`)
 - **Tube / diode waveshaping or full circuit solver**: `Semiconductors/Diode.h`, `Tubes/Triode.h`, `Tubes/Pentode.h`, `Amps/TubeCircuit.h`
 - **Guitar/bass amplifiers (preamp, push-pull power amp, complete rig)**: `Amps/HotRodPreamp.h`, `Amps/BritishPreamp.h`, `Amps/CaliforniaPreamp.h`, `Amps/PowerAmp.h`, `Amps/BassAmp.h`, `Rigs/AmpRig.h`, `Rigs/AmpStage.h`
 - **Loudspeaker electrical load & off-axis piston radiation**: `Speakers/Loudspeaker.h`, `Speakers/Radiation.h`
@@ -186,6 +187,8 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Modal/ForceMomentBank.h`: `ForceMomentBank<N, WideResidueOrder::Contribution>` advances complex modes driven by force and moment. Supply the union of audible groups to `Load` to retain muted modes during configuration changes. `Render` returns the stereo sum. Select `Avx2` or `Avx2Fma` only after a setup-time CPU check. `WideResidueOrder::Terms` accumulates individual products in the eight-lane path.
   - `Modal/Radiation.h`: `AccumulateRadiation` sums stereo force or force and moment channels. `ContinueRadiation` extends the measured spectrum using a 96-point density estimate, seeded phases and a 48 kHz reference hold.
   - `Modal/StringBody.h`: `MorphStringBody` couples soundboard and air modes. Supply the reference tuning and bank, box dimensions, relative top frequency and mass. `PlayerLoadedQ` adds torso and forearm loading.
+- **`Physics/`** (`protocodus::dsp::physics`)
+  - `Physics/HertzContact.h`: `MalletContact` (implicit trapezoidal safeguarded Newton-secant 2-layer Hertz + Hunt-Crossley contact with driving-point compliance and dead-stroke `Hold`/`Lift`), `StulovFeltShape`, `EvaluateTwoLayerStulovFelt`, `EvaluateTwoLayerStulovFeltValue`, `StulovUnisonContact` (2-layer Stulov viscoelastic felt + rank-1 Sherman-Morrison 1–3 string coupling in `Double2`), and `UnilateralFretObstacle` (rate-invariant unilateral Hunt-Crossley fret-crown collision `F = K p^2 (1 + lambda v)` with double displacement integration).
 
 ## Documentation Map
 
