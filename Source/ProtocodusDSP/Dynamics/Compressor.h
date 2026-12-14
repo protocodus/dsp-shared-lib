@@ -37,7 +37,8 @@ public:
 
     void Prepare(double fs) noexcept
     {
-        interval_ = static_cast<double>(kControlInterval) / math::Max(1.0, fs);
+        const double safeFs = (math::IsFinite(fs) && fs > 0.0) ? math::Max(fs, 1.0) : 48000.0;
+        interval_ = static_cast<double>(kControlInterval) / safeFs;
         Configure(-12.0, 1.0, 12.0, 5.0, 200.0, 0.0, false, false);
         Reset();
     }
@@ -48,17 +49,20 @@ public:
                    double attackMs, double releaseMs, double makeupDb,
                    bool linked, bool enabled = true) noexcept
     {
-        const double safeRatio = math::Max(1.0, ratio);
-        enabled_ = enabled && (safeRatio > 1.0 || makeupDb != 0.0);
+        const double safeRatio = math::IsFinite(ratio) ? math::Max(ratio, 1.0) : 1.0;
+        const double safeMakeup = math::IsFinite(makeupDb) ? makeupDb : 0.0;
+        const double safeAttack = math::IsFinite(attackMs) ? math::Max(attackMs, 0.05) : 5.0;
+        const double safeRelease = math::IsFinite(releaseMs) ? math::Max(releaseMs, 1.0) : 200.0;
+        enabled_ = enabled && (safeRatio > 1.0 || safeMakeup != 0.0);
         linked_ = linked;
-        thresholdDb_ = thresholdDb;
-        kneeDb_ = math::Max(0.0, kneeDb);
+        thresholdDb_ = math::IsFinite(thresholdDb) ? thresholdDb : -12.0;
+        kneeDb_ = math::IsFinite(kneeDb) ? math::Max(kneeDb, 0.0) : 0.0;
         slope_ = 1.0 / safeRatio - 1.0;
-        attack_ = math::Exp(-interval_ / (math::Max(0.05, attackMs) * 1.0e-3));
-        release_ = math::Exp(-interval_ / (math::Max(1.0, releaseMs) * 1.0e-3));
+        attack_ = math::Exp(-interval_ / (safeAttack * 1.0e-3));
+        release_ = math::Exp(-interval_ / (safeRelease * 1.0e-3));
         slowAttack_ = math::Exp(-interval_ / 0.150);
-        slowRelease_ = math::Exp(-interval_ / (6.0 * math::Max(1.0, releaseMs) * 1.0e-3));
-        makeupTarget_ = makeupDb;
+        slowRelease_ = math::Exp(-interval_ / (6.0 * safeRelease * 1.0e-3));
+        makeupTarget_ = safeMakeup;
         makeupGlide_ = -math::Expm1(-interval_ / 0.025);
     }
 
@@ -98,7 +102,10 @@ public:
     // ramped over the next kControlInterval samples.
     void Tick() noexcept
     {
-        double peak[2] = { peak_[0], peak_[1] };
+        double peak[2] = {
+            math::IsFinite(peak_[0]) ? peak_[0] : 0.0,
+            math::IsFinite(peak_[1]) ? peak_[1] : 0.0
+        };
         peak_ = math::Double2::Splat(0.0);
         if (linked_)
             peak[0] = peak[1] = math::Max(peak[0], peak[1]);
@@ -107,12 +114,13 @@ public:
         double aim[2];
         for (int lane = 0; lane < 2; ++lane)
         {
-            const double levelDb = kDbPerOctave * math::Log2(math::Max(peak[lane], 1.0e-10));
-            const double want = Reduction(levelDb);
+            const double p = math::IsFinite(peak[lane]) ? peak[lane] : 0.0;
+            const double levelDb = kDbPerOctave * math::Log2(math::Max(p, 1.0e-10));
+            const double want = math::IsFinite(levelDb) ? Reduction(levelDb) : 0.0;
             double fast = want + (want > fast_[lane] ? attack_ : release_) * (fast_[lane] - want);
-            fast = fast < 1.0e-9 ? 0.0 : fast;
+            fast = (math::IsFinite(fast) && fast >= 1.0e-9) ? fast : 0.0;
             double slow = fast + (fast > slow_[lane] ? slowAttack_ : slowRelease_) * (slow_[lane] - fast);
-            slow = slow < 1.0e-9 ? 0.0 : slow;
+            slow = (math::IsFinite(slow) && slow >= 1.0e-9) ? slow : 0.0;
             double reduction = math::Max(fast, 0.7 * slow);
             if (!enabled_ && reduction < 1.0e-6)
                 fast = slow = reduction = 0.0;
@@ -139,9 +147,12 @@ public:
     {
         for (int i = 0; i < count; ++i)
         {
-            peak_ = math::Max(peak_, math::Abs(io[i]));
+            const math::Double2 clean = math::Double2::Of(
+                math::IsFinite(io[i][0]) ? io[i][0] : 0.0,
+                math::IsFinite(io[i][1]) ? io[i][1] : 0.0);
+            peak_ = math::Max(math::Abs(clean), peak_);
             gain_ += step_;
-            io[i] *= gain_;
+            io[i] = clean * gain_;
         }
     }
 

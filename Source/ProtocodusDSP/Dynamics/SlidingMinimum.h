@@ -45,8 +45,8 @@ public:
     Sample Push(Sample value, std::uint64_t frame, std::size_t window) noexcept
     {
         if (window == 0)
-            return value;
-        if (count_ && frame - entries_[first_].frame >= window)
+            return value == value ? value : Sample{};
+        while (count_ && frame - entries_[first_].frame >= window)
         {
             first_ = Wrap(first_ + 1);
             --count_;
@@ -79,6 +79,9 @@ public:
 private:
     Sample PushEntry(Sample value, std::uint64_t frame) noexcept
     {
+        // Ignore NaN inputs so a single NaN cannot evict valid entries or seat NaN at front.
+        if (!(value == value))
+            return Current();
         // A newer equal or better value outlives each entry it displaces.
         const Compare& comp = *this;
         while (count_ && !comp(entries_[Wrap(first_ + count_ - 1)].value, value))

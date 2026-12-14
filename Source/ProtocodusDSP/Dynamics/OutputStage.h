@@ -105,7 +105,10 @@ public:
     // wrapper reports, DelayFor(rate * factor) / factor, is the same at every
     // factor.
     [[nodiscard]] static int DelayFor(double sampleRate) noexcept {
-        return math::Clamp(4 * static_cast<int>(sampleRate / 2000.0), 4, kMaximumDelay);
+        if (!math::IsFinite(sampleRate) || !(sampleRate > 0.0))
+            return 4;
+        const double scaled = math::Clamp(sampleRate / 2000.0, 1.0, static_cast<double>(kMaximumDelay / 4));
+        return math::Clamp(4 * static_cast<int>(scaled), 4, kMaximumDelay);
     }
 
     void Prepare(double sampleRate, const CompressorSettings& compressor = {}) noexcept {
@@ -114,22 +117,28 @@ public:
 
     void Prepare(double sampleRate, const CompressorSettings& compressor,
                  const LimiterSettings& limiter) noexcept {
+        const double safeRate = (math::IsFinite(sampleRate) && sampleRate > 0.0)
+            ? math::Clamp(sampleRate, 1.0, 1.0e7) : 48000.0;
         delay_ = DelayFor(sampleRate);
         window_ = delay_ + 1;
-        ceiling_ = math::Max(limiter.ceiling, 1.0e-6f);
-        const double releaseSeconds = math::Max(limiter.releaseSeconds, 1.0e-6);
-        decay_ = static_cast<float>(math::Exp(-1.0 / (releaseSeconds * sampleRate)));
-        holdFrames_ = limiter.holdSeconds > 0.0 ? static_cast<int>(math::Ceil(limiter.holdSeconds * sampleRate)) : 0;
+        ceiling_ = math::IsFinite(limiter.ceiling) ? math::Max(limiter.ceiling, 1.0e-6f) : kCeiling;
+        const double releaseSeconds = math::IsFinite(limiter.releaseSeconds)
+            ? math::Max(limiter.releaseSeconds, 1.0e-6) : kReleaseSeconds;
+        decay_ = static_cast<float>(math::Exp(-1.0 / (releaseSeconds * safeRate)));
+        holdFrames_ = (math::IsFinite(limiter.holdSeconds) && limiter.holdSeconds > 0.0)
+            ? static_cast<int>(math::Min(math::Ceil(limiter.holdSeconds * safeRate), 1.0e8)) : 0;
         truePeak_ = limiter.truePeak;
         gainWindow_ = truePeak_ ? math::Max(1, window_ - (detail::kTruePeakTaps - 1)) : window_;
         firSkipThreshold_ = static_cast<float>(static_cast<double>(ceiling_) / detail::kTruePeakMaximumL1);
-        compressing_ = compressor.ratio > 1.0;
-        slope_ = 1.0 - 1.0 / math::Max(compressor.ratio, 1.0);
-        thresholdDb_ = compressor.thresholdDb;
-        kneeDb_ = math::Max(compressor.kneeDb, 0.0);
+        const double ratio = math::IsFinite(compressor.ratio) ? math::Max(compressor.ratio, 1.0) : 1.0;
+        compressing_ = ratio > 1.0;
+        slope_ = 1.0 - 1.0 / ratio;
+        thresholdDb_ = math::IsFinite(compressor.thresholdDb) ? compressor.thresholdDb : 0.0;
+        kneeDb_ = math::IsFinite(compressor.kneeDb) ? math::Max(compressor.kneeDb, 0.0) : 0.0;
         kneeStart_ = static_cast<float>(math::Exp10((thresholdDb_ - 0.5 * kneeDb_) / 10.0));
-        const auto follow = [sampleRate](double seconds) {
-            return seconds > 0.0 ? static_cast<float>(1.0 - math::Exp(-1.0 / (seconds * sampleRate))) : 1.0f;
+        const auto follow = [safeRate](double seconds) {
+            return (math::IsFinite(seconds) && seconds > 0.0)
+                ? static_cast<float>(1.0 - math::Exp(-1.0 / (seconds * safeRate))) : 1.0f;
         };
         average_ = follow(compressor.averageSeconds);
         attack_ = follow(compressor.attackSeconds);
@@ -258,15 +267,19 @@ private:
 
     void Compress(std::array<float, Channels>& frame) noexcept {
         float power = 0.0f;
-        for (const float sample : frame)
-            power = math::Max(power, sample * sample);
+        for (const float sample : frame) {
+            // Reject non-finite or extreme (> 1e15f, whose square overflows float) spikes
+            // before squaring, and place the new term first so Max(x, power) never latches NaN.
+            if (math::IsFinite(sample) && math::Abs(sample) <= 1.0e15f)
+                power = math::Max(sample * sample, power);
+        }
         averaged_ += (power - averaged_) * average_;
         envelope_ += (averaged_ - envelope_) * (averaged_ > envelope_ ? attack_ : release_);
         // After the input stops both decay toward 0 through subnormals,
         // which are slow without flush-to-zero; 1e-30 is 300 dB down.
-        if (averaged_ < 1.0e-30f)
+        if (!(averaged_ >= 1.0e-30f) || !math::IsFinite(averaged_))
             averaged_ = 0.0f;
-        if (envelope_ < 1.0e-30f)
+        if (!(envelope_ >= 1.0e-30f) || !math::IsFinite(envelope_))
             envelope_ = 0.0f;
         if (phase_ == 0) {
             from_ = to_;
@@ -332,7 +345,8 @@ private:
         std::array<double, Channels> groupPeak {};
         if (!truePeak_) {
             for (std::size_t ch = 0; ch < Channels; ++ch) {
-                const double absSample = static_cast<double>(math::Abs(frame[ch]));
+                const double absSample = math::IsFinite(frame[ch])
+                    ? static_cast<double>(math::Abs(frame[ch])) : 0.0;
                 const std::size_t g = channelGroup_[ch];
                 // The new value first: Max(a, b) is a > b ? a : b, so a NaN here
                 // is passed over. The other way round it replaced the peak, and
@@ -342,7 +356,7 @@ private:
         } else {
             const std::size_t write = static_cast<std::size_t>(firWrite_);
             for (std::size_t ch = 0; ch < Channels; ++ch) {
-                const float sampleF = frame[ch];
+                const float sampleF = math::IsFinite(frame[ch]) ? frame[ch] : 0.0f;
                 const double c = static_cast<double>(sampleF);
                 const double absC = math::Abs(c);
                 double chPeak = absC;
@@ -356,7 +370,9 @@ private:
                     if (denom > 1.0e-12) {
                         const double diff = c - a;
                         const double ampSq = b * b + (diff * diff) / (4.0 * denom);
-                        chPeak = math::Max(chPeak, math::Sqrt(math::Min(2.0 * b * b, ampSq)));
+                        const double interpPeak = math::Sqrt(math::Min(2.0 * b * b, ampSq));
+                        if (math::IsFinite(interpPeak))
+                            chPeak = math::Max(interpPeak, chPeak);
                     }
                 }
                 previous2_[ch] = b;
@@ -374,7 +390,8 @@ private:
                         float sum = 0.0f;
                         for (int tap = 0; tap < detail::kTruePeakTaps; ++tap)
                             sum += phase[tap] * samples[tap];
-                        chPeak = math::Max(chPeak, math::Abs(static_cast<double>(sum)));
+                        if (math::IsFinite(sum))
+                            chPeak = math::Max(math::Abs(static_cast<double>(sum)), chPeak);
                     }
                 }
                 groupPeak[g] = math::Max(chPeak, groupPeak[g]); // a NaN passed over, as above
@@ -402,7 +419,8 @@ private:
 
         for (std::size_t channel = 0; channel < Channels; ++channel) {
             const float out = delayed_[channel][static_cast<std::size_t>(delayIndex_)];
-            delayed_[channel][static_cast<std::size_t>(delayIndex_)] = frame[channel];
+            delayed_[channel][static_cast<std::size_t>(delayIndex_)] =
+                math::IsFinite(frame[channel]) ? frame[channel] : 0.0f;
             const std::size_t g = channelGroup_[channel];
             const float applied = groupApplied[g];
             const float groupCeiling = groups_[g].ceiling;

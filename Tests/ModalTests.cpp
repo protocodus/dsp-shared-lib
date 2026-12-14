@@ -1529,6 +1529,73 @@ void SurfaceRadiationAndUniformBarChecks()
     CHECK(std::fabs(ms - exactAvg) < 1.0e-12);
 }
 
+void BridgeMobilitySilenceReentryAndAdversarial()
+{
+    const float fNan = std::numeric_limits<float>::quiet_NaN();
+    const float fInf = std::numeric_limits<float>::infinity();
+
+    for (double fs : { 8000.0, 48000.0, 192000.0 })
+    {
+        BridgeMobility<4> bridge;
+        // Mode 0: fast-decaying heave+rocking mode (|p| = 0.5); Mode 1: heave-only mode (|p| = 0.3).
+        const protocodus::dsp::math::Complex p0(0.4, 0.3);  // |p| = 0.5
+        const protocodus::dsp::math::Complex p1(0.24, 0.18); // |p| = 0.3
+        bridge.modes[0].Set(MobilityPrototype::FromPole(p0, fs), fs, 0.8f, 0.2f, 0.6f);
+        bridge.modes[1].Set(MobilityPrototype::FromPole(p1, fs), fs, 0.5f, 0.0f, 0.0f);
+        bridge.UpdateModes(false);
+        CHECK(bridge.silent);
+
+        // Excite with 1 pulse and verify active ringing + exact post-pulse silence re-entry.
+        BridgeDrive pulse {};
+        pulse.impedance0 = 0.2f;
+        pulse.impedance1 = 0.05f;
+        pulse.impedance2 = 0.15f;
+        pulse.incidentHeave = 1.0f;
+        pulse.incidentRock = 0.5f;
+        bridge.Process(pulse);
+        CHECK(!bridge.silent);
+        CHECK(std::isfinite(bridge.displacement) && std::fabs(bridge.displacement) > 0.0f);
+
+        BridgeDrive quiet {};
+        quiet.impedance0 = 0.2f;
+        quiet.impedance1 = 0.05f;
+        quiet.impedance2 = 0.15f;
+        // |p| = 0.5 decays below 1e-100 within ~340 samples; allow 600 frames.
+        for (int n = 0; n < 600; ++n)
+        {
+            bridge.Process(quiet);
+            CHECK(std::isfinite(bridge.displacement) && std::isfinite(bridge.rotation));
+        }
+        CHECK(bridge.pastHeave == 0.0f && bridge.pastRock == 0.0f);
+        CHECK(bridge.silent);
+
+        // Re-excitation after silence re-entry must match a fresh instance bit-for-bit.
+        BridgeMobility<4> fresh;
+        fresh.modes[0].Set(MobilityPrototype::FromPole(p0, fs), fs, 0.8f, 0.2f, 0.6f);
+        fresh.modes[1].Set(MobilityPrototype::FromPole(p1, fs), fs, 0.5f, 0.0f, 0.0f);
+        fresh.UpdateModes(false);
+        for (int n = 0; n < 32; ++n)
+        {
+            const BridgeDrive& d = (n == 0) ? pulse : quiet;
+            bridge.Process(d);
+            fresh.Process(d);
+            CHECK(bridge.displacement == fresh.displacement);
+            CHECK(bridge.rotation == fresh.rotation);
+            CHECK(bridge.pastHeave == fresh.pastHeave);
+            CHECK(bridge.pastRock == fresh.pastRock);
+        }
+
+        // NaN / +Inf drive recovers cleanly via Reset() and stays finite on subsequent audio.
+        BridgeDrive bad = pulse;
+        bad.incidentHeave = fNan;
+        bad.incidentRock = fInf;
+        bridge.Process(bad);
+        CHECK(bridge.silent && bridge.displacement == 0.0f && bridge.rotation == 0.0f);
+        bridge.Process(pulse);
+        CHECK(std::isfinite(bridge.displacement) && std::isfinite(bridge.rotation));
+    }
+}
+
 } // namespace
 
 int main()
@@ -1564,5 +1631,6 @@ int main()
     ModalBankParityPartitionMatchesUnpartitioned();
     BridgeMatrixSimdDispatchParity();
     SurfaceRadiationAndUniformBarChecks();
+    BridgeMobilitySilenceReentryAndAdversarial();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Modal");
 }

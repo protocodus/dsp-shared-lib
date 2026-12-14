@@ -340,7 +340,36 @@ private:
         pastHeave = static_cast<float>(h);
         pastRock = static_cast<float>(r);
         if (!math::IsFinite(pastHeave) || !math::IsFinite(pastRock))
+        {
             Reset();
+            return;
+        }
+        if (pastHeave == 0.0f && pastRock == 0.0f && force == 0.0f && moment == 0.0f)
+        {
+            bool allQuiet = true;
+            for (int i = 0; i < activeModeCount; ++i)
+            {
+                const auto& m = modes[activeModes[static_cast<std::size_t>(i)]];
+                const bool lane0Quiet = m.input1[0] == 0.0
+                    && math::Abs(m.output1[0]) < 1.0e-100
+                    && math::Abs(m.output2[0]) < 1.0e-100;
+                const bool lane1Quiet = !m.rocking
+                    || (m.input1[1] == 0.0
+                        && math::Abs(m.output1[1]) < 1.0e-100
+                        && math::Abs(m.output2[1]) < 1.0e-100);
+                if (!lane0Quiet || !lane1Quiet)
+                {
+                    allQuiet = false;
+                    break;
+                }
+            }
+            if (allQuiet)
+            {
+                for (int i = 0; i < activeModeCount; ++i)
+                    modes[activeModes[static_cast<std::size_t>(i)]].Reset();
+                silent = true;
+            }
+        }
     }
 };
 

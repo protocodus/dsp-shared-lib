@@ -612,40 +612,33 @@ private:
         typedef std::int32_t Mask8 __attribute__((vector_size(32), aligned(4), may_alias));
         typedef float Vector4 __attribute__((vector_size(16), aligned(4), may_alias));
         typedef std::int32_t Mask4 __attribute__((vector_size(16), aligned(4), may_alias));
-        const auto flush8 = [] (Lanes& values, int index)
-        {
-            Vector8 raw;
-            __builtin_memcpy(&raw, values.data() + index, sizeof(raw));
-            const Mask8 bits = reinterpret_cast<Mask8>(raw);
-            const Mask8 magnitude = bits & 0x7fffffff;
-            const Mask8 tiny = magnitude < 0x0da24260;
-            const Vector8 cleared = reinterpret_cast<Vector8>(bits & ~tiny);
-            __builtin_memcpy(values.data() + index, &cleared, sizeof(cleared));
-        };
-        const auto flush4 = [] (Lanes& values, int index)
-        {
-            Vector4 raw;
-            __builtin_memcpy(&raw, values.data() + index, sizeof(raw));
-            const Mask4 bits = reinterpret_cast<Mask4>(raw);
-            const Mask4 magnitude = bits & 0x7fffffff;
-            const Mask4 tiny = magnitude < 0x0da24260;
-            const Vector4 cleared = reinterpret_cast<Vector4>(bits & ~tiny);
-            __builtin_memcpy(values.data() + index, &cleared, sizeof(cleared));
-        };
+        Lanes* const channels[4] { &real, &imaginary, &momentReal, &momentImaginary };
         int index = 0;
         for (; index + 8 <= soundingCount; index += 8)
         {
-            flush8(real, index);
-            flush8(imaginary, index);
-            flush8(momentReal, index);
-            flush8(momentImaginary, index);
+            for (Lanes* channel : channels)
+            {
+                Vector8 raw;
+                __builtin_memcpy(&raw, channel->data() + index, sizeof(raw));
+                const Mask8 bits = reinterpret_cast<Mask8>(raw);
+                const Mask8 magnitude = bits & 0x7fffffff;
+                const Mask8 tiny = magnitude < 0x0da24260;
+                const Vector8 cleared = reinterpret_cast<Vector8>(bits & ~tiny);
+                __builtin_memcpy(channel->data() + index, &cleared, sizeof(cleared));
+            }
         }
         for (; index < soundingCount; index += lanes)
         {
-            flush4(real, index);
-            flush4(imaginary, index);
-            flush4(momentReal, index);
-            flush4(momentImaginary, index);
+            for (Lanes* channel : channels)
+            {
+                Vector4 raw;
+                __builtin_memcpy(&raw, channel->data() + index, sizeof(raw));
+                const Mask4 bits = reinterpret_cast<Mask4>(raw);
+                const Mask4 magnitude = bits & 0x7fffffff;
+                const Mask4 tiny = magnitude < 0x0da24260;
+                const Vector4 cleared = reinterpret_cast<Vector4>(bits & ~tiny);
+                __builtin_memcpy(channel->data() + index, &cleared, sizeof(cleared));
+            }
         }
     }
 

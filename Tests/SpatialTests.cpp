@@ -123,6 +123,41 @@ void TorsoReflectionAndShadow()
     const spatial::TorsoReflection below = spatial::ComputeTorsoReflection(head, {0.0, 1.0, -2.0}, 0);
     CHECK(below.gain == 0.0 && below.delay == 0.0);
 
+    // Continuous post-rim delay (Binaurel TorsoModel parity): when source.z > top
+    // but off the torso rim (edge == 0), gain is 0.0 while delay remains positive
+    // and continuous across the rim boundary (no step down to 0.0).
+    {
+        const double top = head.torsoCentre.z + head.torsoRadius;
+        double prevDelay = -1.0;
+        bool sawInside = false;
+        bool sawOutside = false;
+        for (int step = 0; step <= 60; ++step)
+        {
+            const double elevDeg = 60.0 - static_cast<double>(step); // 60 deg down to 0 deg
+            const spatial::Vec3 src = 1.5 * spatial::Direction(0.0, elevDeg);
+            CHECK(src.z > top);
+            const spatial::TorsoReflection tr = spatial::ComputeTorsoReflection(head, src, 0);
+            const spatial::Vec3 e = head.ears[0];
+            const spatial::Vec3 image{src.x, src.y, 2.0 * top - src.z};
+            const double expectedDelay =
+                (spatial::Length(image - e) - spatial::Length(src - e)) / spatial::kSpeedOfSound;
+            CHECK(std::fabs(tr.delay - expectedDelay) < 1.0e-12);
+            CHECK(tr.delay > 0.0);
+            if (tr.gain > 0.0)
+                sawInside = true;
+            else
+                sawOutside = true;
+            if (prevDelay >= 0.0)
+                CHECK(std::fabs(tr.delay - prevDelay) < 5.0e-5);
+            prevDelay = tr.delay;
+        }
+        CHECK(sawInside && sawOutside);
+
+        const double nanVal = std::numeric_limits<double>::quiet_NaN();
+        const spatial::TorsoReflection bad = spatial::ComputeTorsoReflection(head, {nanVal, 1.0, 1.0}, 0);
+        CHECK(bad.delay == 0.0 && bad.gain == 0.0);
+    }
+
     // Torso shadow: unity overhead, attenuated directly below through torso.
     CHECK(spatial::TorsoShadowAlpha(head, {0.0, 0.0, 2.0}, 0) == 1.0);
     const double shadowBelow = spatial::TorsoShadowAlpha(head, {0.0, -0.017, -2.0}, 0);

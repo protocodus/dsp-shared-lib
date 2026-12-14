@@ -851,5 +851,174 @@ int main() {
                     settledPeak);
     }
 
+    // Wave 6 adversarial hardening: OutputStage, FeedForwardCompressor, SlidingMinimum.
+    {
+        namespace dyn = protocodus::dsp::dynamics;
+        const float fNan = std::numeric_limits<float>::quiet_NaN();
+        const float fInf = std::numeric_limits<float>::infinity();
+        const double dNan = std::numeric_limits<double>::quiet_NaN();
+        const double dInf = std::numeric_limits<double>::infinity();
+
+        // 1. OutputStage::DelayFor non-finite & extreme sample rates (no float-cast-overflow UB).
+        for (double badRate : { dNan, dInf, -dInf, 0.0, -48000.0, 1.0e30, -1.0e30 })
+        {
+            const int d = dyn::OutputStage<2>::DelayFor(badRate);
+            CHECK(d >= 4 && d <= dyn::OutputStage<2>::kMaximumDelay);
+        }
+        CHECK(dyn::OutputStage<2>::DelayFor(8000.0) == 16);
+        CHECK(dyn::OutputStage<2>::DelayFor(48000.0) == 96);
+        CHECK(dyn::OutputStage<2>::DelayFor(192000.0) == 384);
+        CHECK(dyn::OutputStage<2>::DelayFor(768000.0) == dyn::OutputStage<2>::kMaximumDelay);
+
+        // 2. OutputStage Compress() with kVuGuard: NaN and 1e20f spike must not latch compressor dead.
+        for (double fs : { 8000.0, 48000.0, 192000.0 })
+        {
+            const int nFrames = static_cast<int>(1.5 * fs);
+            auto runGuard = [&](std::array<float, 2> spike, bool inject) {
+                dyn::OutputStage<2> stage;
+                stage.Prepare(fs, dyn::kVuGuard, dyn::kTruePeakLimiter);
+                float lastAbs = 0.0f;
+                for (int i = 0; i < nFrames; ++i)
+                {
+                    std::array<float, 2> f { 0.8f, 0.8f };
+                    if (inject && i == 64)
+                        f = spike;
+                    stage.Process(f);
+                    CHECK(std::isfinite(f[0]) && std::isfinite(f[1]));
+                    CHECK(std::abs(f[0]) <= dyn::OutputStage<2>::kCeiling + 1.0e-6f);
+                    CHECK(std::abs(f[1]) <= dyn::OutputStage<2>::kCeiling + 1.0e-6f);
+                    if (i == nFrames - 1)
+                        lastAbs = std::abs(f[0]);
+                }
+                return lastAbs;
+            };
+            const float cleanLevel = runGuard({ 0.8f, 0.8f }, false);
+            const float afterNan = runGuard({ 0.1f, fNan }, true);
+            const float afterInf = runGuard({ fInf, -fInf }, true);
+            const float afterHuge = runGuard({ 1.0e20f, 1.0e20f }, true);
+            CHECK(cleanLevel < 0.35f);
+            CHECK(std::fabs(afterNan - cleanLevel) < 0.02f);
+            CHECK(std::fabs(afterInf - cleanLevel) < 0.02f);
+            CHECK(std::fabs(afterHuge - cleanLevel) < 0.02f);
+        }
+
+        // 3. OutputStage Limit() (truePeak_ == true): NaN in FIR history must not blind limiter.
+        {
+            dyn::OutputStage<2> tp;
+            tp.Prepare(48000.0, {}, dyn::kTruePeakLimiter);
+            const int delay = tp.DelaySamples();
+            for (int i = 0; i < delay + 128; ++i)
+            {
+                std::array<float, 2> f { 0.0f, 0.0f };
+                if (i == 5)
+                    f = { fNan, 0.0f };
+                else if (i == 8)
+                    f = { 2.0f, 0.0f };
+                else if (i == 12)
+                    f = { fInf, -fInf };
+                else if (i == 16)
+                    f = { 2.0f, -2.0f };
+                tp.Process(f);
+                CHECK(std::isfinite(f[0]) && std::isfinite(f[1]));
+                CHECK(std::abs(f[0]) <= dyn::OutputStage<2>::kCeiling);
+                CHECK(std::abs(f[1]) <= dyn::OutputStage<2>::kCeiling);
+            }
+            // Reset() vs fresh instance bit-exact equivalence.
+            tp.Reset();
+            dyn::OutputStage<2> fresh;
+            fresh.Prepare(48000.0, {}, dyn::kTruePeakLimiter);
+            for (int i = 0; i < 256; ++i)
+            {
+                const float s = static_cast<float>(1.2 * std::sin(2.0 * kPi * 440.0 * i / 48000.0));
+                std::array<float, 2> a { s, -s }, b { s, -s };
+                tp.Process(a);
+                fresh.Process(b);
+                CHECK(a[0] == b[0] && a[1] == b[1]);
+            }
+        }
+
+        // 4. FeedForwardCompressor: +Inf / -Inf / NaN must not brick detector; Configure before Prepare safe.
+        {
+            dyn::FeedForwardCompressor pre;
+            pre.Configure(-12.0, 4.0, 6.0, 5.0, 50.0, 0.0, true, true);
+            pre.Tick();
+            CHECK(std::isfinite(pre.GainReductionDb()));
+
+            for (double fs : { 8000.0, 48000.0, 192000.0 })
+            {
+                for (bool linked : { false, true })
+                {
+                    dyn::FeedForwardCompressor c, ref;
+                    c.Prepare(fs);
+                    ref.Prepare(fs);
+                    c.Configure(-18.0, 4.0, 6.0, 2.0, 30.0, 0.0, linked, true);
+                    ref.Configure(-18.0, 4.0, 6.0, 2.0, 30.0, 0.0, linked, true);
+
+                    // Inject +Inf, -Inf, NaN in first control block.
+                    std::array<protocodus::dsp::math::Double2, 16> badBlock {};
+                    badBlock[0] = protocodus::dsp::math::Double2::Of(dInf, dNan);
+                    badBlock[1] = protocodus::dsp::math::Double2::Of(-dInf, 0.5);
+                    c.Process(badBlock.data(), 16);
+                    c.Tick();
+                    for (int k = 0; k < 16; ++k)
+                        CHECK(std::isfinite(badBlock[k][0]) && std::isfinite(badBlock[k][1]));
+                    CHECK(std::isfinite(c.GainReductionDb()));
+
+                    // Follow with 1.0 s of steady 0.5 signal; must match clean reference.
+                    const int blocks = static_cast<int>(fs / 16.0);
+                    double lastC = 0.0, lastRef = 0.0;
+                    for (int b = 0; b < blocks; ++b)
+                    {
+                        std::array<protocodus::dsp::math::Double2, 16> blkC, blkR;
+                        for (int k = 0; k < 16; ++k)
+                            blkC[k] = blkR[k] = protocodus::dsp::math::Double2::Of(0.5, 0.25);
+                        c.Process(blkC.data(), 16);
+                        c.Tick();
+                        ref.Process(blkR.data(), 16);
+                        ref.Tick();
+                        for (int k = 0; k < 16; ++k)
+                            CHECK(std::isfinite(blkC[k][0]) && std::isfinite(blkC[k][1]));
+                        lastC = blkC[15][0];
+                        lastRef = blkR[15][0];
+                    }
+                    CHECK(std::isfinite(c.GainReductionDb()) && c.GainReductionDb() > 1.0);
+                    CHECK(std::fabs(lastC - lastRef) < 1.0e-3);
+                }
+            }
+        }
+
+        // 5. SlidingMinimum / SlidingMaximum: frame jumps > 1, shrinking window, and NaN resilience.
+        {
+            dyn::SlidingMinimum<double, 16> sm;
+            CHECK(sm.Push(0.5, 0, 8) == 0.5);
+            CHECK(sm.Push(0.7, 1, 8) == 0.5);
+            CHECK(sm.Push(0.8, 2, 8) == 0.5);
+            // Jump ahead past all entries: all 3 expired entries must be evicted.
+            CHECK(sm.Push(0.9, 20, 8) == 0.9);
+            CHECK(sm.Count() == 1);
+
+            // Shrinking window must evict all stale entries.
+            sm.Reset();
+            CHECK(sm.Push(0.1, 0, 8) == 0.1);
+            CHECK(sm.Push(0.2, 1, 8) == 0.1);
+            CHECK(sm.Push(0.3, 2, 8) == 0.1);
+            CHECK(sm.Push(0.4, 3, 8) == 0.1);
+            CHECK(sm.Push(0.5, 4, 2) == 0.4); // frames 0, 1, 2 expired (age >= 2); frames 3, 4 kept
+            CHECK(sm.Count() == 2);
+
+            // Single NaN push must NOT wipe valid entries or seat NaN at front.
+            const double afterNan = sm.Push(dNan, 5, 4);
+            CHECK(std::isfinite(afterNan) && afterNan == 0.4);
+            CHECK(sm.Count() == 2);
+            CHECK(sm.PushAt(6, dNan) == 0.4);
+            CHECK(sm.Count() == 2);
+
+            // NaN push into empty deque stays empty and returns 0.0.
+            sm.Reset();
+            CHECK(sm.Push(dNan, 0, 8) == 0.0);
+            CHECK(sm.Empty());
+        }
+    }
+
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Dynamics");
 }

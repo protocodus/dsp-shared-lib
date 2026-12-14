@@ -274,6 +274,8 @@ struct TorsoReflection
 
 // Algazi, Duda & Thompson (2002) HAT model shoulder reflection for sources above
 // the snowman torso crown, with smooth rim fade-in over the outer 25% of radius.
+// Retains the continuous post-rim reflection delay (with gain == 0) whenever
+// source.z > top so a smoothed reflection gain does not step its delay across the rim.
 inline TorsoReflection ComputeTorsoReflection(const Head& head, Vec3 source, int ear) noexcept
 {
     TorsoReflection t;
@@ -299,8 +301,6 @@ inline TorsoReflection ComputeTorsoReflection(const Head& head, Vec3 source, int
     const double radial = math::Sqrt(dx * dx + dy * dy);
     const double edge = math::Clamp(
         (head.torsoRadius - radial) / (detail::kTorsoRimFadeFraction * head.torsoRadius), 0.0, 1.0);
-    if (edge <= 0.0)
-        return t;
 
     const double direct = Length(source - e);
     const double reflected = Length(image - e);
