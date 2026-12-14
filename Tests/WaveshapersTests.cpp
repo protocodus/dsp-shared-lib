@@ -245,6 +245,10 @@ void SoftClipSuite()
         // Extreme overdrive approaches +/-limit cleanly without overflow or folding to zero.
         CHECK(std::fabs(AlgebraicSoftClip(1.0e12, limit, 8.0) - limit) < 1.0e-12);
         CHECK(std::fabs(AlgebraicSoftClip(-1.0e12, limit, 8.0) + limit) < 1.0e-12);
+        CHECK(std::fabs(AlgebraicSoftClip2(1.0e155, limit) - limit) < 1.0e-12);
+        CHECK(std::fabs(AlgebraicSoftClip2(-1.0e155, limit) + limit) < 1.0e-12);
+        const math::Double2 huge2 = AlgebraicSoftClip2(math::Double2::Of(1.0e155, -1.0e155), limit);
+        CHECK(std::fabs(huge2[0] - limit) < 1.0e-12 && std::fabs(huge2[1] + limit) < 1.0e-12);
         CHECK(std::fabs(AlgebraicSoftClip8(1.0e12, limit) - limit) < 1.0e-12);
         CHECK(std::fabs(AlgebraicSoftClip4(-1.0e12, limit) + limit) < 1.0e-12);
         // Double2 parity.
@@ -334,9 +338,20 @@ void SoftClipSuite()
         const double adaa2A = measureAlias([&](double x) { return clipper.ProcessRaw(x); });
         CHECK(adaa2A < 0.08 * naiveA);
 
-        // Zero-latency clean bypass returns exact x * cleanGain when DC block is disabled.
+        // Zero-latency clean bypass returns exact x * cleanGain when DC block is disabled,
+        // and alignCleanDelay=true avoids Nyquist comb cancellation on fractional blends.
         clipper.Reset();
         CHECK(std::fabs(clipper.Process(0.35, 2.0, 0.5, 1.012, 0.0, true, 0.08, false) - 0.35 * 1.012) < 1.0e-15);
+        clipper.Reset();
+        double alignedNyq = 0.0;
+        for (int n = 0; n < 16; ++n)
+        {
+            const double x = (n & 1) ? -1.0e-4 : 1.0e-4;
+            alignedNyq = clipper.Process(x, 1.0, 1.0, 1.0, 0.5, false, 0.0, false, true);
+        }
+        // At Nyquist, linear ADAA2 (1 + 4z^-1 + z^-2)/6 has response (-1+4-1)/6 = 1/3,
+        // so aligned 50/50 blend with prior clean gives (1 + 1/3)/2 = 2/3 (vs unaligned 1/3 comb).
+        CHECK(std::fabs(std::fabs(alignedNyq) / 1.0e-4 - (2.0 / 3.0)) < 1.0e-3);
     }
 
     // 3. ResidualAdaa1Algebraic: exact small-signal linear cancellation + asymmetric harmonics.

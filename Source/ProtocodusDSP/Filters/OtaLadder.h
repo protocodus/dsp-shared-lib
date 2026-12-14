@@ -15,7 +15,7 @@
 // startup, zero lookahead):
 //   - Rk4Full     (4 RHS evals): |h * lambda| <= 1.25  (accuracy-limited, <-97 dB vs 96-substep ref)
 //   - Rk4Half     (8 RHS evals): |h * lambda| <= 4.0   (2.0 per half-step, 72% of RK4 stability limit 2.785)
-//   - MersonHalf (10 RHS evals): unconditional fallback (Merson stability radius ~3.55 per half-step)
+//   - MersonHalf (10 RHS evals): unconditional fallback (Merson stability radius ~3.55 real-axis, ~3.46 along dominant closed-loop root)
 //
 // Extracted from virtual-instrument-youknow (YouKnowEngine::OtaCascade).
 
@@ -26,6 +26,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace protocodus::dsp::filters {
 
@@ -119,8 +120,9 @@ public:
     // causal input reconstruction rather than step size).
     //
     // kHalfStepRk4Limit (4.0, i.e. 2.0 per half-step, 72% of RK4's 2.785 limit)
-    // is a stability bound: Merson's 5-stage region reaches ~3.55 per half-step,
-    // preventing false limit cycles near the 0.9*pi omegaStep cap.
+    // is a stability bound: Merson's 5-stage region reaches ~3.55 on the real
+    // axis (~3.46 along the dominant closed-loop root direction) per half-step,
+    // preventing false limit cycles when per-stage omegaStep is capped at 0.9*pi.
     static constexpr double kSingleStepRk4Limit = 1.25;
     static constexpr double kHalfStepRk4Limit = 4.0;
 
@@ -356,9 +358,11 @@ public:
             }
             double largestScale = 0.0;
             for (double s : gScale)
-                largestScale = math::Max(largestScale, math::IsFinite(s) ? math::Abs(s) : 0.0);
+                largestScale = math::Max(largestScale, math::IsFinite(s) ? math::Max(0.0, s) : 1.0);
             const double earlyCeiling = applyEarlyEffect ? (1.0 + earlyAmount) : 1.0;
-            plannedTableau = PlanTableau(solverMode, planOmega * largestScale * earlyCeiling, planFeedback);
+            // Per-stage rates are clamped to kMaximumOmegaStep after gScale below.
+            const double cappedPoleStep = math::Min(planOmega * largestScale, kMaximumOmegaStep);
+            plannedTableau = PlanTableau(solverMode, cappedPoleStep * earlyCeiling, planFeedback);
         }
         lastTableau_ = plannedTableau;
 
@@ -467,7 +471,7 @@ public:
         std::array<std::array<double, 4>, kPointCount> stageOffset {};
         for (std::size_t s = 0; s < 4; ++s)
         {
-            safeScale[s] = math::IsFinite(gScale[s]) ? gScale[s] : 1.0;
+            safeScale[s] = math::IsFinite(gScale[s]) ? math::Max(0.0, gScale[s]) : 1.0;
             const double baseOff = math::IsFinite(offsetVoltage[s]) ? offsetVoltage[s] : 0.0;
             for (std::size_t p = 0; p < kPointCount; ++p)
             {
@@ -476,12 +480,14 @@ public:
             }
         }
 
+        // Apply per-stage spread BEFORE the 0.9*pi numerical cap so no stage
+        // can exceed Merson's stability boundary under spread > 1.
         std::array<std::array<double, 4>, kPointCount> stageOmegaAt {};
         if (constantOmega)
         {
             std::array<double, 4> rates {};
             for (std::size_t s = 0; s < 4; ++s)
-                rates[s] = uniformOmega * safeScale[s];
+                rates[s] = ClampOmegaStep(uniformOmega * safeScale[s]);
             stageOmegaAt.fill(rates);
         }
         else
@@ -491,7 +497,7 @@ public:
                 if (((nodeMask >> p) & 1u) == 0u)
                     continue;
                 for (std::size_t s = 0; s < 4; ++s)
-                    stageOmegaAt[p][s] = omegaAt[p] * safeScale[s];
+                    stageOmegaAt[p][s] = ClampOmegaStep(omegaAt[p] * safeScale[s]);
             }
         }
 

@@ -108,35 +108,37 @@ void CheckBbdTransferAndLine()
         CHECK(std::fabs(asym(0.7) + asym(-0.7)) > 1.0e-3);
     }
 
-    // 2. Exact centre delay of 256-stage BBD (128 pairs): delay = 128 / f_CP.
+    // 2. Exact centre delay of 256-stage BBD (128 pairs): delay = 128 / f_CP = 192.0 samples.
+    //    Use a short localized Gaussian burst so delay = 0 or 384 cannot falsely pass!
     {
         effects::BbdLine<256> bbd;
         bbd.Reset();
         const double fs = 48000.0;
         const double fcp = 32000.0; // exact delay = 128 / 32000 = 4.0 ms = 192.0 samples
-        const double fTone = 250.0; // period = 192 samples -> exact 1.0 cycle delay!
-        const int settle = 600;
-        const int meas = 768; // 4 full cycles
-        double inRe = 0.0, inIm = 0.0, outRe = 0.0, outIm = 0.0;
-        for (int n = 0; n < settle + meas; ++n)
+        double num = 0.0, den = 0.0;
+        for (int n = 0; n < 512; ++n)
         {
-            const double ph = 2.0 * kPi * fTone * n / fs;
-            const double x = std::sin(ph);
+            const double d = static_cast<double>(n - 40) / 8.0;
+            const double x = std::exp(-0.5 * d * d);
             const double y = bbd.Process(x, fcp, fs, 0.0, true);
-            if (n >= settle)
-            {
-                inRe += x * std::cos(ph);
-                inIm += x * std::sin(ph);
-                outRe += y * std::cos(ph);
-                outIm += y * std::sin(ph);
-            }
+            num += static_cast<double>(n) * y * y;
+            den += y * y;
         }
-        const double inMag = std::hypot(inRe, inIm);
-        const double outMag = std::hypot(outRe, outIm);
-        // sinc(250/32000) ~= 0.9999 -> unity magnitude and exact 2*pi phase alignment!
-        CHECK(std::fabs(outMag / inMag - 1.0) < 0.01);
-        const double phaseDiff = std::atan2(outIm, outRe) - std::atan2(inIm, inRe);
-        CHECK(std::fabs(std::sin(phaseDiff)) < 0.02);
+        const double centroid = num / den;
+        CHECK(std::fabs((centroid - 40.0) - 192.0) < 0.75);
+    }
+
+    // 2b. Small-Stages BBD (N = 16, default MaxBlepEvents = 7 < 8) never overruns cell ring.
+    {
+        effects::BbdLine<16> smallBbd;
+        static_assert(effects::BbdLine<16>::kMaxBlepEvents == 7, "MaxBlepEvents auto-bounded < kCellPairs");
+        smallBbd.Reset();
+        for (int n = 0; n < 256; ++n)
+        {
+            const double x = 0.5 * std::sin(2.0 * kPi * 1000.0 * n / 44100.0);
+            const double y = smallBbd.Process(x, 200000.0, 44100.0, 0.0, true);
+            CHECK(std::isfinite(y) && std::fabs(y) < 1.0);
+        }
     }
 
     // 3. Clock-tracking aggregate CTI pole (MN3009 anchor: -3.00 dB at 0.3 * f_CP).
@@ -203,25 +205,40 @@ void CheckBbdTransferAndLine()
         CHECK(aliasBlep < 0.25 * aliasRaw);
     }
 
-    // 5. Bucket noise repeatability after Reset(seed) + Retime preserves charge.
+    // 5. Bucket noise determinism: Reset(seed) reproduces after use, different seeds differ,
+    //    and Retime() preserves stored bucket charge across a rate change.
     {
         effects::BbdLine<64> a, b;
         a.bucketNoise = effects::BbdBucketNoise::Design(0.7, 0.85);
         b.bucketNoise = a.bucketNoise;
         a.Reset(0xCAFEBABEu);
-        b.Reset(0xCAFEBABEu);
+        b.Reset(0x13579BDFu);
         effects::BbdAsymmetricTransfer xfer { 1.1246614, 0.24, 0.30, 10.3 };
-        double maxDiff = 0.0;
+        std::vector<double> firstRun(256);
+        double seedDiff = 0.0;
         for (int n = 0; n < 256; ++n)
         {
             const double x = 0.3 * std::sin(0.17 * n);
-            const double ya = a.Process(x, 30000.0, 48000.0, 1.0e-3, true, xfer);
+            firstRun[static_cast<std::size_t>(n)] = a.Process(x, 30000.0, 48000.0, 1.0e-3, true, xfer);
             const double yb = b.Process(x, 30000.0, 48000.0, 1.0e-3, true, xfer);
-            maxDiff = std::fmax(maxDiff, std::fabs(ya - yb));
+            seedDiff = std::fmax(seedDiff, std::fabs(firstRun[static_cast<std::size_t>(n)] - yb));
         }
-        CHECK(maxDiff == 0.0);
-        a.Retime();
-        CHECK(std::isfinite(a.Process(0.1, 30000.0, 96000.0, 1.0e-3, true, xfer)));
+        CHECK(seedDiff > 1.0e-4);
+        // Resetting `a` after use reproduces firstRun bit-for-bit.
+        a.Reset(0xCAFEBABEu);
+        for (int n = 0; n < 256; ++n)
+        {
+            const double x = 0.3 * std::sin(0.17 * n);
+            CHECK(a.Process(x, 30000.0, 48000.0, 1.0e-3, true, xfer) == firstRun[static_cast<std::size_t>(n)]);
+        }
+        // Retime preserves stored DC charge across 48 kHz -> 96 kHz.
+        effects::BbdLine<64> rt;
+        rt.Reset();
+        for (int n = 0; n < 200; ++n)
+            (void)rt.Process(0.5, 32000.0, 48000.0, 0.0, true);
+        rt.Retime();
+        const double afterRetime = rt.Process(0.5, 32000.0, 96000.0, 0.0, true);
+        CHECK(std::fabs(afterRetime - 0.5) < 0.05);
     }
 }
 
@@ -364,6 +381,58 @@ void CheckPackDelay16AndModDelay()
             prevDelay = curDelay;
         }
         CHECK(prevDelay > 650.0);
+
+        // B5: Prepare without Configure produces non-zero wet output on StereoModDelay,
+        // and Prepare(96k) after Configure recomputes filter corners and PingPong delayTarget_.
+        {
+            auto modDef = std::make_unique<effects::StereoModDelay<2048, float>>();
+            modDef->Prepare(48000.0);
+            double energy = 0.0;
+            for (int n = 0; n < 2048; ++n)
+            {
+                const math::Double2 y = modDef->ProcessWet(math::Double2::Splat(0.4 * std::sin(0.1 * n)));
+                energy += y[0] * y[0] + y[1] * y[1];
+            }
+            CHECK(energy > 0.1);
+
+            // Re-preparing PingPongDelay at 96 kHz scales delayTarget_ from 48k -> 96k (2x samples).
+            auto ppRate = std::make_unique<effects::PingPongDelay<8192, float>>();
+            ppRate->Prepare(48000.0);
+            ppRate->Configure(effects::PingPongDelay<8192, float>::Routing::Mono, 0.010, 0.0, 1.0, 6000.0);
+            ppRate->Snap();
+            CHECK(std::fabs(ppRate->CurrentDelaySamples() - 480.0) < 1.0e-6);
+            ppRate->Prepare(96000.0);
+            CHECK(std::fabs(ppRate->CurrentDelaySamples() - 960.0) < 1.0e-6);
+        }
+
+        // B6: Feedback loops decay cleanly to exact 0.0 silence (no DC limit cycle in u16
+        // and no persistent float denormals in float ring).
+        {
+            auto ppU16 = std::make_unique<effects::PingPongDelay<2048, std::uint16_t>>();
+            auto ppF32 = std::make_unique<effects::PingPongDelay<2048, float>>();
+            ppU16->Prepare(48000.0);
+            ppF32->Prepare(48000.0);
+            ppU16->Configure(effects::PingPongDelay<2048, std::uint16_t>::Routing::PingPongLR,
+                             200.0 / 48000.0, 0.85, 1.0, 6000.0);
+            ppF32->Configure(effects::PingPongDelay<2048, float>::Routing::PingPongLR,
+                             200.0 / 48000.0, 0.85, 1.0, 6000.0);
+            ppU16->Snap();
+            ppF32->Snap();
+            for (int n = 0; n < 512; ++n)
+            {
+                const math::Double2 x = math::Double2::Splat(0.6 * std::sin(2.0 * kPi * 300.0 * n / 48000.0));
+                (void)ppU16->ProcessWet(x);
+                (void)ppF32->ProcessWet(x);
+            }
+            math::Double2 tailU16 {}, tailF32 {};
+            for (int n = 0; n < 120000; ++n)
+            {
+                tailU16 = ppU16->ProcessWet(math::Double2::Splat(0.0));
+                tailF32 = ppF32->ProcessWet(math::Double2::Splat(0.0));
+            }
+            CHECK(tailU16[0] == 0.0 && tailU16[1] == 0.0);
+            CHECK(tailF32[0] == 0.0 && tailF32[1] == 0.0);
+        }
     }
 }
 

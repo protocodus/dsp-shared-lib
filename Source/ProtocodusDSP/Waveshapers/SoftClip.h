@@ -68,11 +68,15 @@ inline double AlgebraicSoftClip(double x, double limit, double exponent) noexcep
 }
 
 // Fast p = 2 algebraic soft limiter: x / sqrt(1 + (x / limit)^2).
+// Guarded above |x / limit| > 1e100 so extreme inputs approach +/-limit cleanly
+// instead of overflowing u*u to +inf and folding back to 0.
 inline double AlgebraicSoftClip2(double x, double limit) noexcept
 {
-    if (!(limit > 0.0))
+    if (!(limit > 0.0) || !math::IsFinite(x))
         return 0.0;
     const double u = x / limit;
+    if (math::Abs(u) > 1.0e100)
+        return math::Copysign(limit, x);
     return x / math::Sqrt(1.0 + u * u);
 }
 
@@ -81,7 +85,9 @@ inline math::Double2 AlgebraicSoftClip2(math::Double2 x, double limit) noexcept
     if (!(limit > 0.0))
         return math::Double2::Splat(0.0);
     const math::Double2 u = x * (1.0 / limit);
-    return x / math::Sqrt(math::MulAdd(math::Double2::Splat(1.0), u, u));
+    const math::Double2 clamped = math::Copysign(math::Double2::Splat(limit), x);
+    const math::Double2 shaped = x / math::Sqrt(math::MulAdd(math::Double2::Splat(1.0), u, u));
+    return math::SelectGreater(math::Abs(u), math::Double2::Splat(1.0e100), clamped, shaped);
 }
 
 // Fast p = 4 algebraic soft limiter: x / (1 + (x / limit)^4)^(1/4).
@@ -272,6 +278,16 @@ public:
 
     // Full preamp rail stage with optional asymmetry bias, wet/clean blend,
     // zero-latency clean bypass, and continuous DC blocker.
+    //
+    // Note on latency and droop: active ADAA2 is centred on the prior sample
+    // (1-sample delay), and its small-signal linear response (1 + 4z^-1 + z^-2)/6
+    // is intentionally left uncompensated (a droop compensator would restore the
+    // top octave but lift aliases near Nyquist with it; Maremba AnalogPreamp.h).
+    // When `alignCleanDelay == false` (Maremba's zero-host-latency bypass
+    // convention), fractional `wetBlend` mixes un-delayed `x` with 1-sample-delayed
+    // `wet`; set `alignCleanDelay = true` to mix against `prior` for comb-free
+    // fractional dry/wet blending. Default `bias = 0.08` is [estimate] (Maremba
+    // kDriveBias = 0.08).
     double Process(double sample,
                    double inputGain,
                    double compensation,
@@ -279,7 +295,8 @@ public:
                    double wetBlend,
                    bool bypass,
                    double bias = 0.08,
-                   bool enableDcBlock = true) noexcept
+                   bool enableDcBlock = true,
+                   bool alignCleanDelay = false) noexcept
     {
         const double x = math::IsFinite(sample) ? sample : 0.0;
         const double prior = prev_;
@@ -290,7 +307,7 @@ public:
         double shaped = 0.0;
         if (bypass)
         {
-            shaped = x * cleanGain;
+            shaped = (alignCleanDelay ? prior : x) * cleanGain;
         }
         else if (x != 0.0 || prior != 0.0 || prior2 != 0.0)
         {
@@ -299,7 +316,7 @@ public:
             const double b = prior * inputGain + bias;
             const double c = prior2 * inputGain + bias;
             const double wet = (RisingHalf(c, b) + FallingHalf(b, a) - biasOut) * compensation;
-            const double clean = x * cleanGain;
+            const double clean = (alignCleanDelay ? prior : x) * cleanGain;
             shaped = clean + wetBlend * (wet - clean);
         }
         return enableDcBlock ? dcBlocker_.Process(shaped) : shaped;

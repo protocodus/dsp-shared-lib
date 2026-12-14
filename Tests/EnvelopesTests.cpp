@@ -40,7 +40,7 @@ void CheckLogSinhAndAsinhExp()
         CHECK(std::isfinite(got));
         CHECK(std::fabs(got - ref) <= 1.0e-12 * (1.0 + std::fabs(ref)));
     }
-    // Round-trip: AsinhExp(LogSinh(y)) == y? Wait: sinh(asinh(exp(z))) = exp(z), so LogSinh(AsinhExp(z)) == z!
+    // Exact identity: sinh(asinh(exp(z))) = exp(z) => LogSinh(AsinhExp(z)) == z.
     for (double z : { -15.0, -2.0, 0.0, 2.0, 15.0, 40.0 })
     {
         const double y = envelopes::AsinhExp(z);
@@ -52,26 +52,31 @@ void CheckAnalogAdsr()
 {
     const double fs = 48000.0;
 
-    // 1. Exact RC attack timing across varied headroom fractions (0.001 to 10.0):
+    // 1. Exact RC attack timing across varied headroom fractions (0.001 to 10.0)
+    //    and sample rates (44.1 kHz, 48 kHz, 96 kHz, 192 kHz):
     //    starting from initial = 0, attack reaches peak = 1.0 at exact attackSec.
-    for (double headroom : { 0.001, 0.01, 0.25, 2.0, 10.0 })
+    for (double rate : { 44100.0, 48000.0, 96000.0, 192000.0 })
     {
-        const double attackSec = 0.025; // 1200 samples at 48 kHz
-        const auto c = envelopes::AnalogAdsrCoefficients::Design(fs, attackSec, 0.05, 0.1, headroom, 0.0);
-        envelopes::AnalogAdsr env;
-        env.Reset(0.0);
-        env.NoteOn();
-        int peakSample = -1;
-        for (int n = 1; n <= 2000; ++n)
+        for (double headroom : { 0.001, 0.01, 0.25, 2.0, 10.0 })
         {
-            const double v = env.Advance(0.0, 1.0, 0.4, headroom, 0.0, c);
-            if (peakSample < 0 && env.stage == envelopes::AnalogAdsr::Stage::Decay)
+            const double attackSec = 0.025;
+            const int expectedSamples = static_cast<int>(std::lround(attackSec * rate));
+            const auto c = envelopes::AnalogAdsrCoefficients::Design(rate, attackSec, 0.05, 0.1, headroom, 0.0);
+            envelopes::AnalogAdsr env;
+            env.Reset(0.0);
+            env.NoteOn();
+            int peakSample = -1;
+            for (int n = 1; n <= expectedSamples + 100; ++n)
             {
-                peakSample = n;
-                CHECK(v == 1.0);
+                const double v = env.Advance(0.0, 1.0, 0.4, c);
+                if (peakSample < 0 && env.stage == envelopes::AnalogAdsr::Stage::Decay)
+                {
+                    peakSample = n;
+                    CHECK(v == 1.0);
+                }
             }
+            CHECK(peakSample >= expectedSamples - 1 && peakSample <= expectedSamples + 1);
         }
-        CHECK(peakSample >= 1199 && peakSample <= 1201);
     }
 
     // 2. Exact 60 dB decay & release settling (v(t) = target + (v0 - target) * 10^(-3 * t / dur)).
@@ -84,11 +89,11 @@ void CheckAnalogAdsr()
         env.NoteOn();
         // Run to peak.
         for (int n = 0; n < 300 && env.stage == envelopes::AnalogAdsr::Stage::Attack; ++n)
-            env.Advance(0.0, 1.0, 0.25, 0.01, 0.0, c);
+            env.Advance(0.0, 1.0, 0.25, c);
         CHECK(env.stage == envelopes::AnalogAdsr::Stage::Decay);
         const int decaySamples = static_cast<int>(std::lround(decaySec * fs));
         for (int n = 0; n < decaySamples; ++n)
-            env.Advance(0.0, 1.0, 0.25, 0.01, 0.0, c);
+            env.Advance(0.0, 1.0, 0.25, c);
         // After exactly decaySec, remaining distance to sustain 0.25 is (1.0 - 0.25) / 1000 = 0.00075.
         CHECK(std::fabs((env.voltage - 0.25) - 0.75 * 1.0e-3) < 1.0e-6);
 
@@ -97,8 +102,25 @@ void CheckAnalogAdsr()
         env.NoteOn();
         CHECK(env.stage == envelopes::AnalogAdsr::Stage::Attack);
         CHECK(env.voltage == beforeRetrig);
-        const double firstStep = env.Advance(0.0, 1.0, 0.25, 0.01, 0.0, c);
+        const double firstStep = env.Advance(0.0, 1.0, 0.25, c);
         CHECK(firstStep > beforeRetrig);
+
+        // Retrigger continuity when current voltage is ALREADY >= new peak:
+        // must transition smoothly to Decay without snapping down to peak!
+        env.voltage = 0.8;
+        env.stage = envelopes::AnalogAdsr::Stage::Sustain;
+        env.NoteOn();
+        const double vAbovePeak = env.Advance(0.0, 0.5, 0.3, c);
+        CHECK(env.stage == envelopes::AnalogAdsr::Stage::Decay);
+        CHECK(vAbovePeak < 0.8 && vAbovePeak > 0.79); // smooth 1-sample decay step, zero snap!
+
+        // Hostile NaN peak / initial / sustained never latches NaN into capacitor state.
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        env.NoteOn();
+        const double vNan = env.Advance(nan, nan, nan, c);
+        CHECK(std::isfinite(vNan));
+        const double vRec = env.Advance(0.0, 1.0, 0.4, c);
+        CHECK(std::isfinite(vRec));
 
         // Release to negative silence floor reaches true zero in finite time:
         // t_zero = ln((v0 + floor) / floor) * (releaseSec / ln(1000)).
@@ -111,7 +133,7 @@ void CheckAnalogAdsr()
         int zeroCrossSample = -1;
         for (int n = 1; n <= 40000; ++n)
         {
-            const double v = env.Advance(floor, 1.0, 0.25, 0.01, 0.0, c);
+            const double v = env.Advance(floor, 1.0, 0.25, c);
             if (zeroCrossSample < 0 && v <= 0.0)
                 zeroCrossSample = n;
         }
@@ -141,7 +163,7 @@ void CheckAnalogAdsr()
         int peakSample = -1;
         for (int n = 1; n <= 1200; ++n)
         {
-            const double vGot = env.Advance(0.0, 1.0, 0.5, headroom, saturation, c);
+            const double vGot = env.Advance(0.0, 1.0, 0.5, c);
             // Advance fine-grid RK4 (16 substeps) while below peak.
             if (peakSample < 0)
             {
@@ -201,9 +223,9 @@ void CheckRcHoldTrajectory()
     sh.Advance(holdTraj, 0.01);
     CHECK(std::fabs(sh.Volts() - (beforeInhibit + cfg.turnOffChargeCoulombs / cfg.capacitanceFarads + expectedSlope * 0.01)) < 1.0e-12);
 
-    // ThroughOnePole exact analytical verification across all three tau/poleSeconds regimes
-    // (tau < pole, tau == pole singularity, tau > pole) including slope and initial state.
-    for (double tau : { 0.0005, 0.002, 0.002 * (1.0 + 1.0e-10), 0.008 })
+    // ThroughOnePole exact analytical verification across all tau/poleSeconds regimes
+    // including inside and just outside the |x| = 1e-4 series boundary.
+    for (double tau : { 0.0005, 0.002 * (1.0 - 1.0e-4), 0.002 * (1.0 - 5.0e-5), 0.002, 0.002 * (1.0 + 1.0e-10), 0.002 * (1.0 + 5.0e-5), 0.002 * (1.0 + 1.0e-4), 0.008 })
     {
         const envelopes::RcHoldTrajectory traj { 1.25, -0.85, -3.5, tau };
         const double pole = 0.002;
@@ -225,8 +247,11 @@ void CheckRcHoldTrajectory()
             const double k4 = rhs(t + dt, y + dt * k3);
             y += (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
         }
-        CHECK(std::fabs(exact - y) < 1.0e-11);
+        CHECK(std::fabs(exact - y) < 1.0e-12);
     }
+    // Default RcHoldConfig requires explicit R_ON > 0.
+    envelopes::RcHoldConfig defaultCfg {};
+    CHECK(!defaultCfg.Valid());
 }
 
 } // namespace

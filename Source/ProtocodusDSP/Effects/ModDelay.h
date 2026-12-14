@@ -71,11 +71,24 @@ inline constexpr std::int32_t UnpackDelay16(std::uint16_t code) noexcept
 }
 
 // Normalized double [-1, 1] convenience wrappers for 16-bit companded delay RAM.
+// Uses round-toward-zero per companding region (|Unpack(PackSample(x))| <= |x|
+// strictly) so feedback loops decay to exact 0.0 without negative-floor DC bias
+// or quantization limit cycles.
 inline std::uint16_t PackDelay16Sample(double x) noexcept
 {
-    const double clamped = math::IsFinite(x) ? math::Clamp(x, -1.0, 1.0) : 0.0;
-    const std::int64_t q = static_cast<std::int64_t>(math::Floor(clamped * static_cast<double>(kDelayQ23One)));
-    return PackDelay16(SatQ23(q));
+    if (!math::IsFinite(x) || math::Abs(x) < 1.0e-12)
+        return 0u;
+    const double clamped = math::Clamp(x, -1.0, 1.0);
+    const std::int32_t v = SatQ23(static_cast<std::int64_t>(math::Trunc(clamped * static_cast<double>(kDelayQ23One))));
+    if (v > -131072 && v < 131072)
+        return static_cast<std::uint16_t>(static_cast<std::uint32_t>(v / 16) & 0x3FFFu);
+    if (v > -524288 && v < 524288)
+        return static_cast<std::uint16_t>((static_cast<std::uint32_t>(v / 64) & 0x3FFFu) | 0x4000u);
+    if (v > -2097152 && v < 2097152)
+        return static_cast<std::uint16_t>((static_cast<std::uint32_t>(v / 256) & 0x3FFFu) | 0x8000u);
+    const std::int32_t mRaw = v / 1024;
+    const std::int32_t mantissa = mRaw > 8191 ? 8191 : (mRaw < -8192 ? -8192 : mRaw);
+    return static_cast<std::uint16_t>((static_cast<std::uint32_t>(mantissa) & 0x3FFFu) | 0xC000u);
 }
 
 inline double UnpackDelay16Sample(std::uint16_t code) noexcept
@@ -83,7 +96,10 @@ inline double UnpackDelay16Sample(std::uint16_t code) noexcept
     return static_cast<double>(UnpackDelay16(code)) * (1.0 / static_cast<double>(kDelayQ23One));
 }
 
-// Fixed-capacity power-of-two ring supporting float or 16-bit companded RAM.
+// Fixed-capacity power-of-two ring supporting float or 16-bit companded RAM
+// with O(1) audio-thread-safe Reset() via valid-horizon tracking (LazyRing
+// pattern: taps older than `filled_` read as exact 0.0). Use Clear() only at
+// setup time if physical memory zeroing is desired.
 template <std::size_t Capacity, typename Storage = float>
 class CompandedDelayRing
 {
@@ -96,33 +112,51 @@ public:
     static constexpr std::size_t kCapacity = Capacity;
     static constexpr std::size_t kMask = Capacity - 1u;
 
+    // O(1) audio-thread-safe logical reset (zeroes two counters, no array fill).
     void Reset() noexcept
+    {
+        write_ = 0u;
+        filled_ = 0u;
+    }
+
+    // Setup-time O(Capacity) physical clear.
+    void Clear() noexcept
     {
         buffer_.fill(Storage {});
         write_ = 0u;
+        filled_ = 0u;
     }
 
     void Write(double x) noexcept
     {
         const double safe = math::IsFinite(x) ? x : 0.0;
         if constexpr (std::is_same_v<Storage, std::uint16_t>)
+        {
             buffer_[write_] = PackDelay16Sample(safe);
+        }
         else
-            buffer_[write_] = static_cast<float>(safe);
+        {
+            // Flush tiny magnitudes before narrowing to float so feedback loops
+            // reach exact zero rather than lingering in float denormals.
+            buffer_[write_] = math::Abs(safe) < 1.0e-20 ? 0.0f : static_cast<float>(safe);
+        }
         write_ = (write_ + 1u) & kMask;
+        if (filled_ < Capacity)
+            ++filled_;
     }
 
-    // Read `delaySamples` behind the next write cursor (delay >= 1 reads latest write at 1.0).
+    // Read `delaySamples` behind the next write cursor (delay == 1.0 reads the
+    // most recent sample, ago == 0). Samples beyond `filled_` read as exact 0.0.
     double ReadLinear(double delaySamples) const noexcept
     {
         const double maxDelay = static_cast<double>(Capacity - 2u);
         const double d = math::IsFinite(delaySamples) ? math::Clamp(delaySamples, 1.0, maxDelay) : 1.0;
         const std::size_t whole = static_cast<std::size_t>(d);
         const double frac = d - static_cast<double>(whole);
-        const std::size_t idxA = (write_ - whole) & kMask;
-        const std::size_t idxB = (idxA - 1u) & kMask;
-        const double a = Decode(buffer_[idxA]);
-        const double b = Decode(buffer_[idxB]);
+        const std::size_t agoA = whole - 1u;
+        const std::size_t agoB = whole;
+        const double a = agoA < filled_ ? Decode(buffer_[(write_ - whole) & kMask]) : 0.0;
+        const double b = agoB < filled_ ? Decode(buffer_[(write_ - whole - 1u) & kMask]) : 0.0;
         return a + (b - a) * frac;
     }
 
@@ -137,6 +171,7 @@ private:
 
     std::array<Storage, Capacity> buffer_ {};
     std::size_t write_ = 0u;
+    std::size_t filled_ = 0u;
 };
 
 // Click-free dual-tap stereo modulated delay (chorus / flanger / vibrato).
@@ -151,25 +186,29 @@ public:
 
     struct Settings
     {
-        double baseDelayMs = 12.0;    // base delay time (ms)
-        double modDepthMs = 4.0;      // peak-to-peak LFO sweep (ms)
-        double rightOffsetMs = 0.05;  // static right-tap offset (ms)
-        double rateHz = 0.5;          // triangle LFO rate (Hz)
+        double baseDelayMs = 12.0;    // [estimate] default chorus base delay (ms)
+        double modDepthMs = 4.0;      // [estimate] peak-to-peak LFO sweep (ms)
+        double rightOffsetMs = 0.05;  // [estimate] static right-tap offset (ms)
+        double rateHz = 0.5;          // [estimate] triangle LFO rate (Hz)
         double feedback = 0.0;        // signed feedback gain in [-0.95, 0.95]
         double level = 0.5;           // wet output level in [0, 1]
-        double inputHpfHz = 120.0;    // input high-pass corner (Hz)
-        double feedbackLpfHz = 6000.0;// feedback low-pass corner (Hz)
-        double outputLpfHz = 9000.0;  // wet output low-pass corner (Hz)
-        double crossMix = -0.703125;  // stereo cross-tap injection (-90/128 default)
+        double inputHpfHz = 120.0;    // [estimate] input high-pass corner (Hz)
+        double feedbackLpfHz = 6000.0;// [estimate] feedback low-pass corner (Hz)
+        double outputLpfHz = 9000.0;  // [estimate] wet output low-pass corner (Hz)
+        double crossMix = -0.703125;  // [estimate] Trancera preset stereo cross-tap (-90/128)
         bool monoOutput = false;
     };
+
+    // [estimate] 15 Hz feedback DC blocker, 10 ms wet level glide, 6 ms mode-switch fade.
+    static constexpr double kDcBlockHz = 15.0;
 
     void Prepare(double sampleRate) noexcept
     {
         fs_ = (math::IsFinite(sampleRate) && sampleRate >= 1000.0) ? sampleRate : 48000.0;
-        dcBlocker_.Set(fs_, 15.0);
+        dcBlocker_.Set(fs_, kDcBlockHz);
         levelAlpha_ = 1.0 - math::Exp(-1.0 / (0.010 * fs_));
         fadeStep_ = 1.0 / math::Max(1.0, 0.006 * fs_);
+        UpdateFilters();
         Reset();
     }
 
@@ -286,8 +325,13 @@ public:
         const double monoIn = 0.5 * (dry[0] + dry[1]) * inFade_;
         const double hpIn = inputHpf_.High(monoIn);
         const double fbFiltered = fbLpf_.Low(tapR * active_.feedback);
-        const double toRing = dcBlocker_.Process(math::Clamp(hpIn + fbFiltered, -1.0, 1.0));
+        double toRing = dcBlocker_.Process(math::Clamp(hpIn + fbFiltered, -1.0, 1.0));
+        if (math::Abs(toRing) < 1.0e-20)
+            toRing = 0.0;
         ring_.Write(toRing);
+        dcBlocker_.Flush(1.0e-20);
+        fbLpf_.s = math::FlushTiny(fbLpf_.s, 1.0e-20);
+        inputHpf_.s = math::FlushTiny(inputHpf_.s, 1.0e-20);
 
         const double wL = tapL * level_;
         const double wR = tapR * level_;
@@ -295,7 +339,8 @@ public:
             ? math::Double2::Of(wL, wR)
             : math::Double2::Of(wL + active_.crossMix * wR, wR + active_.crossMix * wL);
         const math::Double2 wet = outLpf_.Low(comb);
-        return wet * outFade_;
+        outLpf_.s = math::FlushTiny(outLpf_.s, 1.0e-20);
+        return math::FlushTiny(wet * outFade_, 1.0e-20);
     }
 
     math::Double2 ProcessMix(math::Double2 dry, double dryGain = 1.0) noexcept
@@ -313,9 +358,10 @@ private:
 
     void UpdateFilters() noexcept
     {
-        inputHpf_.Set(active_.inputHpfHz, fs_);
-        fbLpf_.Set(active_.feedbackLpfHz, fs_);
-        outLpf_.Set(active_.outputLpfHz, active_.outputLpfHz, fs_);
+        inputHpf_.Set(math::Clamp(active_.inputHpfHz, 5.0, 0.45 * fs_), fs_);
+        fbLpf_.Set(math::Clamp(active_.feedbackLpfHz, 50.0, 0.45 * fs_), fs_);
+        const double outHz = math::Clamp(active_.outputLpfHz, 50.0, 0.45 * fs_);
+        outLpf_.Set(outHz, outHz, fs_);
     }
 
     CompandedDelayRing<Capacity, Storage> ring_ {};
@@ -352,13 +398,18 @@ public:
         Mono            // Left = full tap (D),   Right = full tap (D)
     };
 
+    // [estimate] 15 Hz feedback DC blocker, 10 ms parameter glide, 50 ms delay glide, 6 kHz default LPF.
+    static constexpr double kDcBlockHz = 15.0;
+
     void Prepare(double sampleRate) noexcept
     {
         fs_ = (math::IsFinite(sampleRate) && sampleRate >= 1000.0) ? sampleRate : 48000.0;
-        dcBlocker_.Set(fs_, 15.0);
-        fbLpf_.Set(lpfHz_, fs_);
+        dcBlocker_.Set(fs_, kDcBlockHz);
+        fbLpf_.Set(math::Clamp(lpfHz_, 80.0, 0.45 * fs_), fs_);
         paramAlpha_ = 1.0 - math::Exp(-1.0 / (0.010 * fs_));
         delayAlpha_ = 1.0 - math::Exp(-1.0 / (0.050 * fs_));
+        const double maxSmp = static_cast<double>(Capacity - 4u);
+        delayTarget_ = math::Clamp(delaySeconds_ * fs_, 2.0, maxSmp);
         Reset();
     }
 
@@ -377,9 +428,9 @@ public:
                    double feedbackLpfHz = 6000.0) noexcept
     {
         routing_ = routing;
+        delaySeconds_ = (math::IsFinite(delaySeconds) && delaySeconds > 0.0) ? delaySeconds : 0.25;
         const double maxSmp = static_cast<double>(Capacity - 4u);
-        const double rawSmp = (math::IsFinite(delaySeconds) ? delaySeconds : 0.25) * fs_;
-        delayTarget_ = math::Clamp(rawSmp, 2.0, maxSmp);
+        delayTarget_ = math::Clamp(delaySeconds_ * fs_, 2.0, maxSmp);
         fbTarget_ = math::Clamp(math::IsFinite(feedback) ? feedback : 0.0, 0.0, 0.98);
         lvlTarget_ = math::Clamp(math::IsFinite(level) ? level : 0.0, 0.0, 1.0);
         lpfHz_ = math::Clamp(math::IsFinite(feedbackLpfHz) ? feedbackLpfHz : 6000.0, 80.0, 0.45 * fs_);
@@ -433,12 +484,16 @@ public:
 
         const double mono = 0.5 * (input[0] + input[1]);
         const double sIn = math::Clamp(mono + tap1 * fb_, -1.0, 1.0);
-        const double damped = dcBlocker_.Process(fbLpf_.Low(sIn));
+        double damped = dcBlocker_.Process(fbLpf_.Low(sIn));
+        if (math::Abs(damped) < 1.0e-20)
+            damped = 0.0;
         ring_.Write(damped);
+        dcBlocker_.Flush(1.0e-20);
+        fbLpf_.s = math::FlushTiny(fbLpf_.s, 1.0e-20);
 
         const double w1 = tap1 * lvl_;
         const double w2 = tap2 * lvl_;
-        return math::Double2::Of(w1 * gL1_ + w2 * gL2_, w1 * gR1_ + w2 * gR2_);
+        return math::FlushTiny(math::Double2::Of(w1 * gL1_ + w2 * gL2_, w1 * gR1_ + w2 * gR2_), 1.0e-20);
     }
 
     math::Double2 ProcessMix(math::Double2 dry, double dryGain = 1.0) noexcept
@@ -454,6 +509,7 @@ private:
     filters::OnePole fbLpf_ {};
     double fs_ = 48000.0;
     double lpfHz_ = 6000.0;
+    double delaySeconds_ = 0.25;
     Routing routing_ = Routing::PingPongLR;
     double delay_ = 12000.0, delayTarget_ = 12000.0;
     double fb_ = 0.0, fbTarget_ = 0.0;

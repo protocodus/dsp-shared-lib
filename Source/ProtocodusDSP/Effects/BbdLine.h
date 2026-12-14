@@ -104,12 +104,16 @@ struct BbdLinearTransfer
 // holds whenever 4*c2*(1 - 2/p) > c1^2*(1 - 1/p)^2. Evaluated via the inverse-
 // magnitude form above |x| > L so extreme finite inputs approach +/-L smoothly
 // without intermediate power overflow.
+//
+// Default parameters fit the Panasonic MN3009 datasheet typical THD curves
+// (pp. 38-40: 0.3% THD at 0.78 Vrms, ~2% at 2.0 Vrms, 2.924 V rail asymptote),
+// referred to YouKnow's normalized signal scale (1.0 = 2.6 V at the BBD node).
 struct BbdAsymmetricTransfer
 {
-    double level = 1.1246614;    // [reported] +/-2.924 V normalized rail (2.6 V unit)
-    double linear = 0.0;         // c1: quadratic H2 asymmetry (0 = symmetric)
-    double quadratic = 1.2044546;// c2: gentle low-level bend independent of steep rail
-    double exponent = 12.9395323;// p: steep near-rail closure exponent
+    double level = 1.1246614;     // [spec] +/-2.924 V rail on YouKnow's 2.6 V/unit scale
+    double linear = 0.0;          // [estimate] c1: quadratic H2 asymmetry (0 = symmetric)
+    double quadratic = 1.2044546; // [reported] c2: fit to Panasonic MN3009 pp. 38-40 THD curve
+    double exponent = 12.9395323; // [reported] p: fit to Panasonic MN3009 pp. 38-40 rail closure
 
     double operator()(double input) const noexcept
     {
@@ -140,11 +144,20 @@ struct BbdAsymmetricTransfer
 // Opposite-edge clocking places input acquisition at integer clock phases and
 // output release at half-integer phases, giving an exact mean delay of
 // (Stages / 2) / clockHz seconds.
-template <int Stages = 256, int MaxBlepEvents = 64>
+//
+// Operating clock-rate bounds:
+// - `MaxBlepEvents` must be strictly less than `Stages / 2` so lookahead
+//   prediction never overruns the cell ring (defaults to min(64, Stages/2 - 1)).
+// - Full 2-sample PolyBlep4 past-event retention holds for
+//   `clockHz <= (MaxBlepEvents / 2) * sampleRate`; half-cycle stepping caps at
+//   `clockHz <= MaxBlepEvents * sampleRate` (above which excess whole periods
+//   are discarded to guarantee hard-bounded real-time cost).
+template <int Stages = 256, int MaxBlepEvents = ((Stages / 2) <= 64 ? (Stages / 2 - 1) : 64)>
 class BbdLine
 {
     static_assert(Stages >= 4 && (Stages & 1) == 0, "BbdLine Stages must be an even integer >= 4");
-    static_assert(MaxBlepEvents >= 4, "BbdLine MaxBlepEvents must be >= 4");
+    static_assert(MaxBlepEvents >= 1 && MaxBlepEvents < (Stages / 2),
+                  "BbdLine MaxBlepEvents must satisfy 1 <= MaxBlepEvents < Stages / 2");
 
 public:
     static constexpr int kStages = Stages;
@@ -152,10 +165,11 @@ public:
     static constexpr int kMaxBlepEvents = MaxBlepEvents;
     static constexpr int kMaxHalfCycleEventsPerSample = MaxBlepEvents * 2;
 
-    // [reported] Aggregate MN3009 charge-transfer inefficiency (CTI) pole
-    // advanced once per clock shift: combined with the rectangular output hold
-    // sinc(0.3) = -1.326 dB, gives -3.000 dB vs DC (-2.972 dB vs 1 kHz) at
-    // 0.3 * f_CP (12 kHz at a 40 kHz clock). Default 1.0 is ideal lossless CTI.
+    // [spec] Aggregate Panasonic MN3009 charge-transfer inefficiency (CTI) pole
+    // advanced once per clock shift (MN3009 datasheet 12 kHz -3 dB BW row at
+    // 40 kHz clock, minus rectangular hold sinc(0.3) = -1.326 dB -> -1.674 dB
+    // residual pole, giving -3.000 dB vs DC and -2.972 dB vs 1 kHz).
+    // Default transferSmear = 1.0 is ideal lossless CTI.
     static constexpr double kMn3009TransferSmear = 0.8654743;
 
     double transferSmear = 1.0;        // CTI pole alpha in (0, 1]; 1.0 = lossless
@@ -354,7 +368,8 @@ private:
         if (!outputPendingThisPeriod)
             futureIndex = (futureIndex + 1 < kCellPairs) ? (futureIndex + 1) : 0;
 
-        for (int ev = 0; ev < kMaxBlepEvents && distance < 2.0; ++ev, distance += invInc)
+        const int maxLookahead = math::Min(kMaxBlepEvents, kCellPairs - 1);
+        for (int ev = 0; ev < maxLookahead && distance < 2.0; ++ev, distance += invInc)
         {
             futureIndex = (futureIndex + 1 < kCellPairs) ? (futureIndex + 1) : 0;
             const double before = predHeld;

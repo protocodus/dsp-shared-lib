@@ -58,6 +58,10 @@ struct AnalogAdsrCoefficients
     double releaseCoefficient = 0.0;
     // Normalized step k * dt for optional current-limited tanh attack (0 when saturation <= 0).
     double currentStep = 0.0;
+    // Attack overshoot fraction and differential-pair saturation stored alongside
+    // the designed coefficients so Advance() can never mismatch Design().
+    double headroom = 0.01;
+    double saturation = 0.0;
 
     // Design exact per-sample coefficients for an RC ADSR.
     // `headroom` > 0 is the overshoot fraction above peak (default 0.01 = 1% [estimate],
@@ -96,15 +100,19 @@ struct AnalogAdsrCoefficients
             -math::Expm1(-math::Log1p(1.0 / safeHeadroom) / (fs * safeAttack)),
             math::Exp(-kLn1000 / (fs * safeDecay)),
             math::Exp(-kLn1000 / (fs * safeRelease)),
-            step
+            step,
+            safeHeadroom,
+            safeSat
         };
     }
 };
 
 // Exact RC capacitor ADSR envelope generator with continuous retriggering.
 // NoteOn() starts an Attack from whatever charge the capacitor currently holds
-// (never resets voltage to zero). Key-off keeps the release RC connected even
-// after Idle settles, so moving `initial` continues charging smoothly.
+// (never resets voltage to zero; if voltage is already >= peak, transitions
+// smoothly to Decay/Release from the current voltage without snapping).
+// Key-off keeps the release RC connected even after Idle settles, so moving
+// `initial` continues charging smoothly.
 struct AnalogAdsr
 {
     enum class Stage : std::uint8_t
@@ -116,8 +124,10 @@ struct AnalogAdsr
         Release
     };
 
-    // [sibling] Shared-board VCA-EG negative floor (-0.2 V / 10 V = -0.02):
-    // placing `initial` below zero makes a linear-in-positive-voltage VCA reach
+    // [sibling] Yamaha CS-60 Service Manual p. 38, EG-VCA item 1 (shared
+    // "CS-60, 50" M board with VR17 B50K/470k into IG00151 +I): TP2 reads
+    // -200 +/- 20 mV against the 10 +/- 0.2 V peak (-0.2 / 10 = -0.02).
+    // Placing `initial` below zero makes a linear-in-positive-voltage VCA reach
     // true silence in finite time ln((v + 0.02) / 0.02) * RC instead of an
     // asymptotic exponential tail.
     static constexpr double kDefaultSilenceFloor = -0.02;
@@ -149,46 +159,62 @@ struct AnalogAdsr
 
     bool IsActive() const noexcept { return stage != Stage::Idle; }
 
-    // Advance one sample with explicit initial, peak, and sustain voltage levels.
-    // Returns the raw capacitor voltage (may be negative when a silence floor
-    // < 0 is used; clamp with math::Max(0.0, v) when driving a linear VCA).
+    // Advance one sample using headroom & saturation captured in `coeffs`.
+    // Sanitizes non-finite inputs so a hostile parameter can never latch NaN.
     inline double Advance(double initial,
                           double peak,
                           double sustained,
-                          double headroom,
-                          double saturation,
                           const AnalogAdsrCoefficients& coeffs,
                           double settleTolerance = 1.0e-7) noexcept
     {
+        const double safeInit = math::IsFinite(initial) ? initial : 0.0;
+        const double safePeak = math::IsFinite(peak) ? peak : 1.0;
+        const double safeSust = math::IsFinite(sustained) ? sustained : safeInit;
+        const double safeTol = (math::IsFinite(settleTolerance) && settleTolerance >= 0.0)
+                             ? settleTolerance : 1.0e-7;
+        if (!math::IsFinite(voltage))
+            voltage = safeInit;
+
         if (stage == Stage::Attack)
-            return AdvanceAttack(initial, peak, headroom, saturation,
-                                 coeffs.attackIncrement, coeffs.currentStep);
+        {
+            // Retrigger continuity when capacitor charge is already at or above
+            // the new peak: hand off to Decay/Release from the current voltage
+            // rather than snapping discontinuously down to peak.
+            if (voltage >= safePeak)
+            {
+                stage = gate ? Stage::Decay : Stage::Release;
+            }
+            else
+            {
+                return AdvanceAttack(safeInit, safePeak, coeffs);
+            }
+        }
 
         if (stage == Stage::Decay || stage == Stage::Sustain)
         {
-            if (voltage == sustained)
+            if (voltage == safeSust)
             {
                 stage = Stage::Sustain;
                 return voltage;
             }
-            voltage = sustained + (voltage - sustained) * coeffs.decayCoefficient;
-            if (math::Abs(voltage - sustained) < settleTolerance)
+            voltage = safeSust + (voltage - safeSust) * coeffs.decayCoefficient;
+            if (math::Abs(voltage - safeSust) < safeTol)
             {
-                voltage = sustained;
+                voltage = safeSust;
                 stage = Stage::Sustain;
             }
         }
         else
         {
-            if (voltage == initial)
+            if (voltage == safeInit)
             {
                 stage = Stage::Idle;
                 return voltage;
             }
-            voltage = initial + (voltage - initial) * coeffs.releaseCoefficient;
-            if (math::Abs(voltage - initial) < settleTolerance)
+            voltage = safeInit + (voltage - safeInit) * coeffs.releaseCoefficient;
+            if (math::Abs(voltage - safeInit) < safeTol)
             {
-                voltage = initial;
+                voltage = safeInit;
                 stage = Stage::Idle;
             }
         }
@@ -198,14 +224,14 @@ struct AnalogAdsr
 private:
     double AdvanceAttack(double initial,
                          double peak,
-                         double headroom,
-                         double saturation,
-                         double attackIncrement,
-                         double currentStep) noexcept
+                         const AnalogAdsrCoefficients& coeffs) noexcept
     {
         const double span = math::Max(1.0e-9, math::Abs(peak - initial));
+        const double headroom = math::Max(1.0e-6, math::IsFinite(coeffs.headroom) ? coeffs.headroom : 0.01);
+        const double saturation = (math::IsFinite(coeffs.saturation) && coeffs.saturation > 0.0)
+                                ? coeffs.saturation : 0.0;
         const double target = peak + headroom * span;
-        if (saturation > 0.0 && voltage < peak)
+        if (saturation > 0.0 && coeffs.currentStep > 0.0)
         {
             // Optional differential-pair / current-limited attack law:
             //   dv/dt = k * Vs * tanh((target - v) / Vs)
@@ -213,15 +239,15 @@ private:
             //   log(sinh(y_next)) = log(sinh(y)) - k * dt,  y = (target - v) / Vs.
             const double vs = saturation * span;
             const double y = (target - voltage) / vs;
-            const double nextLog = LogSinh(y) - currentStep;
+            const double nextLog = LogSinh(y) - coeffs.currentStep;
             const double increment = (y > 20.0 && nextLog > 20.0)
-                ? currentStep
+                ? coeffs.currentStep
                 : (y - AsinhExp(nextLog));
             voltage += vs * increment;
         }
         else
         {
-            voltage += (target - voltage) * attackIncrement;
+            voltage += (target - voltage) * coeffs.attackIncrement;
         }
         if (voltage >= peak)
         {
@@ -255,22 +281,26 @@ struct RcHoldTrajectory
     double ThroughOnePole(double initial, double seconds, double poleSeconds) const noexcept
     {
         const double decay = math::Exp(-seconds / poleSeconds);
+        const double diff = tau - poleSeconds;
+        // Sterbenz-exact numerator (tau - poleSeconds) avoids catastrophic
+        // cancellation in (1/poleSeconds - 1/tau) near tau ~= poleSeconds.
+        const double x = seconds * diff / (poleSeconds * tau);
         double transfer = 0.0;
-        if (math::Abs(tau - poleSeconds) <= 1.0e-5 * poleSeconds)
+        if (math::Abs(x) <= 1.0e-4)
         {
-            const double d = seconds * (1.0 / poleSeconds - 1.0 / tau);
-            transfer = (seconds / poleSeconds) * decay * (1.0 + d * (0.5 + d * (1.0 / 6.0)));
+            if (decay > 0.0)
+                transfer = (seconds / poleSeconds) * decay
+                         * (1.0 + x * (0.5 + x * ((1.0 / 6.0) + x * (1.0 / 24.0))));
         }
-        else if (tau < poleSeconds)
+        else if (x < 0.0)
         {
-            transfer = decay * math::Expm1(seconds * (1.0 / poleSeconds - 1.0 / tau))
-                     / (1.0 - poleSeconds / tau);
+            const double denom = diff / tau;
+            transfer = decay * math::Expm1(x) / denom;
         }
         else
         {
-            transfer = -math::Exp(-seconds / tau)
-                     * math::Expm1(seconds * (1.0 / tau - 1.0 / poleSeconds))
-                     / (1.0 - poleSeconds / tau);
+            const double denom = diff / tau;
+            transfer = -math::Exp(-seconds / tau) * math::Expm1(-x) / denom;
         }
         return constant + (initial - constant) * decay
              + exponential * transfer
@@ -281,8 +311,8 @@ struct RcHoldTrajectory
 // Switched-capacitor sample-and-hold physical circuit parameters.
 struct RcHoldConfig
 {
-    double capacitanceFarads = 10.0e-9;     // hold capacitor C (e.g. 10 nF)
-    double onResistanceOhms = 100.0;        // switch on-resistance R_ON (> 0)
+    double capacitanceFarads = 10.0e-9;     // [spec] Roland JUNO-106 Service Notes p. 13, IC26 C80..C87 '.01 x 8' = 10 nF
+    double onResistanceOhms = 0.0;          // required (> 0): zero is not a valid profile
     double inputBiasAmps = 0.0;             // signed buffer input bias current leaving cap
     double offLeakageAmps = 0.0;            // additional leakage current while inhibited
     double turnOffChargeCoulombs = 0.0;     // signed charge injected on switch turn-off

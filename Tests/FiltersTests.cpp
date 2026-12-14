@@ -5163,29 +5163,60 @@ int main()
         }
         CHECK(maxModeDiff < 1.0e-5);
 
-        // 4. Self-oscillation above k = 4.0 produces bounded oscillation, and Merson stays stable at 0.9*pi.
-        filters::OtaCascade osc;
-        osc.Reset();
-        double peakOsc = 0.0;
-        for (int n = 0; n < 8000; ++n)
+        // 4. Exact self-oscillation threshold at k = 4.0: k = 3.95 decays, k = 4.05 grows to bounded oscillation.
         {
-            const double kick = (n == 0) ? 1.0e-3 : 0.0;
-            const double y = osc.Process(kick, omega, 4.6, 1.0);
-            CHECK(std::isfinite(y));
-            if (n >= 6000)
-                peakOsc = std::fmax(peakOsc, std::fabs(y));
+            filters::OtaCascade below, above;
+            below.Reset();
+            above.Reset();
+            double earlyBelow = 0.0, lateBelow = 0.0;
+            double earlyAbove = 0.0, lateAbove = 0.0;
+            for (int n = 0; n < 16000; ++n)
+            {
+                const double kick = (n == 0) ? 1.0e-3 : 0.0;
+                const double yb = below.Process(kick, omega, 3.95, 1.0);
+                const double ya = above.Process(kick, omega, 4.05, 1.0);
+                CHECK(std::isfinite(yb) && std::isfinite(ya));
+                if (n >= 100 && n < 500)
+                {
+                    earlyBelow = std::fmax(earlyBelow, std::fabs(yb));
+                    earlyAbove = std::fmax(earlyAbove, std::fabs(ya));
+                }
+                if (n >= 14000)
+                {
+                    lateBelow = std::fmax(lateBelow, std::fabs(yb));
+                    lateAbove = std::fmax(lateAbove, std::fabs(ya));
+                }
+            }
+            CHECK(lateBelow < earlyBelow * 0.25);
+            CHECK(lateAbove > earlyAbove * 2.0 && lateAbove < 4.0);
         }
-        CHECK(peakOsc > 0.1 && peakOsc < 4.0);
 
-        // Extreme omega cap (0.9*pi) + high feedback escalates to MersonHalf and stays bounded.
-        filters::OtaCascade stress;
-        stress.Reset();
-        for (int n = 0; n < 512; ++n)
+        // B8: Per-stage gScale > 1 with omega = 0.9*pi & k = 3.9 stays strictly stable (zero false limit cycle),
+        // and negative gScale is sanitized safely without blow-up.
         {
-            const double y = stress.Process(n == 0 ? 1.0 : 0.0, filters::OtaCascade::kMaximumOmegaStep, 7.5, 1.0);
-            CHECK(std::isfinite(y) && std::fabs(y) < 10.0);
+            filters::OtaCascade spread;
+            spread.Reset();
+            spread.gScale = { 1.5, 1.0, 1.0, 1.0 };
+            double latePeak = 0.0;
+            for (int n = 0; n < 4000; ++n)
+            {
+                const double y = spread.Process(n == 0 ? 0.5 : 0.0, filters::OtaCascade::kMaximumOmegaStep, 3.9, 1.0);
+                CHECK(std::isfinite(y));
+                if (n >= 3500)
+                    latePeak = std::fmax(latePeak, std::fabs(y));
+            }
+            CHECK(latePeak < 1.0e-6);
+            CHECK(spread.LastTableau() == filters::OtaCascade::Tableau::MersonHalf);
+
+            filters::OtaCascade negScale;
+            negScale.Reset();
+            negScale.gScale = { -1.0, 1.0, 1.0, 1.0 };
+            for (int n = 0; n < 512; ++n)
+            {
+                const double y = negScale.Process(0.5 * std::sin(0.1 * n), omega, 2.0, 1.0);
+                CHECK(std::isfinite(y) && std::fabs(y) < 4.0);
+            }
         }
-        CHECK(stress.LastTableau() == filters::OtaCascade::Tableau::MersonHalf);
 
         // 5. Early effect breaks odd symmetry (creates H2); without it odd symmetry holds exactly.
         filters::OtaCascade symPos, symNeg, earlyPos, earlyNeg;
@@ -5207,21 +5238,53 @@ int main()
         CHECK(symErr < 1.0e-12);
         CHECK(earlyAsym > 1.0e-3);
 
-        // 6. ControlTrajectory, StageNoise, Retime, and hostile state recovery.
+        // 6. Non-constant ControlTrajectory, Rk4HalfSteps, Retime continuity (48k -> 96k), StageNoise, NaN recovery.
         filters::OtaCascade trajL;
         trajL.Reset();
         filters::OtaCascade::ControlTrajectory traj {};
-        traj.omegaStep.fill(omega);
-        traj.feedback.fill(1.0);
-        traj.headroom.fill(1.0);
+        for (std::size_t p = 0; p < 7; ++p)
+        {
+            const double u = filters::OtaCascade::kControlNodePositions[p];
+            traj.omegaStep[p] = omega * (1.0 + 0.5 * u);
+            traj.feedback[p] = 1.0 + 0.5 * u;
+            traj.headroom[p] = 1.0 + 0.2 * u;
+        }
         trajL.SetStageNoise({ 1.0e-5, -1.0e-5, 0.5e-5, -0.5e-5 });
-        const double yt = trajL.Process(0.2, omega, 1.0, 1.0, &traj);
+        const double yt = trajL.Process(0.2, 1.5 * omega, 1.5, 1.2, &traj,
+                                        filters::OtaLadderTanhMode::Fast, filters::OtaLadderSolverMode::Rk4HalfSteps);
         CHECK(std::isfinite(yt));
-        trajL.Retime(omega, 0.5 * omega);
-        CHECK(std::isfinite(trajL.Process(0.2, 0.5 * omega, 1.0, 1.0)));
+        CHECK(trajL.LastTableau() == filters::OtaCascade::Tableau::Rk4Half);
+
+        // Real Retime continuity: run at 48 kHz for 100 samples, Retime to 96 kHz, compare against continuous 96 kHz.
+        {
+            filters::OtaCascade a48, b96;
+            a48.Reset();
+            b96.Reset();
+            const double w48 = 2.0 * 3.14159265358979323846 * 500.0 / 48000.0;
+            const double w96 = 2.0 * 3.14159265358979323846 * 500.0 / 96000.0;
+            for (int n = 0; n < 100; ++n)
+            {
+                const double t0 = static_cast<double>(n) / 48000.0;
+                const double tHalf = (static_cast<double>(n) + 0.5) / 48000.0;
+                (void)b96.Process(0.25 * std::sin(2.0 * 3.14159265358979323846 * 200.0 * t0), w96, 1.0, 1.0);
+                (void)b96.Process(0.25 * std::sin(2.0 * 3.14159265358979323846 * 200.0 * tHalf), w96, 1.0, 1.0);
+                (void)a48.Process(0.25 * std::sin(2.0 * 3.14159265358979323846 * 200.0 * tHalf), w48, 1.0, 1.0);
+            }
+            a48.Retime(w48, w96);
+            double maxRetimeDiff = 0.0;
+            for (int n = 200; n < 264; ++n)
+            {
+                const double x = 0.25 * std::sin(2.0 * 3.14159265358979323846 * 200.0 * static_cast<double>(n) / 96000.0);
+                const double ya = a48.Process(x, w96, 1.0, 1.0);
+                const double yb = b96.Process(x, w96, 1.0, 1.0);
+                maxRetimeDiff = std::fmax(maxRetimeDiff, std::fabs(ya - yb));
+            }
+            CHECK(maxRetimeDiff < 1.0e-4);
+        }
+
         trajL.state[0] = std::numeric_limits<double>::quiet_NaN();
-        CHECK(trajL.Process(0.1, omega, 1.0, 1.0) == 0.0);
-        CHECK(std::isfinite(trajL.Process(0.1, omega, 1.0, 1.0)));
+        CHECK(trajL.Process(0.1, omega, 1.0, 1.0, nullptr, filters::OtaLadderTanhMode::Exact) == 0.0);
+        CHECK(std::isfinite(trajL.Process(0.1, omega, 1.0, 1.0, nullptr, filters::OtaLadderTanhMode::Exact)));
     }
 
     // Wave 2 Step 2.1 (Commit 1): Classical IIR Prototype Designer (Filters/IirDesign.h).
