@@ -32,6 +32,8 @@
 // is about 1.46 MB (the brake's ring is 1 MB of it): allocate it on the heap.
 
 #include "ProtocodusDSP/Control/Smoother.h"
+#include "ProtocodusDSP/Dynamics/Compressor.h"
+#include "ProtocodusDSP/Dynamics/VuMeter.h"
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Math/Builtins.h"
@@ -364,160 +366,26 @@ struct ReproCircuitStageT
 
 using InputCircuitStage = InputCircuitStageT<double>;
 
-// Feed-forward compressor in the log domain, for the glue a hot tape gives.
-// The gain computer runs every 16 samples on the peak of the 16 before
-// (lanes apart in TrueStereo, the larger lane for both otherwise) and the
-// gain is ramped across the next 16:
-//
-//   static curve (Giannoulis, Massberg, Reiss, "Digital dynamic range
-//   compressor design", JAES 60(6), 2012), threshold T, ratio R, knee W:
-//       2 (x - T) < -W     y = x
-//       2 |x - T| <= W     y = x + (1/R - 1) (x - T + W/2)^2 / (2 W)
-//       otherwise          y = T + (x - T) / R
-//   c    = x - y                                   wanted reduction, dB
-//   fast = one-pole of c, attack and release as set
-//   slow = one-pole of fast, attack 150 ms, release 6 x the release
-//   GR   = Max(fast, 0.7 slow)
-//   gain = dB(makeup - GR),  makeup = half the static reduction at +6 dB VU
-//
-// The slow follower makes the release programme dependent: after a
-// sustained passage the gain recovers on the slow time constant, after a
-// transient on the fast one. Knee 12 dB, the 0.7 weight and the 150 ms slow
-// attack are [estimate]s: a wide knee and a low ratio are how tape
-// compresses, and the dual release follows the "auto release" of bus
-// compressors.
-class TapeCompressor
+// Tape macro-control facade over Dynamics/Compressor.h::FeedForwardCompressor.
+class TapeCompressor : public dynamics::FeedForwardCompressor
 {
 public:
-    static constexpr int kControlInterval = 16;
-    static constexpr double kDbPerOctave = 6.020599913279624;
-
     void Prepare(double fs) noexcept
     {
-        interval_ = static_cast<double>(kControlInterval) / math::Max(1.0, fs);
+        FeedForwardCompressor::Prepare(fs);
         Configure(0.0, 5.0, 200.0, false);
         Reset();
     }
 
     void Configure(double compression, double attackMs, double releaseMs, bool linked) noexcept
     {
-        amount_ = detail::Unit(compression);
-        linked_ = linked;
-        thresholdDb_ = detail::kZeroVuDbfs + CompressionThresholdVu(amount_);
-        slope_ = 1.0 / CompressionRatio(amount_) - 1.0;
-        attack_ = math::Exp(-interval_ / (math::Max(0.05, attackMs) * 1.0e-3));
-        release_ = math::Exp(-interval_ / (math::Max(1.0, releaseMs) * 1.0e-3));
-        slowAttack_ = math::Exp(-interval_ / 0.150);
-        slowRelease_ = math::Exp(-interval_ / (6.0 * math::Max(1.0, releaseMs) * 1.0e-3));
+        const double amount = detail::Unit(compression);
+        const double thresholdDb = detail::kZeroVuDbfs + CompressionThresholdVu(amount);
+        const double ratio = CompressionRatio(amount);
+        FeedForwardCompressor::Configure(thresholdDb, ratio, kCompressionKneeDb,
+                                         attackMs, releaseMs, 0.0, linked, amount > 0.0);
         makeupTarget_ = 0.5 * Reduction(detail::kZeroVuDbfs + 6.0);
-        makeupGlide_ = -math::Expm1(-interval_ / 0.025);
     }
-
-    void Reset() noexcept
-    {
-        peak_ = math::Double2::Splat(0.0);
-        fast_[0] = fast_[1] = slow_[0] = slow_[1] = 0.0;
-        reduction_[0] = reduction_[1] = 0.0;
-        makeupDb_ = makeupTarget_;
-        const double rest = Gain(0.0);
-        gain_ = math::Double2::Splat(rest);
-        step_ = math::Double2::Splat(0.0);
-        active_ = amount_ > 0.0;
-    }
-
-    // The static curve's gain reduction in dB (>= 0) at a level in dBFS.
-    double Reduction(double levelDb) const noexcept
-    {
-        const double d = levelDb - thresholdDb_, w = kCompressionKneeDb;
-        if (2.0 * d < -w)
-            return 0.0;
-        if (2.0 * math::Abs(d) <= w)
-            return -slope_ * (d + 0.5 * w) * (d + 0.5 * w) / (2.0 * w);
-        return -slope_ * d;
-    }
-
-    // False while the control is at 0 and the gain has settled at unity: the
-    // stage is then left out of the chain.
-    bool Active() const noexcept { return active_; }
-
-    // The larger lane's gain reduction at the last control step, dB (>= 0).
-    double GainReductionDb() const noexcept { return math::Max(reduction_[0], reduction_[1]); }
-
-    // One control step: the peak gathered since the last one sets the gain
-    // the next 16 samples ramp to.
-    void Tick() noexcept
-    {
-        double peak[2] = { peak_[0], peak_[1] };
-        peak_ = math::Double2::Splat(0.0);
-        if (linked_)
-            peak[0] = peak[1] = math::Max(peak[0], peak[1]);
-        // The make-up follows the control on a 25 ms glide, so turning the
-        // compressor up or down does not step the level.
-        makeupDb_ = detail::Approach(makeupDb_, makeupTarget_, makeupGlide_);
-        double aim[2];
-        for (int lane = 0; lane < 2; ++lane)
-        {
-            const double levelDb = kDbPerOctave * math::Log2(math::Max(peak[lane], 1.0e-10));
-            const double want = Reduction(levelDb);
-            double fast = want + (want > fast_[lane] ? attack_ : release_) * (fast_[lane] - want);
-            fast = fast < 1.0e-9 ? 0.0 : fast;
-            double slow = fast + (fast > slow_[lane] ? slowAttack_ : slowRelease_) * (slow_[lane] - fast);
-            slow = slow < 1.0e-9 ? 0.0 : slow;
-            double reduction = math::Max(fast, 0.7 * slow);
-            if (amount_ == 0.0 && reduction < 1.0e-6)
-                fast = slow = reduction = 0.0;
-            fast_[lane] = fast;
-            slow_[lane] = slow;
-            reduction_[lane] = reduction;
-            aim[lane] = Gain(reduction);
-        }
-        const math::Double2 gap = math::Double2::Of(aim[0], aim[1]) - gain_;
-        if (math::Abs(gap[0]) < 1.0e-12 && math::Abs(gap[1]) < 1.0e-12)
-        {
-            gain_ = math::Double2::Of(aim[0], aim[1]);
-            step_ = math::Double2::Splat(0.0);
-        }
-        else
-        {
-            step_ = gap * (1.0 / kControlInterval);
-        }
-        active_ = amount_ > 0.0 || makeupDb_ != 0.0 || gain_[0] != 1.0 || gain_[1] != 1.0
-               || step_[0] != 0.0 || step_[1] != 0.0;
-    }
-
-    void Process(math::Double2* io, int count) noexcept
-    {
-        for (int i = 0; i < count; ++i)
-        {
-            peak_ = math::Max(peak_, math::Abs(io[i]));
-            gain_ += step_;
-            io[i] *= gain_;
-        }
-    }
-
-private:
-    double Gain(double reductionDb) const noexcept
-    {
-        const double db = makeupDb_ - reductionDb;
-        return db == 0.0 ? 1.0 : math::Exp2(db / kDbPerOctave);
-    }
-
-    double interval_ = 16.0 / 48000.0;
-    double amount_ = 0.0;
-    bool linked_ = false;
-    bool active_ = false;
-    double thresholdDb_ = -12.0;
-    double slope_ = 0.0; // 1 / ratio - 1
-    double attack_ = 0.0, release_ = 0.0, slowAttack_ = 0.0, slowRelease_ = 0.0;
-    double makeupDb_ = 0.0;
-    double makeupTarget_ = 0.0;
-    double makeupGlide_ = 0.0125;
-    double fast_[2] = { 0.0, 0.0 };
-    double slow_[2] = { 0.0, 0.0 };
-    double reduction_[2] = { 0.0, 0.0 };
-    math::Double2 peak_ = math::Double2::Splat(0.0);
-    math::Double2 gain_ = math::Double2::Splat(1.0);
-    math::Double2 step_ = math::Double2::Splat(0.0);
 };
 
 // Pre-tape cubic oxide grain, post-tape shaped hiss, 2-band modulation noise,
@@ -709,52 +577,11 @@ struct ChannelOffsets
     double spacingDeltaM = 0.0;
 };
 
-// VU ballistics. Decibels() converts on request, so the meter costs one
-// filter step a sample.
+// Promoted to Dynamics/VuMeter.h; re-exported here for backward compatibility.
 template <typename T>
-struct VuMeterT
-{
-    detail::BiquadState<T> ballistics;
-    T      level {};
-    double calOffsetDb = 18.0;
+using VuMeterT = dynamics::VuMeterT<T>;
 
-    void Prepare(double fs1x, double zeroVuDbfs = detail::kZeroVuDbfs) noexcept
-    {
-        ballistics.Reset();
-        // [spec] The VU standard (ANSI C16.5, IEC 60268-17): 99 % of a step
-        // in 0.3 s, overshooting by 1 to 1.5 %. A 2nd-order low-pass at
-        // 2.15 Hz, Q 0.615 gives 0.300 s and 1.24 % (until 0.31.0: 1.85 Hz,
-        // Q 0.78, which reached it in 0.25 s and overshot by 7 %).
-        ballistics.c.SetLowPass(fs1x, 2.15, 0.615);
-        calOffsetDb = -zeroVuDbfs;
-        level = T {};
-    }
-
-    void Reset() noexcept
-    {
-        ballistics.Reset();
-        level = T {};
-    }
-
-    inline void Push(T x) noexcept
-    {
-        // pi / (2 * sqrt(2)) scales full-wave average rectifier to RMS for sine waves
-        level = ballistics.Process(math::Abs(x) * detail::Splat<T>(1.1107207345395915));
-    }
-
-    // dB VU, floored at -122.
-    double Decibels(int lane = 0) const noexcept
-    {
-        double value = 0.0;
-        if constexpr (std::is_same_v<T, math::Double2>)
-            value = level[lane];
-        else
-            value = (void(lane), static_cast<double>(level));
-        return math::GainToDecibels(math::Max(1.0e-7, value)) + calOffsetDb;
-    }
-};
-
-using VuMeter = VuMeterT<double>;
+using VuMeter = dynamics::VuMeter;
 
 // The dry signal for `mix`, aligned with the wet path: an integer delay and,
 // behind an IIR oversampler, a phase twin. An IIR half-band's delay rises

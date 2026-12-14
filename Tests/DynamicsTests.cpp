@@ -1,8 +1,10 @@
 // The Rack portfolio output-stage contract, originally Tests/portfolio/ToyOutputStage.cpp.
 #include "Check.h"
+#include "ProtocodusDSP/Dynamics/Compressor.h"
 #include "ProtocodusDSP/Dynamics/OutputStage.h"
 #include "ProtocodusDSP/Dynamics/SlidingMinimum.h"
 #include "ProtocodusDSP/Dynamics/StereoPeakGuard.h"
+#include "ProtocodusDSP/Dynamics/VuMeter.h"
 #include <algorithm>
 #include <functional>
 #include <limits>
@@ -443,5 +445,146 @@ int main() {
         Expect(Exact(lowFreq, lfOut, delay, static_cast<std::size_t>(1.2 * rate), lowFreq.size()),
                "true-peak + hold returns to bit-exact passthrough after silence", rate);
     }
+
+    // Promoted Dynamics/VuMeter.h: ANSI C16.5 / IEC 60268-17 step ballistics + stereo parity.
+    {
+        namespace dyn = protocodus::dsp::dynamics;
+        namespace m = protocodus::dsp::math;
+        static_assert(alignof(dyn::VuMeter) <= 8 && alignof(dyn::VuMeterPair) <= 8,
+                      "VuMeter alignment <= 8");
+
+        for (double fs : { 48000.0, 96000.0 })
+        {
+            dyn::VuMeter meter;
+            meter.Prepare(fs, -18.0);
+            CHECK(std::fabs(meter.Decibels() - (-122.0)) < 1.0e-6);
+
+            // 1 kHz sine at 0 VU (-18 dBFS RMS => peak = sqrt(2) * 10^(-18/20)).
+            const double zeroVuRms = std::pow(10.0, -18.0 / 20.0);
+            const double peakAmp = zeroVuRms * std::sqrt(2.0);
+            const int totalSamples = static_cast<int>(1.5 * fs);
+            int reach99Sample = -1;
+            double maxLevel = 0.0;
+            for (int i = 0; i < totalSamples; ++i)
+            {
+                const double x = peakAmp * std::sin(2.0 * kPi * 1000.0 * static_cast<double>(i) / fs);
+                meter.Push(x);
+                if (reach99Sample < 0 && meter.level >= 0.99 * zeroVuRms)
+                    reach99Sample = i;
+                maxLevel = std::max(maxLevel, meter.level);
+            }
+            const double riseSec = static_cast<double>(reach99Sample) / fs;
+            const double overshootPct = 100.0 * (maxLevel / zeroVuRms - 1.0);
+            CHECK(riseSec >= 0.285 && riseSec <= 0.315);
+            CHECK(overshootPct >= 0.5 && overshootPct <= 2.0);
+            CHECK(std::fabs(meter.Decibels()) < 0.05);
+
+            // Stereo VuMeterPair matches independent scalar meters bit-for-bit.
+            dyn::VuMeter mL, mR;
+            dyn::VuMeterPair mPair;
+            mL.Prepare(fs);
+            mR.Prepare(fs);
+            mPair.Prepare(fs);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const double xl = peakAmp * std::sin(2.0 * kPi * 440.0 * static_cast<double>(i) / fs);
+                const double xr = 0.5 * peakAmp * std::cos(2.0 * kPi * 880.0 * static_cast<double>(i) / fs);
+                mL.Push(xl);
+                mR.Push(xr);
+                mPair.Push(m::Double2::Of(xl, xr));
+            }
+            CHECK(std::fabs(mPair.Decibels(0) - mL.Decibels()) < 1.0e-9);
+            CHECK(std::fabs(mPair.Decibels(1) - mR.Decibels()) < 1.0e-9);
+            mPair.Reset();
+            CHECK(std::fabs(mPair.Decibels(0) - (-122.0)) < 1.0e-6);
+        }
+    }
+
+    // Promoted Dynamics/Compressor.h: Giannoulis-Massberg-Reiss soft-knee curve,
+    // programme-dependent dual release, stereo linking, and unity bypass.
+    {
+        namespace dyn = protocodus::dsp::dynamics;
+        namespace m = protocodus::dsp::math;
+        static_assert(alignof(dyn::FeedForwardCompressor) <= 8, "FeedForwardCompressor alignment <= 8");
+
+        dyn::FeedForwardCompressor comp;
+        comp.Prepare(48000.0);
+        CHECK(!comp.Active());
+        comp.Configure(-18.0, 4.0, 12.0, 2.0, 80.0, 0.0, true, true);
+        comp.Reset();
+        CHECK(comp.Active());
+
+        // Static curve against closed-form formula across all three regions.
+        CHECK(comp.Reduction(-30.0) == 0.0);
+        CHECK(comp.Reduction(-24.0) == 0.0);
+        const double kneeMid = comp.Reduction(-18.0); // d = 0 => (1 - 1/4) * 36 / 24 = 1.125 dB
+        CHECK(std::fabs(kneeMid - 1.125) < 1.0e-12);
+        const double above = comp.Reduction(-6.0);    // d = 12 => (1 - 1/4) * 12 = 9.0 dB
+        CHECK(std::fabs(above - 9.0) < 1.0e-12);
+
+        // Hard-knee (kneeDb = 0).
+        comp.Configure(-12.0, 4.0, 0.0, 2.0, 80.0, 0.0, true, true);
+        CHECK(comp.Reduction(-12.5) == 0.0);
+        CHECK(std::fabs(comp.Reduction(-8.0) - 3.0) < 1.0e-12);
+
+        // Programme-dependent release: sustained burst recovers slower than short transient.
+        auto measureRemainingAfter = [](int burstSteps, int releaseSteps) {
+            dyn::FeedForwardCompressor c;
+            c.Prepare(48000.0);
+            c.Configure(-24.0, 4.0, 6.0, 1.0, 60.0, 0.0, true, true);
+            c.Reset();
+            m::Double2 block[dyn::FeedForwardCompressor::kControlInterval];
+            for (int step = 0; step < burstSteps; ++step)
+            {
+                for (auto& s : block) s = m::Double2::Splat(0.5);
+                c.Process(block, dyn::FeedForwardCompressor::kControlInterval);
+                c.Tick();
+            }
+            for (int step = 0; step < releaseSteps; ++step)
+            {
+                for (auto& s : block) s = m::Double2::Splat(0.0);
+                c.Process(block, dyn::FeedForwardCompressor::kControlInterval);
+                c.Tick();
+            }
+            return c.GainReductionDb();
+        };
+        const double afterShort = measureRemainingAfter(30, 300);   // 10 ms burst, 100 ms release
+        const double afterLong = measureRemainingAfter(1500, 300);  // 500 ms burst, 100 ms release
+        CHECK(afterLong > afterShort + 1.0);
+
+        // Stereo link vs unlinked behavior.
+        dyn::FeedForwardCompressor linked, unlinked;
+        linked.Prepare(48000.0);
+        unlinked.Prepare(48000.0);
+        linked.Configure(-24.0, 4.0, 6.0, 1.0, 50.0, 0.0, true, true);
+        unlinked.Configure(-24.0, 4.0, 6.0, 1.0, 50.0, 0.0, false, true);
+        linked.Reset();
+        unlinked.Reset();
+        m::Double2 blkL[dyn::FeedForwardCompressor::kControlInterval];
+        m::Double2 blkU[dyn::FeedForwardCompressor::kControlInterval];
+        for (int step = 0; step < 60; ++step)
+        {
+            for (int i = 0; i < dyn::FeedForwardCompressor::kControlInterval; ++i)
+                blkL[i] = blkU[i] = m::Double2::Of(0.5, 0.01);
+            linked.Process(blkL, dyn::FeedForwardCompressor::kControlInterval);
+            linked.Tick();
+            unlinked.Process(blkU, dyn::FeedForwardCompressor::kControlInterval);
+            unlinked.Tick();
+        }
+        // Linked attenuates quiet right lane along with left; unlinked leaves quiet right lane at unity.
+        CHECK(blkL[0][1] < 0.005);
+        CHECK(std::fabs(blkU[0][1] - 0.01) < 1.0e-6);
+
+        // Disabling settles cleanly back to inactive unity bypass (slowRelease = 6 * 50 ms = 300 ms).
+        linked.Configure(-24.0, 1.0, 6.0, 1.0, 50.0, 0.0, true, false);
+        for (int step = 0; step < 18000; ++step)
+        {
+            for (auto& s : blkL) s = m::Double2::Splat(0.0);
+            linked.Process(blkL, dyn::FeedForwardCompressor::kControlInterval);
+            linked.Tick();
+        }
+        CHECK(!linked.Active());
+    }
+
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Dynamics");
 }

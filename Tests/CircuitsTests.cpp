@@ -7,6 +7,7 @@
 #include "ProtocodusDSP/Circuits/LinearCircuit.h"
 #include "ProtocodusDSP/Circuits/PiezoSaddle.h"
 #include "ProtocodusDSP/Circuits/StateSpaceCircuit.h"
+#include "ProtocodusDSP/Circuits/Transformer.h"
 #include "PiezoPreampTestAccess.h"
 
 #include <array>
@@ -695,6 +696,136 @@ void PartialReadyKeepsLazyDiagnosticOutputExact()
     }
 }
 
+void TransformerCoreAndHysteresisChecks()
+{
+    namespace cir = protocodus::dsp::circuits;
+    namespace m = protocodus::dsp::math;
+    static_assert(alignof(cir::Langevin) <= 8, "Langevin alignment <= 8");
+    static_assert(alignof(cir::HysteresisPair) <= 8, "HysteresisPair alignment <= 8");
+    static_assert(alignof(cir::IronPair) <= 8, "IronPair alignment <= 8");
+
+    // 1. Langevin L, L', L'' against independent closed-form coth(q) - 1/q and odd/even symmetries.
+    for (double q : { 1.0e-9, 0.05, 0.5, 1.5, 1.99, 2.01, 5.0, 20.0, 400.0 })
+    {
+        m::Double2 l {}, d1 {}, d2 {};
+        cir::Langevin::Evaluate(m::Double2::Of(q, -q), l, d1, d2);
+        CHECK(std::fabs(l[0] + l[1]) < 1.0e-13);
+        CHECK(std::fabs(d1[0] - d1[1]) < 1.0e-13);
+        CHECK(std::fabs(d2[0] + d2[1]) < 1.0e-11);
+        if (q >= 0.05 && q <= 20.0)
+        {
+            const double sh = std::sinh(q);
+            const double ch = std::cosh(q);
+            const double cth = ch / sh;
+            const double refL = cth - 1.0 / q;
+            const double refD1 = 1.0 / (q * q) - 1.0 / (sh * sh);
+            const double refD2 = 2.0 * ch / (sh * sh * sh) - 2.0 / (q * q * q);
+            CHECK(std::fabs(l[0] - refL) < 1.0e-12);
+            CHECK(std::fabs(d1[0] - refD1) < 1.0e-11);
+            CHECK(std::fabs(d2[0] - refD2) < 1.0e-10);
+        }
+        else if (q > 100.0)
+        {
+            CHECK(std::fabs(l[0] - (1.0 - 1.0 / q)) < 1.0e-14);
+            CHECK(std::fabs(d1[0] - 1.0 / (q * q)) < 1.0e-14);
+        }
+    }
+
+    // 2. HysteresisPair: odd symmetry, zero rest, lane independence, bounded magnetization across solvers.
+    const cir::HysteresisCoreSpec core {};
+    for (cir::HysteresisSolver s : { cir::HysteresisSolver::Rk2, cir::HysteresisSolver::Rk4,
+                                     cir::HysteresisSolver::Nr4, cir::HysteresisSolver::Nr8 })
+    {
+        cir::HysteresisPair pPos, pNeg, pIndep;
+        pPos.solver = pNeg.solver = pIndep.solver = s;
+        pPos.Configure(core, 0.0, 0.0);
+        pNeg.Configure(core, 0.0, 0.0);
+        pIndep.Configure(core, 0.0, 0.0);
+        pPos.Reset();
+        pNeg.Reset();
+        pIndep.Reset();
+
+        const m::Double2 zeroOut = pPos.Process(m::Double2::Splat(0.0));
+        CHECK(zeroOut[0] == 0.0 && zeroOut[1] == 0.0);
+
+        for (int n = 0; n < 512; ++n)
+        {
+            const double x0 = 0.6 * std::sin(2.0 * 3.14159265358979323846 * 400.0 * n / 192000.0);
+            const double x1 = 0.9 * std::cos(2.0 * 3.14159265358979323846 * 900.0 * n / 192000.0);
+            const m::Double2 yPos = pPos.Process(m::Double2::Of(x0, x1));
+            const m::Double2 yNeg = pNeg.Process(m::Double2::Of(-x0, -x1));
+            const m::Double2 yInd = pIndep.Process(m::Double2::Of(x0, 0.0));
+            CHECK(std::isfinite(yPos[0]) && std::isfinite(yPos[1]));
+            CHECK(std::fabs(yPos[0]) <= 1.25 * core.saturationMs + 1.0e-12);
+            CHECK(std::fabs(yPos[0] + yNeg[0]) < 1.0e-11);
+            CHECK(std::fabs(yPos[1] + yNeg[1]) < 1.0e-11);
+            CHECK(std::fabs(yPos[0] - yInd[0]) < 1.0e-12);
+        }
+    }
+
+    // 3. IronPair: exact zero at rest, small-signal HPF corner, odd vs even harmonics, ProcessBlock parity.
+    const cir::IronSpec symSpec { true, 10.0, 12.0, 1.0 / 3.0, 0.0, 0.0, 0.0 };
+    const cir::IronSpec asymSpec { true, 10.0, 12.0, 1.0 / 3.0, 0.08, 0.0, 0.0 };
+    cir::IronPair ironSym, ironAsym, ironBlk;
+    ironSym.Configure(symSpec, 48000.0, 0.0, 3);
+    ironAsym.Configure(asymSpec, 48000.0, 0.0, 3);
+    ironBlk.Configure(symSpec, 48000.0, 0.0, 3);
+    ironSym.Reset();
+    ironAsym.Reset();
+    ironBlk.Reset();
+
+    const m::Double2 rest = ironSym.Process(m::Double2::Splat(0.0));
+    CHECK(rest[0] == 0.0 && rest[1] == 0.0 && ironSym.FluxMagnitude() == 0.0);
+
+    // Measure 2nd & 3rd harmonic at 30 Hz driven near knee, and verify ProcessBlock parity.
+    constexpr int kN = 16000; // 10 full cycles of 30 Hz at 48 kHz
+    std::array<m::Double2, 256> blk {};
+    std::array<m::Double2, 256> ref {};
+    double symH2Re = 0.0, symH2Im = 0.0, symH3Re = 0.0, symH3Im = 0.0;
+    double asymH2Re = 0.0, asymH2Im = 0.0;
+    double peakFlux = 0.0;
+    double maxBlkDiff = 0.0;
+    for (int i = 0; i < kN; i += 256)
+    {
+        const int count = (i + 256 <= kN) ? 256 : (kN - i);
+        for (int j = 0; j < count; ++j)
+        {
+            const int n = i + j;
+            const double amp = 0.5;
+            const double x = amp * std::sin(2.0 * 3.14159265358979323846 * 30.0 * n / 48000.0);
+            blk[static_cast<std::size_t>(j)] = m::Double2::Splat(x);
+            const m::Double2 ys = ironSym.Process(m::Double2::Splat(x));
+            ref[static_cast<std::size_t>(j)] = ys;
+            const m::Double2 ya = ironAsym.Process(m::Double2::Splat(x));
+            if (n >= kN / 2)
+            {
+                const double w2 = 2.0 * 3.14159265358979323846 * 60.0 * n / 48000.0;
+                const double w3 = 2.0 * 3.14159265358979323846 * 90.0 * n / 48000.0;
+                symH2Re += ys[0] * std::cos(w2);
+                symH2Im += ys[0] * std::sin(w2);
+                symH3Re += ys[0] * std::cos(w3);
+                symH3Im += ys[0] * std::sin(w3);
+                asymH2Re += ya[0] * std::cos(w2);
+                asymH2Im += ya[0] * std::sin(w2);
+            }
+        }
+        ironBlk.ProcessBlock(blk.data(), count, peakFlux);
+        for (int j = 0; j < count; ++j)
+        {
+            maxBlkDiff = std::fmax(maxBlkDiff, std::fabs(blk[static_cast<std::size_t>(j)][0] - ref[static_cast<std::size_t>(j)][0]));
+            maxBlkDiff = std::fmax(maxBlkDiff, std::fabs(blk[static_cast<std::size_t>(j)][1] - ref[static_cast<std::size_t>(j)][1]));
+        }
+    }
+    CHECK(maxBlkDiff < 1.0e-12);
+    const double symH2 = std::hypot(symH2Re, symH2Im) / (kN / 4.0);
+    const double symH3 = std::hypot(symH3Re, symH3Im) / (kN / 4.0);
+    const double asymH2 = std::hypot(asymH2Re, asymH2Im) / (kN / 4.0);
+    CHECK(symH2 < 1.0e-6);       // Symmetric core cancels even harmonics
+    CHECK(symH3 > 1.0e-4);       // Cubic magnetisation produces 3rd harmonic
+    CHECK(asymH2 > 1.0e-4);      // Standing offset u0 produces 2nd harmonic
+    CHECK(peakFlux > 0.1);
+}
+
 } // namespace
 
 int main()
@@ -717,5 +848,6 @@ int main()
     GatedPiezoPreampQuietGateAndParity();
     DirtyGuardSkipsRedundantDiscretise();
     PartialReadyKeepsLazyDiagnosticOutputExact();
+    TransformerCoreAndHysteresisChecks();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Circuits");
 }

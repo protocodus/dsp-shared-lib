@@ -1,0 +1,170 @@
+#pragma once
+
+// Feed-forward log-domain compressor with soft knee (Giannoulis, Massberg,
+// Reiss, "Digital dynamic range compressor design", JAES 60(6), 2012) and
+// programme-dependent dual-stage release.
+//
+// The gain computer runs at a control interval of 16 samples on the peak of
+// the preceding 16 samples (lanes independent or stereo-linked), ramping the
+// linear gain across the next 16 samples:
+//
+//   static curve (threshold T, ratio R, knee W):
+//       2 (x - T) < -W     reduction = 0
+//       2 |x - T| <= W     reduction = (1 - 1/R) (x - T + W/2)^2 / (2 W)
+//       otherwise          reduction = (1 - 1/R) (x - T)
+//   fast = one-pole of wanted reduction, attack and release as configured
+//   slow = one-pole of fast, attack 150 ms, release 6 x fast release
+//   GR   = Max(fast, 0.7 * slow)
+//   gain = 10^((makeup - GR) / 20)
+//
+// Promoted from Tape/TapeMachine.h::TapeCompressor.
+
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
+
+namespace protocodus::dsp::dynamics {
+
+class FeedForwardCompressor
+{
+public:
+    static constexpr int kControlInterval = 16;
+    static constexpr double kDbPerOctave = 6.020599913279624;
+
+    void Prepare(double fs) noexcept
+    {
+        interval_ = static_cast<double>(kControlInterval) / math::Max(1.0, fs);
+        Configure(-12.0, 1.0, 12.0, 5.0, 200.0, 0.0, false, false);
+        Reset();
+    }
+
+    // Configure explicit static curve, ballistics, and make-up gain.
+    // Set enabled = false (or ratio <= 1.0) to ramp cleanly back to unity bypass.
+    void Configure(double thresholdDb, double ratio, double kneeDb,
+                   double attackMs, double releaseMs, double makeupDb,
+                   bool linked, bool enabled = true) noexcept
+    {
+        const double safeRatio = math::Max(1.0, ratio);
+        enabled_ = enabled && (safeRatio > 1.0 || makeupDb != 0.0);
+        linked_ = linked;
+        thresholdDb_ = thresholdDb;
+        kneeDb_ = math::Max(0.0, kneeDb);
+        slope_ = 1.0 / safeRatio - 1.0;
+        attack_ = math::Exp(-interval_ / (math::Max(0.05, attackMs) * 1.0e-3));
+        release_ = math::Exp(-interval_ / (math::Max(1.0, releaseMs) * 1.0e-3));
+        slowAttack_ = math::Exp(-interval_ / 0.150);
+        slowRelease_ = math::Exp(-interval_ / (6.0 * math::Max(1.0, releaseMs) * 1.0e-3));
+        makeupTarget_ = makeupDb;
+        makeupGlide_ = -math::Expm1(-interval_ / 0.025);
+    }
+
+    void Reset() noexcept
+    {
+        peak_ = math::Double2::Splat(0.0);
+        fast_[0] = fast_[1] = slow_[0] = slow_[1] = 0.0;
+        reduction_[0] = reduction_[1] = 0.0;
+        makeupDb_ = makeupTarget_;
+        const double rest = Gain(0.0);
+        gain_ = math::Double2::Splat(rest);
+        step_ = math::Double2::Splat(0.0);
+        active_ = enabled_ || makeupDb_ != 0.0;
+    }
+
+    // Static curve gain reduction in dB (>= 0) at a level in dBFS.
+    double Reduction(double levelDb) const noexcept
+    {
+        const double d = levelDb - thresholdDb_;
+        const double w = kneeDb_;
+        if (w <= 0.0)
+            return d > 0.0 ? -slope_ * d : 0.0;
+        if (2.0 * d < -w)
+            return 0.0;
+        if (2.0 * math::Abs(d) <= w)
+            return -slope_ * (d + 0.5 * w) * (d + 0.5 * w) / (2.0 * w);
+        return -slope_ * d;
+    }
+
+    // False once disabled and gain has settled at unity.
+    bool Active() const noexcept { return active_; }
+
+    // Largest lane gain reduction at the last control step, dB (>= 0).
+    double GainReductionDb() const noexcept { return math::Max(reduction_[0], reduction_[1]); }
+
+    // One control step: peak gathered since the previous step sets the gain
+    // ramped over the next kControlInterval samples.
+    void Tick() noexcept
+    {
+        double peak[2] = { peak_[0], peak_[1] };
+        peak_ = math::Double2::Splat(0.0);
+        if (linked_)
+            peak[0] = peak[1] = math::Max(peak[0], peak[1]);
+        const double nextMakeup = makeupDb_ + makeupGlide_ * (makeupTarget_ - makeupDb_);
+        makeupDb_ = math::Abs(makeupTarget_ - nextMakeup) < 1.0e-9 ? makeupTarget_ : nextMakeup;
+        double aim[2];
+        for (int lane = 0; lane < 2; ++lane)
+        {
+            const double levelDb = kDbPerOctave * math::Log2(math::Max(peak[lane], 1.0e-10));
+            const double want = Reduction(levelDb);
+            double fast = want + (want > fast_[lane] ? attack_ : release_) * (fast_[lane] - want);
+            fast = fast < 1.0e-9 ? 0.0 : fast;
+            double slow = fast + (fast > slow_[lane] ? slowAttack_ : slowRelease_) * (slow_[lane] - fast);
+            slow = slow < 1.0e-9 ? 0.0 : slow;
+            double reduction = math::Max(fast, 0.7 * slow);
+            if (!enabled_ && reduction < 1.0e-6)
+                fast = slow = reduction = 0.0;
+            fast_[lane] = fast;
+            slow_[lane] = slow;
+            reduction_[lane] = reduction;
+            aim[lane] = Gain(reduction);
+        }
+        const math::Double2 gap = math::Double2::Of(aim[0], aim[1]) - gain_;
+        if (math::Abs(gap[0]) < 1.0e-12 && math::Abs(gap[1]) < 1.0e-12)
+        {
+            gain_ = math::Double2::Of(aim[0], aim[1]);
+            step_ = math::Double2::Splat(0.0);
+        }
+        else
+        {
+            step_ = gap * (1.0 / kControlInterval);
+        }
+        active_ = enabled_ || makeupDb_ != 0.0 || gain_[0] != 1.0 || gain_[1] != 1.0
+               || step_[0] != 0.0 || step_[1] != 0.0;
+    }
+
+    void Process(math::Double2* io, int count) noexcept
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            peak_ = math::Max(peak_, math::Abs(io[i]));
+            gain_ += step_;
+            io[i] *= gain_;
+        }
+    }
+
+protected:
+    double Gain(double reductionDb) const noexcept
+    {
+        const double db = makeupDb_ - reductionDb;
+        return db == 0.0 ? 1.0 : math::Exp2(db / kDbPerOctave);
+    }
+
+    double interval_ = 16.0 / 48000.0;
+    bool enabled_ = false;
+    bool linked_ = false;
+    bool active_ = false;
+    double thresholdDb_ = -12.0;
+    double kneeDb_ = 12.0;
+    double slope_ = 0.0; // 1 / ratio - 1
+    double attack_ = 0.0, release_ = 0.0, slowAttack_ = 0.0, slowRelease_ = 0.0;
+    double makeupDb_ = 0.0;
+    double makeupTarget_ = 0.0;
+    double makeupGlide_ = 0.0125;
+    double fast_[2] = { 0.0, 0.0 };
+    double slow_[2] = { 0.0, 0.0 };
+    double reduction_[2] = { 0.0, 0.0 };
+    math::Double2 peak_ = math::Double2::Splat(0.0);
+    math::Double2 gain_ = math::Double2::Splat(1.0);
+    math::Double2 step_ = math::Double2::Splat(0.0);
+};
+
+} // namespace protocodus::dsp::dynamics

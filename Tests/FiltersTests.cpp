@@ -5014,5 +5014,84 @@ int main()
         CHECK(pairLp.z1[0] == 0.0 && pairLp.z1[1] == 0.0);
     }
 
+    // Step 1.2c: Promoted Filters/DelayLine.h::LazyRing and TransportDelay.
+    {
+        static_assert(alignof(filters::LazyRing<double, 64>) <= 8, "LazyRing alignment <= 8");
+        static_assert(alignof(filters::TransportDelay) <= 8, "TransportDelay alignment <= 8");
+
+        // LazyRing O(1) reset, unread zero taps, contiguous and wrapped Window().
+        filters::LazyRing<double, 16> ring;
+        for (int i = 1; i <= 40; ++i)
+            ring.Write(static_cast<double>(i));
+        CHECK(ring.Filled() == 16);
+        CHECK(ring.Tap(0) == 40.0 && ring.Tap(15) == 25.0);
+        ring.Reset();
+        CHECK(ring.Filled() == 0);
+        CHECK(ring.Tap(0) == 0.0 && ring.Tap(5) == 0.0);
+        for (int i = 1; i <= 6; ++i)
+            ring.Write(static_cast<double>(i * 10));
+        CHECK(ring.Tap(0) == 60.0 && ring.Tap(5) == 10.0 && ring.Tap(6) == 0.0);
+        double scratch[8] {};
+        const double* win = ring.Window(7, 8, scratch);
+        CHECK(win[0] == 0.0 && win[1] == 0.0 && win[2] == 10.0 && win[7] == 60.0);
+
+        // TransportDelay integer passthrough and fractional Hermite / Kaiser-16 / Kaiser-32 accuracy.
+        auto delay = std::make_unique<filters::TransportDelay>();
+        delay->Prepare(48000.0);
+        const int base = delay->LatencySamples();
+        CHECK(base == 100);
+        for (int n = 0; n < 300; ++n)
+        {
+            const math::Double2 in = math::Double2::Of(static_cast<double>(n + 1), -static_cast<double>(n + 1));
+            const math::Double2 out = delay->ProcessInteger(in);
+            if (n < base)
+                CHECK(out[0] == 0.0 && out[1] == 0.0);
+            else
+                CHECK(out[0] == static_cast<double>(n - base + 1) && out[1] == -static_cast<double>(n - base + 1));
+        }
+
+        // Fractional sine delay fidelity at 12 kHz (0.25 fs) for 4, 16, and 32 taps + NaN delay safety:
+        // Hermite droops significantly at 0.25 fs, whereas 16-tap (beta 6, ~63 dB) and
+        // 32-tap (beta 8, ~81 dB) Kaiser sinc stay flat across the audio band.
+        const double w = 2.0 * 3.14159265358979323846 * 12000.0 / 48000.0;
+        const double dL = static_cast<double>(base) + 0.37;
+        const double dR = static_cast<double>(base) - 12.63;
+        double errByTaps[3] {};
+        int tapIdx = 0;
+        for (int taps : { 4, 16, 32 })
+        {
+            delay->Reset();
+            delay->SetInterpolatorTaps(taps);
+            CHECK(delay->InterpolatorTaps() == taps);
+            double errSq = 0.0;
+            constexpr int kTotal = 600;
+            constexpr int kStart = 200;
+            for (int n = 0; n < kTotal; ++n)
+            {
+                const math::Double2 in = math::Double2::Of(std::sin(w * n), std::cos(w * n));
+                const math::Double2 out = delay->Process(in, math::Double2::Of(dL, dR));
+                if (n >= kStart)
+                {
+                    const double e0 = out[0] - std::sin(w * (n - dL));
+                    const double e1 = out[1] - std::cos(w * (n - dR));
+                    errSq += e0 * e0 + e1 * e1;
+                }
+            }
+            const double rmsErr = std::sqrt(errSq / (2.0 * (kTotal - kStart)));
+            errByTaps[tapIdx++] = rmsErr;
+            if (taps == 4)
+                CHECK(rmsErr < 0.15);
+            else if (taps == 16)
+                CHECK(rmsErr < 1.0e-3);
+            else
+                CHECK(rmsErr < 1.0e-4);
+        }
+        CHECK(errByTaps[1] < errByTaps[0] * 0.05);
+        CHECK(errByTaps[2] < errByTaps[1] * 0.25);
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const math::Double2 safeNan = delay->Process(math::Double2::Splat(0.25), math::Double2::Of(nan, -10.0));
+        CHECK(std::isfinite(safeNan[0]) && std::isfinite(safeNan[1]));
+    }
+
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");
 }

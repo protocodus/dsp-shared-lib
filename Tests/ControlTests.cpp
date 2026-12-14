@@ -5,6 +5,7 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Control/ControlCurve.h"
+#include "ProtocodusDSP/Control/Drift.h"
 #include "ProtocodusDSP/Control/Smoother.h"
 
 #include <algorithm>
@@ -24,6 +25,13 @@ void CheckAlignment()
     static_assert(alignof(control::TriangularSmoother<>) <= 8, "TriangularSmoother alignment > 8");
     static_assert(alignof(control::QuinticGlide) <= 8, "QuinticGlide alignment > 8");
     static_assert(alignof(control::PendingCrossfader<double>) <= 8, "PendingCrossfader alignment > 8");
+    static_assert(alignof(control::OuProcess) <= 8, "OuProcess alignment > 8");
+    static_assert(alignof(control::LeakyIntegral) <= 8, "LeakyIntegral alignment > 8");
+    static_assert(alignof(control::UnitDrift2) <= 8, "UnitDrift2 alignment > 8");
+    static_assert(alignof(control::PhysiologicalTremor) <= 8, "PhysiologicalTremor alignment > 8");
+    static_assert(alignof(control::Wander) <= 8, "Wander alignment > 8");
+    static_assert(alignof(control::WanderPair) <= 8, "WanderPair alignment > 8");
+    static_assert(alignof(control::CubicSplineDrift) <= 8, "CubicSplineDrift alignment > 8");
 }
 
 void CheckLinearRamp()
@@ -433,6 +441,174 @@ void CheckControlCurves()
     }
 }
 
+void CheckDriftSuite()
+{
+    // 1. OuProcess & LeakyIntegral: stationary RMS matches analytical predictions.
+    {
+        control::OuProcess ou;
+        control::LeakyIntegral leak;
+        const double dt = 16.0 / 48000.0;
+        const double sigma = 0.02;
+        ou.Prepare(dt, 4.0);
+        leak.Prepare(dt, 0.5);
+        math::Random rng(0x123456789abcdef0ull);
+        double ouSq = 0.0, leakSq = 0.0;
+        constexpr int kWarm = 10000;
+        constexpr int kMeas = 120000;
+        for (int i = 0; i < kWarm + kMeas; ++i)
+        {
+            const double e = ou.Next(sigma, rng);
+            const double d = leak.Next(e);
+            if (i >= kWarm)
+            {
+                ouSq += e * e;
+                leakSq += d * d;
+            }
+        }
+        const double ouRms = std::sqrt(ouSq / kMeas);
+        const double leakRms = std::sqrt(leakSq / kMeas);
+        const double expectedLeak = leak.StationarySigma(sigma, ou.tau);
+        CHECK(std::fabs(ouRms / sigma - 1.0) < 0.12);
+        CHECK(std::fabs(leakRms / expectedLeak - 1.0) < 0.20);
+        ou.Reset();
+        leak.Reset();
+        CHECK(ou.value == 0.0 && leak.value == 0.0);
+    }
+
+    // 2. UnitDrift2 & PhysiologicalTremor: unit RMS for unit-variance white input + clamping.
+    {
+        control::UnitDrift2 drift;
+        control::PhysiologicalTremor tremor;
+        drift.Prepare(0.65, 200.0);
+        tremor.Prepare(6.5, 3.5, 200.0);
+        math::Random rng(0x6c696665u);
+        double dSq = 0.0, tSq = 0.0, tMean = 0.0;
+        constexpr int kWarm = 5000;
+        constexpr int kMeas = 150000;
+        const double sqrt3 = std::sqrt(3.0);
+        for (int i = 0; i < kWarm + kMeas; ++i)
+        {
+            const double draw = sqrt3 * rng.Bipolar(); // exact unit variance
+            const double d = drift.Process(draw, 0.0);
+            const double t = tremor.Process(draw, 0.0);
+            if (i >= kWarm)
+            {
+                dSq += d * d;
+                tSq += t * t;
+                tMean += t;
+            }
+        }
+        CHECK(std::fabs(std::sqrt(dSq / kMeas) - 1.0) < 0.12);
+        CHECK(std::fabs(std::sqrt(tSq / kMeas) - 1.0) < 0.10);
+        CHECK(std::fabs(tMean / kMeas) < 0.02);
+
+        // Symmetric clamp guarantee.
+        drift.Reset();
+        tremor.Reset();
+        for (int i = 0; i < 4000; ++i)
+        {
+            const double draw = 10.0 * rng.Bipolar();
+            const double d = drift.Process(draw, 1.5);
+            const double t = tremor.Process(draw, 1.5);
+            CHECK(d >= -1.5 && d <= 1.5);
+            CHECK(t >= -1.5 && t <= 1.5);
+        }
+    }
+
+    // 3. Wander & WanderPair: exact bit-for-bit lane parity and Reset() determinism.
+    {
+        control::Wander w0, w1;
+        control::WanderPair wp;
+        w0.Init(0x13579bdfu, 17, 0.04);
+        w1.Init(0x2468ace0u, 29, 0.025);
+        wp.Init(0x13579bdfu, 17, 0.04, 0x2468ace0u, 29, 0.025);
+        std::vector<math::Double2> firstRun;
+        firstRun.reserve(2000);
+        for (int i = 0; i < 2000; ++i)
+        {
+            const double s0 = w0.Next();
+            const double s1 = w1.Next();
+            const math::Double2 p = wp.Next();
+            CHECK(std::fabs(p[0] - s0) < 1.0e-14);
+            CHECK(std::fabs(p[1] - s1) < 1.0e-14);
+            CHECK(p[0] >= -2.0 && p[0] <= 2.0 && p[1] >= -2.0 && p[1] <= 2.0);
+            firstRun.push_back(p);
+        }
+        wp.Reset();
+        for (int i = 0; i < 2000; ++i)
+        {
+            const math::Double2 p = wp.Next();
+            CHECK(p[0] == firstRun[static_cast<std::size_t>(i)][0]);
+            CHECK(p[1] == firstRun[static_cast<std::size_t>(i)][1]);
+        }
+    }
+
+    // 4. CubicSplineDrift: convex-hull non-overshoot [-1, 1], C^2 continuity, block-size invariance.
+    {
+        control::CubicSplineDrift a(48000.0);
+        control::CubicSplineDrift b(48000.0);
+        a.Reset(99u);
+        b.Reset(99u);
+        a.SetRate(2.0);
+        b.SetRate(2.0);
+
+        // SetSeed with same seed is exact no-op; Value() is const and repeatable.
+        const auto v0 = a.Value();
+        a.SetSeed(99u);
+        CHECK(a.Value() == v0);
+
+        // Block-size invariance across irregular chunks + strict [-1, 1] bounds + C^2 smoothness.
+        const std::size_t chunks[] = { 1, 7, 13, 64, 257, 1000, 3001 };
+        std::size_t totalFrames = 0;
+        double prev = static_cast<double>(a.Value()[0]);
+        double prevSlope = 0.0;
+        bool havePrevSlope = false;
+        double maxSecondDiff = 0.0;
+        for (int rep = 0; rep < 30; ++rep)
+        {
+            if (rep == 10)
+            {
+                a.SetRate(0.5);
+                b.SetRate(0.5);
+            }
+            if (rep == 20)
+            {
+                a.SetRate(std::numeric_limits<double>::quiet_NaN()); // falls back to 0.2 Hz
+                b.SetRate(0.2);
+            }
+            for (std::size_t chunk : chunks)
+            {
+                a.Advance(chunk);
+                for (std::size_t f = 0; f < chunk; ++f)
+                {
+                    b.Advance(1);
+                    const auto vb = b.Value();
+                    for (float axis : vb)
+                        CHECK(axis >= -1.0f && axis <= 1.0f && std::isfinite(axis));
+                    const double cur = static_cast<double>(vb[0]);
+                    const double slope = cur - prev;
+                    if (havePrevSlope)
+                        maxSecondDiff = std::fmax(maxSecondDiff, std::fabs(slope - prevSlope));
+                    prevSlope = slope;
+                    prev = cur;
+                    havePrevSlope = true;
+                }
+                const auto va = a.Value();
+                const auto vb = b.Value();
+                for (std::size_t s = 0; s < 3; ++s)
+                    CHECK(va[s] == vb[s]);
+                totalFrames += chunk;
+            }
+        }
+        CHECK(totalFrames > 100000);
+        CHECK(maxSecondDiff < 1.0e-5); // smooth C^2 trajectory across many wraps
+
+        // Reset reproduces initial values exactly.
+        a.Reset(99u);
+        CHECK(a.Value() == v0);
+    }
+}
+
 } // namespace
 
 int main()
@@ -447,5 +623,6 @@ int main()
     CheckLiveChanges();
     CheckPendingCrossfader();
     CheckControlCurves();
+    CheckDriftSuite();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Control");
 }

@@ -16,6 +16,7 @@
 // process and its integral", Phys. Rev. E 54 (1996), for the random
 // modulators; Wallace (TapeLoss.h) for the spacing law a dropout follows.
 
+#include "ProtocodusDSP/Control/Drift.h"
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Filters/DelayLine.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
@@ -58,123 +59,14 @@ struct QuadratureOsc
     }
 };
 
-// An Ornstein-Uhlenbeck process stepped by a fixed interval T with
-// Gillespie's exact update, so its statistics do not depend on the interval:
-//
-//   e <- e exp(-T / tau) + sigma sqrt(1 - exp(-2 T / tau)) N(0, 1)
-//
-// Its stationary deviation is sigma and its correlation time tau = 1 /
-// (2 pi cornerHz).
-struct OuProcess
-{
-    double value = 0.0;
-    double decay = 0.0;
-    double diffusion = 1.0;
-    double tau = 1.0;
-
-    void Prepare(double intervalSeconds, double cornerHz) noexcept
-    {
-        tau = 1.0 / (math::kTwoPi * math::Max(1.0e-3, cornerHz));
-        decay = math::Exp(-intervalSeconds / tau);
-        diffusion = math::Sqrt(-math::Expm1(-2.0 * intervalSeconds / tau));
-    }
-
-    void Reset() noexcept { value = 0.0; }
-
-    double Next(double sigma, math::Random& rng) noexcept
-    {
-        value = math::FlushTiny(value * decay + sigma * diffusion * rng.Gaussian(), 1.0e-30);
-        return value;
-    }
-};
-
-// The leaky integral of a speed deviation, which is its time displacement:
-//
-//   d <- d exp(-T / T_l) + T_l (1 - exp(-T / T_l)) e
-//
-// The leak keeps the random walk bounded. Driven by an OuProcess of
-// deviation sigma and correlation time tau, its stationary deviation is
-// sigma T_l sqrt(tau / (tau + T_l)), which sets the excursion budget.
-struct LeakyIntegral
-{
-    double value = 0.0;
-    double decay = 0.0;
-    double gain = 0.0;
-    double leakSeconds = 1.0;
-
-    void Prepare(double intervalSeconds, double leakCornerHz) noexcept
-    {
-        leakSeconds = 1.0 / (math::kTwoPi * math::Max(1.0e-3, leakCornerHz));
-        decay = math::Exp(-intervalSeconds / leakSeconds);
-        gain = -leakSeconds * math::Expm1(-intervalSeconds / leakSeconds);
-    }
-
-    void Reset() noexcept { value = 0.0; }
-
-    double Next(double e) noexcept
-    {
-        value = math::FlushTiny(value * decay + gain * e, 1.0e-30);
-        return value;
-    }
-
-    double StationarySigma(double sigma, double tau) const noexcept
-    {
-        return sigma * leakSeconds * math::Sqrt(tau / (tau + leakSeconds));
-    }
-};
+// Promoted to Control/Drift.h and Filters/DelayLine.h; re-exported here for backward compatibility.
+using OuProcess = control::OuProcess;
+using LeakyIntegral = control::LeakyIntegral;
 
 namespace detail {
 
-// A ring that need not be cleared. Reset() forgets what was written; until
-// the ring has been filled again, a tap older than the first write since
-// reads as zero. Tap 0 is the sample written last.
 template <typename T, int Capacity>
-class LazyRing
-{
-    static_assert(Capacity >= 8 && (Capacity & (Capacity - 1)) == 0, "Capacity must be a power of two >= 8");
-
-public:
-    static constexpr int kCapacity = Capacity;
-    static constexpr int kMask = Capacity - 1;
-
-    void Reset() noexcept
-    {
-        write_ = 0;
-        filled_ = 0;
-    }
-
-    void Write(T x) noexcept
-    {
-        data_[static_cast<std::size_t>(write_)] = x;
-        write_ = (write_ + 1) & kMask;
-        filled_ += filled_ < Capacity ? 1 : 0;
-    }
-
-    int Filled() const noexcept { return filled_; }
-
-    T Tap(int ago) const noexcept
-    {
-        return ago < filled_ ? data_[static_cast<std::size_t>((write_ - 1 - ago) & kMask)] : T {};
-    }
-
-    // `count` samples in the order they were written, the first being tap
-    // `oldest`: the ring's own storage when they are contiguous and written,
-    // otherwise a copy in `scratch`.
-    const T* Window(int oldest, int count, T* scratch) const noexcept
-    {
-        const int start = (write_ - 1 - oldest) & kMask;
-        if (oldest < filled_ && start + count <= Capacity)
-            return data_.data() + start;
-        for (int t = 0; t < count; ++t)
-            scratch[t] = Tap(oldest - t);
-        return scratch;
-    }
-
-private:
-    std::array<T, static_cast<std::size_t>(Capacity)> data_ {};
-    int write_ = 0;
-    int filled_ = 0;
-};
+using LazyRing = filters::LazyRing<T, Capacity>;
 
 constexpr std::uint64_t MixSeed(std::uint64_t fixed, std::uint64_t user) noexcept
 {
@@ -532,108 +424,8 @@ private:
     bool mono_ = false;
 };
 
-// The transport's delay: two lanes, each read at its own fractional delay
-// behind the sample just written. Three interpolators by quality: 4-point
-// Hermite, and Kaiser-windowed sinc of 16 and of 32 taps.
-//
-// The 16-tap table has 128 phases and the 32-tap one 256: with linear
-// interpolation between phases that puts the table's own error near -80 and
-// -92 dB, under each window's stopband, and keeps the two tables to 164 KB.
-// Kaiser beta 6 (16 taps: 63 dB, flat to 0.37 fs) and 8 (32 taps: 81 dB,
-// flat to 0.42 fs) trade passband for image rejection [estimate].
-class TransportDelay
-{
-public:
-    static constexpr int kCapacity = 16384;
-
-    void Prepare(double fs) noexcept
-    {
-        // Reserve >2 ms headroom so negative wow excursion never hits zero delay.
-        base_ = static_cast<int>(math::Ceil(0.002 * math::Max(1.0, fs))) + 4;
-        Reset();
-    }
-
-    void Reset() noexcept
-    {
-        ring_[0].Reset();
-        ring_[1].Reset();
-    }
-
-    // 4 (Hermite), 16 or 32 (Kaiser sinc).
-    void SetInterpolatorTaps(int taps) noexcept { taps_ = taps >= 32 ? 32 : (taps >= 16 ? 16 : 4); }
-    int InterpolatorTaps() const noexcept { return taps_; }
-
-    int LatencySamples() const noexcept { return base_; }
-
-    // Write a frame and read it back at exactly the base delay, bit for bit.
-    inline math::Double2 ProcessInteger(math::Double2 x) noexcept
-    {
-        ring_[0].Write(x[0]);
-        ring_[1].Write(x[1]);
-        return math::Double2::Of(ring_[0].Tap(base_), ring_[1].Tap(base_));
-    }
-
-    // Write a frame and read each lane `delay` samples behind it.
-    inline math::Double2 Process(math::Double2 x, math::Double2 delay) noexcept
-    {
-        ring_[0].Write(x[0]);
-        ring_[1].Write(x[1]);
-        if (taps_ == 16)
-            return ReadSinc(sinc16_, delay);
-        if (taps_ == 32)
-            return ReadSinc(sinc32_, delay);
-        return ReadHermite(delay);
-    }
-
-private:
-    static double Held(double delay, double low) noexcept
-    {
-        // A NaN compares false and takes the low end.
-        return delay > low ? math::Min(delay, static_cast<double>(kCapacity - 40)) : low;
-    }
-
-    math::Double2 ReadHermite(math::Double2 delay) const noexcept
-    {
-        math::Double2 taps[4] {};
-        double fraction[2] {};
-        double lane[2][4] {};
-        for (int ch = 0; ch < 2; ++ch)
-        {
-            const double d = Held(delay[ch], 1.0);
-            const int whole = static_cast<int>(d);
-            fraction[ch] = d - static_cast<double>(whole);
-            for (int t = 0; t < 4; ++t)
-                lane[ch][t] = ring_[ch].Tap(whole - 1 + t);
-        }
-        for (int t = 0; t < 4; ++t)
-            taps[t] = math::Double2::Of(lane[0][t], lane[1][t]);
-        return filters::InterpolateHermite3(taps[0], taps[1], taps[2], taps[3],
-                                            math::Double2::Of(fraction[0], fraction[1]));
-    }
-
-    template <std::size_t Taps, std::size_t Phases>
-    math::Double2 ReadSinc(const filters::KaiserSincTable<Taps, Phases>& table, math::Double2 delay) const noexcept
-    {
-        constexpr int before = static_cast<int>(Taps / 2 - 1);
-        double scratch[2][Taps] {};
-        const double* window[2] {};
-        double fraction[2] {};
-        for (int ch = 0; ch < 2; ++ch)
-        {
-            const double d = Held(delay[ch], static_cast<double>(before));
-            const int whole = static_cast<int>(d);
-            fraction[ch] = 1.0 - (d - static_cast<double>(whole));
-            window[ch] = ring_[ch].Window(whole + 1 + before, static_cast<int>(Taps), scratch[ch]);
-        }
-        return table.ReadPair(fraction[0], window[0], fraction[1], window[1]);
-    }
-
-    detail::LazyRing<double, kCapacity> ring_[2];
-    filters::KaiserSincTable<16, 128> sinc16_ { 6.0 };
-    filters::KaiserSincTable<32, 256> sinc32_ { 8.0 };
-    int base_ = 100;
-    int taps_ = 16;
-};
+// Promoted to Filters/DelayLine.h; re-exported here for backward compatibility.
+using TransportDelay = filters::TransportDelay;
 
 // AM contact flutter on its own, for callers outside TapeMachine:
 //   gain = 1 + amPeak (0.6 sin(2 pi f t) + 0.4 n(t))

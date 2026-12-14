@@ -16,6 +16,7 @@
 // table in IASA TC-04 (2nd ed.), 5.4.10 "Replay equalisation"; a value that
 // could not be checked against a source is an estimate.
 
+#include "ProtocodusDSP/Circuits/Transformer.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 
@@ -96,14 +97,7 @@ enum class StereoMode
     MidSide         // lanes are mid and side
 };
 
-enum class HysteresisSolver
-{
-    Auto = 0, // Nr4 in Studio, Nr8 in Master
-    Rk2,
-    Rk4,
-    Nr4,
-    Nr8
-};
+using HysteresisSolver = circuits::HysteresisSolver;
 
 enum class AmpTopology
 {
@@ -322,17 +316,8 @@ constexpr FormulationSpec GetFormulationSpec(TapeFormulation f) noexcept
     return GetFormulationSpec(TapeFormulation::Flux250);
 }
 
-// A coupling transformer's magnetising branch (TapeHysteresis.h, IronPair) and winding silk.
-struct IronSpec
-{
-    bool   present;
-    double cornerHz;     // small-signal high-pass corner, R_source / (2 pi L_0)
-    double kneeVuAt30Hz; // level, dB re 0 VU, at which a 30 Hz sine reaches normalised flux 1
-    double cubic;        // beta in g(u) = u + beta u^3, the inverse B-H curve
-    double offset;       // u_0: standing magnetisation, which gives the even harmonics
-    double hfSilkHz = 0.0; // winding/eddy high-shelf corner (0 = off)
-    double hfSilkDb = 0.0; // winding/eddy HF contour in dB (0 = off)
-};
+// A coupling transformer's magnetising branch (Circuits/Transformer.h, IronPair) and winding silk.
+using IronSpec = circuits::IronSpec;
 
 struct MachineSpec
 {

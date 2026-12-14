@@ -1,6 +1,6 @@
 # Protocodus DSP Catalog (`v0.94.1`)
 
-Reference guide for choosing, placing, and integrating the 102 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 106 headers across 19 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -35,7 +35,7 @@ Reference guide for choosing, placing, and integrating the 102 headers across 19
 | Axial string waves and uniform stretch | `Filters/AxialWave.h` | `AxialString`, `AxialTuning`, `AxialWave` |
 | Integrate squared transverse slopes along a string | `Filters/AxialStretch.h` | `AxialStretch`, `AxialCellTable`, `AxialReduction` |
 | Static or live-modulated RBJ EQ / filter stages (`Biquad`, stereo `BiquadPair` on `Double2`, or staggered-wavefront serial cascades `BiquadCascade2` / `BiquadCascade4`) | `Filters/Biquad.h` | `Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `Shape` (`HighPass`, `LowPass`, `BandPass`, `BandPassConstSkirt`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `DesignResonator`, `SetCoefficients`, `SetBoth`, `Retune`, `RetuneBoth`, `Clear`, `FlushDenormals` |
-| Fixed-storage fractional delay line (`float`, `double`, `Double2`) with polynomial & Kaiser-sinc interpolation + smoothstep tap crossfader | `Filters/DelayLine.h` | `DelayLine<T, Capacity>`, `DelayInterpolation`, `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `Lagrange7TapPair`, `KaiserSincTable<Taps, Phases>`, `CrossfadeTap` |
+| Fixed-storage fractional delay line (`float`, `double`, `Double2`), O(1)-reset `LazyRing`, `TransportDelay` (stereo Hermite / 16- / 32-tap Kaiser-sinc modulated delay), polynomial & Kaiser-sinc interpolation + smoothstep tap crossfader | `Filters/DelayLine.h` | `DelayLine<T, Capacity>`, `LazyRing<T, Capacity>`, `TransportDelay`, `DelayInterpolation`, `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `Lagrange7TapPair`, `KaiserSincTable<Taps, Phases>`, `CrossfadeTap` |
 | Difference over a reference period at varying sample rates | `Filters/FixedDerivative.h` | `FixedDerivative<MaxDelaySamples>` takes the sample rate divided by the reference rate. Use `ProcessAcrossRelease` for a level change or `ProcessAcrossStep` to preserve the preceding slope. |
 | Sliding friction and transverse contact waves | `Filters/FretFriction.h` | `FretFriction`, `FretFriction::Rates` |
 | Wideband 90-degree quadrature analytic signal `(inPhase, quadrature)` and ripple-free instantaneous envelope (`Double2` polyphase allpass) | `Filters/Hilbert.h` | `AnalyticSample`, `HilbertTransformer` (`Process`, `Envelope`, `Clear`) |
@@ -74,6 +74,7 @@ Reference guide for choosing, placing, and integrating the 102 headers across 19
 | When to choose | Header | Key symbols |
 |---|---|---|
 | Normalized `0..1` <-> physical unit mapping (`Linear`, `Log`, `Stepped`, `Sigmoid`) | `Control/ControlCurve.h` | `ControlCurve`, `ControlRange`, `Sigmoid`, `InverseSigmoid`, `FromNormalized`, `ToNormalized` |
+| Smooth stochastic drift, Ornstein-Uhlenbeck / leaky-integral modulators, unit-RMS 2-pole drift, physiological tremor, `Double2` wander, and $C^2$ cubic B-spline modulators | `Control/Drift.h` | `OuProcess`, `LeakyIntegral`, `UnitDrift2`, `PhysiologicalTremor`, `Wander`, `WanderPair`, `CubicSplineDriftT<Streams>`, `CubicSplineDrift` |
 | Limit the gain change per sample, including immediate reversals | `Control/Smoother.h` | `Slew(value, target, step)` advances a scalar. `ApplySlewedGain(channels, frames, gain, target, step)` updates gain before multiplying the planar channels. |
 | Parameter ramps, settling glides, 3-pole S-curves, triangular FIR smoothers, quintic eases, and pending crossfaders | `Control/Smoother.h` | `LinearRamp`, `LinearRampT<Sample>`, `OnePoleSmoother`, `SettlingGlide`, `BatchGlide`, `TriangularSmoother<MaxHalfLength>`, `QuinticStep`, `QuinticDerivative`, `QuinticGlide`, `PendingCrossfader<T>` |
 | 20 kHz bandwidth from 44.1 kHz with 31 host samples of delay at 2× and 4× | `Oversampling/LinearPhaseHalfband.h` | `Kaiser31::Decimator<4, math::Double2> filter` and `Kaiser31::Prepare(filter, factor)`. At 1× the caller handles alignment. |
@@ -89,6 +90,8 @@ Reference guide for choosing, placing, and integrating the 102 headers across 19
 | When to choose | Header | Key symbols |
 |---|---|---|
 | Full output protection stage: optional VU-ballistic soft compressor + 2 ms lookahead ceiling limiter (or 4x Kaiser FIR true-ISP limiter), exact `<= ceiling`, multi-bus link masks | `Dynamics/OutputStage.h` | **Defined in `protocodus::dsp::dynamics`, re-exported via `using` in `protocodus`**: `OutputStage<Channels>`, `CompressorSettings`, `kVuGuard`, `LimiterSettings`, `kTruePeakLimiter`, `SetLinkMasks`, `SetGroupCeiling`, `ResetGroup`, `ResetChannel` |
+| Feed-forward stereo `Double2` glue/bus compressor with Giannoulis-Massberg-Reiss soft knee, linked/independent detector, programme-dependent release, and 16-sample gain ramp | `Dynamics/Compressor.h` | `FeedForwardCompressor` |
+| ANSI C16.5 / IEC 60268-17 VU meter (full-wave rectifier + 2.15 Hz Q=0.615 second-order ballistics, 99% rise in 0.300 s, 1.24% overshoot) | `Dynamics/VuMeter.h` | `VuMeterT<T>`, `VuMeter`, `VuMeterPair`, `kDefaultZeroVuDbfs` |
 | Zero-latency stereo-linked sample-peak gain reducer when the caller owns trim, bypass, and output rounding | `Dynamics/StereoPeakGuard.h` | `PeakRecovery` (`Decay`, `Increment`), `StereoPeakGuard<PeakRecovery>` |
 | Fixed-capacity O(1) sliding-window minimum/maximum/custom-comparator tracker (fixed or variable-width via `PushAt`/`ExpireBefore`) | `Dynamics/SlidingMinimum.h` | `SlidingExtrema<Sample, Capacity, Compare>`, `SlidingMinimum<Sample, Capacity>`, `SlidingMaximum<Sample, Capacity>` |
 
@@ -98,6 +101,7 @@ Reference guide for choosing, placing, and integrating the 102 headers across 19
 |---|---|---|
 | Exact bilinear (trapezoidal) state-space solver for any RLC + transformer + pot network with charge preservation and O(1) DC steady state | `Circuits/LinearCircuit.h` | `Taper` (`Linear`, `Audio`, `ReverseAudio`), `TaperFraction`, `PairedRows<Rows, Columns>`, `LinearCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs>` |
 | Ramp-invariant continuous-to-discrete solver (`expm` Padé-13) for stiff pickup/switch/cable networks with zero Nyquist ringing | `Circuits/StateSpaceCircuit.h` | `MatrixExpPade13<MaxN>`, `StateSpaceCircuit<MaxStates, MaxInputs, MaxOutputs>` |
+| Jiles-Atherton magnetic core hysteresis (`Rk2`/`Rk4`/`Nr4`/`Nr8` solvers) and 2x sub-stepped coupling transformer magnetising branch | `Circuits/Transformer.h` | `HysteresisSolver`, `HysteresisCoreSpec`, `IronSpec`, `Langevin`, `HysteresisPair`, `IronPair` |
 | Open-circuit piezo transducer + cable + bootstrapped OPA2134 DI preamp with 7-sample BLAMP rail clipping (`GatedPiezoPreamp` quiet gate) | `Circuits/PiezoPreamp.h` | `PiezoPreamp`, `GatedPiezoPreamp` (`latencySamples = 7`) |
 | Prepare a piezo saddle bank from mass, resonance, loss and bridge conductance | `Circuits/PiezoSaddle.h` | `PiezoSaddle::DesignDirect`, `DesignDelayed`, `Filter::Interpolate` |
 | Internal 129-position 12-sample integrated-sinc BLAMP correction table (`circuits::detail`) | `Circuits/PiezoBlampTable.h` | Internal table consumed by `PiezoPreamp` |

@@ -1,0 +1,767 @@
+#pragma once
+
+// Magnetic core hysteresis and coupling transformer models (two lanes in Double2,
+// alignof <= 8, zero libm/allocation):
+// - Langevin: L(Q) = coth(Q) - 1/Q and derivatives L', L'' without overflow or
+//   cancellation ([4/4] continued-fraction Pade on |Q| <= 2.0, decay form above).
+// - HysteresisPair: Jiles-Atherton ferromagnetic hysteresis integrated over the
+//   field (dM = g dH) with Rk2, Rk4, Nr4, or Nr8 solvers (Jiles & Atherton,
+//   J. Magn. Magn. Mater. 61, 1986; Chowdhury, DAFx-19).
+// - IronSpec / IronPair: coupling transformer magnetising branch with standing
+//   core magnetisation (even + odd LF harmonics, 2x trapezoidal Newton solver,
+//   exact zero at rest).
+//
+// Promoted from Tape/TapeHysteresis.h and Tape/TapeSpecs.h.
+
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
+
+namespace protocodus::dsp::circuits {
+
+// Products store these as integers: keep enumerator values stable.
+enum class HysteresisSolver
+{
+    Auto = 0,
+    Rk2,
+    Rk4,
+    Nr4,
+    Nr8
+};
+
+// Material parameters for HysteresisPair.
+struct HysteresisCoreSpec
+{
+    double saturationMs = 1.0;
+    double anhystereticA = 0.48;
+    double coercivityK = 0.88;
+    double reversibilityC = 0.75;
+};
+
+// A coupling transformer's magnetising branch (IronPair) and optional winding silk.
+struct IronSpec
+{
+    bool   present;
+    double cornerHz;       // small-signal high-pass corner, R_source / (2 pi L_0)
+    double kneeVuAt30Hz;   // level, dB re 0 VU, at which a 30 Hz sine reaches normalised flux 1
+    double cubic;          // beta in g(u) = u + beta u^3, the inverse B-H curve
+    double offset;         // u_0: standing magnetisation, which gives the even harmonics
+    double hfSilkHz = 0.0; // winding/eddy high-shelf corner (0 = off)
+    double hfSilkDb = 0.0; // winding/eddy HF contour in dB (0 = off)
+};
+
+// The Langevin function L(Q) = coth(Q) - 1/Q and its first two derivatives,
+// each lane on its own. With E = exp(-2|Q|) in (0, 1] and r = 1 / (1 - E):
+//
+//   L   = sign(Q) ((1 + E) r - 1/|Q|)
+//   L'  = 1/Q^2 - 4 E r^2
+//   L'' = sign(Q) (8 E (1 + E) r^3 - 2/|Q|^3)
+//
+// On |Q| <= 2.0 a [4/4] continued-fraction Pade rational avoids cancellation.
+struct Langevin
+{
+    static constexpr double kSeriesBelow = 2.0;
+
+    static math::Double2 Magnitude(math::Double2 q) noexcept
+    {
+        return math::Max(math::Abs(q), math::Double2::Splat(kSeriesBelow));
+    }
+
+    // E = exp(-2 |Q|), held at exp(-600) past |Q| = 300 so deep saturation
+    // never raises underflow.
+    static math::Double2 Decay(math::Double2 magnitude) noexcept
+    {
+        return math::Exp(math::Min(magnitude, math::Double2::Splat(300.0)) * -2.0);
+    }
+
+    // [4/4] continued-fraction Pade rational on |Q| <= 2.0
+    // (error <= 2.2e-14 on L, <= 1.9e-13 on L', <= 1.5e-12 on L'').
+    static inline void EvalSeries(math::Double2 q, math::Double2& l, math::Double2& d1) noexcept
+    {
+        const math::Double2 aq = math::Abs(q);
+        if (aq[0] <= 1.0e-8 && aq[1] <= 1.0e-8)
+        {
+            l = q * (1.0 / 3.0);
+            d1 = math::Double2::Splat(1.0 / 3.0);
+            return;
+        }
+        constexpr double n0 = 3.33333333333333315e-01;
+        constexpr double n1 = 2.45614035087719298e-02;
+        constexpr double n2 = 4.42282176028306086e-04;
+        constexpr double n3 = 2.18410951125089398e-06;
+        constexpr double n4 = 1.52734930856705882e-09;
+
+        constexpr double d0 = 1.00000000000000000e+00;
+        constexpr double q1 = 1.40350877192982448e-01;
+        constexpr double q2 = 4.33436532507739964e-03;
+        constexpr double q3 = 3.93139712025160950e-05;
+        constexpr double q4 = 8.40042119711882310e-08;
+
+        const math::Double2 s = q * q;
+        const math::Double2 s2 = s * s;
+
+        const math::Double2 n01 = math::MulAdd(math::Double2::Splat(n0), s, math::Double2::Splat(n1));
+        const math::Double2 n23 = math::MulAdd(math::Double2::Splat(n2), s, math::Double2::Splat(n3));
+        const math::Double2 num = math::MulAdd(n01, s2, math::MulAdd(n23, s2, math::Double2::Splat(n4)));
+
+        const math::Double2 d01 = math::MulAdd(math::Double2::Splat(d0), s, math::Double2::Splat(q1));
+        const math::Double2 d23 = math::MulAdd(math::Double2::Splat(q2), s, math::Double2::Splat(q3));
+        const math::Double2 den = math::MulAdd(d01, s2, math::MulAdd(d23, s2, math::Double2::Splat(q4)));
+
+        const math::Double2 np01 = math::MulAdd(math::Double2::Splat(n1), s, math::Double2::Splat(2.0 * n2));
+        const math::Double2 np23 = math::MulAdd(math::Double2::Splat(3.0 * n3), s, math::Double2::Splat(4.0 * n4));
+        const math::Double2 numP = math::MulAdd(np01, s2, np23);
+
+        const math::Double2 dp01 = math::MulAdd(math::Double2::Splat(q1), s, math::Double2::Splat(2.0 * q2));
+        const math::Double2 dp23 = math::MulAdd(math::Double2::Splat(3.0 * q3), s, math::Double2::Splat(4.0 * q4));
+        const math::Double2 denP = math::MulAdd(dp01, s2, dp23);
+
+        const math::Double2 invD = 1.0 / den;
+        const math::Double2 r = num * invD;
+        const math::Double2 rp = math::MulSub(numP * den, num, denP) * (invD * invD);
+        l = q * r;
+        d1 = math::MulAdd(r, s * 2.0, rp);
+    }
+
+    static inline void EvalSeries(math::Double2 q, math::Double2& l, math::Double2& d1, math::Double2& d2) noexcept
+    {
+        const math::Double2 aq = math::Abs(q);
+        if (aq[0] <= 1.0e-8 && aq[1] <= 1.0e-8)
+        {
+            l = q * (1.0 / 3.0);
+            d1 = math::Double2::Splat(1.0 / 3.0);
+            d2 = q * (-2.0 / 15.0);
+            return;
+        }
+        constexpr double n0 = 3.33333333333333315e-01;
+        constexpr double n1 = 2.45614035087719298e-02;
+        constexpr double n2 = 4.42282176028306086e-04;
+        constexpr double n3 = 2.18410951125089398e-06;
+        constexpr double n4 = 1.52734930856705882e-09;
+
+        constexpr double d0 = 1.00000000000000000e+00;
+        constexpr double q1 = 1.40350877192982448e-01;
+        constexpr double q2 = 4.33436532507739964e-03;
+        constexpr double q3 = 3.93139712025160950e-05;
+        constexpr double q4 = 8.40042119711882310e-08;
+
+        const math::Double2 s = q * q;
+        const math::Double2 s2 = s * s;
+
+        const math::Double2 n01 = math::MulAdd(math::Double2::Splat(n0), s, math::Double2::Splat(n1));
+        const math::Double2 n23 = math::MulAdd(math::Double2::Splat(n2), s, math::Double2::Splat(n3));
+        const math::Double2 num = math::MulAdd(n01, s2, math::MulAdd(n23, s2, math::Double2::Splat(n4)));
+
+        const math::Double2 d01 = math::MulAdd(math::Double2::Splat(d0), s, math::Double2::Splat(q1));
+        const math::Double2 d23 = math::MulAdd(math::Double2::Splat(q2), s, math::Double2::Splat(q3));
+        const math::Double2 den = math::MulAdd(d01, s2, math::MulAdd(d23, s2, math::Double2::Splat(q4)));
+
+        const math::Double2 np01 = math::MulAdd(math::Double2::Splat(n1), s, math::Double2::Splat(2.0 * n2));
+        const math::Double2 np23 = math::MulAdd(math::Double2::Splat(3.0 * n3), s, math::Double2::Splat(4.0 * n4));
+        const math::Double2 numP = math::MulAdd(np01, s2, np23);
+
+        const math::Double2 dp01 = math::MulAdd(math::Double2::Splat(q1), s, math::Double2::Splat(2.0 * q2));
+        const math::Double2 dp23 = math::MulAdd(math::Double2::Splat(3.0 * q3), s, math::Double2::Splat(4.0 * q4));
+        const math::Double2 denP = math::MulAdd(dp01, s2, dp23);
+
+        const math::Double2 numPP = math::MulAdd(
+            math::Double2::Splat(2.0 * n2), s,
+            math::MulAdd(math::Double2::Splat(6.0 * n3), s, math::Double2::Splat(12.0 * n4)));
+        const math::Double2 denPP = math::MulAdd(
+            math::Double2::Splat(2.0 * q2), s,
+            math::MulAdd(math::Double2::Splat(6.0 * q3), s, math::Double2::Splat(12.0 * q4)));
+
+        const math::Double2 invD = 1.0 / den;
+        const math::Double2 invD2 = invD * invD;
+        const math::Double2 r = num * invD;
+        const math::Double2 w = math::MulSub(numP * den, num, denP);
+        const math::Double2 wp = math::MulSub(numPP * den, num, denPP);
+        const math::Double2 rp = w * invD2;
+        const math::Double2 rpp = math::MulSub(wp * den, w * 2.0, denP) * (invD2 * invD);
+
+        l = q * r;
+        d1 = math::MulAdd(r, s * 2.0, rp);
+        d2 = (q * 2.0) * math::MulAdd(rp * 3.0, s * 2.0, rpp);
+    }
+
+    static inline void Evaluate(math::Double2 q, math::Double2& l, math::Double2& d1) noexcept
+    {
+        const math::Double2 aq = math::Abs(q);
+        if (aq[0] <= kSeriesBelow && aq[1] <= kSeriesBelow)
+        {
+            EvalSeries(q, l, d1);
+            return;
+        }
+        const math::Double2 big = math::Max(aq, math::Double2::Splat(kSeriesBelow));
+        FromDecay(q, big, Decay(big), l, d1);
+    }
+
+    static inline void Evaluate(math::Double2 q, math::Double2& l, math::Double2& d1, math::Double2& d2) noexcept
+    {
+        const math::Double2 aq = math::Abs(q);
+        if (aq[0] <= kSeriesBelow && aq[1] <= kSeriesBelow)
+        {
+            EvalSeries(q, l, d1, d2);
+            return;
+        }
+        const math::Double2 big = math::Max(aq, math::Double2::Splat(kSeriesBelow));
+        FromDecay(q, big, Decay(big), l, d1, d2);
+    }
+
+    static inline void FromDecay(math::Double2 q, math::Double2 big, math::Double2 e,
+                                 math::Double2& l, math::Double2& d1) noexcept
+    {
+        const math::Double2 aq = math::Abs(q);
+        if (aq[0] <= kSeriesBelow && aq[1] <= kSeriesBelow)
+        {
+            EvalSeries(q, l, d1);
+            return;
+        }
+        const math::Double2 r = 1.0 / (1.0 - e);
+        const math::Double2 invQ = 1.0 / big;
+        const math::Double2 er2 = e * r * r;
+        const math::Double2 closedL = math::Copysign((1.0 + e) * r - invQ, q);
+        const math::Double2 closedD1 = math::MulSub(invQ * invQ, math::Double2::Splat(4.0), er2);
+        if (aq[0] > kSeriesBelow && aq[1] > kSeriesBelow)
+        {
+            l = closedL;
+            d1 = closedD1;
+            return;
+        }
+        math::Double2 seriesL, seriesD1;
+        EvalSeries(q, seriesL, seriesD1);
+        const math::Double2 edge = math::Double2::Splat(kSeriesBelow);
+        l = math::SelectGreater(aq, edge, closedL, seriesL);
+        d1 = math::SelectGreater(aq, edge, closedD1, seriesD1);
+    }
+
+    static inline void FromDecay(math::Double2 q, math::Double2 big, math::Double2 e,
+                                 math::Double2& l, math::Double2& d1, math::Double2& d2) noexcept
+    {
+        const math::Double2 aq = math::Abs(q);
+        if (aq[0] <= kSeriesBelow && aq[1] <= kSeriesBelow)
+        {
+            EvalSeries(q, l, d1, d2);
+            return;
+        }
+        const math::Double2 r = 1.0 / (1.0 - e);
+        const math::Double2 invQ = 1.0 / big;
+        const math::Double2 er2 = e * r * r;
+        const math::Double2 closedL = math::Copysign((1.0 + e) * r - invQ, q);
+        const math::Double2 closedD1 = math::MulSub(invQ * invQ, math::Double2::Splat(4.0), er2);
+        const math::Double2 closedD2 = math::Copysign(math::Double2::Splat(1.0), q)
+                                     * math::MulSub(er2 * r * (1.0 + e) * 8.0, invQ * invQ * 2.0, invQ);
+        if (aq[0] > kSeriesBelow && aq[1] > kSeriesBelow)
+        {
+            l = closedL;
+            d1 = closedD1;
+            d2 = closedD2;
+            return;
+        }
+        math::Double2 seriesL, seriesD1, seriesD2;
+        EvalSeries(q, seriesL, seriesD1, seriesD2);
+        const math::Double2 edge = math::Double2::Splat(kSeriesBelow);
+        l = math::SelectGreater(aq, edge, closedL, seriesL);
+        d1 = math::SelectGreater(aq, edge, closedD1, seriesD1);
+        d2 = math::SelectGreater(aq, edge, closedD2, seriesD2);
+    }
+};
+
+// Jiles-Atherton hysteresis, two independent lanes in Double2.
+struct HysteresisPair
+{
+    double alpha = 0.015;
+    double driveScale = 2.8;
+    HysteresisSolver solver = HysteresisSolver::Nr4;
+
+    math::Double2 ms = math::Double2::Splat(1.0);
+    math::Double2 a = math::Double2::Splat(0.48);
+    math::Double2 k = math::Double2::Splat(0.22);
+    math::Double2 c = math::Double2::Splat(0.75);
+    math::Double2 outScale = math::Double2::Splat(1.0);
+
+    math::Double2 m = math::Double2::Splat(0.0);
+    math::Double2 hPrev = math::Double2::Splat(0.0);
+
+    // Configure from any spec carrying {saturationMs, anhystereticA, coercivityK, reversibilityC}
+    // (such as circuits::HysteresisCoreSpec or tape::FormulationSpec). Keeps magnetisation state.
+    template <typename Spec>
+    void Configure(const Spec& spec, double biasLane0 = 0.0, double biasLane1 = 0.0) noexcept
+    {
+        const double bias[2] = { biasLane0, biasLane1 };
+        double msL[2], aL[2], kL[2], cL[2], outL[2];
+        for (int lane = 0; lane < 2; ++lane)
+        {
+            msL[lane] = spec.saturationMs;
+            aL[lane] = math::Max(1.0e-4, spec.anhystereticA * math::Max(0.3, 1.0 + 0.30 * bias[lane]));
+            cL[lane] = math::Clamp(spec.reversibilityC + 0.08 * bias[lane], 0.45, 0.92);
+            kL[lane] = spec.coercivityK * math::Max(0.2, 1.0 - 0.25 * bias[lane]) / (1.0 - cL[lane]);
+            const double chi0 = (cL[lane] * msL[lane]) / (3.0 * aL[lane]);
+            const double smallSignalSlope = chi0 / math::Max(0.1, 1.0 - alpha * chi0);
+            outL[lane] = 1.0 / (driveScale * smallSignalSlope);
+        }
+        const bool moved = aL[0] != a[0] || aL[1] != a[1] || alpha != cachedAlpha_;
+        if (moved || msL[0] != ms[0] || msL[1] != ms[1] || kL[0] != k[0] || kL[1] != k[1]
+            || cL[0] != c[0] || cL[1] != c[1])
+            slopeStale_ = true;
+        ms = math::Double2::Of(msL[0], msL[1]);
+        a = math::Double2::Of(aL[0], aL[1]);
+        k = math::Double2::Of(kL[0], kL[1]);
+        c = math::Double2::Of(cL[0], cL[1]);
+        outScale = math::Double2::Of(outL[0], outL[1]);
+
+        invA_ = 1.0 / a;
+        msOverA_ = ms * invA_;
+        oneMinusC_ = 1.0 - c;
+        oneMinusCK_ = oneMinusC_ * k;
+        oneMinusCSqK_ = oneMinusC_ * oneMinusCK_;
+        alphaMsOverA_ = msOverA_ * alpha;
+        cAlphaMsOverA2_ = c * msOverA_ * invA_ * alpha;
+        gMax_ = msOverA_ * 4.0;
+        mLimit_ = ms * 1.25;
+        stepTol_ = ms * 1.0e-12;
+        firstStepTol_ = ms * 2.0e-7;
+        cachedAlpha_ = alpha;
+        if (moved)
+            Langevin::Evaluate((hPrev + m * alpha) * invA_, l0_, d0_);
+    }
+
+    void Reset() noexcept
+    {
+        m = math::Double2::Splat(0.0);
+        hPrev = math::Double2::Splat(0.0);
+        l0_ = math::Double2::Splat(0.0);
+        d0_ = math::Double2::Splat(1.0 / 3.0);
+        gLast_ = math::Double2::Splat(0.0);
+        trend_ = math::Double2::Splat(0.0);
+        deltaPrev_ = math::Double2::Splat(1.0);
+        reseat_ = math::Double2::Splat(0.0);
+        slopeStale_ = true;
+    }
+
+    math::Double2 Slope(math::Double2 h, math::Double2 mVal, math::Double2 delta) const noexcept
+    {
+        math::Double2 l, d1;
+        Langevin::Evaluate((h + mVal * alpha) * invA_, l, d1);
+        return SlopeFrom(l, d1, mVal, delta);
+    }
+
+    math::Double2 SlopeAndJacobian(math::Double2 h, math::Double2 mVal, math::Double2 delta,
+                                   math::Double2& dgdm) const noexcept
+    {
+        math::Double2 l, d1, d2;
+        Langevin::Evaluate((h + mVal * alpha) * invA_, l, d1, d2);
+        return SlopeAndJacobianFrom(l, d1, d2, mVal, delta, dgdm);
+    }
+
+    inline math::Double2 Process(math::Double2 x) noexcept
+    {
+        const math::Double2 h = x * driveScale;
+        const math::Double2 span = math::Abs(h - hPrev) * invA_;
+        if (span[0] <= kMaxFieldStep && span[1] <= kMaxFieldStep)
+            return Advance(h);
+
+        const int parts0 = PartsFor(span[0]), parts1 = PartsFor(span[1]);
+        const math::Double2 start = hPrev, whole = h - hPrev;
+        const math::Double2 zero = math::Double2::Splat(0.0);
+        for (int i = 1, most = parts0 > parts1 ? parts0 : parts1; i <= most; ++i)
+        {
+            const math::Double2 arrived = math::Double2::Of(i > parts0 ? 1.0 : 0.0, i > parts1 ? 1.0 : 0.0);
+            const math::Double2 along = math::Double2::Of(static_cast<double>(i) / parts0, static_cast<double>(i) / parts1);
+            const math::Double2 last = math::Double2::Of(i >= parts0 ? 1.0 : 0.0, i >= parts1 ? 1.0 : 0.0);
+            const math::Double2 target = math::SelectGreater(last, zero, h, math::MulAdd(start, whole, along));
+            const math::Double2 keep[8] = { m, hPrev, l0_, d0_, gLast_, trend_, deltaPrev_, reseat_ };
+            Advance(target);
+            m = math::SelectGreater(arrived, zero, keep[0], m);
+            hPrev = math::SelectGreater(arrived, zero, keep[1], hPrev);
+            l0_ = math::SelectGreater(arrived, zero, keep[2], l0_);
+            d0_ = math::SelectGreater(arrived, zero, keep[3], d0_);
+            gLast_ = math::SelectGreater(arrived, zero, keep[4], gLast_);
+            trend_ = math::SelectGreater(arrived, zero, keep[5], trend_);
+            deltaPrev_ = math::SelectGreater(arrived, zero, keep[6], deltaPrev_);
+            reseat_ = math::SelectGreater(arrived, zero, keep[7], reseat_);
+        }
+        return m;
+    }
+
+    static constexpr double kMaxFieldStep = 6.0;
+    static constexpr int kMaxParts = 8;
+
+    double FieldNormalized() const noexcept
+    {
+        const double denom = math::Max(1.0, 2.5 * a[0]);
+        return math::Clamp(0.5 * (hPrev[0] + hPrev[1]) / denom, -1.0, 1.0);
+    }
+
+    double MagnetizationNormalized() const noexcept
+    {
+        return math::Clamp(0.5 * (m[0] + m[1]) / math::Max(1.0e-6, ms[0]), -1.0, 1.0);
+    }
+
+private:
+    static constexpr double kStateFloor = 1.0e-18;
+
+    static int PartsFor(double span) noexcept
+    {
+        if (!(span > 0.0))
+            return 1;
+        if (span >= (kMaxParts - 1) * kMaxFieldStep)
+            return kMaxParts;
+        return static_cast<int>(span / kMaxFieldStep) + 1;
+    }
+
+    inline math::Double2 Advance(math::Double2 h) noexcept
+    {
+        const math::Double2 zero = math::Double2::Splat(0.0);
+        const math::Double2 dh = h - hPrev;
+        const math::Double2 delta = math::SelectGreater(zero, dh, math::Double2::Splat(-1.0), math::Double2::Splat(1.0));
+        math::Double2 next;
+
+        if (solver == HysteresisSolver::Rk2)
+        {
+            const math::Double2 k1 = dh * SlopeFrom(l0_, d0_, m, delta);
+            next = m + dh * Slope(hPrev + dh * 0.5, m + k1 * 0.5, delta);
+            slopeStale_ = true;
+            hPrev = h;
+            m = math::FlushTiny(math::Clamp(next, -mLimit_, mLimit_), kStateFloor);
+            Langevin::Evaluate((h + m * alpha) * invA_, l0_, d0_);
+            return m;
+        }
+        if (solver == HysteresisSolver::Rk4)
+        {
+            const math::Double2 hMid = hPrev + dh * 0.5;
+            const math::Double2 k1 = dh * SlopeFrom(l0_, d0_, m, delta);
+            const math::Double2 k2 = dh * Slope(hMid, m + k1 * 0.5, delta);
+            const math::Double2 k3 = dh * Slope(hMid, m + k2 * 0.5, delta);
+            const math::Double2 k4 = dh * Slope(h, m + k3, delta);
+            next = m + (k1 + (k2 + k3) * 2.0 + k4) * (1.0 / 6.0);
+            slopeStale_ = true;
+            hPrev = h;
+            m = math::FlushTiny(math::Clamp(next, -mLimit_, mLimit_), kStateFloor);
+            Langevin::Evaluate((h + m * alpha) * invA_, l0_, d0_);
+            return m;
+        }
+
+        const math::Double2 one = math::Double2::Splat(1.0);
+        const bool reseat = reseat_[0] != 0.0 || reseat_[1] != 0.0;
+        if (dh[0] == 0.0 && dh[1] == 0.0 && !slopeStale_ && !reseat
+            && delta[0] == deltaPrev_[0] && delta[1] == deltaPrev_[1])
+        {
+            trend_ = zero;
+            return m;
+        }
+        const int iterations = solver == HysteresisSolver::Nr8 ? 8 : 4;
+        const math::Double2 halfDh = dh * 0.5;
+
+        math::Double2 g0 = gLast_;
+        const bool slopeNeeded = slopeStale_ || reseat || delta[0] != deltaPrev_[0] || delta[1] != deltaPrev_[1];
+        if (slopeNeeded)
+        {
+            math::Double2 kept = slopeStale_ ? zero : math::SelectGreater(delta * deltaPrev_, zero, one, zero);
+            if (reseat)
+            {
+                math::Double2 lFresh, d1Fresh;
+                Langevin::Evaluate((hPrev + m * alpha) * invA_, lFresh, d1Fresh);
+                l0_ = math::SelectGreater(reseat_, zero, lFresh, l0_);
+                d0_ = math::SelectGreater(reseat_, zero, d1Fresh, d0_);
+                kept = math::SelectGreater(reseat_, zero, zero, kept);
+                reseat_ = zero;
+            }
+            const math::Double2 fresh = SlopeFrom(l0_, d0_, m, delta);
+            g0 = math::SelectGreater(kept, zero, gLast_, fresh);
+            trend_ = math::SelectGreater(kept, zero, trend_, zero);
+            slopeStale_ = false;
+        }
+
+        const math::Double2 g1 = math::Clamp(math::MulAdd(g0, trend_, dh), zero, gMax_);
+        next = math::MulAdd(m, halfDh, g0 + g1);
+
+        const math::Double2 far = math::Double2::Splat(1.0e-4);
+        const math::Double2 seriesEdge = math::Double2::Splat(Langevin::kSeriesBelow);
+        math::Double2 g = g0, dgdm = zero, d2 = zero, lastStep = zero;
+        math::Double2 big = zero, e = zero;
+        math::Double2 open = one;
+        bool haveDecay = false;
+        for (int i = 0; i < iterations; ++i)
+        {
+            const math::Double2 q = (h + next * alpha) * invA_;
+            const math::Double2 aq = math::Abs(q);
+            math::Double2 lNow, d1Now, d2Now, dgdmNow;
+            if (aq[0] <= Langevin::kSeriesBelow && aq[1] <= Langevin::kSeriesBelow)
+            {
+                Langevin::EvalSeries(q, lNow, d1Now, d2Now);
+            }
+            else
+            {
+                const math::Double2 bigNow = math::Max(aq, seriesEdge);
+                const math::Double2 d = bigNow - big;
+                const math::Double2 carried = e * math::MulSub(one, d * 2.0, math::MulSub(one, d, math::MulSub(one, d, math::Double2::Splat(2.0 / 3.0))));
+                if (!haveDecay)
+                    e = Langevin::Decay(bigNow);
+                else if (math::Abs(d[0]) <= 1.0e-4 && math::Abs(d[1]) <= 1.0e-4)
+                    e = carried;
+                else
+                    e = math::SelectGreater(math::Abs(d), far, Langevin::Decay(bigNow), carried);
+                big = bigNow;
+                haveDecay = true;
+                Langevin::FromDecay(q, big, e, lNow, d1Now, d2Now);
+            }
+            const math::Double2 gNow = SlopeAndJacobianFrom(lNow, d1Now, d2Now, next, delta, dgdmNow);
+            const math::Double2 f = math::MulSub(next - m, halfDh, g0 + gNow);
+            const math::Double2 fp = math::Max(math::MulSub(one, halfDh, dgdmNow), math::Double2::Splat(0.25));
+            const math::Double2 step = f / fp;
+
+            l0_ = math::SelectGreater(open, zero, lNow, l0_);
+            d0_ = math::SelectGreater(open, zero, d1Now, d0_);
+            d2 = math::SelectGreater(open, zero, d2Now, d2);
+            g = math::SelectGreater(open, zero, gNow, g);
+            dgdm = math::SelectGreater(open, zero, dgdmNow, dgdm);
+            lastStep = math::SelectGreater(open, zero, step, lastStep);
+            next = math::SelectGreater(open, zero, next - step, next);
+            const math::Double2 tol = (i == 0) ? firstStepTol_ : stepTol_;
+            open = math::SelectGreater(math::Abs(step), tol, open, zero);
+            if (open[0] == 0.0 && open[1] == 0.0)
+                break;
+        }
+        const math::Double2 shift = lastStep * invA_ * alpha;
+        l0_ = math::MulSub(l0_, d0_, shift);
+        d0_ = math::MulSub(d0_, d2, shift);
+        g = math::Clamp(math::MulSub(g, dgdm, lastStep), zero, gMax_);
+
+        const math::Double2 moved = math::SelectGreater(math::Abs(dh), math::Double2::Splat(1.0e-9), one, zero);
+        trend_ = moved * (g - g0) / math::SelectGreater(moved, zero, dh, one);
+        gLast_ = g;
+        deltaPrev_ = delta;
+        hPrev = h;
+        m = math::FlushTiny(math::Clamp(next, -mLimit_, mLimit_), kStateFloor);
+        reseat_ = math::SelectGreater(math::Double2::Splat(1.0e-300), math::Abs(m - next), zero, one);
+        return m;
+    }
+
+    math::Double2 SlopeFrom(math::Double2 l, math::Double2 d1, math::Double2 mVal, math::Double2 delta) const noexcept
+    {
+        const math::Double2 zero = math::Double2::Splat(0.0);
+        const math::Double2 one = math::Double2::Splat(1.0);
+        const math::Double2 diff = math::MulSub(ms * l, one, mVal);
+        const math::Double2 den1 = HeldDenominator(math::MulSub(oneMinusCK_ * delta, math::Double2::Splat(alpha), diff), delta);
+        const math::Double2 phi2 = c * msOverA_ * d1;
+        const math::Double2 den2 = math::MulSub(one, math::Double2::Splat(alpha), phi2);
+        const math::Double2 isActive = math::SelectGreater(delta * diff, zero, one, zero);
+        const math::Double2 inv12 = one / (den1 * den2);
+        const math::Double2 invDen1 = inv12 * den2;
+        const math::Double2 invDen2 = inv12 * den1;
+        const math::Double2 g = (isActive * oneMinusC_ * diff * invDen1 + phi2) * invDen2;
+        return math::Clamp(g, zero, gMax_);
+    }
+
+    inline math::Double2 SlopeAndJacobianFrom(math::Double2 l, math::Double2 d1, math::Double2 d2, math::Double2 mVal,
+                                              math::Double2 delta, math::Double2& dgdm) const noexcept
+    {
+        const math::Double2 zero = math::Double2::Splat(0.0);
+        const math::Double2 one = math::Double2::Splat(1.0);
+        const math::Double2 diff = math::MulSub(ms * l, one, mVal);
+        const math::Double2 den1 = HeldDenominator(math::MulSub(oneMinusCK_ * delta, math::Double2::Splat(alpha), diff), delta);
+        const math::Double2 phi2 = c * msOverA_ * d1;
+        const math::Double2 den2 = math::MulSub(one, math::Double2::Splat(alpha), phi2);
+        const math::Double2 isActive = math::SelectGreater(delta * diff, zero, one, zero);
+        const math::Double2 inv12 = one / (den1 * den2);
+        const math::Double2 invDen1 = inv12 * den2;
+        const math::Double2 invDen2 = inv12 * den1;
+        const math::Double2 g = (isActive * oneMinusC_ * diff * invDen1 + phi2) * invDen2;
+
+        const math::Double2 kappa = alphaMsOverA_ * d1;
+        const math::Double2 dPhi1 = isActive * oneMinusCSqK_ * delta * (kappa - 1.0) * invDen1 * invDen1;
+        const math::Double2 dPhi2 = cAlphaMsOverA2_ * d2;
+        const math::Double2 jacobian = math::MulAdd(dPhi1, math::MulAdd(one, math::Double2::Splat(alpha), g), dPhi2) * invDen2;
+
+        const math::Double2 clamped = math::Clamp(g, zero, gMax_);
+        const math::Double2 inside = math::SelectGreater(g, zero, math::SelectGreater(gMax_, g, one, zero), zero);
+        dgdm = jacobian * inside;
+        return clamped;
+    }
+
+    static math::Double2 HeldDenominator(math::Double2 den, math::Double2 delta) noexcept
+    {
+        const math::Double2 floor = math::Double2::Splat(1.0e-6);
+        return math::SelectGreater(floor, math::Abs(den), math::Copysign(floor, delta), den);
+    }
+
+    math::Double2 invA_ = math::Double2::Splat(1.0 / 0.48);
+    math::Double2 msOverA_ = math::Double2::Splat(1.0 / 0.48);
+    math::Double2 oneMinusC_ = math::Double2::Splat(0.25);
+    math::Double2 oneMinusCK_ = math::Double2::Splat(0.25 * 0.22);
+    math::Double2 oneMinusCSqK_ = math::Double2::Splat(0.25 * 0.25 * 0.22);
+    math::Double2 alphaMsOverA_ = math::Double2::Splat(0.015 / 0.48);
+    math::Double2 cAlphaMsOverA2_ = math::Double2::Splat(0.75 * 0.015 / (0.48 * 0.48));
+    math::Double2 gMax_ = math::Double2::Splat(4.0 / 0.48);
+    math::Double2 mLimit_ = math::Double2::Splat(1.25);
+    math::Double2 stepTol_ = math::Double2::Splat(1.0e-12);
+    math::Double2 firstStepTol_ = math::Double2::Splat(2.0e-7);
+    math::Double2 l0_ = math::Double2::Splat(0.0);
+    math::Double2 d0_ = math::Double2::Splat(1.0 / 3.0);
+    math::Double2 gLast_ = math::Double2::Splat(0.0);
+    math::Double2 trend_ = math::Double2::Splat(0.0);
+    math::Double2 deltaPrev_ = math::Double2::Splat(1.0);
+    math::Double2 reseat_ = math::Double2::Splat(0.0);
+    bool slopeStale_ = true;
+    double cachedAlpha_ = 0.015;
+};
+
+// A coupling transformer's nonlinear magnetising branch (two lanes in Double2):
+//
+//   du/dt = x / phi_s - w_c G(u),          y = x - w_c phi_s G(u)
+//   G(u)  = g(u + u_0) - g(u_0),           g(u) = u + beta u^3
+//
+// Small-signal first-order high-pass at cornerHz; LF saturation falls as 1/f^3.
+// 2x internally sub-stepped trapezoidal Newton solve; exactly zero at rest.
+struct IronPair
+{
+    static constexpr double kDefaultZeroVuPeak = 0.12589254117941673; // 10^(-18 / 20)
+    static constexpr double kSignalFloor = 1.0e-30;
+
+    void Configure(const IronSpec& spec, double fs, double driveDb, int newtonIterations = 2,
+                   double zeroVuPeak = kDefaultZeroVuPeak) noexcept
+    {
+        present_ = spec.present;
+        iterations_ = math::Clamp(newtonIterations, 1, 4);
+        h_ = 0.25 / math::Max(1.0, fs);
+        wc_ = math::kTwoPi * spec.cornerHz;
+        beta_ = spec.cubic;
+        u0_ = spec.offset;
+        const double phi = zeroVuPeak * math::DecibelsToGain(spec.kneeVuAt30Hz - driveDb)
+                         / (math::kTwoPi * 30.0);
+        if (phi_ > 0.0 && phi > 0.0)
+            s_ *= phi_ / phi;
+        phi_ = phi;
+        invPhi_ = phi > 0.0 ? 1.0 / phi : 0.0;
+        invLinear_ = 1.0 / (1.0 + h_ * wc_);
+        hw_ = h_ * wc_;
+        hwThreeBeta_ = hw_ * 3.0 * beta_;
+        threeU0_ = 3.0 * u0_;
+        threeU0Sq_ = 3.0 * u0_ * u0_;
+        wcPhi_ = wc_ * phi_;
+        hInvPhi_ = h_ * invPhi_;
+    }
+
+    void Reset() noexcept
+    {
+        s_ = math::Double2::Splat(0.0);
+        xPrev_ = math::Double2::Splat(0.0);
+        fluxNorm_ = 0.0;
+    }
+
+    bool Present() const noexcept { return present_; }
+    double FluxMagnitude() const noexcept { return present_ ? fluxNorm_ : 0.0; }
+
+    inline math::Double2 Process(math::Double2 x) noexcept
+    {
+        const math::Double2 xMid = (xPrev_ + x) * 0.5;
+        xPrev_ = x;
+        (void)Step(xMid);
+        return Step(x);
+    }
+
+    void ProcessBlock(math::Double2* io, int count, double& peakFlux) noexcept
+    {
+        if (!present_)
+            return;
+        math::Double2 peakU = math::Double2::Splat(0.0);
+        math::Double2 xPrev = xPrev_;
+        math::Double2 s = s_;
+        const int iters = iterations_;
+        const double invPhi = invPhi_;
+        const double h = h_;
+        const double invLinear = invLinear_;
+        const double hw = hw_;
+        const double hwThreeBeta = hwThreeBeta_;
+        const double beta = beta_;
+        const double u0 = u0_;
+        const double threeU0 = threeU0_;
+        const double threeU0Sq = threeU0Sq_;
+        const double wcPhi = wcPhi_;
+        const double hInvPhi = hInvPhi_;
+        const math::Double2 one = math::Double2::Splat(1.0);
+        const math::Double2 tenth = math::Double2::Splat(0.1);
+
+        auto evalMag = [&](math::Double2 u) noexcept -> math::Double2 {
+            const math::Double2 poly = math::MulAdd(math::Double2::Splat(threeU0Sq), u, u + threeU0);
+            return u * math::MulAdd(one, math::Double2::Splat(beta), poly);
+        };
+        auto substep = [&](math::Double2 x) noexcept -> math::Double2 {
+            const math::Double2 xn = x * invPhi;
+            const math::Double2 drive = math::MulAdd(s, math::Double2::Splat(h), xn);
+            math::Double2 u = drive * invLinear;
+            for (int i = 0; i < iters; ++i)
+            {
+                const math::Double2 v = u + u0;
+                const math::Double2 f = math::MulAdd(u - drive, math::Double2::Splat(hw), evalMag(u));
+                const math::Double2 e = math::MulAdd(math::Double2::Splat(hw), v * v, math::Double2::Splat(hwThreeBeta));
+                math::Double2 inverse = math::MulSub(one, e, math::MulSub(one, e, one - e));
+                if (!(e[0] < 0.1 && e[1] < 0.1))
+                    inverse = math::SelectGreater(tenth, e, inverse, one / (one + e));
+                u = math::MulSub(u, f, inverse);
+                if (i == 0 && math::Abs(f[0]) <= 1.0e-12 && math::Abs(f[1]) <= 1.0e-12)
+                    break;
+            }
+            const math::Double2 y = math::MulSub(x, math::Double2::Splat(wcPhi), evalMag(u));
+            s = math::MulAdd(u, math::Double2::Splat(hInvPhi), y);
+            peakU = math::Max(peakU, math::Abs(u));
+            return y;
+        };
+
+        for (int i = 0; i < count; ++i)
+        {
+            const math::Double2 x = io[i];
+            const math::Double2 xMid = (xPrev + x) * 0.5;
+            xPrev = x;
+            (void)substep(xMid);
+            io[i] = substep(x);
+        }
+        xPrev_ = xPrev;
+        s_ = math::FlushTiny(s, kSignalFloor);
+        fluxNorm_ = math::Max(peakU[0], peakU[1]);
+        peakFlux = math::Max(peakFlux, fluxNorm_);
+    }
+
+private:
+    inline math::Double2 Step(math::Double2 x) noexcept
+    {
+        const math::Double2 xn = x * invPhi_;
+        const math::Double2 drive = math::MulAdd(s_, math::Double2::Splat(h_), xn);
+        math::Double2 u = drive * invLinear_;
+        const math::Double2 one = math::Double2::Splat(1.0);
+        const double threeBeta = 3.0 * beta_, hw = h_ * wc_;
+        for (int i = 0; i < iterations_; ++i)
+        {
+            const math::Double2 v = u + u0_;
+            const math::Double2 f = math::MulAdd(u - drive, math::Double2::Splat(hw), Magnetising(u));
+            const math::Double2 e = math::MulAdd(math::Double2::Splat(hw), v * v, math::Double2::Splat(hw * threeBeta));
+            math::Double2 inverse = math::MulSub(one, e, math::MulSub(one, e, one - e));
+            if (!(e[0] < 0.1 && e[1] < 0.1))
+                inverse = math::SelectGreater(math::Double2::Splat(0.1), e, inverse, one / (one + e));
+            u = math::MulSub(u, f, inverse);
+        }
+        const math::Double2 y = math::MulSub(x, math::Double2::Splat(wc_ * phi_), Magnetising(u));
+        s_ = math::FlushTiny(math::MulAdd(u, math::Double2::Splat(h_ * invPhi_), y), kSignalFloor);
+        fluxNorm_ = math::Max(math::Abs(u[0]), math::Abs(u[1]));
+        return y;
+    }
+
+    math::Double2 Magnetising(math::Double2 u) const noexcept
+    {
+        const math::Double2 poly = math::MulAdd(math::Double2::Splat(3.0 * u0_ * u0_), u, u + 3.0 * u0_);
+        return u * math::MulAdd(math::Double2::Splat(1.0), math::Double2::Splat(beta_), poly);
+    }
+
+    bool present_ = false;
+    int iterations_ = 2;
+    double h_ = 0.25 / 48000.0;
+    double wc_ = 0.0, beta_ = 0.0, u0_ = 0.0;
+    double phi_ = 0.0, invPhi_ = 0.0, invLinear_ = 1.0;
+    double hw_ = 0.0, hwThreeBeta_ = 0.0, threeU0_ = 0.0, threeU0Sq_ = 0.0, wcPhi_ = 0.0, hInvPhi_ = 0.0;
+    double fluxNorm_ = 0.0;
+    math::Double2 s_ = math::Double2::Splat(0.0);
+    math::Double2 xPrev_ = math::Double2::Splat(0.0);
+};
+
+} // namespace protocodus::dsp::circuits

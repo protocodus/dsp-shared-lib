@@ -1,6 +1,6 @@
 # Protocodus DSP (`v0.94.1`)
 
-> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 102 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
+> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 106 headers across 19 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
 Before writing custom math, filters, limiters, circuit solvers, tubes, amps, speakers, mics, rooms, or tape models, check this index and `Docs/CATALOG.md`.
 
@@ -25,14 +25,14 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 - **Difference-form Thiran fractional delay, string HF loss, & dispersion allpass**: `Filters/Thiran.h` (`Thiran1`, `Thiran2`), `Filters/StringLoss.h` (`DesignBendingLoss`, `DesignConstantLoss`, `UnitDcSection`), `Filters/SecondOrderAllpass.h`
 - **Cookbook biquad (single, stereo `Double2`, or staggered serial cascades `x2`/`x4`), constant-skirt/resonator, live 0 dB pole-retaining retune**: `Filters/Biquad.h` (`Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `DesignResonator`, `Shape::BandPassConstSkirt`)
 - **Zero-delay TPT state-variable filter (scalar + `Double2` core, multi-mode Peak/Shelf/Notch/AllPass) & nonlinear OTA SVF**: `Filters/TptStateVariable.h`, `Filters/OtaSvf.h` (`OtaSvf`, `OtaSvfNetwork`)
-- **Fractional delay line (Linear, Hermite3, BSpline3, Lagrange3/5/7, `Double2`, Kaiser-sinc, smoothstep tap crossfader)**: `Filters/DelayLine.h` (`DelayLine<T, Capacity>`, `KaiserSincTable<Taps, Phases>`, `CrossfadeTap`)
+- **Fractional delay line (Linear, Hermite3, BSpline3, Lagrange3/5/7, `Double2`, Kaiser-sinc, `LazyRing`, `TransportDelay`, smoothstep tap crossfader)**: `Filters/DelayLine.h` (`DelayLine<T, Capacity>`, `LazyRing<T, Capacity>`, `TransportDelay`, `KaiserSincTable<Taps, Phases>`, `CrossfadeTap`)
 - **Wideband 90-degree quadrature analytic signal & envelope**: `Filters/Hilbert.h`
-- **Control smoothers, glides, pending crossfaders, & normalized curves**: `Control/Smoother.h`, `Control/ControlCurve.h`
+- **Control smoothers, glides, pending crossfaders, smooth stochastic drift/tremor, & normalized curves**: `Control/Smoother.h`, `Control/Drift.h` (`OuProcess`, `LeakyIntegral`, `UnitDrift2`, `PhysiologicalTremor`, `Wander`, `WanderPair`, `CubicSplineDrift`), `Control/ControlCurve.h`
 - **IIR polyphase & linear-phase FIR halfband oversamplers & IEEE-754 rate bridges**: `Oversampling/PolyphaseHalfband.h`, `Oversampling/LinearPhaseHalfband.h`, `Oversampling/RateBridge.h`
 - **Complex/real FFT, runtime `RealPairFft`, WOLA windows, & uniform partitioned convolution**: `Spectral/Fft.h`, `Spectral/PartitionedConvolver.h`
-- **Master safety compressor + ceiling limiter (or 4x true-ISP limiter)**: `Dynamics/OutputStage.h` (`OutputStage<Channels>`, `kVuGuard`, `kTruePeakLimiter`)
+- **Master safety compressor + ceiling limiter (or 4x true-ISP limiter), feed-forward soft-knee compressor, & ANSI VU meter**: `Dynamics/OutputStage.h` (`OutputStage<Channels>`, `kVuGuard`, `kTruePeakLimiter`), `Dynamics/Compressor.h` (`FeedForwardCompressor`), `Dynamics/VuMeter.h` (`VuMeter`, `VuMeterPair`)
 - **Zero-latency lookahead/windowed gain guard & sliding min/max**: `Dynamics/StereoPeakGuard.h` + `Dynamics/SlidingMinimum.h` (`SlidingExtrema`, `SlidingMinimum`, `SlidingMaximum`)
-- **Passive/active RLC + pot network (bilinear state-space) & Padé-13 ramp-invariant solver**: `Circuits/LinearCircuit.h`, `Circuits/StateSpaceCircuit.h` (`MatrixExpPade13`, `StateSpaceCircuit`)
+- **Passive/active RLC + pot network (bilinear state-space), Padé-13 ramp-invariant solver, & Jiles-Atherton magnetic core / coupling transformer**: `Circuits/LinearCircuit.h`, `Circuits/StateSpaceCircuit.h` (`MatrixExpPade13`, `StateSpaceCircuit`), `Circuits/Transformer.h` (`Langevin`, `HysteresisPair`, `IronPair`)
 - **Piezo transducer DI + rail clipping (BLAMP)**: `Circuits/PiezoPreamp.h`
 - **Tabulated ADAA1/ADAA2 waveshaping & BLEP/BLAMP antialiasing**: `Waveshapers/AdaaShaper.h`, `Oscillators/Blep.h`
 - **SoA SIMD modal resonator bank & rate-invariant retuning**: `Modal/ModalBank.h`
@@ -66,7 +66,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Filters/AxialWave.h`: `AxialWave` designs a passive longitudinal string ring from `AxialString` and processes stretch increments. `AxialTuning` selects the phase fit near Nyquist.
   - `Filters/AxialStretch.h`: `AxialStretch::SlopeIntegral` folds a delay ring into a string with finite longitudinal travel. Keep an `AxialCellTable` per loop for held pitches. `AxialReduction` selects the order of the four-lane partial sums.
   - `Filters/Biquad.h`: `Biquad`, `BiquadPair` (use `ProcessWithFloor` for a custom state threshold), `BiquadCascade2` (`Double2` serial 2x), `BiquadCascade4` (`Float4` serial 4x) with zero-latency in-place `ProcessBlock` (~2x speedup over scalar chains), `Shape` (`HighPass`, `LowPass`, `BandPass`, `BandPassConstSkirt`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `DesignResonator`.
-  - `Filters/DelayLine.h`: `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `Lagrange7TapPair`, `DelayInterpolation`, `DelayLine<T, Capacity>` (`float`, `double`, `Double2`), `KaiserSincTable<Taps, Phases>`, `CrossfadeTap`.
+  - `Filters/DelayLine.h`: `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `Lagrange7TapPair`, `DelayInterpolation`, `DelayLine<T, Capacity>` (`float`, `double`, `Double2`), `LazyRing<T, Capacity>`, `TransportDelay`, `KaiserSincTable<Taps, Phases>`, `CrossfadeTap`.
   - `Filters/FixedDerivative.h` computes a fractional-delay difference in `FixedDerivative<MaxDelaySamples>`. Supply a rate ratio to `Process`, `ProcessAcrossRelease` or `ProcessAcrossStep`.
   - `Filters/FretFriction.h`: `FretFriction` normalizes a moving RC band to the requested force RMS. Prepare `Rates` once per sample rate. Each string owns its pressure, noise filter and leaky displacement. Use `Launch` to queue both polarizations after optional winding colour.
   - `Filters/Hilbert.h`: `AnalyticSample`, `HilbertTransformer` (17th-order elliptic halfband polyphase quadrature network).
@@ -94,21 +94,25 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Filters/TptStateVariable.h`: `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>` (`float`, `double`, `Double2`), `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>`, `TptSvfFoldedSection<T>`, `TptSvfFoldedQuad`.
 - **`Control/`** (`protocodus::dsp::control`)
   - `Control/ControlCurve.h`: `ControlCurve` (`Linear`, `Log`, `Stepped`, `Sigmoid`), `ControlRange`, `Sigmoid`, `InverseSigmoid`, `FromNormalized`, `ToNormalized`.
+  - `Control/Drift.h`: `OuProcess`, `LeakyIntegral`, `UnitDrift2`, `PhysiologicalTremor`, `Wander`, `WanderPair`, `CubicSplineDriftT<Streams>`, `CubicSplineDrift`.
   - `Control/Smoother.h`: `Slew`, `ApplySlewedGain`, `LinearRamp`, `LinearRampT<Sample>`, `OnePoleSmoother`, `SettlingGlide`, `BatchGlide`, `TriangularSmoother<MaxHalfLength>`, `QuinticStep`, `QuinticDerivative`, `QuinticGlide`, `PendingCrossfader<Settings>`.
 - **`Oversampling/`** (`protocodus::dsp::oversampling`)
   - `Oversampling/LinearPhaseHalfband.h`: `LinearPhaseOversampler8x<T>`, `LinearPhaseDownsampler8x<T>`, `KaiserHalfband2x`, `KaiserHalfband2xN`, `KaiserHalfbandUpsampler2xN` (`UpsampleInterpolatedFirst`), `KaiserHalfbandDecimatorChain`, `IntegerFactorDecimator` (`PrepareSymmetric` odd-tap `Double2` mode), `Kaiser31` (20 kHz passband from 44.1 kHz, 31 samples at 2× and 4×), `kKaiser67Beta10Taps`, `kKaiser127Taps`, `StereoFirOversampler` (`Double2`, `0/31/37/39` latency for `1x/2x/4x/8x`, `ProcessDualIn`).
   - `Oversampling/PolyphaseHalfband.h`: compact float `Fast2Decimator2x` and `Hiir19Decimator2x`, `Fast2Halfband2x`, `PolyphaseDecimator` (1x..16x, `KeepStages`, `FlushTiny`), `Elliptic12Halfband2x`, `AdaptivePolyphaseOversampler`, `Hiir19Halfband2x` (`Double2`), `PolyphaseHalfband2x::ClearLane`.
   - `Oversampling/RateBridge.h`: `GridPosition`, `ComputeGridPosition`, `ExactLatencySamples`, `RateBridge<Outputs, EngineRate, Taps, MinHostRate>`, `WindowedSincResampler<Taps, Phases>`.
 - **`Dynamics/`** (`protocodus::dsp::dynamics`; `OutputStage.h` re-exported in `protocodus`)
+  - `Dynamics/Compressor.h`: `FeedForwardCompressor` (stereo `Double2` feed-forward compressor with soft knee, linked/independent detector, programme-dependent release, 16-sample gain ramp).
   - `Dynamics/OutputStage.h`: `OutputStage<Channels>` (exact `<= ceiling` enforcement, configurable ceiling, `SetLinkMasks`/`SetGroupCeiling`/`ResetGroup`/`ResetChannel`, `<cmath>`-free), `CompressorSettings`, `kVuGuard`, `LimiterSettings`, `kTruePeakLimiter`.
   - `Dynamics/SlidingMinimum.h`: `SlidingExtrema<Sample, Capacity, Compare>`, `SlidingMinimum<Sample, Capacity>`, `SlidingMaximum<Sample, Capacity>`, `LessCompare`, `GreaterCompare` (O(1) monotonic deque, fixed or variable-width via `PushAt`/`ExpireBefore`).
   - `Dynamics/StereoPeakGuard.h`: `PeakRecovery` (`Decay`, `Increment`), `StereoPeakGuard<PeakRecovery>`.
+  - `Dynamics/VuMeter.h`: `VuMeterT<T>`, `VuMeter`, `VuMeterPair`, `kDefaultZeroVuDbfs` (ANSI C16.5 / IEC 60268-17 2.15 Hz Q=0.615 VU ballistics).
 - **`Circuits/`** (`protocodus::dsp::circuits`; BLAMP table in `detail`)
   - `Circuits/LinearCircuit.h`: `Taper` (`Linear`, `Audio`, `ReverseAudio`), `TaperFraction`, `PairedRows<Rows, Columns>`, `LinearCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs>`.
   - `Circuits/PiezoPreamp.h`: `PiezoPreamp`, `GatedPiezoPreamp` (bootstrapped piezo DI + rail clipping + quiet gate).
   - `Circuits/PiezoSaddle.h`: `PiezoSaddle` fits direct or seven-sample delayed mechanical responses at setup. Interpolate the resulting coefficients when string loads change.
   - `Circuits/PiezoBlampTable.h` (`detail`): 129-position 12-sample integrated-sinc BLAMP table for `PiezoPreamp`.
   - `Circuits/StateSpaceCircuit.h`: `MatrixExpPade13<MaxN>` (degree-13 Padé `expm`), `StateSpaceCircuit<MaxStates, MaxInputs, MaxOutputs>` (ramp-invariant `Double2` active-subspace solver).
+  - `Circuits/Transformer.h`: `HysteresisSolver`, `HysteresisCoreSpec`, `IronSpec`, `Langevin`, `HysteresisPair` (`Rk2`/`Rk4`/`Nr4`/`Nr8` Jiles-Atherton pair), `IronPair` (2x sub-stepped coupling transformer magnetising branch).
 - **`Semiconductors/`** (`protocodus::dsp::semiconductors`)
   - `Semiconductors/Diode.h`: `DiodeParameters`, `DiodeCurrent`, `DiodeCurrentPair`, `DiodeModel` (`Evaluate`, `EvaluatePair`), `kR3000`, `k1N4148`.
 - **`Tubes/`** (`protocodus::dsp::tubes`)
