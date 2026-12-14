@@ -80,10 +80,14 @@ private:
             return;
         }
         slope = math::Max(slope, 0.1);
+        // Bound extreme slope > 1 + high gain to a physically damped shelf (Q <= 5.0)
+        // instead of letting a negative/tiny radicand produce NaN or an undamped resonator.
+        constexpr double kMaxShelfQ = 5.0;
+        constexpr double kMinRadicand = 1.0 / (kMaxShelfQ * kMaxShelfQ);
         const double radicand = (a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0;
-        const double q = 1.0 / math::Sqrt(math::Max(radicand, 1.0e-12));
+        const double q = 1.0 / math::Sqrt(math::Max(radicand, kMinRadicand));
         const double hi = fs * 0.45;
-        const double lo = math::Min(5.0, hi);
+        const double lo = math::Min(0.05, hi);
         SetCoefficients(filters::DesignShelfFromAmplitude(shape, math::Clamp(freq, lo, hi), q, a, fs));
     }
 };

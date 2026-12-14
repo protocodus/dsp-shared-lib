@@ -119,7 +119,7 @@ public:
                  const LimiterSettings& limiter) noexcept {
         const double safeRate = (math::IsFinite(sampleRate) && sampleRate > 0.0)
             ? math::Clamp(sampleRate, 1.0, 1.0e7) : 48000.0;
-        delay_ = DelayFor(sampleRate);
+        delay_ = DelayFor(safeRate);
         window_ = delay_ + 1;
         ceiling_ = math::IsFinite(limiter.ceiling) ? math::Max(limiter.ceiling, 1.0e-6f) : kCeiling;
         const double releaseSeconds = math::IsFinite(limiter.releaseSeconds)

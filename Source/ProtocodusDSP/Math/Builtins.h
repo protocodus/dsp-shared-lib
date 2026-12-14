@@ -245,15 +245,34 @@ inline float FlushDenormal(float x) noexcept { return Abs(x) < 1.0e-20f ? 0.0f :
 // faster in an SSE2 build, where a 64-bit integer compare of a double's
 // bits costs a move out of the vector register. The quiet compare raises
 // nothing on a NaN.
+namespace detail {
+
+// Always-compiled portable IEEE-754 bit fallbacks used on non-GCC/Clang
+// toolchains (e.g. MSVC) and verified bit-for-bit against the builtin paths.
+inline double FlushTinyPortable(double x, double threshold) noexcept
+{
+    const std::uint64_t tBits = threshold > 0.0 ? BitsOf(threshold) : 0ull;
+    const std::uint64_t mag = BitsOf(x) & 0x7fffffffffffffffull;
+    return (mag >= tBits && mag <= 0x7ff0000000000000ull) ? x : 0.0;
+}
+
+inline float NarrowAbovePortable(double value, float threshold) noexcept
+{
+    const bool validValue = (BitsOf(value) & 0x7fffffffffffffffull) <= 0x7ff0000000000000ull;
+    const bool validThreshold = (BitsOf(threshold) & 0x7fffffffu) <= 0x7f800000u;
+    const bool keep = validValue && validThreshold && (Abs(value) > static_cast<double>(threshold));
+    return keep ? static_cast<float>(value) : 0.0f;
+}
+
+} // namespace detail
+
 inline double FlushTiny(double x, double threshold = 1.0e-100) noexcept
 {
 #if defined(__GNUC__) || defined(__clang__)
     const double t = threshold > 0.0 ? threshold : 0.0;
     return __builtin_isgreaterequal(Abs(x), t) ? x : 0.0;
 #else
-    const std::uint64_t tBits = threshold > 0.0 ? BitsOf(threshold) : 0ull;
-    const std::uint64_t mag = BitsOf(x) & 0x7fffffffffffffffull;
-    return (mag >= tBits && mag <= 0x7ff0000000000000ull) ? x : 0.0;
+    return detail::FlushTinyPortable(x, threshold);
 #endif
 }
 
@@ -330,10 +349,7 @@ inline float NarrowAbove(double value, float threshold) noexcept
     __builtin_memcpy(&safe, &bits, sizeof(safe));
     return static_cast<float>(safe);
 #else
-    const bool validValue = (BitsOf(value) & 0x7fffffffffffffffull) <= 0x7ff0000000000000ull;
-    const bool validThreshold = (BitsOf(threshold) & 0x7fffffffu) <= 0x7f800000u;
-    const bool keep = validValue && validThreshold && (Abs(value) > static_cast<double>(threshold));
-    return keep ? static_cast<float>(value) : 0.0f;
+    return detail::NarrowAbovePortable(value, threshold);
 #endif
 }
 

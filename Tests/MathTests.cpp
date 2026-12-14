@@ -2900,7 +2900,8 @@ void PowAndBuiltinsAdversarial()
         CHECK(r4[0] == 1.0 && std::fabs(r4[1] - m::Pow(2.5, -1.5)) < 1.0e-14);
     }
 
-    // FlushTiny & NarrowAbove NaN / Inf / negative threshold parity.
+    // FlushTiny & NarrowAbove NaN / Inf / negative threshold parity, including
+    // bit-for-bit verification of the always-compiled portable MSVC fallbacks.
     CHECK(m::BitsOf(m::FlushTiny(nan, 1.0e-18)) == 0ull);
     CHECK(m::FlushTiny(inf, 1.0e-18) == inf && m::FlushTiny(-inf, 1.0e-18) == -inf);
     CHECK(m::NarrowAbove(nan, 1.0e-20f) == 0.0f);
@@ -2909,6 +2910,23 @@ void PowAndBuiltinsAdversarial()
     CHECK(m::NarrowAbove(-inf, 1.0e-20f) == -fInf);
     CHECK(m::NarrowAbove(inf, fInf) == 0.0f);
     CHECK(m::NarrowAbove(0.25, -1.0f) == 0.25f);
+
+    {
+        const double dDenorm = std::numeric_limits<double>::denorm_min();
+        const double dMin = std::numeric_limits<double>::min();
+        const float fDenorm = std::numeric_limits<float>::denorm_min();
+        const double vals[] = { 0.0, -0.0, 1.0, -1.0, 1.0e-100, -1.0e-100, 1.0e-20, -1.0e-20,
+                                1.0e-40, -1.0e-40, dDenorm, -dDenorm, dMin, -dMin, inf, -inf, nan, -nan };
+        const double dThresh[] = { 1.0e-100, 1.0e-20, 0.0, -0.0, -1.0, dDenorm, inf, nan };
+        for (double x : vals)
+            for (double t : dThresh)
+                CHECK(m::BitsOf(m::detail::FlushTinyPortable(x, t)) == m::BitsOf(m::FlushTiny(x, t)));
+
+        const float fThresh[] = { 1.0e-20f, 1.0e-10f, 0.0f, -0.0f, -1.0f, fDenorm, fInf, fNan };
+        for (double x : vals)
+            for (float t : fThresh)
+                CHECK(m::BitsOf(m::detail::NarrowAbovePortable(x, t)) == m::BitsOf(m::NarrowAbove(x, t)));
+    }
 }
 
 } // namespace

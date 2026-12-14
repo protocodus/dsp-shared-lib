@@ -6449,18 +6449,30 @@ int main()
         filters::OtaSvf::ProcessPair(unconfA, unconfB, 0.5, -0.5, 1000.0, 2000.0, false, preNet, pOut0, pOut1);
         CHECK(std::isfinite(pOut0) && std::isfinite(pOut1));
 
-        // Re-configuring after pre-Configure SetResonance must recompute network terms cleanly.
-        preNet.SetResonance(0.75);
-        preNet.Configure(48000.0);
-        preNet.SetResonance(0.75);
-        filters::OtaSvfNetwork refNet;
-        refNet.Configure(48000.0);
-        refNet.SetResonance(0.75);
-        CHECK(preNet.damping == refNet.damping && preNet.qBand == refNet.qBand
-              && preNet.effectiveDamping == refNet.effectiveDamping);
+        // Pre-Configure SetResonance / SetDamping must auto-apply inside Configure()
+        // without requiring a second Set* call, matching post-Configure bit-for-bit.
+        {
+            filters::OtaSvfNetwork preRes, refRes;
+            preRes.SetResonance(0.75);
+            preRes.Configure(48000.0);
+            refRes.Configure(48000.0);
+            refRes.SetResonance(0.75);
+            CHECK(preRes.damping == refRes.damping && preRes.qBand == refRes.qBand
+                  && preRes.effectiveDamping == refRes.effectiveDamping
+                  && preRes.resonance == refRes.resonance);
 
-        // 2. Single NaN / +-Inf / hot-spike injection into ProcessOutputs, ProcessPair, ProcessQuad
-        //    followed by clean audio at 8 kHz and 192 kHz must recover to strictly finite output.
+            filters::OtaSvfNetwork preDamp, refDamp;
+            preDamp.SetDamping(0.4);
+            preDamp.Configure(48000.0);
+            refDamp.Configure(48000.0);
+            refDamp.SetDamping(0.4);
+            CHECK(preDamp.damping == refDamp.damping && preDamp.qBand == refDamp.qBand
+                  && preDamp.effectiveDamping == refDamp.effectiveDamping
+                  && preDamp.resonance == refDamp.resonance);
+        }
+
+        // 2. Single NaN / +-Inf / 1e20 hot-spike injection into ProcessOutputs, ProcessPair,
+        //    ProcessQuad followed by clean audio at 8 kHz, 48 kHz, and 192 kHz must stay strictly finite.
         for (double fs : { 8000.0, 48000.0, 192000.0 })
         {
             filters::OtaSvfNetwork net;
@@ -6472,6 +6484,7 @@ int main()
             (void)f.ProcessOutputs(nan, 1000.0, net);
             (void)f.ProcessOutputs(inf, nan, net);
             (void)f.ProcessOutputs(-inf, inf, net);
+            (void)f.ProcessOutputs(1.0e20, 1200.0, net);
             for (int n = 0; n < 512; ++n)
             {
                 const double x = 0.5 * std::sin(2.0 * kPi * 440.0 * n / fs);
@@ -6487,10 +6500,12 @@ int main()
                 CHECK(o1.lowDecramped == o2.lowDecramped && o1.high == o2.high);
             }
 
-            // ProcessPair recovery.
+            // ProcessPair recovery (NaN, Inf, and 1e20 hot spike).
             filters::OtaSvf pa, pb;
             double o0 = 0.0, o1 = 0.0;
             filters::OtaSvf::ProcessPair(pa, pb, nan, inf, 1000.0, nan, false, net, o0, o1);
+            CHECK(std::isfinite(o0) && std::isfinite(o1));
+            filters::OtaSvf::ProcessPair(pa, pb, 1.0e20, -1.0e20, 1500.0, 2000.0, false, net, o0, o1);
             CHECK(std::isfinite(o0) && std::isfinite(o1));
             for (int n = 0; n < 256; ++n)
             {
@@ -6499,10 +6514,10 @@ int main()
                 CHECK(std::isfinite(o0) && std::isfinite(o1));
             }
 
-            // ProcessQuad recovery.
+            // ProcessQuad recovery (NaN, Inf, and 1e20 hot spike).
             filters::OtaSvf q[4];
             filters::OtaSvf* const qPtrs[4] { &q[0], &q[1], &q[2], &q[3] };
-            const double badSrc[4] { nan, inf, -inf, 0.5 };
+            const double badSrc[4] { nan, inf, -inf, 1.0e20 };
             const double badFreq[4] { 1000.0, nan, 1500.0, inf };
             double qOut[4] {};
             filters::OtaSvf::ProcessQuad(qPtrs, badSrc, badFreq, false, net, qOut);

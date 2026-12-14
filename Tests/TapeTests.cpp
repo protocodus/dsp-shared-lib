@@ -5674,15 +5674,40 @@ void CheckTapeBiquadShelfAdversarial()
                     CHECK(std::fabs(b.a2) < 1.0);
                     CHECK(std::fabs(b.a1) < 1.0 + b.a2);
                 }
-                // Run impulse through both filters and ensure bounded finite decay.
-                for (int n = 0; n < 512; ++n)
+                // Run impulse for 0.5 s through both filters: peak must stay bounded and
+                // tail must decay below -60 dB (proving damped shelf, not Q = 1e6 resonator).
+                const int halfSec = static_cast<int>(0.5 * fs);
+                double peakL = 0.0, peakH = 0.0;
+                double tailL = 0.0, tailH = 0.0;
+                for (int n = 0; n < halfSec; ++n)
                 {
                     const double x = (n == 0) ? 1.0 : 0.0;
                     const double yL = ls.Process(x);
                     const double yH = hs.Process(x);
                     CHECK(std::isfinite(yL) && std::isfinite(yH));
+                    const double aL = std::fabs(yL);
+                    const double aH = std::fabs(yH);
+                    if (aL > peakL) peakL = aL;
+                    if (aH > peakH) peakH = aH;
+                    if (n >= halfSec - 64)
+                    {
+                        if (aL > tailL) tailL = aL;
+                        if (aH > tailH) tailH = aH;
+                    }
                 }
+                CHECK(peakL > 0.0 && peakL < 200.0);
+                CHECK(peakH > 0.0 && peakH < 200.0);
+                CHECK(tailL < 1.0e-3 * peakL);
+                CHECK(tailH < 1.0e-3 * peakH);
             }
+
+        // Sub-5 Hz shelf cutoffs must not be silently clamped to 5.0 Hz.
+        {
+            Biquad ls1, ls5;
+            ls1.SetLowShelf(fs, 1.0, 6.0, 0.707);
+            ls5.SetLowShelf(fs, 5.0, 6.0, 0.707);
+            CHECK(std::fabs(ls1.a1 - ls5.a1) > 1.0e-6);
+        }
 
         // Non-finite / non-positive parameters must yield finite unity coefficients.
         for (double bad : { nan, inf, -inf })

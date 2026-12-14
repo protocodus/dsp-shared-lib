@@ -38,10 +38,19 @@ struct OtaSvfNetwork
     double linear = 0.0;
     double frequencyFloor = 0.0;
     double sourceInput = 0.0;
+    enum class PendingMode : std::uint8_t
+    {
+        None,
+        Resonance,
+        Damping
+    };
+
     double resonance = 0.0;
     double damping = 0.0;
     double qBand = 0.0;
     double effectiveDamping = 0.0;
+    double pendingControl = 0.0;
+    PendingMode pendingMode = PendingMode::None;
     bool resonanceReady = false;
 
     void Configure(double sampleRate,
@@ -67,6 +76,10 @@ struct OtaSvfNetwork
         frequencyFloor = hasFeed ? (1.0 / (math::kTwoPi * integratorCapacitance * feedResistance)) : 0.0;
         sourceInput = conductance / (safeSourceG + 2.0 * fs * kSourceCapacitance);
         resonanceReady = false;
+        if (pendingMode == PendingMode::Resonance)
+            SetResonance(pendingControl);
+        else if (pendingMode == PendingMode::Damping)
+            SetDamping(pendingControl);
     }
 
     // Normalized resonance in [0, 1]: d = 2 * 10^(-resonance), matching Q = 0.5..5.
@@ -74,6 +87,8 @@ struct OtaSvfNetwork
     {
         const double safeValue = math::IsFinite(value) ? value : 0.0;
         const double clamped = math::Clamp(safeValue, 0.0, 1.0);
+        pendingMode = PendingMode::Resonance;
+        pendingControl = clamped;
         if (resonanceReady && clamped == resonance)
             return;
         if (!(conductance > 0.0) || !(divisor > 0.0))
@@ -97,6 +112,8 @@ struct OtaSvfNetwork
     {
         const double safeD = math::IsFinite(dampingValue) ? dampingValue : 2.0;
         const double d = math::Max(safeD, 1.0e-4);
+        pendingMode = PendingMode::Damping;
+        pendingControl = d;
         if (!(conductance > 0.0) || !(divisor > 0.0))
         {
             damping = d;

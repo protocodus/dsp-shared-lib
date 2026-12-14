@@ -143,10 +143,16 @@ void TorsoReflectionAndShadow()
                 (spatial::Length(image - e) - spatial::Length(src - e)) / spatial::kSpeedOfSound;
             CHECK(std::fabs(tr.delay - expectedDelay) < 1.0e-12);
             CHECK(tr.delay > 0.0);
+            CHECK(std::isfinite(tr.gain) && tr.gain >= 0.0);
             if (tr.gain > 0.0)
+            {
                 sawInside = true;
+            }
             else
+            {
+                CHECK(tr.gain == 0.0);
                 sawOutside = true;
+            }
             if (prevDelay >= 0.0)
                 CHECK(std::fabs(tr.delay - prevDelay) < 5.0e-5);
             prevDelay = tr.delay;

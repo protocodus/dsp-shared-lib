@@ -67,7 +67,8 @@ Protocodus portfolio standard kept in the project, not in this repository.
   objects on `arm64` and `x86_64` with `objdump -dr -C` and `nm -u` to assert
   zero libm (`_sin`, `_pow`, `_log10`, `_lround`, `_fabs`, etc.), zero
   compiler-rt 128-bit/complex helpers (`___divti3`, `___udivti3`, `___divdc3`,
-  `___muldc3`), and zero `__cxa_guard_acquire` inside `protocodus::dsp::*`.
+  `___muldc3`), and zero `___cxa_guard_acquire` (Mach-O) / `__cxa_guard_acquire`
+  (ELF) inside `protocodus::dsp::*`.
 - **Compiler-guard & MSVC rule**: Every `__builtin_*` (including
   `__builtin_isgreater*`) must live inside `#if defined(__GNUC__) || defined(__clang__)`
   with a portable `#else` fallback; avoid untagged inner lambdas inside
@@ -101,9 +102,9 @@ baseline, and when a bound was wrong, fix it and say why beside it.
 `ProtocodusDSP.Index` holds the README's "In the library" table to the
 headers on disk: add a row with every new header.
 
-Every `Tests/<Folder>Tests.cpp` suite must cover the **Mandatory Adversarial
-Test Matrix** (see the shared `dsp-verification-checklist` skill for the full
-8-point pre-commit gate):
+New and modified headers and their `Tests/<Folder>Tests.cpp` suites must cover
+the **Mandatory Adversarial Test Matrix** (see the shared
+`dsp-verification-checklist` skill for the full 8-point pre-commit gate):
 
 - `NaN` / `±Inf` / hot float bus (`+36 dBFS` / `1e20f`) injection followed by
   recovery to clean finite audio;
