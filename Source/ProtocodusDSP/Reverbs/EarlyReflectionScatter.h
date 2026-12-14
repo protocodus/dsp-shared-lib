@@ -1,0 +1,161 @@
+#pragma once
+
+// Four-stage Schroder allpass diffuser with irrational pi-ratio delay times
+// for softening early reflections without adding tonal colouration.
+//
+// Acoustic basis (Ewert et al., 2023):
+//   Irrational delay-time ratios (1 : pi : pi^2 : pi^3) minimise coincidences
+//   of modal resonances across cascaded allpass stages, turning a sharp early
+//   impulse into a smooth, phase-dispersed arrival while preserving flat
+//   magnitude response (|H(e^{jw})| == 1) and total impulse energy.
+//
+// Real-time invariants:
+//   - Caller-supplied flat float storage (zero heap allocations).
+//   - O(1) audio-thread-safe Reset(): resets per-stage write pointers and
+//     validity horizons without zeroing the caller's delay memory, so stale
+//     samples are never read back even after Reset() on dirty memory.
+//   - Optional Clear(float* memory) for setup-time zero-fill when desired.
+//
+// Extracted from Maremba's EarlyReflectionScatter.h.
+
+#include "ProtocodusDSP/Math/Builtins.h"
+
+#include <array>
+#include <cstddef>
+
+namespace protocodus::dsp::reverbs {
+
+class EarlyReflectionScatter
+{
+public:
+    static constexpr int kStages = 4;
+
+    // [reported] Ewert et al. (2023) / Maremba: 4-stage pi-ratio base delays (s).
+    // Ratios: 0.45, 0.45*pi (~1.41), 0.45*pi^2 (~4.44), 0.45*pi^3 (~13.95) ms.
+    static constexpr std::array<double, kStages> kBaseSeconds{
+        0.00045, 0.0014137, 0.0044413, 0.0139529};
+
+    static constexpr double kMaxBaseTotalSeconds = 0.021; // [estimate] > sum(kBaseSeconds) (~0.02026 s)
+    static constexpr float kDefaultGain = 0.55f;          // [estimate] Maremba default allpass diffusion gain
+
+    // Minimum float buffer size required for Prepare(sampleRate, maxScale).
+    static std::size_t RequiredSamples(double sampleRate, double maxScale = 2.0) noexcept
+    {
+        const double sr = (math::IsFinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 48000.0;
+        const double sc = (math::IsFinite(maxScale) && maxScale > 0.0) ? maxScale : 1.0;
+        std::size_t total = 0;
+        for (int i = 0; i < kStages; ++i)
+        {
+            const int len = math::Max(1, math::RoundToInt(kBaseSeconds[static_cast<std::size_t>(i)] * sc * sr));
+            total += static_cast<std::size_t>(len) + 1u;
+        }
+        return total;
+    }
+
+    void Prepare(double sampleRate, double scale = 1.0, double maxScale = 2.0) noexcept
+    {
+        sampleRate_ = (math::IsFinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 48000.0;
+        maxScale_ = (math::IsFinite(maxScale) && maxScale > 0.0) ? maxScale : 1.0;
+
+        std::size_t offset = 0;
+        for (int i = 0; i < kStages; ++i)
+        {
+            const std::size_t idx = static_cast<std::size_t>(i);
+            const int cap = math::Max(1, math::RoundToInt(kBaseSeconds[idx] * maxScale_ * sampleRate_)) + 1;
+            offsets_[idx] = offset;
+            capacities_[idx] = cap;
+            offset += static_cast<std::size_t>(cap);
+        }
+        totalSamples_ = offset;
+
+        SetScale(scale);
+        Reset();
+    }
+
+    // Update delay-time scale without reallocating (clamped to [0.1, maxScale_]).
+    // Changing delay lengths resets the per-stage validity horizon in O(1) so
+    // uninitialized slots beyond the previous length are never read.
+    void SetScale(double scale) noexcept
+    {
+        const double sc = math::IsFinite(scale) ? math::Clamp(scale, 0.1, maxScale_) : 1.0;
+        for (int i = 0; i < kStages; ++i)
+        {
+            const std::size_t idx = static_cast<std::size_t>(i);
+            const int desired = math::Max(1, math::RoundToInt(kBaseSeconds[idx] * sc * sampleRate_));
+            const int clamped = math::Min(desired, capacities_[idx]);
+            if (lengths_[idx] != clamped)
+            {
+                lengths_[idx] = clamped;
+                write_[idx] = 0;
+                filled_[idx] = 0;
+            }
+        }
+    }
+
+    // O(1) audio-thread-safe reset: discards prior state without scanning memory.
+    void Reset() noexcept
+    {
+        write_.fill(0);
+        filled_.fill(0);
+    }
+
+    // Optional setup-time zero-fill of caller storage.
+    void Clear(float* memory) noexcept
+    {
+        Reset();
+        if (memory != nullptr && totalSamples_ > 0)
+            math::MemSet(memory, 0, totalSamples_ * sizeof(float));
+    }
+
+    // Process one sample through the 4 cascaded allpass sections using caller's
+    // flat float buffer of size >= TotalSamples().
+    // `gain` is the allpass feedback coefficient g in (-0.95, 0.95); default 0.55.
+    float Process(float input, float* memory, float gain = kDefaultGain) noexcept
+    {
+        if (memory == nullptr || totalSamples_ == 0)
+            return math::IsFinite(input) ? input : 0.0f;
+
+        const float g = math::IsFinite(gain) ? math::Clamp(gain, -0.95f, 0.95f) : 0.0f;
+        float x = math::IsFinite(input) ? input : 0.0f;
+
+        for (int i = 0; i < kStages; ++i)
+        {
+            const std::size_t idx = static_cast<std::size_t>(i);
+            const int len = lengths_[idx];
+            const int w = write_[idx];
+            float* buf = memory + offsets_[idx];
+
+            // Until the ring has wrapped once since Reset(), unread slots act as 0.
+            const float delayed = (filled_[idx] >= len) ? buf[w] : 0.0f;
+            const float v = math::FlushDenormal(x - g * delayed);
+            buf[w] = v;
+            x = g * v + delayed;
+
+            const int next = w + 1;
+            write_[idx] = (next >= len) ? 0 : next;
+            if (filled_[idx] < len)
+                ++filled_[idx];
+        }
+        return x;
+    }
+
+    std::size_t TotalSamples() const noexcept { return totalSamples_; }
+    int StageLength(int stage) const noexcept
+    {
+        return (stage >= 0 && stage < kStages) ? lengths_[static_cast<std::size_t>(stage)] : 0;
+    }
+
+private:
+    double sampleRate_ = 48000.0;
+    double maxScale_ = 2.0;
+    std::size_t totalSamples_ = 0;
+    std::array<std::size_t, kStages> offsets_{};
+    std::array<int, kStages> capacities_{{1, 1, 1, 1}};
+    std::array<int, kStages> lengths_{{1, 1, 1, 1}};
+    std::array<int, kStages> write_{};
+    std::array<int, kStages> filled_{};
+};
+
+static_assert(alignof(EarlyReflectionScatter) <= 8, "EarlyReflectionScatter alignment must stay <= 8 bytes");
+
+} // namespace protocodus::dsp::reverbs

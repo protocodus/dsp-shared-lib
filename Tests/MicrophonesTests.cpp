@@ -6,10 +6,12 @@
 
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Microphones/Microphone.h"
+#include "ProtocodusDSP/Microphones/ProximityMotion.h"
 
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <limits>
 
 using namespace protocodus::dsp;
 using microphones::Microphone;
@@ -267,6 +269,68 @@ void FlushTinyClearsSubThresholdTail()
     CHECK(activeMic.Process(0.0) != 0.0);
 }
 
+// Zadvitskiy (DAGA 2024) relative proximity shelf: exact bit-for-bit unity at
+// reference pose, exact bilinear transfer function across frequencies & rates,
+// +6 dB low-frequency boost on halving distance, and rear-null / NaN safety.
+void ProximityMotionRelativeTransfer()
+{
+    static_assert(alignof(microphones::ProximityMotion) <= 8);
+
+    for (double sr : {44100.0, 48000.0, 96000.0, 192000.0})
+    {
+        microphones::ProximityMotion prox;
+        prox.Prepare(sr);
+
+        // Zero delta at reference pose: exact unity bypass.
+        prox.Configure(0.5, 1.0, 0.5, 1.0);
+        CHECK(prox.IsBypass());
+        for (int n = 0; n < 64; ++n)
+        {
+            const double x = 0.25 * std::sin(0.17 * n);
+            CHECK(prox.Process(x) == x);
+        }
+
+        // Halving distance (0.6 m -> 0.3 m on axis): exact bilinear H(z) = (b0 + b1 z^-1) / (1 + a1 z^-1).
+        prox.Configure(0.3, 1.0, 0.6, 1.0);
+        CHECK(!prox.IsBypass());
+        CHECK(std::fabs(prox.A1()) < 1.0);
+
+        const double wCur = 343.0 / (2.0 * 0.3);
+        const double wRef = 343.0 / (2.0 * 0.6);
+        for (double f : {30.0, 100.0, 500.0, 5000.0})
+        {
+            prox.Reset();
+            const int settle = static_cast<int>(sr * 0.25);
+            const int len = static_cast<int>(sr * 0.1);
+            std::complex<double> acc = 0.0;
+            for (int n = 0; n < settle + len; ++n)
+            {
+                const double ph = 2.0 * kPi * f * n / sr;
+                const double y = prox.Process(std::sin(ph));
+                if (n >= settle)
+                    acc += y * std::polar(1.0, -ph);
+            }
+            const double gotMag = 2.0 * std::abs(acc) / len;
+            // Exact bilinear-warped analog frequency: w_a = 2*fs*tan(pi*f/fs).
+            const double wa = 2.0 * sr * std::tan(kPi * f / sr);
+            const double wantMag = std::abs(std::complex<double>(wCur, wa) / std::complex<double>(wRef, wa));
+            CHECK(std::fabs(gotMag - wantMag) < 1e-3);
+        }
+
+        // DC gain of (s + wCur)/(s + wRef) is exactly wCur/wRef = 2.0 (+6.02 dB).
+        const double dcGain = (prox.B0() + prox.B1()) / (1.0 + prox.A1());
+        CHECK(std::fabs(dcGain - 2.0) < 1e-12);
+
+        // Rear null (cosTheta = -1) & omni (gradient = 0) safely bypass.
+        prox.Configure(0.2, -1.0, 0.5, 1.0, 0.5);
+        CHECK(prox.IsBypass());
+        prox.Configure(0.2, 1.0, 0.5, 1.0, 0.0);
+        CHECK(prox.IsBypass());
+        CHECK(std::isfinite(prox.Process(std::numeric_limits<double>::quiet_NaN())));
+    }
+    std::printf("ProximityMotion: exact Zadvitskiy relative shelf verified across 44.1..192 kHz\n");
+}
+
 } // namespace
 
 int main()
@@ -357,6 +421,7 @@ int main()
     DiffuseIsThePatternsMeanSquare();
     ArrivalsAddAsTheirOwnMicrophones();
     FlushTinyClearsSubThresholdTail();
+    ProximityMotionRelativeTransfer();
 
     // New wave 1 mic presets & monotonic high-SPL protection.
     MeetsItsDistortion("High-SPL FET Condenser", microphones::kHighSplFetCondenser);

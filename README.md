@@ -32,7 +32,7 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (114 headers across 21 active folders)
+Source/ProtocodusDSP/   the library (121 headers across 22 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
   Filters/              biquads, classical IIR prototypes, LR4 crossover, TPT 1-pole/SVF/OTA SVF/OTA ladder, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves, stochastic drift & tremor
@@ -52,7 +52,8 @@ Source/ProtocodusDSP/   the library (114 headers across 21 active folders)
   Amps/                 tube circuit solver, preamps, push-pull power amps, bass amp heads
   Speakers/             loudspeaker drivers, enclosures, and off-axis cone radiation
   Microphones/          measured microphone capsules, patterns, and near-field proximity
-  Reverbs/              rooms, halls, church and spring tank models
+  Reverbs/              rooms, halls, church, spring tank, ISO air absorption, and reflection scatter
+  Spatial/              binaural head/torso model, rigid-sphere near-field compensation, and room/mic geometry
   Rigs/                 integrated amp, cabinet, room, microphones, and host-rate stage wrapper
   Tape/                 analog magnetic tape machine models
   Testing/              the portfolio's test harnesses (planned)
@@ -84,8 +85,9 @@ Code lives in `namespace protocodus::dsp::<folder>`, in lower case
 | SoA SIMD modal resonator bank & rate-invariant retuning | `Modal/` | `ModalBank`, `ResonatorDenominatorAt`, `RateInvariantResonatorGain`, `ModalResonatorPoles` |
 | Nonlinear contact mechanics (mallet, piano hammer, fret collision) | `Physics/` | `MalletContact`, `StulovUnisonContact`, `EvaluateTwoLayerStulovFelt`, `UnilateralFretObstacle` |
 | Nonlinear diodes, tubes, guitar/bass amps | `Semiconductors/`, `Tubes/`, `Amps/` | `DiodeModel`, `TriodeModel`, `PentodeModel`, `TubeCircuit`, `HotRodPreamp`, `BritishPreamp`, `CaliforniaPreamp`, `PushPullAmp`, `BassAmplifier` |
-| Speaker impedance, cone radiation, mics | `Speakers/`, `Microphones/` | `Load` (open, closed, vented), `ConePath`, `Microphone` (10 studio mic presets) |
-| Rooms, church, concert hall and spring reverb | `Reverbs/` | `DiffuseRoom`, `StudioRoom` (`kLivingRoom`), `HouseholderRoom`, `AcousticCaptureRoom`, `LongCaptureRoom`, `Church`, `ConcertHall`, `SpringReverb` |
+| Speaker impedance, cone radiation, mics | `Speakers/`, `Microphones/` | `Load` (open, closed, vented), `ConePath`, `Microphone` (10 studio mic presets), `ProximityMotion` |
+| Rooms, church, concert hall, spring reverb & air loss | `Reverbs/` | `DiffuseRoom`, `StudioRoom` (`kLivingRoom`), `HouseholderRoom`, `AcousticCaptureRoom`, `LongCaptureRoom`, `Church`, `ConcertHall`, `SpringReverb`, `AirAbsorption`, `EarlyReflectionScatter` |
+| Binaural head/torso geometry, near-field ILD & room acoustics | `Spatial/` | `Head`, `ComputeEarPath`, `HeadShadowAlpha`, `ComputeTorsoReflection`, `NearField`, `ShoeboxRoom`, `ComputeDiffuseField`, `Plane`, `FirstOrderMicPair` |
 | Complete amp rig / host-rate stereo stage | `Rigs/` | `AmpRig`, `AmpStage` |
 | Analog magnetic tape emulation | `Tape/` | `TapeMachine` |
 
@@ -189,9 +191,12 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Pickups/PickRelease.h` | Gaussian displacement and velocity waves with circular slope energies | Acustra, Aculele | Pick release on host and reference grids |
 | `Physics/HertzContact.h` | Nonlinear contact mechanics: implicit trapezoidal 2-layer Hertz + Hunt-Crossley `MalletContact` (with driving-point compliance & hold/lift), 2-layer Stulov viscoelastic `StulovUnisonContact` (rank-1 Sherman-Morrison 1–3 string coupling in `Double2`), and rate-invariant `UnilateralFretObstacle` (`F = K p^2 (1 + lambda v)`) | Maremba `MalletContact.h`, Keyra `PianoModel.cpp`, Basstra `BassString.h/.cpp` | Basstra, Keyra, Maremba |
 | `Microphones/Microphone.h` | a microphone after its capsule: the first-order pattern, the gradient's lift near a source (`proximityScale`), its loss off axis, its maker's on-axis curve, bounded monotonic 2nd harmonic, and $C^2$ high-SPL transformer/core saturation ($> 10\text{ Pa}$); 10 presets (`kDpa4006A`, `kSchoepsMk4`, `kSchoepsMk2S`, `kNeumannM150`, `kTelefunkenElaM251E`, `kShureSm57`, `kRoyerR121`, `kNeumannU87Ai`, `kLargeBassDynamic`, `kHighSplFetCondenser`) | Keyra's microphones in `PianoModel.cpp`, with the lift's leak made trapezoidal | `AmpRig` · Keyra |
+| `Microphones/ProximityMotion.h` | Exact relative first-order/cardioid proximity shelf filter (Zadvitskiy, DAGA 2024) for moving microphones relative to a calibrated reference distance, with exact zero-delta unity bypass at the reference pose | Respira `MicrophoneMotion.h` | Respira |
 | `Reverbs/AcousticCaptureRoom.h` | `AcousticCaptureRoom` renders the 5.2 × 4.1 × 2.7 m stereo room, including fractional image paths, four input diffusers, eight damped feedback lines, weighted-energy calibration and the host-rate wet-side high-pass. `MultirateCaptureRoom` wraps it for 8–768 kHz hosts. `AcousticCaptureRoomDesign` exposes the underlying acoustic coefficients. | Acustra and Aculele | `LongCaptureRoom` · Aculele, Acustra |
+| `Reverbs/AirAbsorption.h` | Exact ISO 9613-1:1993 atmospheric attenuation (`AirAbsorptionDbPerMetre`) and pre-fitted 3-section `TptSvfSection<float>` high-shelf cascade (`AirAbsorption`) over 0..28 m across `{44.1, 48, 88.2, 96, 192}` kHz | Binaurel `AirAbsorption.h`, `RoomModel.cpp` | `RoomGeometry` · Binaurel |
 | `Reverbs/Church.h` | `Church` (up to 192 kHz) and compact `Church48k`: stereo early reflections, four source positions and coupled 16-line nave and transept feedback networks, with independent architecture, modulation and freeze controls | Oregana and Churech’s two-volume church | Churech, Oregana |
 | `Reverbs/ConcertHall.h` | `ConcertHall` (up to 192 kHz) and compact `ConcertHall48k`: golden-ratio and Fibonacci 32-line Hadamard tank, 4-stage diffuser, 16-line Hermite drift modulation, 8-line inner dispersion, symmetrical Thue-Morse/Walsh readout, and 13-tap geometric early reflections (`ConcertHallDesign`, `ConcertHallTankState`, `ConcertHallGeometry`) | Keyra’s concert-hall reverb in `PianoModel.cpp` | Keyra |
+| `Reverbs/EarlyReflectionScatter.h` | 4-stage pi-ratio Schroeder allpass diffuser (Ewert et al. 2023) over caller-owned flat float storage with flat magnitude response, unit impulse energy, and O(1) dirty-memory-safe `Reset()` | Maremba `EarlyReflectionScatter.h` | Maremba |
 | `Reverbs/HouseholderRoom.h` | Six early taps per side, four input diffusers and an eight-line Householder feedback network with 1.1 s bass and 0.45 s treble decay | Aculyre and Acukoto's shared stereo room response | — |
 | `Reverbs/SpringReverb.h` | `SpringReverbConfig` + `SpringReverb`: vintage 17" guitar combo 3-spring helical reverb tank with sample-rate-invariant 12-stage `SecondOrderAllpass` HF dispersion (~3.5–4.3 kHz) and 4-stage LF splash allpasses, bright-cap tube/coil driver saturation, parallel longitudinal HF shimmer path, passive 3x3 bar coupling, recovery coil shaping, live `SetConfig`, `ProcessBlock`, O(1) `Reset()`, and zero-input sleep. `SpringReverbSized<Capacity>` uses 1 for hosts through 192 kHz and 2 through 384 kHz. `SpringReverb` uses 1. | new | `AmpStage` |
 | `Reverbs/LongCaptureRoom.h` | Full-rate directional capture room with a 1.1 s bass decay, 0.45 s decay at 4 kHz and a 150 Hz wet-side high-pass. Its 22.05–192 kHz delay storage and rate-specific level calibration are independent of the guitar and ukulele adapters. | Same capture room algorithm, with the original lyre and koto decay targets | Aculyre and Acukoto |
@@ -225,6 +230,10 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Modal/ForceMomentBank.h` | Stereo force and moment resonator bank with rest-state tracking, partial groups and scalar, four-lane or AVX2 rendering | Aculele, Acustra | Body radiation |
 | `Modal/Radiation.h` | Stereo force and moment response and measured-band continuation | Aculele and Acustra soundbox calibration | Aculele, Acustra |
 | `Modal/StringBody.h` | Coupled plate and air resonance with bridge, radiation and player loading | Acustra, Aculele | Acustra, Aculele |
+| `Spatial/HeadModel.h` | Listener-centric `Vec3`, Woodworth-Schlosberg creeping-wave `ComputeEarPath`, Brown & Duda (1998) `HeadShadowAlpha`/`HeadShadowDiffuseAlpha`/`HeadShadowCornerHz`, and Algazi/Duda/Thompson (2002) snowman `ComputeTorsoReflection`/`TorsoShadowAlpha` | Binaurel `HeadModel.{h,cpp}`, `TorsoModel.{h,cpp}` | `RoomGeometry` · Binaurel |
+| `Spatial/NearField.h` | Rigid-sphere near-field ILD, spectral tilt, and arrival-time compensation (`NearField`, `NearFieldCue`, `NearField::Filter`) via trilinear interpolation over a `constexpr` ideal-sphere table relative to 1.2 m with exact unity at reference | Binaurel `NearField.{h,cpp}`, `NearFieldData.h` | Binaurel |
+| `Spatial/NearFieldData.h` | Pre-fitted `constexpr` ideal-sphere near-field compensation lookup table (`3 × 33 × 37 × 4`, no measured HRTF payload) backing `Spatial/NearField.h` | Binaurel `NearFieldData.h` | `NearField` |
+| `Spatial/RoomGeometry.h` | Rectangular `ShoeboxRoom` (`MakeShoeboxRoom`, `MakeScaledShoeboxRoom`), `FirstOrderImageSources`, `ClampRoomSource`, Eyring RT60 + Hopkins-Stryker `ComputeDiffuseField`, Lindevald-Benade `DiffuseCoherenceHz`, tilted `Plane` reflection, and `FirstOrderMicPair::DiffuseCoherence` | Binaurel `RoomModel.{h,cpp}`, Keyra `PianoModel.cpp` | Binaurel, Keyra |
 
 ## Planned
 

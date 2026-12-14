@@ -1,6 +1,6 @@
 # Protocodus DSP Catalog (`v0.96.0`)
 
-Reference guide for choosing, placing, and integrating the 114 headers across 21 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 121 headers across 22 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -147,6 +147,7 @@ Reference guide for choosing, placing, and integrating the 114 headers across 21
 | Stiff-string compliance under a Gaussian pick | `Pickups/PickBendingProfile.h` | `PickBendingProfile(sigma, width).Corner(phase)` gives one periodic corner. Use round-trip units and combine mirrored corners in the instrument. |
 | Pick slip, calibrated release velocity and slope energies | `Pickups/PickRelease.h` | `PickRelease` |
 | Measured studio microphone capsule (polar pattern, proximity lift, off-axis tilt, bounded 2nd harmonic, >10 Pa high-SPL transformer saturation) | `Microphones/Microphone.h` | `MicrophoneParameters`, `Microphone`, `kDpa4006A`, `kSchoepsMk4`, `kSchoepsMk2S`, `kNeumannM150`, `kTelefunkenElaM251E`, `kShureSm57`, `kRoyerR121`, `kNeumannU87Ai`, `kLargeBassDynamic`, `kHighSplFetCondenser` |
+| Relative cardioid/first-order proximity filter for moving microphones (Zadvitskiy DAGA 2024, exact unity at reference distance) | `Microphones/ProximityMotion.h` | `ProximityMotion` (`CardioidPole`, `Pole`, `Configure`, `ConfigureFromPoles`) |
 | Integrated amp + cabinet (open/closed/ported) + dual-mic + living-room processor | `Rigs/AmpRig.h` | `Amp` (`HotRod`, `BritishCrunch`, `CaliforniaLead`, `Bass*`), `Cabinet`, `AmpControls`, `kMicrophoneTypes` (`10`), `kMicrophoneList`, `MicPlacement`, `AmpRig`. `AmpRig::ProcessWithRoomSend` returns the summed capsule pressure after on/off fades and before mixing. `AmpRig::MicOutputGains` includes signed volume, pan and fade. Legacy `MicRoutingGains` excludes volume magnitude. |
 | Turnkey stereo host-rate amp/cab stage with auto 2x Kaiser oversampling (`DelaySamples()`), 16-sample circuit slew, delay-aligned bypass, amp and cabinet dry/wet mix (`ampBlend`, `cabBlend`) with dry polarity switches | `Rigs/AmpStage.h` | `AmpStageConfig`, `AmpStageSettings`, `AmpStage` (`DelaySamples`) |
 
@@ -163,6 +164,8 @@ Reference guide for choosing, placing, and integrating the 114 headers across 21
 | Three-spring guitar combo tank with dispersive lines and live controls | `Reverbs/SpringReverb.h` | `SpringReverbConfig`, `SpringReverb`. `SpringReverbSized<Capacity>` uses 1 for hosts through 192 kHz and 2 through 384 kHz. `SpringReverb` uses 1. |
 | Cruciform two-volume cathedral/church reverb with coupled 16+16 Hadamard FDN and M/S diffusers | `Reverbs/Church.h` | `ChurchNetwork<MaxStages>`, `Church` (up to 192 kHz), `Church48k` (`<= 48 kHz`) |
 | Golden-ratio / Fibonacci concert hall with 13 geometric reflections + 32-line modulated Hadamard FDN | `Reverbs/ConcertHall.h` | `ConcertHallSizing`, `ConcertHallGeometry`, `ConcertHallDesign`, `ConcertHallNetwork<...>`, `ConcertHall` (up to 192 kHz), `ConcertHall48k` (`<= 48 kHz`) |
+| ISO 9613-1 atmospheric absorption & 3-section `TptSvfSection<float>` high-shelf cascade across 44.1–192 kHz and 0–28 m | `Reverbs/AirAbsorption.h` | `AirAbsorptionDbPerMetre`, `AirAbsorptionSections`, `AirAbsorption`, `AirAbsorption::Filter` |
+| 4-stage pi-ratio allpass diffuser over caller-supplied memory with O(1) dirty-memory-safe `Reset()` | `Reverbs/EarlyReflectionScatter.h` | `EarlyReflectionScatter` |
 | Analog magnetic tape machine for mastering and for degrading (Thru/Input/Sync/Repro; five machine archetypes, 3.75 to 30 in/s, four formulations; Eco, Studio and Master tiers; TrueStereo, Linked, MidSide; transformers, tilt, glue compressor, mix; wow, flutter, scrape, azimuth, dropouts, tape stop; hiss, hum, VU). Heap-allocate: ~1.47 MB. Latency at 48 kHz Repro: 122 / 124 / 155 samples. Cost at 48 kHz: Eco 371, Studio 929, Master 1546 ns per stereo frame. Specification: `Docs/TAPE_MODEL.md` | `Tape/TapeMachine.h` | `TapeMachine`, `TapeCompressor`, `TapeNoiseAndHum`, `StereoCrosstalk`, `VuMeter`, `DryPath` |
 | Tape settings, tables and control curves with no state (include alone to store or show parameters) | `Tape/TapeSpecs.h` | `Parameters`, `SignalPath`, `EngineMode`, `TapeSpeed`, `TapeFormulation`, `EmphasisStandard`, `MachineModel`, `QualityMode`, `StereoMode`, `HysteresisSolver`, `MachineSpec`, `FormulationSpec`, `IronSpec`, `QualityPlan`, `ResolveQualityPlan`, `SanitizeParameters` |
 | Tape playback losses and equalisers (Wallace spacing, thickness and gap loss, azimuth aperture, alignment, head bump, emphasis, tilt) | `Tape/TapeLoss.h` | `WallaceLoss`, `LossGeometry`, `LossFir`, `HeadBump`, `EmphasisFilter`, `CalibrationEq`, `TiltPair` |
@@ -192,6 +195,14 @@ Reference guide for choosing, placing, and integrating the 114 headers across 21
 | Conjugate-pole response and top-octave spectral continuation | `Modal/Radiation.h` | `AccumulateRadiation`, `ContinueRadiation` |
 | Retune the A0 and T1 modes from box geometry and top material | `Modal/StringBody.h` | `BodyGeometry`, `MorphStringBody`, `BodyShapeMorph`, `NearestModeDetune`, `PlayerLoadedQ` |
 | Nonlinear contact mechanics: implicit 2-layer Hertz + Hunt-Crossley mallet, 2-layer Stulov piano-hammer unison solver (rank-1 Sherman-Morrison `Double2`), and unilateral Hunt-Crossley fret-crown obstacle | `Physics/HertzContact.h` | `MalletContact`, `StulovFeltShape`, `EvaluateTwoLayerStulovFelt`, `StulovUnisonContact`, `UnilateralFretObstacle` |
+
+### Spatial (`protocodus::dsp::spatial`)
+
+| When to choose | Header | Key symbols |
+|---|---|---|
+| Spherical head creeping-wave ear path, Brown & Duda head shadow, and Algazi snowman torso reflection & shadow | `Spatial/HeadModel.h` | `Vec3`, `Direction`, `Spread`, `Head`, `MakeHead`, `ComputeEarPath`, `SpreadingFrom`, `HeadShadowAlpha`, `HeadShadowDiffuseAlpha`, `ComputeTorsoReflection`, `TorsoShadowAlpha` |
+| Rigid-sphere near-field ILD, spectral tilt, and arrival-time compensation relative to 1.2 m | `Spatial/NearField.h` | `NearFieldCue`, `NearField`, `NearField::Filter` |
+| Shoebox 6 first-order image sources, Eyring RT60 + Hopkins-Stryker diffuse field, Lindevald-Benade binaural coherence, tilted `Plane`, and `FirstOrderMicPair` coherence | `Spatial/RoomGeometry.h` | `ShoeboxRoom`, `MakeShoeboxRoom`, `MakeScaledShoeboxRoom`, `ClampRoomSource`, `FirstOrderImageSources`, `DiffuseCoherenceHz`, `ComputeDiffuseField`, `Plane`, `FirstOrderMicPair` |
 
 ---
 

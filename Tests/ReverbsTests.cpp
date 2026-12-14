@@ -8,8 +8,10 @@
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Reverbs/AcousticCaptureRoom.h"
+#include "ProtocodusDSP/Reverbs/AirAbsorption.h"
 #include "ProtocodusDSP/Reverbs/Church.h"
 #include "ProtocodusDSP/Reverbs/ConcertHall.h"
+#include "ProtocodusDSP/Reverbs/EarlyReflectionScatter.h"
 #include "ProtocodusDSP/Reverbs/HouseholderRoom.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
 #include "ProtocodusDSP/Reverbs/Room.h"
@@ -1928,6 +1930,124 @@ void HighRateReverbTailsAndReset()
     CHECK(std::abs(arrivalAfter(22500) - diffusion - static_cast<int>(0.045896 * rate)) <= drift);
 }
 
+// ISO 9613-1 pure-tone attenuation checkpoints at 20 C / 50% RH (published
+// standard table) and 3-section SVF fit accuracy across native host rates.
+void AirAbsorptionIsoAndShelfFit()
+{
+    static_assert(alignof(reverbs::AirAbsorption) <= 8);
+    static_assert(alignof(reverbs::AirAbsorption::Filter) <= 8);
+
+    // ISO 9613-1:1993 Table 1 (20 C, 50% RH, 101.325 kPa), dB/km -> dB/m:
+    //   1 kHz:  4.665 dB/km (0.004665 dB/m)
+    //   4 kHz: 29.666 dB/km (0.029666 dB/m)
+    //   8 kHz: 105.29 dB/km (0.10529 dB/m)
+    //  16 kHz: 363.2  dB/km (0.3632 dB/m)
+    const double a1k = reverbs::AirAbsorptionDbPerMetre(1000.0);
+    const double a4k = reverbs::AirAbsorptionDbPerMetre(4000.0);
+    const double a8k = reverbs::AirAbsorptionDbPerMetre(8000.0);
+    const double a16k = reverbs::AirAbsorptionDbPerMetre(16000.0);
+    CHECK(std::fabs(a1k - 0.004665) < 0.0002);
+    CHECK(std::fabs(a4k - 0.02967) < 0.0005);
+    CHECK(std::fabs(a8k - 0.10529) < 0.001);
+    CHECK(std::fabs(a16k - 0.3632) < 0.01);
+    CHECK(reverbs::AirAbsorptionDbPerMetre(0.0) == 0.0);
+    CHECK(reverbs::AirAbsorptionDbPerMetre(-100.0) == 0.0);
+    CHECK(reverbs::AirAbsorptionDbPerMetre(std::numeric_limits<double>::quiet_NaN()) == 0.0);
+
+    // Measure 3-section SVF cascade response at 10 m across native rates vs ISO 9613-1.
+    for (double sr : {44100.0, 48000.0, 88200.0, 96000.0, 192000.0})
+    {
+        reverbs::AirAbsorption air(sr);
+        reverbs::AirAbsorptionSections zeroSec{};
+        air.Design(0.0, zeroSec);
+        reverbs::AirAbsorption::Filter zeroFilt;
+        CHECK(std::fabs(zeroFilt.Process(1.0f, zeroSec) - 1.0f) < 1e-6f);
+
+        reverbs::AirAbsorptionSections sec10{};
+        air.Design(10.0, sec10);
+        for (double f : {1000.0, 4000.0, 8000.0, 16000.0})
+        {
+            reverbs::AirAbsorption::Filter filt;
+            const int settle = static_cast<int>(sr * 0.05);
+            const int measure = static_cast<int>(sr * 0.05);
+            double re = 0.0, im = 0.0;
+            for (int n = 0; n < settle + measure; ++n)
+            {
+                const double ph = 2.0 * kPi * f * n / sr;
+                const float y = filt.Process(static_cast<float>(std::sin(ph)), sec10);
+                CHECK(std::isfinite(y));
+                if (n >= settle)
+                {
+                    re += static_cast<double>(y) * std::sin(ph);
+                    im += static_cast<double>(y) * std::cos(ph);
+                }
+            }
+            const double mag = 2.0 * std::hypot(re, im) / measure;
+            const double gotDb = 20.0 * std::log10(mag);
+            const double wantDb = -10.0 * reverbs::AirAbsorptionDbPerMetre(f);
+            CHECK(std::fabs(gotDb - wantDb) < 0.35);
+        }
+    }
+    std::printf("AirAbsorption: ISO 9613-1 & 3-shelf fit verified across 44.1..192 kHz\n");
+}
+
+// 4-stage pi-ratio allpass diffuser: unit energy preservation (Parseval),
+// flat magnitude across frequency, and O(1) Reset() immunity to dirty memory.
+void EarlyReflectionScatterAllpassAndReset()
+{
+    static_assert(alignof(reverbs::EarlyReflectionScatter) <= 8);
+
+    reverbs::EarlyReflectionScatter scatter;
+    const double sr = 48000.0;
+    scatter.Prepare(sr, 1.0, 2.0);
+    std::vector<float> mem(scatter.TotalSamples(), 999.0f); // deliberately dirty!
+
+    // Even without Clear(), O(1) Reset() prevents dirty memory from leaking.
+    scatter.Reset();
+    double energy = 0.0;
+    for (int n = 0; n < 32768; ++n)
+    {
+        const float y = scatter.Process(n == 0 ? 1.0f : 0.0f, mem.data(), 0.55f);
+        CHECK(std::isfinite(y));
+        energy += static_cast<double>(y) * y;
+    }
+    // Parseval's theorem for lossless cascaded allpass: sum(h[n]^2) == 1.0.
+    CHECK(std::fabs(energy - 1.0) < 1e-4);
+
+    // Re-poison memory and call O(1) Reset(): silence in must produce exact 0.0f out.
+    std::fill(mem.begin(), mem.end(), -1234.5f);
+    scatter.Reset();
+    for (int n = 0; n < 4096; ++n)
+        CHECK(scatter.Process(0.0f, mem.data(), 0.55f) == 0.0f);
+
+    // Flat magnitude (0 dB) for steady-state sine probes across the audio band.
+    for (double f : {250.0, 1000.0, 4000.0, 12000.0})
+    {
+        scatter.Reset();
+        const int settle = 8192, len = 4800;
+        double re = 0.0, im = 0.0;
+        for (int n = 0; n < settle + len; ++n)
+        {
+            const double ph = 2.0 * kPi * f * n / sr;
+            const float y = scatter.Process(static_cast<float>(std::sin(ph)), mem.data(), 0.55f);
+            if (n >= settle)
+            {
+                re += static_cast<double>(y) * std::sin(ph);
+                im += static_cast<double>(y) * std::cos(ph);
+            }
+        }
+        const double mag = 2.0 * std::hypot(re, im) / len;
+        CHECK(std::fabs(mag - 1.0) < 2e-3);
+    }
+
+    // SetScale changes stage delays safely without out-of-bounds reads.
+    scatter.SetScale(1.75);
+    CHECK(scatter.Process(0.0f, mem.data(), 0.55f) == 0.0f);
+    CHECK(std::isfinite(scatter.Process(std::numeric_limits<float>::quiet_NaN(), mem.data(), 0.55f)));
+    std::printf("EarlyReflectionScatter: unit energy %.6f, flat magnitude & O(1) dirty-memory Reset verified\n",
+                energy);
+}
+
 } // namespace
 
 int main()
@@ -1956,5 +2076,7 @@ int main()
     AbsorptionRelaxationCrossfadeAndBlockParity();
     SpringReverbDispersionAndStability();
     HighRateReverbTailsAndReset();
+    AirAbsorptionIsoAndShelfFit();
+    EarlyReflectionScatterAllpassAndReset();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");
 }

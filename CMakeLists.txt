@@ -115,6 +115,7 @@ protocodusdsp_suite(Waveshapers)
 protocodusdsp_suite(Oscillators)
 protocodusdsp_suite(Modal)
 protocodusdsp_suite(Physics)
+protocodusdsp_suite(Spatial)
 
 # Speed against the C library, for choosing between implementations. A
 # development-machine figure, never a pass or fail.
