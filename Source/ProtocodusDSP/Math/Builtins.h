@@ -117,6 +117,37 @@ template <typename T> constexpr T Min(T a, T b) noexcept { return a < b ? a : b;
 template <typename T> constexpr T Max(T a, T b) noexcept { return a > b ? a : b; }
 template <typename T> constexpr T Clamp(T x, T low, T high) noexcept { return x < low ? low : (x > high ? high : x); }
 
+// C++20 std::lerp endpoint and monotonicity guarantees, including extrapolation.
+template <typename T>
+[[nodiscard]] constexpr T MonotonicLerp(T a, T b, T t) noexcept
+{
+    if ((a <= T(0) && b >= T(0)) || (a >= T(0) && b <= T(0)))
+        return t * b + (T(1) - t) * a;
+    if (t == T(1))
+        return b;
+    const T value = a + t * (b - a);
+    return ((t > T(1)) == (b > a))
+        ? (b < value ? value : b) : (value < b ? value : b);
+}
+
+// Index of the lowest set bit (0..63) for non-zero `bits`; returns 64 for 0.
+inline int LowestBit(std::uint64_t bits) noexcept
+{
+    if (bits == 0ull)
+        return 64;
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(bits);
+#else
+    int i = 0;
+    while ((bits & 1ull) == 0ull)
+    {
+        bits >>= 1;
+        ++i;
+    }
+    return i;
+#endif
+}
+
 // The largest integer not above x, for |x| < 2^31.
 inline int FloorToInt(double x) noexcept
 {

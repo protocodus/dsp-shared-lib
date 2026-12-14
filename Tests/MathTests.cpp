@@ -13,6 +13,7 @@
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/RandomBits.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Math/WrightOmega.h"
 
 #include <algorithm>
 #include <array>
@@ -2541,6 +2542,226 @@ void Wave1MathExtensions()
     CHECK(!qr.Solve(solved)); // fewer rows (1) than columns (2)
 }
 
+void WrightOmegaChecks()
+{
+    // Exact closed-form values: omega(1) = 1, omega(0) = Omega (~0.56714329040978387).
+    CHECK(std::fabs(m::WrightOmega(1.0) - 1.0) <= 1.0e-15);
+    constexpr double kOmegaConst = 0.5671432904097838729999686622;
+    CHECK(std::fabs(m::WrightOmega(0.0) - kOmegaConst) <= 1.0e-15);
+
+    // Inversion identity: omega(y + ln(y)) == y across 450 decades.
+    double worstInvRel = 0.0;
+    double worstCondInv = 0.0;
+    for (int exp10 = -280; exp10 <= 150; exp10 += 5)
+    {
+        for (double mant : { 1.0, 2.3, 7.1 })
+        {
+            const double y = mant * std::pow(10.0, static_cast<double>(exp10));
+            const double v = y + std::log(y);
+            const double got = m::WrightOmega(v);
+            const double rel = std::fabs(got - y) / y;
+            worstInvRel = std::fmax(worstInvRel, rel);
+            worstCondInv = std::fmax(worstCondInv, rel / (1.0 + std::fabs(v) / (1.0 + y)));
+        }
+    }
+    std::printf("WrightOmega inversion: worst raw rel %.3g, conditioned %.3g\n", worstInvRel, worstCondInv);
+    CHECK(worstCondInv <= 2.0e-15);
+
+    // Residual |w + ln(w) - v| <= 2e-15 * (1 + |v|) and strict monotonicity.
+    double prevW = -1.0;
+    double worstRes = 0.0;
+    for (int i = -700; i <= 500; ++i)
+    {
+        const double v = static_cast<double>(i);
+        const double w = m::WrightOmega(v);
+        CHECK(w > 0.0 && std::isfinite(w));
+        CHECK(w > prevW);
+        prevW = w;
+        const double res = std::fabs(w + std::log(w) - v) / (1.0 + std::fabs(v));
+        worstRes = std::fmax(worstRes, res);
+    }
+    CHECK(worstRes <= 2.0e-15);
+
+    // Large finite v without overflow.
+    const double hugeV = 1.0e300;
+    const double hugeW = m::WrightOmega(hugeV);
+    CHECK(std::isfinite(hugeW) && std::fabs(hugeW - hugeV) / hugeV < 1.0e-14);
+
+    // Underflow, infinities, and NaN.
+    CHECK(m::WrightOmega(-709.0) == 0.0);
+    CHECK(m::WrightOmega(-1.0e6) == 0.0);
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    CHECK(m::WrightOmega(-inf) == 0.0);
+    CHECK(std::isinf(m::WrightOmega(inf)) && m::WrightOmega(inf) > 0.0);
+    CHECK(std::isnan(m::WrightOmega(nan)));
+}
+
+void MonotonicLerpAndLowestBit()
+{
+    static_assert(m::MonotonicLerp(2.0, 10.0, 0.0) == 2.0, "MonotonicLerp constexpr t=0");
+    static_assert(m::MonotonicLerp(2.0, 10.0, 1.0) == 10.0, "MonotonicLerp constexpr t=1");
+    static_assert(m::MonotonicLerp(-4.0, 4.0, 0.5) == 0.0, "MonotonicLerp constexpr midpoint");
+
+    // Exact endpoint guarantees including large magnitude mismatch.
+    CHECK(m::MonotonicLerp(1.0e8f, 1.0f, 0.0f) == 1.0e8f);
+    CHECK(m::MonotonicLerp(1.0e8f, 1.0f, 1.0f) == 1.0f);
+    CHECK(m::MonotonicLerp(1.0f, 1.0e8f, 1.0f) == 1.0e8f);
+    CHECK(m::MonotonicLerp(-3.5, 7.25, 0.0) == -3.5);
+    CHECK(m::MonotonicLerp(-3.5, 7.25, 1.0) == 7.25);
+
+    // Monotonicity on [0, 1] and extrapolation on [-1, 2].
+    const double pairs[][2] = { { 1.0, 1.0 + 3.0e-15 }, { -5.0, 3.0 }, { 10.0, 2.0 }, { -10.0, -2.0 } };
+    for (const auto& ab : pairs)
+    {
+        const double a = ab[0], b = ab[1];
+        double prev = m::MonotonicLerp(a, b, -1.0);
+        for (int i = -99; i <= 200; ++i)
+        {
+            const double t = static_cast<double>(i) / 100.0;
+            const double cur = m::MonotonicLerp(a, b, t);
+            if (b >= a)
+                CHECK(cur >= prev);
+            else
+                CHECK(cur <= prev);
+            prev = cur;
+        }
+    }
+
+    // LowestBit across all 64 bit positions, combinations, and zero.
+    for (int bit = 0; bit < 64; ++bit)
+    {
+        const std::uint64_t mask = 1ull << bit;
+        CHECK(m::LowestBit(mask) == bit);
+        if (bit < 63)
+            CHECK(m::LowestBit(mask | (1ull << 63)) == bit);
+    }
+    CHECK(m::LowestBit(~0ull) == 0);
+    CHECK(m::LowestBit(0ull) == 64);
+}
+
+void VectorPowAndDecibelHelpers()
+{
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+
+    // Exp2Fast scalar & Double2 accuracy vs std::exp2.
+    double worstExp2Fast = 0.0;
+    for (int i = -1000; i <= 1000; i += 3)
+    {
+        const double y0 = static_cast<double>(i) * 0.997 + 0.13;
+        const double y1 = static_cast<double>(-i) * 0.991 - 0.27;
+        const double r0 = m::Exp2Fast(y0);
+        const double r1 = m::Exp2Fast(y1);
+        const m::Double2 v = m::Exp2Fast(m::Double2::Of(y0, y1));
+        const double ref0 = std::exp2(y0);
+        const double ref1 = std::exp2(y1);
+        worstExp2Fast = std::fmax(worstExp2Fast, std::fabs(r0 - ref0) / ref0);
+        worstExp2Fast = std::fmax(worstExp2Fast, std::fabs(r1 - ref1) / ref1);
+        CHECK(std::fabs(v[0] - r0) <= 2.0e-15 * ref0);
+        CHECK(std::fabs(v[1] - r1) <= 2.0e-15 * ref1);
+    }
+    std::printf("Exp2Fast worst rel %.3g\n", worstExp2Fast);
+    // Degree-6 minimax polynomial on [-0.5, 0.5] has measured worst rel error 2.46e-9.
+    CHECK(worstExp2Fast < 3.0e-9);
+    CHECK(std::fabs(m::Exp2Fast(1023.5) - std::exp2(1023.5)) / std::exp2(1023.5) < 3.0e-9);
+    CHECK(m::Exp2Fast(-1025.0) == 0.0);
+    CHECK(m::Exp2Fast(-inf) == 0.0);
+    CHECK(std::isinf(m::Exp2Fast(1025.0)) && m::Exp2Fast(1025.0) > 0.0);
+    CHECK(std::isnan(m::Exp2Fast(nan)));
+
+    // PowFast scalar & Double2 accuracy vs std::pow on Keyra's domain (x > 1e-30, |p| < 4).
+    double worstPowFast = 0.0;
+    const double xs[] = { 1.0e-29, 1.0e-12, 1.0e-6, 0.001, 0.25, 0.7071, 1.0, 1.4142, 3.14159, 42.0, 1.0e6 };
+    const double ps[] = { -3.5, -1.5, -0.25, 0.25, 0.5, 1.0, 1.5, 2.35, 3.0, 3.9 };
+    for (double x0 : xs)
+    {
+        for (double p : ps)
+        {
+            const double x1 = x0 * 1.37;
+            const double s0 = m::PowFast(x0, p);
+            const double s1 = m::PowFast(x1, p);
+            const m::Double2 v = m::PowFast(m::Double2::Of(x0, x1), p);
+            const double ref0 = std::pow(x0, p);
+            const double ref1 = std::pow(x1, p);
+            worstPowFast = std::fmax(worstPowFast, std::fabs(s0 - ref0) / ref0);
+            worstPowFast = std::fmax(worstPowFast, std::fabs(s1 - ref1) / ref1);
+            CHECK(std::fabs(v[0] - s0) <= 5.0e-15 * ref0);
+            CHECK(std::fabs(v[1] - s1) <= 5.0e-15 * ref1);
+        }
+    }
+    CHECK(worstPowFast < 5.0e-9);
+
+    // PowFast edge cases and mixed valid/invalid lanes.
+    CHECK(m::PowFast(0.0, 2.5) == 0.0);
+    CHECK(m::PowFast(-1.0, 2.5) == 0.0);
+    CHECK(m::PowFast(1.0e-35, 2.5) == 0.0);
+    CHECK(m::PowFast(0.0, 0.0) == 1.0);
+    CHECK(std::isinf(m::PowFast(inf, 2.0)));
+    CHECK(m::PowFast(inf, -2.0) == 0.0);
+    const m::Double2 mixed = m::PowFast(m::Double2::Of(0.0, 4.0), 2.5);
+    CHECK(mixed[0] == 0.0 && std::fabs(mixed[1] - 32.0) < 1.0e-7);
+    const m::Double2 mixed2 = m::PowFast(m::Double2::Of(4.0, -2.0), m::Double2::Of(1.5, 2.5));
+    CHECK(std::fabs(mixed2[0] - 8.0) < 1.0e-7 && mixed2[1] == 0.0);
+
+    // Full-precision Pow(Double2, ...) parity with scalar m::Pow and std::pow.
+    const double powPairs[][4] = {
+        { 2.0, 3.0, 1.5, 0.5 },
+        { 0.125, 100.0, -2.0, 1.25 },
+        { 0.0, 5.0, 2.0, 0.0 },
+        { 0.0, inf, -1.0, 0.0 },
+        { nan, 4.0, 0.0, 2.0 },
+    };
+    for (const auto& c : powPairs)
+    {
+        const m::Double2 x = m::Double2::Of(c[0], c[1]);
+        const m::Double2 y = m::Double2::Of(c[2], c[3]);
+        const m::Double2 got = m::Pow(x, y);
+        CHECK(SameBits(got[0], m::Pow(c[0], c[2])));
+        CHECK(SameBits(got[1], m::Pow(c[1], c[3])));
+        const m::Double2 gotS = m::Pow(x, c[2]);
+        CHECK(SameBits(gotS[0], m::Pow(c[0], c[2])));
+        CHECK(SameBits(gotS[1], m::Pow(c[1], c[2])));
+    }
+
+    // Log10(Double2) and power/amplitude dB helpers (scalar & Double2).
+    const double dbs[] = { -96.0, -24.0, -6.0, -3.0, 0.0, 3.0, 6.0, 12.0, 40.0 };
+    for (double db : dbs)
+    {
+        const double pwr = m::DecibelsToPower(db);
+        const double refPwr = std::pow(10.0, db * 0.1);
+        CHECK(std::fabs(pwr - refPwr) / refPwr < 1.0e-14);
+        CHECK(std::fabs(m::PowerToDecibels(pwr) - db) < 1.0e-12);
+        CHECK(std::fabs(m::PowerToDecibelsFast(pwr) - db) < 2.0e-6);
+
+        const double amp = m::DecibelsToGain(db);
+        CHECK(std::fabs(m::GainToDecibelsFast(amp) - db) < 4.0e-6);
+
+        const m::Double2 dbPair = m::Double2::Of(db, -db);
+        const m::Double2 pwrPair = m::DecibelsToPower(dbPair);
+        CHECK(SameBits(pwrPair[0], m::DecibelsToPower(db)));
+        CHECK(SameBits(pwrPair[1], m::DecibelsToPower(-db)));
+
+        const m::Double2 p2db = m::PowerToDecibels(pwrPair);
+        CHECK(SameBits(p2db[0], m::PowerToDecibels(pwrPair[0])));
+        CHECK(SameBits(p2db[1], m::PowerToDecibels(pwrPair[1])));
+
+        const m::Double2 p2dbf = m::PowerToDecibelsFast(pwrPair);
+        CHECK(SameBits(p2dbf[0], m::PowerToDecibelsFast(pwrPair[0])));
+        CHECK(SameBits(p2dbf[1], m::PowerToDecibelsFast(pwrPair[1])));
+
+        const m::Double2 g2dbf = m::GainToDecibelsFast(m::Double2::Of(amp, 1.0 / amp));
+        CHECK(SameBits(g2dbf[0], m::GainToDecibelsFast(amp)));
+        CHECK(SameBits(g2dbf[1], m::GainToDecibelsFast(1.0 / amp)));
+
+        const m::Double2 l10 = m::Log10(pwrPair);
+        CHECK(std::fabs(l10[0] - std::log10(pwrPair[0])) <= 1.0e-14 * (1.0 + std::fabs(db)));
+        CHECK(std::fabs(l10[1] - std::log10(pwrPair[1])) <= 1.0e-14 * (1.0 + std::fabs(db)));
+    }
+    const m::Double2 l10Edge = m::Log10(m::Double2::Of(0.0, -1.0));
+    CHECK(std::isinf(l10Edge[0]) && l10Edge[0] < 0.0 && std::isnan(l10Edge[1]));
+}
+
 } // namespace
 
 int main()
@@ -2566,5 +2787,8 @@ int main()
     MatrixInverse();
     LinearSystem();
     Wave1MathExtensions();
+    WrightOmegaChecks();
+    MonotonicLerpAndLowestBit();
+    VectorPowAndDecibelHelpers();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }

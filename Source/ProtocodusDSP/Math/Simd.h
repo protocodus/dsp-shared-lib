@@ -1482,6 +1482,101 @@ inline Double2 Log2Fast(Double2 x) noexcept
     return Double2::Of(Log2Fast(x.v[0]), Log2Fast(x.v[1]));
 }
 
+namespace detail {
+
+inline Double2 Log2FastPos(Double2 x) noexcept
+{
+    std::uint64_t bits[2] {};
+    MemCopy(bits, &x, sizeof bits);
+    int e0 = static_cast<int>(bits[0] >> 52) - 1023;
+    int e1 = static_cast<int>(bits[1] >> 52) - 1023;
+    std::uint64_t m0 = bits[0] & 0x000fffffffffffffull;
+    std::uint64_t m1 = bits[1] & 0x000fffffffffffffull;
+    if (m0 >= 0x0006a09e667f3bcdull) { ++e0; m0 |= 0x3fe0000000000000ull; } else { m0 |= 0x3ff0000000000000ull; }
+    if (m1 >= 0x0006a09e667f3bcdull) { ++e1; m1 |= 0x3fe0000000000000ull; } else { m1 |= 0x3ff0000000000000ull; }
+    const Double2 m = Double2::Of(DoubleFromBits(m0), DoubleFromBits(m1));
+    const Double2 one = Double2::Splat(1.0);
+    const Double2 u = (m - one) / (m + one);
+    const Double2 u2 = u * u;
+    const Double2 poly = MulAdd(Double2::Splat(0.57671518608320949), u2, Double2::Splat(0.43171769614164396));
+    const Double2 poly2 = MulAdd(Double2::Splat(0.96179883880138539), u2, poly);
+    const Double2 poly3 = MulAdd(Double2::Splat(2.8853900798033369), u2, poly2);
+    return MulAdd(Double2::Of(static_cast<double>(e0), static_cast<double>(e1)), u, poly3);
+}
+
+} // namespace detail
+
+inline Double2 Exp2Fast(Double2 y) noexcept
+{
+    if (y.v[0] > -1022.0 && y.v[0] <= 1023.0 && y.v[1] > -1022.0 && y.v[1] <= 1023.0)
+    {
+        const Double2 magic = Double2::Splat(6755399441055744.0);
+        const Double2 rounded = (y + magic) - magic;
+        const Double2 f = y - rounded;
+        const std::int64_t k0 = static_cast<std::int64_t>(rounded.v[0]);
+        const std::int64_t k1 = static_cast<std::int64_t>(rounded.v[1]);
+        const Double2 scale = Double2::Of(DoubleFromBits(static_cast<std::uint64_t>(k0 + 1023) << 52),
+                                          DoubleFromBits(static_cast<std::uint64_t>(k1 + 1023) << 52));
+        const Double2 p = MulAdd(Double2::Splat(1.0000000000000002), f,
+                          MulAdd(Double2::Splat(0.69314720670283336), f,
+                          MulAdd(Double2::Splat(0.2402265092228959), f,
+                          MulAdd(Double2::Splat(0.055503272266699183), f,
+                          MulAdd(Double2::Splat(0.0096180566784577273), f,
+                          MulAdd(Double2::Splat(0.0013400428177711935), f, Double2::Splat(0.00015461444721026165)))))));
+        return p * scale;
+    }
+    return Double2::Of(Exp2Fast(y.v[0]), Exp2Fast(y.v[1]));
+}
+
+inline Double2 Pow(Double2 x, Double2 y) noexcept
+{
+    if (x.v[0] > 0.0 && x.v[0] < detail::kInfinity && y.v[0] != 0.0
+        && x.v[1] > 0.0 && x.v[1] < detail::kInfinity && y.v[1] != 0.0)
+    {
+        return Exp2(y * Log2(x));
+    }
+    return Double2::Of(Pow(x.v[0], y.v[0]), Pow(x.v[1], y.v[1]));
+}
+
+inline Double2 Pow(Double2 x, double y) noexcept
+{
+    return Pow(x, Double2::Splat(y));
+}
+
+// Table-free 2-lane positive power x^exp (ported from Keyra's fastPowPos2,
+// max relative error < 5e-9 for x > 1e-30, |exp| < 4).
+inline Double2 PowFast(Double2 x, Double2 exp) noexcept
+{
+    const bool ok0 = x.v[0] > 1.0e-30 && x.v[0] < detail::kInfinity;
+    const bool ok1 = x.v[1] > 1.0e-30 && x.v[1] < detail::kInfinity;
+    if (ok0 && ok1)
+        return Exp2Fast(exp * detail::Log2FastPos(x));
+    if (!ok0 && !ok1)
+        return Double2::Of(PowFast(x.v[0], exp.v[0]), PowFast(x.v[1], exp.v[1]));
+    const Double2 r = Exp2Fast(exp * detail::Log2FastPos(Double2::Of(ok0 ? x.v[0] : 1.0, ok1 ? x.v[1] : 1.0)));
+    return Double2::Of(ok0 ? r.v[0] : PowFast(x.v[0], exp.v[0]),
+                       ok1 ? r.v[1] : PowFast(x.v[1], exp.v[1]));
+}
+
+inline Double2 PowFast(Double2 x, double exp) noexcept
+{
+    return PowFast(x, Double2::Splat(exp));
+}
+
+inline Double2 Log10(Double2 x) noexcept
+{
+    if (x.v[0] >= 2.2250738585072014e-308 && x.v[0] < detail::kInfinity
+        && x.v[1] >= 2.2250738585072014e-308 && x.v[1] < detail::kInfinity)
+    {
+        const Double2 y = Log2(x);
+        const Double2 yHi = Double2::Of(DoubleFromBits(BitsOf(y.v[0]) & 0xfffffffff8000000ull),
+                                        DoubleFromBits(BitsOf(y.v[1]) & 0xfffffffff8000000ull));
+        return MulAdd(MulAdd(y * detail::kLog10_2Lo, y - yHi, Double2::Splat(detail::kLog10_2Hi)),
+                      yHi, Double2::Splat(detail::kLog10_2Hi));
+    }
+    return Double2::Of(Log10(x.v[0]), Log10(x.v[1]));
+}
+
 inline Double2 DecibelsToGain(Double2 decibels) noexcept
 {
     return Exp2(decibels * 0.16609640474436811739);
@@ -1490,6 +1585,26 @@ inline Double2 DecibelsToGain(Double2 decibels) noexcept
 inline Double2 GainToDecibels(Double2 gain) noexcept
 {
     return Log2(gain) * 6.0205999132796239042;
+}
+
+inline Double2 GainToDecibelsFast(Double2 gain) noexcept
+{
+    return Log2Fast(gain) * 6.0205999132796239042;
+}
+
+inline Double2 DecibelsToPower(Double2 decibels) noexcept
+{
+    return Exp2(decibels * 0.33219280948873623479);
+}
+
+inline Double2 PowerToDecibels(Double2 power) noexcept
+{
+    return Log2(power) * 3.0102999566398119521;
+}
+
+inline Double2 PowerToDecibelsFast(Double2 power) noexcept
+{
+    return Log2Fast(power) * 3.0102999566398119521;
 }
 
 } // namespace protocodus::dsp::math

@@ -250,6 +250,36 @@ inline int LogNaturalPartsF(float x, float& logM) noexcept
     return e;
 }
 
+// Table-free positive log2(x) via [1/sqrt(2), sqrt(2)] mantissa reduction and
+// odd minimax polynomial in u = (m - 1) / (m + 1) (max error < 3e-9 for finite x > 0).
+inline double Log2FastPos(double x) noexcept
+{
+    int bias = 0;
+    if (x < 2.2250738585072014e-308)
+    {
+        x *= 4503599627370496.0;
+        bias = -52;
+    }
+    const std::uint64_t bits = BitsOf(x);
+    int e = static_cast<int>(bits >> 52) - 1023 + bias;
+    std::uint64_t mant = bits & 0x000fffffffffffffull;
+    if (mant >= 0x0006a09e667f3bcdull) // sqrt(2) - 1
+    {
+        ++e;
+        mant |= 0x3fe0000000000000ull; // [1/sqrt(2), 1)
+    }
+    else
+    {
+        mant |= 0x3ff0000000000000ull; // [1, sqrt(2))
+    }
+    const double m = DoubleFromBits(mant);
+    const double u = (m - 1.0) / (m + 1.0);
+    const double u2 = u * u;
+    return static_cast<double>(e)
+         + u * (2.8853900798033369 + u2 * (0.96179883880138539
+                + u2 * (0.57671518608320949 + u2 * 0.43171769614164396)));
+}
+
 } // namespace detail
 
 // 2^x, within 0.52 ulp. 0 below 2^-1022 rather than a subnormal, and infinity
@@ -342,6 +372,42 @@ inline double Pow(double x, double y) noexcept
     if (x == 0.0)
         return y > 0.0 ? 0.0 : (y == 0.0 ? 1.0 : detail::kInfinity);
     return Exp2(y * Log2(x));
+}
+
+// Table-free 2^y via IEEE-754 exponent scaling + degree-6 minimax polynomial on
+// [-0.5, 0.5] (measured worst relative error 2.46e-9, bound 3e-9 on [-1022, 1023.99]).
+// Returns 0 below -1022 (and NaN for NaN), +inf from 1023.99609375.
+inline double Exp2Fast(double y) noexcept
+{
+    if (!(y > -1022.0))
+        return y == y ? 0.0 : y;
+    if (!(y < 1023.99609375))
+        return detail::kInfinity;
+    if (y > 1023.0)
+        return 2.0 * Exp2Fast(y - 1.0);
+    const double rounded = (y + 6755399441055744.0) - 6755399441055744.0;
+    const double f = y - rounded;
+    const std::int64_t k = static_cast<std::int64_t>(rounded);
+    const double scale = DoubleFromBits(static_cast<std::uint64_t>(k + 1023) << 52);
+    const double p = 1.0000000000000002 + f * (0.69314720670283336
+                   + f * (0.2402265092228959 + f * (0.055503272266699183
+                   + f * (0.0096180566784577273 + f * (0.0013400428177711935
+                   + f * 0.00015461444721026165)))));
+    return p * scale;
+}
+
+// Table-free positive power x^exp via IEEE-754 decomposition + minimax
+// log2/exp2 (max relative error < 5e-9 for x > 1e-30, |exp| < 4). Returns 0 for
+// x <= 1e-30 (except exp == 0 -> 1) and handles +inf/NaN cleanly.
+inline double PowFast(double x, double exp) noexcept
+{
+    if (x > 1.0e-30 && x < detail::kInfinity)
+        return Exp2Fast(exp * detail::Log2FastPos(x));
+    if (exp == 0.0)
+        return 1.0;
+    if (x == detail::kInfinity)
+        return exp > 0.0 ? detail::kInfinity : 0.0;
+    return 0.0;
 }
 
 // log(1 + e^x), the smooth ramp the tube models use for their cutoff.
@@ -587,7 +653,7 @@ inline double Tan(double x) noexcept
     return (n & 1) ? -1.0 / t : t;
 }
 
-// Decibels to gain and back.
+// Decibels to amplitude/power gain and back.
 inline double DecibelsToGain(double decibels) noexcept
 {
     return Exp2(decibels * 0.16609640474436811739); // log2(10) / 20
@@ -595,6 +661,22 @@ inline double DecibelsToGain(double decibels) noexcept
 inline double GainToDecibels(double gain) noexcept
 {
     return Log2(gain) * 6.0205999132796239042; // 20 / log2(10)
+}
+inline double GainToDecibelsFast(double gain) noexcept
+{
+    return Log2Fast(gain) * 6.0205999132796239042; // 20 / log2(10), < 3e-6 dB error
+}
+inline double DecibelsToPower(double decibels) noexcept
+{
+    return Exp2(decibels * 0.33219280948873623479); // log2(10) / 10
+}
+inline double PowerToDecibels(double power) noexcept
+{
+    return Log2(power) * 3.0102999566398119521; // 10 / log2(10)
+}
+inline double PowerToDecibelsFast(double power) noexcept
+{
+    return Log2Fast(power) * 3.0102999566398119521; // 10 / log2(10), < 1.5e-6 dB error
 }
 
 // e^x - 1, preserving precision near 0 (within 2 ulp everywhere).

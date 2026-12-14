@@ -7,14 +7,16 @@
 //   I R + n Vt log(1 + I / Is) = V
 //
 // with n Vt the emission voltage of all the junctions in series (a
-// high-voltage rectifier stacks several). The left side rises with I, so
-// I(V) is solved by bisection at setup and tabulated with its slope; beyond
-// the table it continues as a straight line, which below it is the
-// saturation current and above it the resistance's slope, to within what
-// the caller's top allows.
+// high-voltage rectifier stacks several). Setting w = R (I + Is) / (n Vt)
+// transforms this to w + log(w) = (V + Is R) / (n Vt) + log(Is R / (n Vt)),
+// solved analytically via Math/WrightOmega.h at setup and tabulated with its
+// exact slope w / (R (1 + w)); beyond the table it continues as a straight
+// line, which below it is the saturation current and above it the resistance's
+// slope, to within what the caller's top allows.
 
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/HermiteTable.h"
+#include "ProtocodusDSP/Math/WrightOmega.h"
 
 namespace protocodus::dsp::semiconductors {
 
@@ -53,16 +55,17 @@ public:
     // Tabulates the law from `from` volts, well below the knee, to `to`.
     void Prepare(const DiodeParameters& p, double from, double to) noexcept
     {
+        const double r = p.resistance, is = p.saturation, nvt = p.emission;
+        const double logIsROverNvt = math::Log(is * r / nvt);
+        const double nvtOverR = nvt / r;
+        const double isR = is * r;
         table.Build([&](double v) {
-            const double r = p.resistance, is = p.saturation;
-            double lo = v < 0.0 ? -is : 0.0, hi = v < 0.0 ? 0.0 : v / r;
-            for (int n = 0; n < 100; ++n)
-            {
-                const double mid = 0.5 * (lo + hi);
-                (mid * r + p.emission * math::Log1p(mid / is) > v ? hi : lo) = mid;
-            }
-            const double i = 0.5 * (lo + hi);
-            return Table::Sample {i, 1.0 / (r + p.emission / (is + i))};
+            if (v == 0.0)
+                return Table::Sample {0.0, 1.0 / (r + nvt / is)};
+            const double w = math::WrightOmega((v + isR) / nvt + logIsROverNvt);
+            const double i = nvtOverR * w - is;
+            const double slope = (w > 1.0 ? 1.0 / (1.0 + 1.0 / w) : w / (1.0 + w)) / r;
+            return Table::Sample {i, slope};
         }, from, to);
     }
 
