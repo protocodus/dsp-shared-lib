@@ -160,6 +160,12 @@ public:
         modeCount_ = 0;
         activeCoordinates_ = 0;
         activeGroups_ = 0;
+        evenEnd_ = 0;
+        oddEnd_ = 0;
+        parityPartitioned_ = false;
+        partitionCoordCount_.fill(0);
+        for (std::size_t c = 0; c < MaxCoordinates; ++c)
+            identityCoords_[c] = c;
         silent_ = true;
         useAvx2Fma_ = math::HasAvx2Fma();
     }
@@ -313,12 +319,77 @@ public:
         for (std::size_t g = activeGroups_; g < kGroups; ++g)
             groupKind_[g] = GroupKind::Unheard;
 
+        const std::size_t evenGroupEnd = parityPartitioned_ ? (evenEnd_ / Lanes) : 0;
+        const std::size_t oddGroupEnd = parityPartitioned_ ? (oddEnd_ / Lanes) : 0;
         for (std::size_t gi = activeGroups_; gi > 0; --gi)
         {
             const std::size_t g = gi - 1;
-            const bool mergeNext = (g + 1 < activeGroups_) && (groupKind_[g + 1] == groupKind_[g]);
+            const bool crossesPartition = parityPartitioned_
+                && ((g + 1 == evenGroupEnd) || (g + 1 == oddGroupEnd));
+            const bool mergeNext = !crossesPartition && (g + 1 < activeGroups_)
+                && (groupKind_[g + 1] == groupKind_[g]);
             runEnd_[g] = mergeNext ? runEnd_[g + 1] : static_cast<std::uint16_t>(g + 1);
         }
+    }
+
+    // Enables 3-partition coordinate parity grouping (even-only modes [0, evenEnd),
+    // odd-only modes [evenEnd, oddEnd), general modes [oddEnd, modeCount_)),
+    // matching Aculyre's ModeBank layout. Both boundaries must be multiples of
+    // Lanes. Scans `shape_` per partition so each partition skips provably-zero
+    // coordinates (halving coordinate MACs on symmetric soundboxes).
+    // Call FinalizeGroups() after SetParityPartitions() (or pass finalize=true).
+    bool SetParityPartitions(std::size_t evenEnd, std::size_t oddEnd, bool finalize = true) noexcept
+    {
+        if (evenEnd > oddEnd || oddEnd > kCapacity
+            || (evenEnd % Lanes) != 0 || (oddEnd % Lanes) != 0)
+        {
+            ClearParityPartitions();
+            return false;
+        }
+        evenEnd_ = evenEnd;
+        oddEnd_ = oddEnd;
+        const std::size_t bounds[4] = { 0, evenEnd_, oddEnd_, activeGroups_ * Lanes };
+        for (std::size_t p = 0; p < 3; ++p)
+        {
+            std::size_t count = 0;
+            const std::size_t lo = bounds[p];
+            const std::size_t hi = math::Min(bounds[p + 1], kCapacity);
+            for (std::size_t c = 0; c < activeCoordinates_; ++c)
+            {
+                bool nonZero = false;
+                for (std::size_t k = lo; k < hi; ++k)
+                {
+                    if (shape_[c][k] != 0.0f)
+                    {
+                        nonZero = true;
+                        break;
+                    }
+                }
+                if (nonZero)
+                    partitionCoords_[p][count++] = c;
+            }
+            partitionCoordCount_[p] = count;
+        }
+        parityPartitioned_ = true;
+        if (finalize)
+            FinalizeGroups();
+        return true;
+    }
+
+    void ClearParityPartitions() noexcept
+    {
+        parityPartitioned_ = false;
+        evenEnd_ = 0;
+        oddEnd_ = 0;
+        partitionCoordCount_.fill(0);
+    }
+
+    bool ParityPartitioned() const noexcept { return parityPartitioned_; }
+    std::size_t EvenEnd() const noexcept { return evenEnd_; }
+    std::size_t OddEnd() const noexcept { return oddEnd_; }
+    std::size_t PartitionCoordinateCount(std::size_t partition) const noexcept
+    {
+        return (partition < 3) ? partitionCoordCount_[partition] : 0;
     }
 
     // Phase- and amplitude-preserving retuning of one mode's poles in transposed DF-II.
@@ -531,6 +602,9 @@ private:
         const math::Double2 strikeD2 = math::Double2::Splat(strikeForce);
         const math::Float4 strikeF4 = math::Float4::Splat(static_cast<float>(strikeForce));
 
+        const std::size_t evenGroupEnd = parityPartitioned_ ? (evenEnd_ / Lanes) : 0;
+        const std::size_t oddGroupEnd = parityPartitioned_ ? (oddEnd_ / Lanes) : 0;
+
         std::size_t g = 0;
         while (g < activeGroups_)
         {
@@ -541,6 +615,16 @@ private:
                 g = end;
                 continue;
             }
+
+            const std::size_t part = parityPartitioned_
+                ? (g < evenGroupEnd ? 0u : (g < oddGroupEnd ? 1u : 2u))
+                : 0u;
+            const std::size_t* const coordList = parityPartitioned_
+                ? partitionCoords_[part].data()
+                : identityCoords_.data();
+            const std::size_t coordCount = parityPartitioned_
+                ? partitionCoordCount_[part]
+                : activeCoordinates_;
 
             const bool sounding = (kind == GroupKind::Sounding);
             for (; g < end; ++g)
@@ -555,8 +639,9 @@ private:
                         sumD[v] = math::Double2::Splat(0.0);
                     if (force != nullptr)
                     {
-                        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                        for (std::size_t ci = 0; ci < coordCount; ++ci)
                         {
+                            const std::size_t c = coordList[ci];
                             const float* row = shape_[c].data() + base;
                             const math::Double2 fc = forceD2[c];
                             for (std::size_t v = 0; v < kDoubleVecs; ++v)
@@ -604,8 +689,9 @@ private:
 
                     if (sounding && outPull != nullptr)
                     {
-                        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                        for (std::size_t ci = 0; ci < coordCount; ++ci)
                         {
+                            const std::size_t c = coordList[ci];
                             const float* row = shape_[c].data() + base;
                             for (std::size_t v = 0; v < kDoubleVecs; ++v)
                             {
@@ -625,8 +711,9 @@ private:
                         sumF[v] = math::Float4::Splat(0.0f);
                     if (force != nullptr)
                     {
-                        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                        for (std::size_t ci = 0; ci < coordCount; ++ci)
                         {
+                            const std::size_t c = coordList[ci];
                             const float* row = shape_[c].data() + base;
                             const math::Float4 fc = forceF4[c];
                             for (std::size_t v = 0; v < kFloatVecs; ++v)
@@ -678,8 +765,9 @@ private:
 
                     if (sounding && outPull != nullptr)
                     {
-                        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                        for (std::size_t ci = 0; ci < coordCount; ++ci)
                         {
+                            const std::size_t c = coordList[ci];
                             const float* row = shape_[c].data() + base;
                             for (std::size_t fv = 0; fv < kFloatVecs; ++fv)
                             {
@@ -774,6 +862,9 @@ private:
         const float strikeFf = static_cast<float>(strikeForce);
         const Float4Vec strikeF { strikeFf, strikeFf, strikeFf, strikeFf };
 
+        const std::size_t evenGroupEnd = parityPartitioned_ ? (evenEnd_ / Lanes) : 0;
+        const std::size_t oddGroupEnd = parityPartitioned_ ? (oddEnd_ / Lanes) : 0;
+
         std::size_t g = 0;
         while (g < activeGroups_)
         {
@@ -784,6 +875,16 @@ private:
                 g = end;
                 continue;
             }
+
+            const std::size_t part = parityPartitioned_
+                ? (g < evenGroupEnd ? 0u : (g < oddGroupEnd ? 1u : 2u))
+                : 0u;
+            const std::size_t* const coordList = parityPartitioned_
+                ? partitionCoords_[part].data()
+                : identityCoords_.data();
+            const std::size_t coordCount = parityPartitioned_
+                ? partitionCoordCount_[part]
+                : activeCoordinates_;
 
             const bool sounding = (kind == GroupKind::Sounding);
             for (; g < end; ++g)
@@ -803,8 +904,9 @@ private:
                     Double4 sumD[kD4] {};
                     if (force != nullptr)
                     {
-                        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                        for (std::size_t ci = 0; ci < coordCount; ++ci)
                         {
+                            const std::size_t c = coordList[ci];
                             const Float4Vec* const row = reinterpret_cast<const Float4Vec*>(shape_[c].data() + base);
                             const Double4 fc = forceD[c];
                             for (std::size_t v = 0; v < kD4; ++v)
@@ -839,8 +941,9 @@ private:
                     }
                     if (sounding && outPull != nullptr)
                     {
-                        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                        for (std::size_t ci = 0; ci < coordCount; ++ci)
                         {
+                            const std::size_t c = coordList[ci];
                             const Float4Vec* const row = reinterpret_cast<const Float4Vec*>(shape_[c].data() + base);
                             for (std::size_t v = 0; v < kD4; ++v)
                                 pullAccD[c][v] += __builtin_convertvector(row[v], Double4) * s1[v];
@@ -852,8 +955,9 @@ private:
                     Float4Vec sumF[kF4] {};
                     if (force != nullptr)
                     {
-                        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                        for (std::size_t ci = 0; ci < coordCount; ++ci)
                         {
+                            const std::size_t c = coordList[ci];
                             const Float4Vec* const row = reinterpret_cast<const Float4Vec*>(shape_[c].data() + base);
                             const Float4Vec fc = forceF[c];
                             for (std::size_t v = 0; v < kF4; ++v)
@@ -889,8 +993,9 @@ private:
                     }
                     if (sounding && outPull != nullptr)
                     {
-                        for (std::size_t c = 0; c < activeCoordinates_; ++c)
+                        for (std::size_t ci = 0; ci < coordCount; ++ci)
                         {
+                            const std::size_t c = coordList[ci];
                             const Float4Vec* const row = reinterpret_cast<const Float4Vec*>(shape_[c].data() + base);
                             for (std::size_t v = 0; v < kF4; ++v)
                                 pullAccF[c][v] += row[v] * s1f[v];
@@ -941,9 +1046,15 @@ private:
     std::array<bool, kCapacity> heard_ {};
     std::array<GroupKind, kGroups> groupKind_ {};
     std::array<std::uint16_t, kGroups> runEnd_ {};
+    std::array<std::array<std::size_t, MaxCoordinates>, 3> partitionCoords_ {};
+    std::array<std::size_t, 3> partitionCoordCount_ {};
+    std::array<std::size_t, MaxCoordinates> identityCoords_ {};
     std::size_t modeCount_ = 0;
     std::size_t activeCoordinates_ = 0;
     std::size_t activeGroups_ = 0;
+    std::size_t evenEnd_ = 0;
+    std::size_t oddEnd_ = 0;
+    bool parityPartitioned_ = false;
     bool silent_ = true;
     bool useAvx2Fma_ = false;
 };

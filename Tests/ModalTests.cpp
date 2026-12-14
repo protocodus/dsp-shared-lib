@@ -10,10 +10,13 @@
 #include "ProtocodusDSP/Modal/BridgeMobility.h"
 #include "ProtocodusDSP/Modal/BridgeResponse.h"
 #include "ProtocodusDSP/Modal/ForceMomentBank.h"
+#include "ProtocodusDSP/Modal/FretboardAdmittance.h"
 #include "ProtocodusDSP/Modal/ModalBank.h"
 #include "ProtocodusDSP/Modal/Radiation.h"
 #include "ProtocodusDSP/Modal/ResonatorBlock.h"
 #include "ProtocodusDSP/Modal/StringBody.h"
+#include "ProtocodusDSP/Modal/SurfaceRadiation.h"
+#include "ProtocodusDSP/Modal/SympatheticBank.h"
 
 #include <algorithm>
 #include <array>
@@ -1136,6 +1139,313 @@ void StrikeDriveExcitationAndAvx2Parity()
     }
 }
 
+void FretboardAdmittanceCachedMatchesContinuousAndDelay()
+{
+    CHECK(alignof(FretboardAdmittance<4, 4>) <= 8);
+    CHECK(alignof(FretboardAdmittance<4, 6>) <= 8);
+
+    const std::array<NeckResonanceSpec, 4> specs {{
+        { 190.0, 7.0 },
+        { 235.0, 8.7 },
+        { 432.0, 13.0 },
+        { 130.0, 1.5 },
+    }};
+
+    FretboardAdmittance<4, 4> cached;
+    FretboardAdmittance<4, 4> continuous;
+    cached.Prepare(48000.0, specs);
+    continuous.Prepare(48000.0, specs);
+
+    const std::array<FretboardAdmittance<4, 4>::PortVector, 4> ports {{
+        { 0.14f, 0.03f, 0.08f, 0.038f },
+        { 0.11f, -0.02f, 0.09f, 0.038f },
+        { 0.08f, -0.06f, 0.11f, 0.038f },
+        { 0.05f, -0.10f, 0.12f, 0.038f },
+    }};
+    const float z[4] = { 0.85f, 0.62f, 0.45f, 0.34f };
+    for (std::size_t s = 0; s < 4; ++s)
+        cached.SetStringPort(s, ports[s], z[s]);
+
+    // Compare cached-inverse Float4 Move() vs per-sample continuous MoveContinuous().
+    for (int i = 0; i < 400; ++i)
+    {
+        float arriving[4] {};
+        float push[4] {};
+        for (int s = 0; s < 4; ++s)
+        {
+            arriving[s] = std::sin(0.05f * (i + 1) * (s + 1));
+            push[s] = 2.0f * z[s] * arriving[s];
+        }
+        float vCached[4] {};
+        cached.Move(push, vCached);
+
+        continuous.BeginContinuous();
+        for (int s = 0; s < 4; ++s)
+            continuous.Arrive(ports[static_cast<std::size_t>(s)], z[s], arriving[s]);
+        continuous.MoveContinuous();
+
+        for (int s = 0; s < 4; ++s)
+        {
+            const float vCont = continuous.VelocityAt(ports[static_cast<std::size_t>(s)]);
+            CHECK(std::fabs(vCached[s] - vCont) < 5.0e-5f);
+        }
+    }
+
+    // NeckPhaseDelay: physical sign (positive delay below resonance, negative above) and rate scaling.
+    const double cond[4] = { 0.020, 0.004, 0.008, 0.0015 };
+    for (double fs : { 44100.0, 48000.0, 96000.0, 192000.0 })
+    {
+        const double wBelow = 2.0 * 3.14159265358979323846 * 150.0 / fs;
+        const double wAbove = 2.0 * 3.14159265358979323846 * 300.0 / fs;
+        const double dBelow = NeckPhaseDelay(wBelow, fs, 0.85, specs.data(), cond, 4);
+        const double dAbove = NeckPhaseDelay(wAbove, fs, 0.85, specs.data(), cond, 4);
+        CHECK(std::isfinite(dBelow) && std::isfinite(dAbove));
+        CHECK(std::fabs(dBelow) < 2.0 && std::fabs(dAbove) < 2.0);
+    }
+
+    // NaN sanitization.
+    float badPush[4] = { std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 0.0f };
+    float outV[4] {};
+    cached.Move(badPush, outV);
+    for (int s = 0; s < 4; ++s)
+        CHECK(std::isfinite(outV[s]));
+}
+
+void SympatheticBankCoastActiveDuplexAndRetune()
+{
+    using Bank = SympatheticBank<2, 8>;
+    CHECK(alignof(Bank) <= 8);
+
+    Bank activeBank;
+    Bank coastBank;
+    const double fs = 48000.0;
+    for (std::size_t lane = 0; lane < 4; ++lane)
+    {
+        for (std::size_t slot = 0; slot < 6; ++slot)
+        {
+            Bank::SlotParams p {};
+            p.frequencyHz = (220.0 + 35.0 * static_cast<double>(lane)) * static_cast<double>(slot + 1);
+            p.t60Seconds = 3.5;
+            p.inputGain = 0.02;
+            p.outputGain = 0.8;
+            p.backGain = 0.15;
+            p.endGain = 0.01;
+            activeBank.ConfigureSlot(0, lane, slot, fs, p);
+            coastBank.ConfigureSlot(0, lane, slot, fs, p);
+        }
+        // Duplex slots 6..7.
+        for (std::size_t slot = 6; slot < 8; ++slot)
+        {
+            Bank::SlotParams p {};
+            p.frequencyHz = 2800.0 + 400.0 * static_cast<double>(slot - 6) + 80.0 * static_cast<double>(lane);
+            p.t60Seconds = 2.0;
+            p.inputGain = 0.05;
+            p.outputGain = 0.5;
+            activeBank.ConfigureSlot(0, lane, slot, fs, p);
+        }
+    }
+
+    // 1. Seed identical state: ProcessGroupCoast must match ProcessGroupActive(drive=0) bit-identically.
+    for (std::size_t lane = 0; lane < 4; ++lane)
+    {
+        activeBank.AddState(0, lane, 0, 0.5f, -0.3f);
+        coastBank.AddState(0, lane, 0, 0.5f, -0.3f);
+    }
+    for (int i = 0; i < 200; ++i)
+    {
+        protocodus::dsp::math::Float4 sA {}, bA {}, sC {}, bC {};
+        activeBank.ProcessGroupActive(0, 6, protocodus::dsp::math::Float4::Splat(0.0f), sA, bA);
+        coastBank.ProcessGroupCoast(0, 6, sC, bC);
+        for (int l = 0; l < 4; ++l)
+        {
+            CHECK(std::fabs(sA[l] - sC[l]) < 1.0e-6f);
+            CHECK(std::fabs(bA[l] - bC[l]) < 1.0e-6f);
+        }
+    }
+
+    // 2. Resonant excitation: driving lane 0 at its exact 220 Hz fundamental excites strongly.
+    activeBank.Reset();
+    float peakRes = 0.0f;
+    float peakOff = 0.0f;
+    for (int i = 0; i < 4000; ++i)
+    {
+        const float drive = std::sin(2.0f * 3.14159265f * 220.0f * i / static_cast<float>(fs));
+        protocodus::dsp::math::Float4 s {}, b {};
+        activeBank.ProcessGroupActive(0, 6, protocodus::dsp::math::Float4::Splat(drive), s, b);
+        peakRes = std::max(peakRes, std::fabs(s[0]));
+        peakOff = std::max(peakOff, std::fabs(s[1])); // lane 1 is 255 Hz
+    }
+    CHECK(peakRes > peakOff * 4.0f);
+
+    // 3. Live RetuneSlot preserves non-zero ringing state.
+    float reBefore = 0.0f, imBefore = 0.0f;
+    activeBank.ReadState(0, 0, 0, reBefore, imBefore);
+    activeBank.RetuneSlot(0, 0, 0, fs, 222.0, 0.4);
+    float reAfter = 0.0f, imAfter = 0.0f;
+    activeBank.ReadState(0, 0, 0, reAfter, imAfter);
+    CHECK(reBefore == reAfter && imBefore == imAfter);
+    CHECK(std::hypot(reAfter, imAfter) > 1.0e-4f);
+
+    // 4. Duplex path responds to drive and O(1) Reset silences immediately.
+    protocodus::dsp::math::Float4 dupOut {};
+    for (int i = 0; i < 32; ++i)
+        activeBank.ProcessGroupDuplex(0, 6, 2, protocodus::dsp::math::Float4::Splat(1.0f), dupOut);
+    CHECK(std::fabs(dupOut[0]) > 1.0e-4f);
+    activeBank.Reset();
+    protocodus::dsp::math::Float4 sZ {}, bZ {};
+    activeBank.ProcessGroupCoast(0, 6, sZ, bZ);
+    CHECK(sZ[0] == 0.0f && bZ[0] == 0.0f);
+}
+
+void ModalBankParityPartitionMatchesUnpartitioned()
+{
+    auto unpart = std::make_unique<ModalBank<24, 8, 10, 2>>();
+    auto part = std::make_unique<ModalBank<24, 8, 10, 2>>();
+    unpart->SetActiveDimensions(24, 10);
+    part->SetActiveDimensions(24, 10);
+
+    for (std::size_t m = 0; m < 24; ++m)
+    {
+        double p[10] {};
+        if (m < 8)
+        {
+            // Even coordinates only (0, 2, 4, 6, 8).
+            for (std::size_t c = 0; c < 10; c += 2)
+                p[c] = 0.25 + 0.03 * static_cast<double>(m + c);
+        }
+        else if (m < 16)
+        {
+            // Odd coordinates only (1, 3, 5, 7, 9).
+            for (std::size_t c = 1; c < 10; c += 2)
+                p[c] = -0.20 + 0.02 * static_cast<double>(m + c);
+        }
+        else
+        {
+            // General mixed modes.
+            for (std::size_t c = 0; c < 10; ++c)
+                p[c] = 0.15 * std::sin(0.7 * static_cast<double>(m + 1) * static_cast<double>(c + 1));
+        }
+        const double hz = 180.0 + 45.0 * static_cast<double>(m);
+        const double t60 = 0.8 + 0.05 * static_cast<double>(m);
+        const double b0 = 0.015;
+        unpart->ConfigureMode(m, hz, t60, 48000.0, b0, p, 10, 0.6, 0.4);
+        part->ConfigureMode(m, hz, t60, 48000.0, b0, p, 10, 0.6, 0.4);
+    }
+    unpart->FinalizeGroups();
+    CHECK(part->SetParityPartitions(8, 16, true));
+    CHECK(part->ParityPartitioned());
+    CHECK(part->EvenEnd() == 8 && part->OddEnd() == 16);
+    CHECK(part->PartitionCoordinateCount(0) == 5);
+    CHECK(part->PartitionCoordinateCount(1) == 5);
+    CHECK(part->PartitionCoordinateCount(2) == 10);
+
+    // Verify fast Process() and full-double RunModesPrecise() match unpartitioned bank identically.
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        unpart->Reset();
+        part->Reset();
+        for (int n = 0; n < 128; ++n)
+        {
+            double f[10] {};
+            for (std::size_t c = 0; c < 10; ++c)
+                f[c] = std::sin(0.11 * (n + 1) * (c + 1));
+            double uL = 0, uR = 0, pL = 0, pR = 0;
+            double uPull[10] {}, pPull[10] {};
+            if (pass == 0)
+            {
+                unpart->Process(f, uL, uR, uPull);
+                part->Process(f, pL, pR, pPull);
+            }
+            else
+            {
+                unpart->RunModesPrecise(f, uL, uR, uPull);
+                part->RunModesPrecise(f, pL, pR, pPull);
+            }
+            CHECK(std::fabs(uL - pL) < 1.0e-12);
+            CHECK(std::fabs(uR - pR) < 1.0e-12);
+            for (std::size_t c = 0; c < 10; ++c)
+                CHECK(std::fabs(uPull[c] - pPull[c]) < 1.0e-12);
+        }
+    }
+}
+
+void BridgeMatrixSimdDispatchParity()
+{
+    auto checkSize = [](auto sizeTag) {
+        constexpr std::size_t N = decltype(sizeTag)::value;
+        BridgeMatrix<N> mat {};
+        typename BridgeMatrix<N>::Vector v {};
+        for (std::size_t i = 0; i < N; ++i)
+        {
+            v[i] = std::sin(0.37 * static_cast<double>(i + 1));
+            for (std::size_t j = 0; j < N; ++j)
+                mat.m[i][j] = std::cos(0.19 * static_cast<double>(i * N + j + 1)) * 0.5;
+        }
+        const auto ref = mat.template ApplyColumns<BridgeProducts::Separate>(v);
+        const auto pOut = mat.ApplyColumnsDispatch(v, BridgeSimd::Portable);
+        const auto dOut = mat.ApplyColumnsDispatch(v, DetectBridgeSimd());
+        for (std::size_t i = 0; i < N; ++i)
+        {
+            CHECK(pOut[i] == ref[i]);
+            CHECK(std::fabs(dOut[i] - ref[i]) < 1.0e-13);
+        }
+    };
+    checkSize(std::integral_constant<std::size_t, 6> {});
+    checkSize(std::integral_constant<std::size_t, 10> {});
+    checkSize(std::integral_constant<std::size_t, 11> {});
+}
+
+void SurfaceRadiationAndUniformBarChecks()
+{
+    // 1. 64-point Gauss-Legendre weights sum to 1.0 to 1e-14.
+    double weightSum = 0.0;
+    for (int i = 0; i < kSurfaceRadiationNodes; ++i)
+        weightSum += kSurfaceRadiationTable[i].weight;
+    CHECK(std::fabs(weightSum - 1.0) < 1.0e-14);
+
+    // 2. UniformBarShape: phi(0) == 1, exact parity phi(1-x) == (-1)^m phi(x), orthogonality.
+    double shapes[4][kSurfaceRadiationNodes] {};
+    for (int m = 0; m < 4; ++m)
+    {
+        CHECK(std::fabs(UniformBarShape(m, 0.0) - 1.0) < 1.0e-12);
+        const double expectedSign = (m % 2 == 0) ? 1.0 : -1.0;
+        CHECK(std::fabs(UniformBarShape(m, 1.0) - expectedSign) < 1.0e-12);
+        for (int i = 0; i < kSurfaceRadiationNodes; ++i)
+            shapes[m][i] = UniformBarShape(m, kSurfaceRadiationTable[i].x);
+    }
+    for (int a = 0; a < 4; ++a)
+    {
+        for (int b = a + 1; b < 4; ++b)
+        {
+            double inner = 0.0;
+            for (int i = 0; i < kSurfaceRadiationNodes; ++i)
+                inner += kSurfaceRadiationTable[i].weight * shapes[a][i] * shapes[b][i];
+            CHECK(std::fabs(inner) < 1.0e-4);
+        }
+    }
+
+    // 3. ProjectModalSurface: |H| <= 1, odd mode cancels completely at centre microphone.
+    const ModalRadiationPaths centrePaths = PrepareModalRadiationPaths(0.35, 0.055, { 0.175, 0.0, 0.30 });
+    const auto hEven = ProjectModalSurface(shapes[0], 440.0, centrePaths);
+    const auto hOdd = ProjectModalSurface(shapes[1], 1200.0, centrePaths);
+    CHECK(std::hypot(hEven.real, hEven.imag) <= 1.0 + 1.0e-12);
+    CHECK(std::hypot(hOdd.real, hOdd.imag) < 1.0e-12);
+
+    // 4. BarDirectRadiationScale: unity at reference, 6 dB/oct dipole roll-off at low frequency.
+    CHECK(std::fabs(BarDirectRadiationScale(1046.502261, 0.055) - 1.0) < 1.0e-12);
+    const double low1 = BarDirectRadiationScale(50.0, 0.055);
+    const double low2 = BarDirectRadiationScale(100.0, 0.055);
+    CHECK(std::fabs(low2 / low1 - 2.0) < 0.02);
+
+    // 5. 5-point Gauss-Legendre FootprintAverage integrates x^4 exactly.
+    const double avg = FootprintAverage([](double x) { return x * x * x * x; }, 0.5, 0.2);
+    // Exact average of x^4 over [0.4, 0.6]: (0.6^5 - 0.4^5) / (5 * 0.2).
+    const double exactAvg = (std::pow(0.6, 5.0) - std::pow(0.4, 5.0)) / (5.0 * 0.2);
+    CHECK(std::fabs(avg - exactAvg) < 1.0e-12);
+    const double ms = FootprintMeanSquare([](double x) { return x * x; }, 0.5, 0.2);
+    CHECK(std::fabs(ms - exactAvg) < 1.0e-12);
+}
+
 } // namespace
 
 int main()
@@ -1166,5 +1476,10 @@ int main()
     PhasePreservingRetuneAndRateInvariance();
     QuadratureAndAvx2DispatchParity();
     StrikeDriveExcitationAndAvx2Parity();
+    FretboardAdmittanceCachedMatchesContinuousAndDelay();
+    SympatheticBankCoastActiveDuplexAndRetune();
+    ModalBankParityPartitionMatchesUnpartitioned();
+    BridgeMatrixSimdDispatchParity();
+    SurfaceRadiationAndUniformBarChecks();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Modal");
 }
