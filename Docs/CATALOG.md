@@ -1,6 +1,6 @@
 # Protocodus DSP Catalog (`v0.95.0`)
 
-Reference guide for choosing, placing, and integrating the 113 headers across 21 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 114 headers across 21 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -35,6 +35,7 @@ Reference guide for choosing, placing, and integrating the 113 headers across 21
 | Axial string waves and uniform stretch | `Filters/AxialWave.h` | `AxialString`, `AxialTuning`, `AxialWave` |
 | Integrate squared transverse slopes along a string | `Filters/AxialStretch.h` | `AxialStretch`, `AxialCellTable`, `AxialReduction` |
 | Static or live-modulated RBJ EQ / filter stages (`Biquad`, stereo `BiquadPair` on `Double2`, or staggered-wavefront serial cascades `BiquadCascade2` / `BiquadCascade4`) | `Filters/Biquad.h` | `Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `Shape` (`HighPass`, `LowPass`, `BandPass`, `BandPassConstSkirt`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `DesignResonator`, `SetCoefficients`, `SetBoth`, `Retune`, `RetuneBoth`, `Clear`, `FlushDenormals` |
+| Phase-coherent 24 dB/oct 3-band Linkwitz-Riley stereo `Double2` crossover (exact 0.000 dB flat sum + DC `Prime()`) and zero-latency 12 dB/oct 3-band dynamic shelf EQ | `Filters/Crossover.h` | `Lr4ThreeBandSplitter` (`Prepare`, `PrepareCharacter`, `SetCrossoverFrequencies`, `UpdateCrossovers`, `Prime`, `Process`, `Settle`, `Reset`), `DynamicThreeBandEq` (`Prepare`, `SetCrossoverFrequencies`, `Prime`, `Process`, `Settle`, `Reset`) |
 | Fixed-storage fractional delay line (`float`, `double`, `Double2`), O(1)-reset `LazyRing`, `TransportDelay` (stereo Hermite / 16- / 32-tap Kaiser-sinc modulated delay), polynomial & Kaiser-sinc interpolation + smoothstep tap crossfader | `Filters/DelayLine.h` | `DelayLine<T, Capacity>`, `LazyRing<T, Capacity>`, `TransportDelay`, `DelayInterpolation`, `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `Lagrange7TapPair`, `KaiserSincTable<Taps, Phases>`, `CrossfadeTap` |
 | Difference over a reference period at varying sample rates | `Filters/FixedDerivative.h` | `FixedDerivative<MaxDelaySamples>` takes the sample rate divided by the reference rate. Use `ProcessAcrossRelease` for a level change or `ProcessAcrossStep` to preserve the preceding slope. |
 | Sliding friction and transverse contact waves | `Filters/FretFriction.h` | `FretFriction`, `FretFriction::Rates` |

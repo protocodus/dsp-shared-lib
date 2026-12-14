@@ -9,6 +9,7 @@
 #include "ProtocodusDSP/Filters/AxialStretch.h"
 #include "ProtocodusDSP/Filters/AxialWave.h"
 #include "ProtocodusDSP/Filters/Biquad.h"
+#include "ProtocodusDSP/Filters/Crossover.h"
 #include "ProtocodusDSP/Filters/DelayLine.h"
 #include "ProtocodusDSP/Filters/FixedDerivative.h"
 #include "ProtocodusDSP/Filters/FretFriction.h"
@@ -5760,6 +5761,156 @@ int main()
                 CHECK(std::abs(y[1] - mR.Process(xR)) < 1.0e-14);
             }
         }
+    }
+
+    // Wave 2 Step 2.1 (Commit 2): LR4 3-Band Crossover & Dynamic 3-Band EQ (Filters/Crossover.h).
+    {
+        using namespace filters;
+        static_assert(alignof(Lr4ThreeBandSplitter) <= 8);
+        static_assert(alignof(DynamicThreeBandEq) <= 8);
+
+        constexpr double sr = 48000.0;
+        constexpr double fLow = 200.0;
+        constexpr double fHigh = 2400.0;
+
+        // 1. Lr4ThreeBandSplitter: flat 0.000 dB summed magnitude, -6.02 dB crossover points,
+        //    and 24 dB/oct stopband slopes verified via independent DFT of the impulse response.
+        Lr4ThreeBandSplitter split;
+        split.Prepare(sr, fLow, fHigh);
+        CHECK(split.SampleRate() == sr && split.LowCutoffHz() == fLow && split.HighCutoffHz() == fHigh);
+
+        constexpr std::size_t kLen = 16384;
+        std::vector<double> irLow(kLen, 0.0), irMid(kLen, 0.0), irHigh(kLen, 0.0);
+        for (std::size_t n = 0; n < kLen; ++n)
+        {
+            const math::Double2 in = (n == 0) ? math::Double2::Of(1.0, -0.5) : math::Double2::Splat(0.0);
+            const auto b = split.Process(in);
+            CHECK(std::isfinite(b.low[0]) && std::isfinite(b.mid[0]) && std::isfinite(b.high[0]));
+            CHECK(std::abs(b.low[1] + 0.5 * b.low[0]) < 1.0e-14);
+            CHECK(std::abs(b.mid[1] + 0.5 * b.mid[0]) < 1.0e-14);
+            CHECK(std::abs(b.high[1] + 0.5 * b.high[0]) < 1.0e-14);
+            irLow[n] = b.low[0];
+            irMid[n] = b.mid[0];
+            irHigh[n] = b.high[0];
+        }
+
+        auto dftAt = [&](const std::vector<double>& ir, double hz) -> std::complex<double> {
+            const double w = 2.0 * kPi * hz / sr;
+            std::complex<double> sum(0.0, 0.0);
+            for (std::size_t n = 0; n < ir.size(); ++n)
+                sum += ir[n] * std::polar(1.0, -w * static_cast<double>(n));
+            return sum;
+        };
+
+        // Flat 0.000 dB magnitude sum across 60 log-spaced frequencies from 20 Hz to 22 kHz.
+        double maxFlatErrDb = 0.0;
+        for (int k = 0; k <= 60; ++k)
+        {
+            const double hz = 20.0 * std::pow(22000.0 / 20.0, static_cast<double>(k) / 60.0);
+            const std::complex<double> total = dftAt(irLow, hz) + dftAt(irMid, hz) + dftAt(irHigh, hz);
+            const double db = 20.0 * std::log10(std::abs(total));
+            maxFlatErrDb = std::max(maxFlatErrDb, std::abs(db));
+            CHECK(std::abs(db) < 1.0e-4);
+        }
+        CHECK(maxFlatErrDb < 1.0e-4);
+
+        // -6.0206 dB at fLow and fHigh crossover points.
+        const double lrCrossDb = 20.0 * std::log10(0.5); // -6.0205999 dB
+        const double lowAtLow = 20.0 * std::log10(std::abs(dftAt(irLow, fLow)));
+        const double midHighAtLow = 20.0 * std::log10(std::abs(dftAt(irMid, fLow) + dftAt(irHigh, fLow)));
+        CHECK(std::abs(lowAtLow - lrCrossDb) < 0.01);
+        CHECK(std::abs(midHighAtLow - lrCrossDb) < 0.01);
+
+        const double midAtHigh = 20.0 * std::log10(std::abs(dftAt(irMid, fHigh)));
+        const double highAtHigh = 20.0 * std::log10(std::abs(dftAt(irHigh, fHigh)));
+        CHECK(std::abs(midAtHigh - lrCrossDb) < 0.02);
+        CHECK(std::abs(highAtHigh - lrCrossDb) < 0.02);
+
+        // 24 dB/oct stopband slopes (4th-order Linkwitz-Riley, verified against exact
+        // prewarped bilinear LR4 cascade transfer magnitude).
+        const double lp800 = 20.0 * std::log10(std::abs(dftAt(irLow, 800.0)));
+        const double lp1600 = 20.0 * std::log10(std::abs(dftAt(irLow, 1600.0)));
+        const double expectedLpSlope = 80.0 * std::log10(std::tan(kPi * 1600.0 / sr) / std::tan(kPi * 800.0 / sr));
+        CHECK(std::abs((lp800 - lp1600) - expectedLpSlope) < 0.3);
+
+        auto lr4HpDb = [&](double hz, double cornerHz) {
+            const double r = std::tan(kPi * cornerHz / sr) / std::tan(kPi * hz / sr);
+            const double r2 = r * r;
+            // |HP2_Butterworth|^2 = 1 / (1 + r^4) -> LR4 = HP2^2 has magnitude 1 / (1 + r^4).
+            return -20.0 * std::log10(1.0 + r2 * r2);
+        };
+        const double hp600 = 20.0 * std::log10(std::abs(dftAt(irHigh, 600.0)));
+        const double hp300 = 20.0 * std::log10(std::abs(dftAt(irHigh, 300.0)));
+        const double expectedHp600 = lr4HpDb(600.0, fLow) + lr4HpDb(600.0, fHigh);
+        const double expectedHp300 = lr4HpDb(300.0, fLow) + lr4HpDb(300.0, fHigh);
+        CHECK(std::abs(hp600 - expectedHp600) < 0.05);
+        CHECK(std::abs(hp300 - expectedHp300) < 0.05);
+        CHECK((hp600 - hp300) > 24.0);
+
+        // DC steady-state Prime(): zero startup transient from sample 0.
+        const math::Double2 dc = math::Double2::Of(1.25, -0.75);
+        split.Prime(dc);
+        for (int n = 0; n < 64; ++n)
+        {
+            const auto b = split.Process(dc);
+            CHECK(std::abs(b.low[0] - dc[0]) < 1.0e-13 && std::abs(b.low[1] - dc[1]) < 1.0e-13);
+            CHECK(std::abs(b.mid[0]) < 1.0e-13 && std::abs(b.mid[1]) < 1.0e-13);
+            CHECK(std::abs(b.high[0]) < 1.0e-13 && std::abs(b.high[1]) < 1.0e-13);
+        }
+
+        // Character mapping, Settle(), Reset(), zero-input silence, and NaN safety.
+        split.PrepareCharacter(sr, 0.5);
+        CHECK(std::abs(split.LowCutoffHz() - 80.0 * std::sqrt(5.0)) < 1.0e-9);
+        CHECK(std::abs(split.HighCutoffHz() - 12.0 * split.LowCutoffHz()) < 1.0e-9);
+        const auto zeroOut = split.Process(math::Double2::Splat(0.0));
+        CHECK(zeroOut.low[0] == 0.0 && zeroOut.mid[0] == 0.0 && zeroOut.high[0] == 0.0);
+        split.Settle();
+        split.Reset();
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        split.Prime(math::Double2::Of(nan, 1.0));
+        const auto afterNanPrime = split.Process(math::Double2::Splat(0.0));
+        CHECK(std::isfinite(afterNanPrime.low[0]) && std::isfinite(afterNanPrime.low[1]));
+
+        // 2. DynamicThreeBandEq: exact 0 dB / 0 deg unity, exact shelf band gains, mute tracking, Prime().
+        DynamicThreeBandEq eq;
+        eq.Prepare(sr, fLow, fHigh);
+        CHECK(eq.SampleRate() == sr && eq.LowCutoffHz() == fLow && eq.HighCutoffHz() == fHigh);
+
+        // Unity gains (1, 1, 1): bit-accurate flat magnitude AND zero phase shift on broadband signal.
+        for (int n = 0; n < 512; ++n)
+        {
+            const math::Double2 x = math::Double2::Of(
+                std::sin(0.07 * n) + 0.5 * std::cos(0.41 * n),
+                std::cos(0.11 * n) - 0.3 * std::sin(0.73 * n));
+            const math::Double2 y = eq.Process(x, 1.0, 1.0, 1.0);
+            CHECK(std::abs(y[0] - x[0]) < 1.0e-13 && std::abs(y[1] - x[1]) < 1.0e-13);
+        }
+
+        // Non-unity shelf gains (gLow = 2.0 [+6.02 dB], gMid = 1.0 [0 dB], gHigh = 0.5 [-6.02 dB]).
+        eq.Reset();
+        std::vector<double> eqIr(4096, 0.0);
+        for (std::size_t n = 0; n < eqIr.size(); ++n)
+        {
+            const math::Double2 in = (n == 0) ? math::Double2::Of(1.0, 1.0) : math::Double2::Splat(0.0);
+            const math::Double2 y = eq.Process(in, 2.0, 1.0, 0.5);
+            CHECK(y[0] == y[1] && std::isfinite(y[0]));
+            eqIr[n] = y[0];
+        }
+        CHECK(std::abs(std::abs(dftAt(eqIr, 0.0)) - 2.0) < 1.0e-5);
+        CHECK(std::abs(std::abs(dftAt(eqIr, 0.5 * sr)) - 0.5) < 1.0e-5);
+        CHECK(std::abs(std::abs(dftAt(eqIr, std::sqrt(fLow * fHigh))) - 1.0) < 0.05);
+
+        // Prime() exact DC steady state + muted (0, 0, 0) state tracking + NaN gain safety.
+        eq.Prime(dc);
+        const math::Double2 eqPrimeOut = eq.Process(dc, 1.0, 1.0, 1.0);
+        CHECK(std::abs(eqPrimeOut[0] - dc[0]) < 1.0e-13 && std::abs(eqPrimeOut[1] - dc[1]) < 1.0e-13);
+        const math::Double2 mutedOut = eq.Process(dc, 0.0, 0.0, 0.0);
+        CHECK(mutedOut[0] == 0.0 && mutedOut[1] == 0.0);
+        const math::Double2 nanGainOut = eq.Process(dc, nan, -1.0, nan);
+        CHECK(nanGainOut[0] == 0.0 && nanGainOut[1] == 0.0);
+        eq.Settle();
+        eq.SetCrossoverFrequencies(150.0, 3000.0);
+        CHECK(eq.LowCutoffHz() == 150.0 && eq.HighCutoffHz() == 3000.0);
     }
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");

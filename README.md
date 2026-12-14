@@ -32,9 +32,9 @@ sharing them would make one instrument's fix another's regression.
 ## Layout
 
 ```
-Source/ProtocodusDSP/   the library (113 headers across 21 active folders)
+Source/ProtocodusDSP/   the library (114 headers across 21 active folders)
   Math/                 elementary functions, in-line IEEE operations, vector lanes
-  Filters/              biquads, classical IIR prototypes, TPT 1-pole/SVF/OTA SVF/OTA ladder, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
+  Filters/              biquads, classical IIR prototypes, LR4 crossover, TPT 1-pole/SVF/OTA SVF/OTA ladder, analog S-domain discretizer, Thiran/allpass/string loss, delay lines, Hilbert
   Control/              ramps, glides, triangular/quintic/pending smoothers, normalized parameter curves, stochastic drift & tremor
   Effects/              clocked N-stage BBD shift register & Thornber bucket noise, stereo modulated & ping-pong delays, 16-bit companded delay RAM
   Envelopes/            exact RC capacitor ADSR & analytical switched-capacitor sample-and-hold trajectories
@@ -134,6 +134,7 @@ lists are a snapshot of the library headers and device build dependencies.
 | `Filters/AxialWave.h` | Longitudinal string resonance, passive loss and filtered force | Acustra, Aculele | Acustra, Aculele |
 | `Filters/AxialStretch.h` | Folded-string stretch with rate-sized rings, release limits and cached returning taps | Acustra, Aculele | Axial force at the bridge |
 | `Filters/Biquad.h` | `Biquad`, `BiquadPair` (`Double2`), and staggered-wavefront serial cascades `BiquadCascade2` (`Double2`) & `BiquadCascade4` (`Float4`) with zero added latency, in-place block processing, denormal-safe tails, and prewarped cookbook designs (`Shape::BandPassConstSkirt`, `DesignResonator`). `SetCoefficients`/`SetBoth` preserve delay state; `DesignPeakFromAmplitude`/`DesignShelfFromAmplitude` retain poles at 0 dB | Keyra's `PianoModel.cpp`, Respira, Maremba | `BassAmp`, `Microphone`, `SpringReverb`, `Radiation`, `TapeLoss`, `TapeMachine`, `TapeTransport` · Aculele, Acustra, Basstra, Electry, Keyra, Maremba, Reform, Remit, Respira, Retra |
+| `Filters/Crossover.h` | Phase-coherent 24 dB/oct 3-band Linkwitz-Riley stereo `Double2` splitter (`Lr4ThreeBandSplitter`, allpass-aligned for exact 0.000 dB flat magnitude sum + DC `Prime()`) and zero-latency 12 dB/oct stereo 3-band dynamic shelf EQ (`DynamicThreeBandEq`, exact unity at equal gains) | Remix 2.0 `MixingAlgorithms.h` | Remix |
 | `Filters/DelayLine.h` | Paired float-ring reader (`Lagrange7TapPair`), fixed-storage power-of-two delay line (`DelayLine<T, Capacity>`) supporting `float`, `double`, and `Double2`, O(1)-reset `LazyRing<T, Capacity>`, `TransportDelay` (stereo `Double2` Hermite / 16- / 32-tap Kaiser-sinc modulated delay with exact integer tap at rest), free fractional polynomial interpolators (`InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, plus `Lagrange3Weights`/`Lagrange7Weights`), `KaiserSincTable<Taps, Phases>`, and smoothstep integer `CrossfadeTap` | Retra, Binaurel, Basstra, Electry, Oregana, YouKnow, promoted from `Tape/TapeTransport.h` | `FixedDerivative`, `TapeTransport` · Basstra, Binaurel, Churech, Electry, Oregana, Reelism, Respira, Retra, YouKnow |
 | `Filters/FixedDerivative.h` | Finite difference over a fixed reference period, with fractional delay and separate history corrections for releases and steps. | Acustra, Aculele | Acustra, Aculele |
 | `Filters/FretFriction.h` | Sliding finger pressure, normalized surface noise and transverse arrivals | Acustra, Aculele | Acustra, Aculele |
