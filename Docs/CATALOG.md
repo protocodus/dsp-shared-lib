@@ -1,6 +1,6 @@
 # Protocodus DSP Catalog (`v0.96.0`)
 
-Reference guide for choosing, placing, and integrating the 125 headers across 22 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 127 headers across 22 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -98,6 +98,8 @@ Reference guide for choosing, placing, and integrating the 125 headers across 22
 |---|---|---|
 | Full output protection stage: optional VU-ballistic soft compressor + 2 ms lookahead ceiling limiter (or 4x Kaiser FIR true-ISP limiter), exact `<= ceiling`, multi-bus link masks | `Dynamics/OutputStage.h` | **Defined in `protocodus::dsp::dynamics`, re-exported via `using` in `protocodus`**: `OutputStage<Channels>`, `CompressorSettings`, `kVuGuard`, `LimiterSettings`, `kTruePeakLimiter`, `SetLinkMasks`, `SetGroupCeiling`, `ResetGroup`, `ResetChannel` |
 | Feed-forward stereo `Double2` glue/bus compressor with Giannoulis-Massberg-Reiss soft knee, linked/independent detector, programme-dependent release, and 16-sample gain ramp | `Dynamics/Compressor.h` | `FeedForwardCompressor` |
+| Dual-capacitor stereo-linked musical rectifier limiter with $C^1$ quadratic knee, automatic `-3 dBFS` makeup, 2 ms engagement crossfade, and exact unity bypass | `Dynamics/AnalogLimiter.h` | `AnalogLimiter` |
+| Clean-room ITU-R BS.1770-4 / EBU R128 loudness meter (momentary, short-term, `-70 LKFS`/`-10 LU` gated integrated LUFS, arbitrary sample rates, O(1) `Reset()`) & IEC 61672-1 A/B/C-weighting | `Dynamics/Loudness.h` | `LoudnessMeter`, `KWeightingCoefficients`, `KWeightingFilter`, `KWeightingStereoFilter`, `AWeightingDb`, `BWeightingDb`, `CWeightingDb` |
 | ANSI C16.5 / IEC 60268-17 VU meter (full-wave rectifier + 2.15 Hz Q=0.615 second-order ballistics, 99% rise in 0.300 s, 1.24% overshoot) | `Dynamics/VuMeter.h` | `VuMeterT<T>`, `VuMeter`, `VuMeterPair`, `kDefaultZeroVuDbfs` |
 | Zero-latency stereo-linked sample-peak gain reducer when the caller owns trim, bypass, and output rounding | `Dynamics/StereoPeakGuard.h` | `PeakRecovery` (`Decay`, `Increment`), `StereoPeakGuard<PeakRecovery>` |
 | Fixed-capacity O(1) sliding-window minimum/maximum/custom-comparator tracker (fixed or variable-width via `PushAt`/`ExpireBefore`) | `Dynamics/SlidingMinimum.h` | `SlidingExtrema<Sample, Capacity, Compare>`, `SlidingMinimum<Sample, Capacity>`, `SlidingMaximum<Sample, Capacity>` |

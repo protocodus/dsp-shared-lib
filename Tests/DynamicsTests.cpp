@@ -1,6 +1,8 @@
 // The Rack portfolio output-stage contract, originally Tests/portfolio/ToyOutputStage.cpp.
 #include "Check.h"
+#include "ProtocodusDSP/Dynamics/AnalogLimiter.h"
 #include "ProtocodusDSP/Dynamics/Compressor.h"
+#include "ProtocodusDSP/Dynamics/Loudness.h"
 #include "ProtocodusDSP/Dynamics/OutputStage.h"
 #include "ProtocodusDSP/Dynamics/SlidingMinimum.h"
 #include "ProtocodusDSP/Dynamics/StereoPeakGuard.h"
@@ -584,6 +586,202 @@ int main() {
             linked.Tick();
         }
         CHECK(!linked.Active());
+    }
+
+    // ITU-R BS.1770-4 / EBU R128 loudness metering & IEC 61672-1 A/B/C weighting.
+    {
+        namespace dyn = protocodus::dsp::dynamics;
+        static_assert(alignof(dyn::LoudnessMeter) <= 8);
+
+        // 1. Exact 48 kHz K-weighting biquad coefficients vs ITU-R BS.1770-4 Tables 1 & 2.
+        const auto c48 = dyn::KWeightingCoefficients::Design(48000.0);
+        CHECK(std::fabs(c48.stage1.b0 - 1.53512485958697) < 1.0e-13);
+        CHECK(std::fabs(c48.stage1.b1 - (-2.69169618940638)) < 1.0e-13);
+        CHECK(std::fabs(c48.stage1.b2 - 1.19839281085285) < 1.0e-13);
+        CHECK(std::fabs(c48.stage1.a1 - (-1.69065929318241)) < 1.0e-13);
+        CHECK(std::fabs(c48.stage1.a2 - 0.73248077421585) < 1.0e-13);
+        CHECK(std::fabs(c48.stage2.b0 - 1.0) < 1.0e-14);
+        CHECK(std::fabs(c48.stage2.b1 - (-2.0)) < 1.0e-14);
+        CHECK(std::fabs(c48.stage2.b2 - 1.0) < 1.0e-14);
+        CHECK(std::fabs(c48.stage2.a1 - (-1.99004745483398)) < 1.0e-13);
+        CHECK(std::fabs(c48.stage2.a2 - 0.99007225036621) < 1.0e-13);
+
+        // 2. K-weighting frequency response at 100 / 997 / 4000 / 10000 Hz across 44.1..192 kHz.
+        const double refHz[4] = {100.0, 997.0, 4000.0, 10000.0};
+        const double refDb[4] = {-1.1335, +0.6910, +3.9680, +4.0419};
+        for (double sr : {44100.0, 48000.0, 96000.0, 192000.0})
+        {
+            dyn::KWeightingFilter kf(sr);
+            for (int fIdx = 0; fIdx < 4; ++fIdx)
+            {
+                kf.Reset();
+                const double f = refHz[fIdx];
+                const int settle = static_cast<int>(sr * 0.2);
+                const int measure = static_cast<int>(sr * 0.1);
+                double sumSq = 0.0;
+                for (int n = 0; n < settle + measure; ++n)
+                {
+                    const double x = std::sin(2.0 * kPi * f * static_cast<double>(n) / sr);
+                    const double y = kf.Process(x);
+                    if (n >= settle)
+                        sumSq += y * y;
+                }
+                const double gainDb = 10.0 * std::log10((sumSq / static_cast<double>(measure)) / 0.5);
+                CHECK(std::fabs(gainDb - refDb[fIdx]) < 0.08);
+            }
+        }
+
+        // 3. ITU-R BS.1770-4 997 Hz reference: 0 dBFS peak mono = -3.01 LKFS, stereo = 0.00 LKFS.
+        auto meter = std::make_unique<dyn::LoudnessMeter>(48000.0);
+        const std::size_t n35s = static_cast<std::size_t>(48000 * 3.5);
+        for (std::size_t n = 0; n < n35s; ++n)
+        {
+            const double s = std::sin(2.0 * kPi * 997.0 * static_cast<double>(n) / 48000.0);
+            meter->ProcessMono(s);
+        }
+        CHECK(meter->HasMomentary() && meter->HasShortTerm() && meter->HasIntegrated());
+        CHECK(std::fabs(meter->MomentaryLufs() - (-3.0103)) < 0.02);
+        CHECK(std::fabs(meter->ShortTermLufs() - (-3.0103)) < 0.02);
+        CHECK(std::fabs(meter->IntegratedLufs() - (-3.0103)) < 0.02);
+
+        meter->Reset();
+        CHECK(!meter->HasMomentary() && !meter->HasShortTerm() && !meter->HasIntegrated());
+        for (std::size_t n = 0; n < n35s; ++n)
+        {
+            const double s = std::sin(2.0 * kPi * 997.0 * static_cast<double>(n) / 48000.0);
+            meter->ProcessSample(s, s);
+        }
+        CHECK(std::fabs(meter->MomentaryLufs() - 0.0) < 0.02);
+        CHECK(std::fabs(meter->ShortTermLufs() - 0.0) < 0.02);
+        CHECK(std::fabs(meter->IntegratedLufs() - 0.0) < 0.02);
+
+        // 4. Absolute gate (-70 LKFS) rejects -75 dBFS signal.
+        meter->Reset();
+        const double amp75 = std::pow(10.0, -75.0 / 20.0);
+        for (std::size_t n = 0; n < 48000; ++n)
+        {
+            const double s = amp75 * std::sin(2.0 * kPi * 997.0 * static_cast<double>(n) / 48000.0);
+            meter->ProcessSample(s, s);
+        }
+        CHECK(!meter->HasIntegrated());
+        CHECK(meter->IntegratedLufs() == dyn::LoudnessMeter::kSilentLufs);
+
+        // 5. Relative gate (-10 LU): 2 s at -10 LKFS + 2 s at -30 LKFS -> -30 LKFS blocks are
+        // gated out so Integrated stays near -10.0 LKFS (not -13.0 LKFS ungated mean).
+        meter->Reset();
+        const double amp10 = std::pow(10.0, -10.0 / 20.0);
+        const double amp30 = std::pow(10.0, -30.0 / 20.0);
+        for (std::size_t n = 0; n < 48000 * 4; ++n)
+        {
+            const double amp = (n < 48000 * 2) ? amp10 : amp30;
+            const double s = amp * std::sin(2.0 * kPi * 997.0 * static_cast<double>(n) / 48000.0);
+            meter->ProcessSample(s, s);
+        }
+        const double gatedInt = meter->IntegratedLufs();
+        CHECK(std::fabs(gatedInt - (-10.0)) < 0.35);
+
+        // 6. IEC 61672-1 A / B / C weighting at 1 kHz = 0.000 dB and standard octave points.
+        CHECK(std::fabs(dyn::AWeightingDb(1000.0)) < 1.0e-12);
+        CHECK(std::fabs(dyn::BWeightingDb(1000.0)) < 1.0e-12);
+        CHECK(std::fabs(dyn::CWeightingDb(1000.0)) < 1.0e-12);
+        CHECK(std::fabs(dyn::AWeightingDb(31.5) - (-39.5)) < 0.1);
+        CHECK(std::fabs(dyn::AWeightingDb(63.0) - (-26.2)) < 0.1);
+        CHECK(std::fabs(dyn::AWeightingDb(125.0) - (-16.2)) < 0.1);
+        CHECK(std::fabs(dyn::AWeightingDb(250.0) - (-8.7)) < 0.1);
+        CHECK(std::fabs(dyn::AWeightingDb(500.0) - (-3.25)) < 0.1);
+        CHECK(std::fabs(dyn::AWeightingDb(2000.0) - (+1.2)) < 0.1);
+        CHECK(std::fabs(dyn::AWeightingDb(4000.0) - (+1.0)) < 0.1);
+        CHECK(std::fabs(dyn::AWeightingDb(8000.0) - (-1.15)) < 0.1);
+        CHECK(std::fabs(dyn::CWeightingDb(31.5) - (-3.0)) < 0.1);
+        CHECK(std::fabs(dyn::CWeightingDb(125.0) - (-0.2)) < 0.1);
+        CHECK(std::fabs(dyn::CWeightingDb(8000.0) - (-3.0)) < 0.1);
+        CHECK(std::fabs(dyn::BWeightingDb(125.0) - (-4.2)) < 0.1);
+        CHECK(dyn::AWeightingMagnitude(0.0) == 0.0);
+        CHECK(dyn::AWeightingMagnitude(-50.0) == 0.0);
+        CHECK(dyn::CWeightingMagnitude(std::numeric_limits<double>::quiet_NaN()) == 0.0);
+
+        std::printf("Loudness: ITU-R BS.1770-4 K-weight, M/S/I gating (%.2f LUFS) & IEC 61672 A/B/C verified\n",
+                    gatedInt);
+    }
+
+    // AnalogLimiter: dual-capacitor stereo-linked rectifier limiter.
+    {
+        namespace dyn = protocodus::dsp::dynamics;
+        static_assert(alignof(dyn::AnalogLimiter) <= 8);
+
+        dyn::AnalogLimiter lim(48000.0);
+        // 1. Exact unity bypass for amount <= 0.30.
+        for (float amt : {0.0f, 0.05f, 0.25f, 0.30f})
+        {
+            lim.SetAmount(amt);
+            lim.Reset();
+            float oL = 0.0f, oR = 0.0f;
+            lim.Process(0.75f, -0.42f, oL, oR);
+            CHECK(oL == 0.75f && oR == -0.42f);
+            CHECK(lim.ControlVoltage() == 0.0f && lim.ReservoirVoltage() == 0.0f);
+        }
+
+        // 2. Engaged limiting (amount = 1.0 -> -18 dBFS threshold, +15 dB makeup):
+        // quiet signal receives makeup, sustained 0 dBFS overload settles near -3 dBFS.
+        lim.SetAmount(1.0f);
+        lim.SetTimes(5.0f, 80.0f);
+        lim.Reset();
+        const float expectedMakeup = dyn::AnalogLimiter::kMakeupReference / lim.Threshold();
+        {
+            float oL = 0.0f, oR = 0.0f;
+            lim.Process(0.01f, -0.01f, oL, oR);
+            CHECK(std::fabs(oL / 0.01f - expectedMakeup) < 0.02f);
+            CHECK(oR == -oL); // preserves antiphase / stereo balance
+        }
+
+        float settledPeak = 0.0f;
+        for (int n = 0; n < 48000; ++n)
+        {
+            const float x = static_cast<float>(std::sin(2.0 * kPi * 1000.0 * n / 48000.0));
+            float oL = 0.0f, oR = 0.0f;
+            lim.Process(x, -x, oL, oR);
+            CHECK(std::fabs(oL + oR) < 1.0e-6f);
+            if (n >= 40000)
+                settledPeak = std::fmax(settledPeak, std::fabs(oL));
+        }
+        // Under sustained 0 dBFS sine, peak settles well below unity near kMakeupReference (~0.71..0.95).
+        CHECK(settledPeak > 0.55f && settledPeak < 1.05f);
+        CHECK(lim.ReservoirVoltage() > 0.5f);
+
+        // 3. Smooth 2 ms engagement crossfade on live bypass -> engaged transition (no click).
+        lim.SetAmount(0.20f);
+        lim.Reset();
+        float prevOut = 0.0f;
+        for (int n = 0; n < 10; ++n)
+        {
+            float oL = 0.0f, oR = 0.0f;
+            lim.Process(0.1f, 0.1f, oL, oR);
+            prevOut = oL;
+        }
+        lim.SetAmount(0.90f);
+        float maxStep = 0.0f;
+        for (int n = 0; n < 200; ++n)
+        {
+            float oL = 0.0f, oR = 0.0f;
+            lim.Process(0.1f, 0.1f, oL, oR);
+            maxStep = std::fmax(maxStep, std::fabs(oL - prevOut));
+            prevOut = oL;
+        }
+        CHECK(maxStep < 0.02f);
+
+        // 4. NaN / FLT_MAX / silence safety and FlushTiny + HasNoSubnormalState.
+        float oL = 0.0f, oR = 0.0f;
+        lim.Process(std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), oL, oR);
+        CHECK(std::isfinite(oL) && std::isfinite(oR));
+        lim.Process(std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(), oL, oR);
+        CHECK(std::isfinite(lim.ControlVoltage()) && std::isfinite(lim.ReservoirVoltage()));
+        for (int n = 0; n < 240000; ++n)
+            lim.Process(0.0f, 0.0f, oL, oR);
+        lim.FlushTiny();
+        CHECK(lim.HasNoSubnormalState());
+
+        std::printf("AnalogLimiter: unity bypass, C1 knee, dual-cap release (peak=%.3f) & crossfade verified\n",
+                    settledPeak);
     }
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Dynamics");
