@@ -7,6 +7,7 @@
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Waveshapers/AdaaShaper.h"
+#include "ProtocodusDSP/Waveshapers/SoftClip.h"
 
 #include <cmath>
 #include <complex>
@@ -226,6 +227,158 @@ void Adaa1AlgebraicCancellationFreeAndPairParity()
     }
 }
 
+void SoftClipSuite()
+{
+    using namespace protocodus::dsp::waveshapers;
+    static_assert(alignof(CubicRailAdaa2) <= 8, "CubicRailAdaa2 alignment > 8");
+    static_assert(alignof(ResidualAdaa1Algebraic) <= 8, "ResidualAdaa1Algebraic alignment > 8");
+
+    // 1. Generalized algebraic p-norm soft limiters & fixed-power specializations.
+    for (double limit : { 0.5, 1.0, 3.66 })
+    {
+        for (double x : { -100.0, -5.0, -1.2, -0.3, -1.0e-5, 0.0, 1.0e-5, 0.3, 1.2, 5.0, 100.0 })
+        {
+            CHECK(std::fabs(AlgebraicSoftClip2(x, limit) - AlgebraicSoftClip(x, limit, 2.0)) < 1.0e-13);
+            CHECK(std::fabs(AlgebraicSoftClip4(x, limit) - AlgebraicSoftClip(x, limit, 4.0)) < 1.0e-13);
+            CHECK(std::fabs(AlgebraicSoftClip8(x, limit) - AlgebraicSoftClip(x, limit, 8.0)) < 1.0e-13);
+        }
+        // Extreme overdrive approaches +/-limit cleanly without overflow or folding to zero.
+        CHECK(std::fabs(AlgebraicSoftClip(1.0e12, limit, 8.0) - limit) < 1.0e-12);
+        CHECK(std::fabs(AlgebraicSoftClip(-1.0e12, limit, 8.0) + limit) < 1.0e-12);
+        CHECK(std::fabs(AlgebraicSoftClip8(1.0e12, limit) - limit) < 1.0e-12);
+        CHECK(std::fabs(AlgebraicSoftClip4(-1.0e12, limit) + limit) < 1.0e-12);
+        // Double2 parity.
+        const math::Double2 v = math::Double2::Of(0.85, -3.1);
+        const math::Double2 y2 = AlgebraicSoftClip2(v, limit);
+        const math::Double2 y4 = AlgebraicSoftClip4(v, limit);
+        const math::Double2 y8 = AlgebraicSoftClip8(v, limit);
+        CHECK(std::fabs(y2[0] - AlgebraicSoftClip2(v[0], limit)) < 1.0e-15);
+        CHECK(std::fabs(y2[1] - AlgebraicSoftClip2(v[1], limit)) < 1.0e-15);
+        CHECK(std::fabs(y4[0] - AlgebraicSoftClip4(v[0], limit)) < 1.0e-15);
+        CHECK(std::fabs(y4[1] - AlgebraicSoftClip4(v[1], limit)) < 1.0e-15);
+        CHECK(std::fabs(y8[0] - AlgebraicSoftClip8(v[0], limit)) < 1.0e-15);
+        CHECK(std::fabs(y8[1] - AlgebraicSoftClip8(v[1], limit)) < 1.0e-15);
+    }
+    // Asymmetric p = 10 binomial series continuity across t = 1e-5 boundary.
+    {
+        const double above = 3.66, below = 2.40;
+        const double vEdge = above * std::pow(1.0e-5, 0.1);
+        const double sLo = AlgebraicSoftClipAsym10Share(vEdge * 0.999999, above, below);
+        const double sHi = AlgebraicSoftClipAsym10Share(vEdge * 1.000001, above, below);
+        const double sExact = std::pow(1.0 + std::pow(vEdge / above, 10.0), -0.1);
+        CHECK(std::fabs(sLo - sExact) < 1.0e-11);
+        CHECK(std::fabs(sHi - sExact) < 1.0e-11);
+        CHECK(std::fabs(AlgebraicSoftClipAsym10(1.0e6, above, below) - above) < 1.0e-10);
+        CHECK(std::fabs(AlgebraicSoftClipAsym10(-1.0e6, above, below) + below) < 1.0e-10);
+    }
+
+    // 2. CubicRailAdaa2: antiderivatives, Beta-integral halves, aliasing suppression, clean bypass.
+    {
+        const double h = 1.0e-6;
+        for (double x : { -1.7, -1.0, -0.45, 0.0, 0.45, 1.0, 1.7 })
+        {
+            const double d1 = (CubicRailAdaa2::Primitive1(x + h) - CubicRailAdaa2::Primitive1(x - h)) / (2.0 * h);
+            const double d2 = (CubicRailAdaa2::Primitive2(x + h) - CubicRailAdaa2::Primitive2(x - h)) / (2.0 * h);
+            CHECK(std::fabs(d1 - CubicRailAdaa2::Curve(x)) < 1.0e-8);
+            CHECK(std::fabs(d2 - CubicRailAdaa2::Primitive1(x)) < 1.0e-8);
+        }
+        // Check FallingHalf & RisingHalf against 200-panel trapezoidal quadrature across all regimes.
+        const std::pair<double, double> spans[] = {
+            { -0.4, 0.7 }, { 0.8, 1.3 }, { -1.4, -0.7 }, { 0.99999, 1.00001 }, { -1.2, 1.4 }
+        };
+        for (const auto& [p, q] : spans)
+        {
+            constexpr int kPanels = 400;
+            double fallNum = 0.0, riseNum = 0.0;
+            for (int i = 0; i <= kPanels; ++i)
+            {
+                const double t = static_cast<double>(i) / kPanels;
+                const double w = (i == 0 || i == kPanels) ? 0.5 : 1.0;
+                const double fv = CubicRailAdaa2::Curve(p + t * (q - p));
+                fallNum += w * (1.0 - t) * fv;
+                riseNum += w * t * fv;
+            }
+            fallNum /= kPanels;
+            riseNum /= kPanels;
+            CHECK(std::fabs(CubicRailAdaa2::FallingHalf(p, q) - fallNum) < 1.0e-5);
+            CHECK(std::fabs(CubicRailAdaa2::RisingHalf(p, q) - riseNum) < 1.0e-5);
+        }
+        // Aliasing suppression vs naive Curve(x) on hard-driven high-frequency tone.
+        constexpr std::size_t kN = 1024;
+        constexpr std::size_t kFundBin = 149;
+        auto measureAlias = [&](auto&& fn) {
+            std::vector<double> buf(kN);
+            for (std::size_t n = 0; n < 512 + kN; ++n)
+            {
+                const double x = 4.0 * std::sin(2.0 * kPi * static_cast<double>(kFundBin * n) / static_cast<double>(kN));
+                const double y = fn(x);
+                if (n >= 512) buf[n - 512] = y;
+            }
+            double harm = 0.0, alias = 0.0;
+            for (std::size_t k = 1; k <= kN / 2; ++k)
+            {
+                std::complex<double> dft(0.0, 0.0);
+                for (std::size_t n = 0; n < kN; ++n)
+                    dft += buf[n] * std::polar(1.0, -2.0 * kPi * static_cast<double>(k * n) / static_cast<double>(kN));
+                const double p = std::norm(dft);
+                bool isH = false;
+                for (std::size_t m = 1; m * kFundBin <= kN / 2; m += 2)
+                    if (k == m * kFundBin) isH = true;
+                (isH ? harm : alias) += p;
+            }
+            return alias / harm;
+        };
+        CubicRailAdaa2 clipper;
+        clipper.Prepare(48000.0);
+        const double naiveA = measureAlias([](double x) { return CubicRailAdaa2::Curve(x); });
+        const double adaa2A = measureAlias([&](double x) { return clipper.ProcessRaw(x); });
+        CHECK(adaa2A < 0.08 * naiveA);
+
+        // Zero-latency clean bypass returns exact x * cleanGain when DC block is disabled.
+        clipper.Reset();
+        CHECK(std::fabs(clipper.Process(0.35, 2.0, 0.5, 1.012, 0.0, true, 0.08, false) - 0.35 * 1.012) < 1.0e-15);
+    }
+
+    // 3. ResidualAdaa1Algebraic: exact small-signal linear cancellation + asymmetric harmonics.
+    {
+        ResidualAdaa1Algebraic res;
+        res.Reset();
+        // Small-signal cancellation: linear component cancels to < 1e-12 across tone.
+        double maxSmall = 0.0;
+        for (int n = 0; n < 256; ++n)
+        {
+            const double x = 1.0e-5 * std::sin(2.0 * kPi * 1000.0 * n / 48000.0);
+            const math::Double2 y = res.Process(math::Double2::Of(x, -x), 0.0, 1.5);
+            if (n > 8)
+                maxSmall = std::fmax(maxSmall, std::fmax(std::fabs(y[0]), std::fabs(y[1])));
+        }
+        CHECK(maxSmall < 1.0e-12);
+
+        // Large-signal symmetric (bias=0) keeps odd symmetry; bias=0.36 breaks it (even harmonics).
+        ResidualAdaa1Algebraic sym, asym;
+        sym.Reset();
+        asym.Reset();
+        double maxSymSum = 0.0, maxAsymSum = 0.0, maxSymMag = 0.0;
+        for (int n = 0; n < 256; ++n)
+        {
+            const double x = 0.8 * std::sin(2.0 * kPi * 440.0 * n / 48000.0);
+            const math::Double2 ys = sym.Process(math::Double2::Of(x, -x), 0.0, 1.5);
+            const math::Double2 ya = asym.Process(math::Double2::Of(x, -x), 0.36, 1.5);
+            maxSymSum = std::fmax(maxSymSum, std::fabs(ys[0] + ys[1]));
+            maxAsymSum = std::fmax(maxAsymSum, std::fabs(ya[0] + ya[1]));
+            maxSymMag = std::fmax(maxSymMag, std::fabs(ys[0]));
+        }
+        CHECK(maxSymMag > 0.05);
+        CHECK(maxSymSum < 1.0e-12);
+        CHECK(maxAsymSum > 0.02);
+
+        // Silence settles to IsQuiet().
+        for (int n = 0; n < 8; ++n)
+            sym.Process(math::Double2::Splat(0.0), 0.0, 1.5);
+        CHECK(sym.IsQuiet());
+    }
+}
+
 } // namespace
 
 int main()
@@ -234,5 +387,6 @@ int main()
     Adaa2LinearAllpassCompensatorIsFlatToNyquist();
     AdaaSuppressesAliasingAndMatchesPair();
     Adaa1AlgebraicCancellationFreeAndPairParity();
+    SoftClipSuite();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Waveshapers");
 }

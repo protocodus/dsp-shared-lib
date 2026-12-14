@@ -9,6 +9,7 @@
 #include "ProtocodusDSP/Oversampling/LinearPhaseHalfband.h"
 #include "ProtocodusDSP/Oversampling/PolyphaseHalfband.h"
 #include "ProtocodusDSP/Oversampling/RateBridge.h"
+#include "ProtocodusDSP/Oversampling/RateIsland.h"
 
 #include <algorithm>
 #include <array>
@@ -1396,6 +1397,177 @@ int main()
                     CHECK(std::fabs(passDb) < 0.01);
                     CHECK(stopDb < -95.0);
                 }
+            }
+        }
+    }
+
+    // Wave 2 Step 2.2b: Oversampling/RateIsland.h (mirrored-ring polyphase Kaiser-sinc local rate island
+    // + synchronized ContextRing / ContextualRateIsland).
+    {
+        using MonoIsland = oversampling::RateIsland<double, 48, 4>;
+        using StereoIsland = oversampling::RateIsland<math::Double2, 48, 4>;
+        using Kernel = MonoIsland::Kernel;
+        static_assert(alignof(Kernel) <= 8, "RateIslandKernel alignment <= 8");
+        static_assert(alignof(MonoIsland) <= 8, "RateIsland<double> alignment <= 8");
+        static_assert(alignof(StereoIsland) <= 8, "RateIsland<Double2> alignment <= 8");
+
+        // 1. Factor schedule.
+        CHECK(Kernel::FactorForRate(44100.0) == 4);
+        CHECK(Kernel::FactorForRate(48000.0) == 4);
+        CHECK(Kernel::FactorForRate(96000.0) == 2);
+        CHECK(Kernel::FactorForRate(192000.0) == 1);
+        CHECK(Kernel::FactorForRate(48000.0, true) == 2);
+        CHECK(Kernel::FactorForRate(96000.0, true) == 1);
+
+        // 2. Exact impulse latency (0 at 1x, 48 at 2x/4x), exact DC unity, and passband flatness (< 0.04 dB at 20 kHz / 44.1 kHz).
+        for (int factor : { 1, 2, 4 })
+        {
+            const auto kernel = Kernel::PrepareFactor(factor);
+            CHECK(kernel.factor == factor);
+            auto mono = std::make_unique<MonoIsland>();
+            mono->Reset();
+            int peakIdx = 0;
+            double peakVal = -1.0;
+            double sumIr = 0.0;
+            for (int n = 0; n < 160; ++n)
+            {
+                const double y = mono->Process(n == 0 ? 1.0 : 0.0, kernel,
+                                               [](double s, int) noexcept { return s; });
+                sumIr += y;
+                if (y > peakVal)
+                {
+                    peakVal = y;
+                    peakIdx = n;
+                }
+            }
+            CHECK(peakIdx == MonoIsland::LatencySamples(kernel));
+            CHECK(std::fabs(sumIr - 1.0) < 1.0e-12);
+
+            if (factor == 4)
+            {
+                // Passband droop at 20 kHz / 44.1 kHz (< 0.04 dB) and 20 kHz / 48 kHz (< 0.01 dB).
+                auto measurePassDb = [&](double fs, double fHz) {
+                    mono->Reset();
+                    const int settle = 160;
+                    const int meas = 2048;
+                    double re = 0.0, im = 0.0;
+                    for (int n = 0; n < settle + meas; ++n)
+                    {
+                        const double w = 2.0 * kPi * fHz * n / fs;
+                        const double y = mono->Process(std::sin(w), kernel,
+                                                       [](double s, int) noexcept { return s; });
+                        if (n >= settle)
+                        {
+                            re += y * std::cos(w);
+                            im += y * std::sin(w);
+                        }
+                    }
+                    const double mag = std::hypot(re, im) / (0.5 * meas);
+                    return 20.0 * std::log10(std::fmax(1.0e-12, mag));
+                };
+                CHECK(std::fabs(measurePassDb(44100.0, 20000.0)) < 0.04);
+                CHECK(std::fabs(measurePassDb(48000.0, 20000.0)) < 0.01);
+            }
+        }
+
+        // 3. Nonlinear harmonic antialiasing inside 4x island vs 1x direct (cubic x^3 on high tone).
+        {
+            const auto k4 = Kernel::PrepareFactor(4);
+            auto island = std::make_unique<MonoIsland>();
+            island->Reset();
+            constexpr int kN = 1024;
+            constexpr int kBin = 221; // ~10.36 kHz at 48 kHz -> 3*f folds to 16.9 kHz at 1x, rejected at 4x!
+            std::vector<double> out1x(kN), out4x(kN);
+            for (int n = 0; n < 256 + kN; ++n)
+            {
+                const double x = std::sin(2.0 * kPi * static_cast<double>(kBin * n) / kN);
+                const double y1 = x * x * x;
+                const double y4 = island->Process(x, k4, [](double s, int) noexcept { return s * s * s; });
+                if (n >= 256)
+                {
+                    out1x[static_cast<std::size_t>(n - 256)] = y1;
+                    out4x[static_cast<std::size_t>(n - 256)] = y4;
+                }
+            }
+            const int aliasBin = kN - 3 * kBin; // 361
+            auto binMag = [&](const std::vector<double>& v, int bin) {
+                double re = 0.0, im = 0.0;
+                for (int n = 0; n < kN; ++n)
+                {
+                    const double w = 2.0 * kPi * static_cast<double>(bin * n) / kN;
+                    re += v[static_cast<std::size_t>(n)] * std::cos(w);
+                    im += v[static_cast<std::size_t>(n)] * std::sin(w);
+                }
+                return std::hypot(re, im) / (0.5 * kN);
+            };
+            const double alias1x = binMag(out1x, aliasBin);
+            const double alias4x = binMag(out4x, aliasBin);
+            CHECK(alias1x > 0.2);
+            CHECK(alias4x < alias1x * 1.0e-3); // > 60 dB alias rejection
+        }
+
+        // 4. Stereo Double2 RateIsland parity with two independent mono islands + zero-output fast skip.
+        {
+            const auto k4 = Kernel::PrepareFactor(4);
+            auto mL = std::make_unique<MonoIsland>();
+            auto mR = std::make_unique<MonoIsland>();
+            auto st = std::make_unique<StereoIsland>();
+            mL->Reset(); mR->Reset(); st->Reset();
+            for (int n = 0; n < 256; ++n)
+            {
+                const double xl = n < 120 ? std::sin(0.21 * n) : 0.0;
+                const double xr = n < 120 ? std::cos(0.37 * n) : 0.0;
+                const double yl = mL->Process(xl, k4, [](double s, int) noexcept { return math::TanhFast(1.5 * s); });
+                const double yr = mR->Process(xr, k4, [](double s, int) noexcept { return math::TanhFast(1.5 * s); });
+                const math::Double2 ys = st->Process(math::Double2::Of(xl, xr), k4,
+                                                     [](math::Double2 s, int) noexcept { return math::TanhFast(s * 1.5); });
+                CHECK(std::fabs(ys[0] - yl) < 1.0e-13);
+                CHECK(std::fabs(ys[1] - yr) < 1.0e-13);
+            }
+            // Flush silence long enough to enter zero-output fast skip, then wake cleanly.
+            for (int n = 0; n < 120; ++n)
+                (void)st->Process(math::Double2::Splat(0.0), k4, [](math::Double2, int) noexcept { return math::Double2::Splat(0.0); });
+            const math::Double2 silent = st->Process(math::Double2::Splat(0.0), k4, [](math::Double2 s, int) noexcept { return s; });
+            CHECK(silent[0] == 0.0 && silent[1] == 0.0);
+        }
+
+        // 5. ContextualRateIsland exact delayed-midpoint chronology.
+        {
+            struct Ctrl { int id = -1; double level = 0.0; };
+            using CtxIsland = oversampling::ContextualRateIsland<Ctrl, double, 48, 4>;
+            static_assert(alignof(CtxIsland) <= 8, "ContextualRateIsland alignment <= 8");
+            const auto k4 = CtxIsland::Kernel::PrepareFactor(4);
+            auto ctxIsland = std::make_unique<CtxIsland>();
+            ctxIsland->Reset({ -1, 0.0 });
+            for (int frame = 0; frame < 60; ++frame)
+            {
+                const Ctrl c { frame, static_cast<double>(frame) };
+                (void)ctxIsland->Process(static_cast<double>(frame), c, k4,
+                    [&](double, const CtxIsland::Interval& iv) noexcept {
+                        if (frame >= 30)
+                        {
+                            if (iv.phase == 0)
+                            {
+                                CHECK(iv.frame == frame - 24);
+                                CHECK(iv.current.id == frame - 24);
+                                CHECK(iv.previous.id == frame - 25);
+                                CHECK(std::fabs(iv.begin - 0.75) < 1.0e-15);
+                                CHECK(iv.end == 1.0);
+                                CHECK(iv.Interpolate(iv.previous.level, iv.current.level) == static_cast<double>(frame - 24));
+                            }
+                            else
+                            {
+                                CHECK(iv.frame == frame - 23);
+                                CHECK(iv.current.id == frame - 23);
+                                CHECK(iv.previous.id == frame - 24);
+                                CHECK(std::fabs(iv.begin - 0.25 * (iv.phase - 1)) < 1.0e-15);
+                                CHECK(std::fabs(iv.end - 0.25 * iv.phase) < 1.0e-15);
+                                const double interp = iv.Interpolate(iv.previous.level, iv.current.level);
+                                CHECK(std::fabs(interp - (static_cast<double>(frame - 24) + 0.25 * iv.phase)) < 1.0e-12);
+                            }
+                        }
+                        return 0.0;
+                    });
             }
         }
     }

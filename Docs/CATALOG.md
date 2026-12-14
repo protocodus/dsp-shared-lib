@@ -1,6 +1,6 @@
 # Protocodus DSP Catalog (`v0.95.0`)
 
-Reference guide for choosing, placing, and integrating the 108 headers across 20 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 110 headers across 20 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -83,6 +83,7 @@ Reference guide for choosing, placing, and integrating the 108 headers across 20
 | Linear-phase FIR halfband 2x..8x & integer-factor up/down-samplers (`0/31/37/39` latency, `Double2` `ProcessDualIn`, multi-channel `KaiserHalfband2xN` / `KaiserHalfbandUpsampler2xN` w/ `UpsampleInterpolatedFirst`, `KaiserHalfbandDecimatorChain`, `IntegerFactorDecimator` w/ `PrepareSymmetric`) | `Oversampling/LinearPhaseHalfband.h` | `LinearPhaseOversampler8x<T>`, `LinearPhaseDownsampler8x<T>`, `KaiserHalfband2x`, `KaiserHalfband2xN`, `KaiserHalfbandUpsampler2xN`, `KaiserHalfbandDecimatorChain`, `IntegerFactorDecimator`, `kKaiser67Beta10Taps`, `kKaiser127Taps`, `StereoFirOversampler` |
 | Low-latency IIR polyphase halfband 2x..16x stages (`KeepStages`, `FlushTiny`, `PolyphaseHalfband2x::ClearLane`, 12-pole elliptic, `Double2` 19th-order HIIR) | `Oversampling/PolyphaseHalfband.h` | compact float `Fast2Decimator2x` and `Hiir19Decimator2x`, `Fast2Halfband2x`, `PolyphaseDecimator`, `Elliptic12Halfband2x`, `AdaptivePolyphaseOversampler`, `Hiir19Halfband2x` |
 | Fixed-rate <-> host-rate conversion with exact 128-bit IEEE-754 grid tracking and windowed-sinc FIRs | `Oversampling/RateBridge.h` | `GridPosition`, `ComputeGridPosition`, `ExactLatencySamples`, `RateBridge<Outputs, EngineRate, Taps, MinHostRate>`, `WindowedSincResampler<Taps, Phases>` |
+| Mirrored-ring polyphase Kaiser-sinc local 1x/2x/4x rate island with synchronized delayed-midpoint control context ring | `Oversampling/RateIsland.h` | `RateIslandKernel`, `RateIsland<double|Double2>`, `ContextRing`, `ContextualRateIsland` |
 
 > [!TIP]
 > For modulated parametric EQs, call `DesignPeakFromAmplitude` or `DesignShelfFromAmplitude` with `amplitudeSqrt` ($10^{\text{dB}/40}$) and apply coefficients via `SetCoefficients` / `SetBoth` so poles are preserved at 0 dB and delay state stays intact.
@@ -168,6 +169,7 @@ Reference guide for choosing, placing, and integrating the 108 headers across 20
 | Fixed-size/runtime zero-alloc complex & real FFTs, `Double2` `RealPairFft`, WOLA windows, and DIF/DIT unordered convolution | `Spectral/Fft.h` | `ComplexFft<T, Size>`, `RealFft<T, Size>`, `RealPairFft<MaxSize>`, `BuildHannWindow`, `BuildSqrtHannWindow`, `BuildSkewedHannWindow` |
 | Fixed-capacity uniform partitioned overlap-save convolver | `Spectral/PartitionedConvolver.h` | `PartitionedConvolver<T, MaxBlockSize, MaxPartitions>` |
 | Tabulated ADAA1/ADAA2 + cancellation-free `Adaa1Algebraic<T>` waveshaping with `r = 2 - sqrt(3)` allpass droop compensator (`double` + `Double2`) | `Waveshapers/AdaaShaper.h` | `AdaaTable<MaxSize>`, `DroopCompensator<T>`, `Adaa1`, `Adaa1Pair`, `Adaa2`, `Adaa2Pair`, `Adaa1Algebraic<T>` |
+| Generalized algebraic p-norm soft limiters (`p=2/4/8/asym10`), closed-form Beta-integral `CubicRailAdaa2`, and residual `Double2` ADAA1 + `(1.32, -0.32)` droop compensator | `Waveshapers/SoftClip.h` | `AlgebraicSoftClip`, `AlgebraicSoftClip2`/`4`/`8`, `AlgebraicSoftClipAsym10`, `CubicRailAdaa2`, `ResidualAdaa1Algebraic` |
 | Analytic PolyBLEP/PolyBLAMP, 3-tap `EdgeLevel`, 4-point Lagrange `PolyBlep4`, fixed-ring `SincStepBuffer`, and 64-bit `FixedPointSincStepBuffer` | `Oscillators/Blep.h` | `PolyBlep`, `PolyBlamp`, `EdgeLevel`, `PolyBlep4`, `SincStepBuffer<HalfWidth, Phases>`, `FixedPointSincStepBuffer` |
 | Drift-corrected sine and cosine from a unit phasor and a fixed or varying unit step | `Oscillators/Quadrature.h` | `RotateQuadrature`, `RotationOrder` |
 | Sliding fingertip excitation for plain or wound strings | `Oscillators/StringRub.h` | `StringRub` |
