@@ -307,6 +307,16 @@ void RoomGeometryImagesEyringAndMicPair()
             const double expected = 1.5 * integral; // normalized by 1/3 -> 3/2 * int_{-1}^1 u^2 cos(x u) du
             CHECK(std::fabs(axial.DiffuseCoherence(1000.0) - expected) < 1.0e-7);
         }
+
+        // Verify j0(x) Taylor boundary at x = 0.199 (spaced omnis) matches sin(x)/x to < 1e-14.
+        spatial::FirstOrderMicPair omniPair;
+        omniPair.gradientA = 0.0;
+        omniPair.gradientB = 0.0;
+        for (double x : {1.0e-4, 0.05, 0.199, 0.201})
+        {
+            omniPair.posB = {x * spatial::kSpeedOfSound / (2.0 * kPi * 1000.0), 0.0, 0.0};
+            CHECK(std::fabs(omniPair.DiffuseCoherence(1000.0) - std::sin(x) / x) < 1.0e-14);
+        }
     }
 
     std::printf("Spatial: HeadModel, NearField, RoomGeometry, Plane & FirstOrderMicPair verified\n");

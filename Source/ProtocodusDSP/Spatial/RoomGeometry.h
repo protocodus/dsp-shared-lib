@@ -352,8 +352,9 @@ struct FirstOrderMicPair
         double j2 = 0.0;
         if (x < 0.2)
         {
-            // Cancellation-free Taylor expansions for small x (< 2e-14 error across [0, 0.2]).
-            j0 = 1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 / 5040.0));
+            // Cancellation-free Taylor expansions for small x (< 2e-15 error across [0, 0.2]).
+            j0 = 1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0 -
+                 x2 * (1.0 / 362880.0 - x2 / 39916800.0))));
             j2 = x2 * (1.0 / 15.0 - x2 * (1.0 / 210.0 - x2 * (1.0 / 7560.0 - x2 / 498960.0)));
         }
         else
