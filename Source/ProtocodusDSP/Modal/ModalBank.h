@@ -76,7 +76,8 @@ inline void ModalResonatorPoles(double frequencyHz, double t60Seconds, double sa
                                 double& outRadius, double& outOmega,
                                 double& outA1, double& outA2) noexcept
 {
-    if (!(sampleRate > 0.0) || !(frequencyHz > 0.0) || frequencyHz >= 0.495 * sampleRate)
+    if (!(sampleRate > 0.0) || !(frequencyHz > 0.0) || !math::IsFinite(sampleRate)
+        || !math::IsFinite(frequencyHz) || frequencyHz >= 0.495 * sampleRate)
     {
         outRadius = 0.0;
         outOmega = 0.0;
@@ -84,7 +85,7 @@ inline void ModalResonatorPoles(double frequencyHz, double t60Seconds, double sa
         outA2 = 0.0;
         return;
     }
-    const double clampedT60 = math::Max(1.0e-5, t60Seconds);
+    const double clampedT60 = math::IsFinite(t60Seconds) ? math::Max(1.0e-5, t60Seconds) : 1.0e-5;
     // -ln(1000) = -6.907755278982137 for -60 dB decay over t60Seconds.
     outRadius = math::Exp(-6.907755278982137 / (clampedT60 * sampleRate));
     outOmega = math::kTwoPi * frequencyHz / sampleRate;
@@ -404,8 +405,8 @@ public:
         const std::size_t lane = index % Lanes;
         const double rOld = g.radius[lane];
         const double wOld = g.omega[lane];
-        const double rNew = math::Clamp(newRadius, 0.0, 0.999999999);
-        const double wNew = math::Clamp(newOmega, 1.0e-9, 0.98 * math::kPi);
+        const double rNew = math::IsFinite(newRadius) ? math::Clamp(newRadius, 0.0, 0.999999999) : math::Clamp(rOld, 0.0, 0.999999999);
+        const double wNew = math::IsFinite(newOmega) ? math::Clamp(newOmega, 1.0e-9, 0.98 * math::kPi) : math::Clamp(wOld, 1.0e-9, 0.98 * math::kPi);
 
         math::Double2 s = math::Double2::Splat(0.0);
         math::Double2 c = math::Double2::Splat(1.0);
@@ -471,6 +472,8 @@ public:
     // Flushes sub-threshold states and sets silent_ if all active groups reach zero.
     bool FlushDenormals(double threshold = 1.0e-30) noexcept
     {
+        const double t = (math::IsFinite(threshold) && threshold > 0.0) ? threshold : 1.0e-30;
+        const float tf = static_cast<float>(t);
         bool anyAlive = false;
         for (std::size_t g = 0; g < activeGroups_; ++g)
         {
@@ -479,12 +482,9 @@ public:
             Group& grp = groups_[g];
             for (std::size_t l = 0; l < Lanes; ++l)
             {
-                if (math::Abs(grp.s1[l]) < threshold)
-                    grp.s1[l] = 0.0;
-                if (math::Abs(grp.s2[l]) < threshold)
-                    grp.s2[l] = 0.0;
-                if (math::Abs(grp.s1Float[l]) < static_cast<float>(threshold))
-                    grp.s1Float[l] = 0.0f;
+                grp.s1[l] = math::IsFinite(grp.s1[l]) ? math::FlushTiny(grp.s1[l], t) : 0.0;
+                grp.s2[l] = math::IsFinite(grp.s2[l]) ? math::FlushTiny(grp.s2[l], t) : 0.0;
+                grp.s1Float[l] = math::IsFinite(grp.s1Float[l]) ? math::FlushTiny(grp.s1Float[l], tf) : 0.0f;
                 if (grp.s1[l] != 0.0 || grp.s2[l] != 0.0)
                     anyAlive = true;
             }
@@ -520,7 +520,8 @@ private:
             for (std::size_t c = 0; c < activeCoordinates_; ++c)
                 outPull[c] = 0.0;
         }
-        const bool hasStrike = (strikeShape != nullptr && strikeForce != 0.0);
+        const double safeStrike = math::IsFinite(strikeForce) ? strikeForce : 0.0;
+        const bool hasStrike = (strikeShape != nullptr && safeStrike != 0.0);
         if (activeGroups_ == 0)
             return;
 
@@ -531,7 +532,7 @@ private:
             {
                 for (std::size_t c = 0; c < activeCoordinates_; ++c)
                 {
-                    if (force[c] != 0.0)
+                    if (math::IsFinite(force[c]) && force[c] != 0.0)
                     {
                         anyForce = true;
                         break;
@@ -548,12 +549,12 @@ private:
         {
             if (useAvx2Fma_)
             {
-                StepAvx2<Precise, QuadOutputs>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull, strikeShape, strikeForce);
+                StepAvx2<Precise, QuadOutputs>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull, strikeShape, safeStrike);
                 return;
             }
         }
 #endif
-        StepPortable<Precise, QuadOutputs>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull, strikeShape, strikeForce);
+        StepPortable<Precise, QuadOutputs>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull, strikeShape, safeStrike);
     }
 
     template <bool Precise, bool QuadOutputs>
@@ -599,15 +600,16 @@ private:
         {
             for (std::size_t c = 0; c < activeCoordinates_; ++c)
             {
+                const double fc = math::IsFinite(force[c]) ? force[c] : 0.0;
                 if constexpr (Precise)
-                    forceD2[c] = math::Double2::Splat(force[c]);
+                    forceD2[c] = math::Double2::Splat(fc);
                 else
-                    forceF4[c] = math::Float4::Splat(static_cast<float>(force[c]));
+                    forceF4[c] = math::Float4::Splat(static_cast<float>(math::Clamp(fc, -1.0e18, 1.0e18)));
             }
         }
         const bool hasStrike = (strikeShape != nullptr && strikeForce != 0.0);
         const math::Double2 strikeD2 = math::Double2::Splat(strikeForce);
-        const math::Float4 strikeF4 = math::Float4::Splat(static_cast<float>(strikeForce));
+        const math::Float4 strikeF4 = math::Float4::Splat(static_cast<float>(math::Clamp(strikeForce, -1.0e18, 1.0e18)));
 
         const std::size_t evenGroupEnd = parityPartitioned_ ? (evenEnd_ / Lanes) : 0;
         const std::size_t oddGroupEnd = parityPartitioned_ ? (oddEnd_ / Lanes) : 0;
@@ -852,21 +854,21 @@ private:
         {
             for (std::size_t c = 0; c < activeCoordinates_; ++c)
             {
+                const double safeFc = math::IsFinite(force[c]) ? force[c] : 0.0;
                 if constexpr (Precise)
                 {
-                    const double fc = force[c];
-                    forceD[c] = Double4 { fc, fc, fc, fc };
+                    forceD[c] = Double4 { safeFc, safeFc, safeFc, safeFc };
                 }
                 else
                 {
-                    const float fc = static_cast<float>(force[c]);
+                    const float fc = static_cast<float>(math::Clamp(safeFc, -1.0e18, 1.0e18));
                     forceF[c] = Float4Vec { fc, fc, fc, fc };
                 }
             }
         }
         const bool hasStrike = (strikeShape != nullptr && strikeForce != 0.0);
         const Double4 strikeD { strikeForce, strikeForce, strikeForce, strikeForce };
-        const float strikeFf = static_cast<float>(strikeForce);
+        const float strikeFf = static_cast<float>(math::Clamp(strikeForce, -1.0e18, 1.0e18));
         const Float4Vec strikeF { strikeFf, strikeFf, strikeFf, strikeFf };
 
         const std::size_t evenGroupEnd = parityPartitioned_ ? (evenEnd_ / Lanes) : 0;

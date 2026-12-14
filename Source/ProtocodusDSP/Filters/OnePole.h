@@ -35,9 +35,13 @@ struct OnePoleT
     static T ComputeGain(double hz, double rate,
                          double minHz = 0.01, double maxRateFraction = 0.49) noexcept
     {
-        if (!(rate > 0.0))
+        if (!(rate > 0.0) || !math::IsFinite(rate) || !math::IsFinite(hz))
             return T(0);
-        const double clampedHz = math::Clamp(hz, minHz, rate * maxRateFraction);
+        const double hiHz = rate * maxRateFraction;
+        if (!(hiHz > 0.0) || !math::IsFinite(hiHz))
+            return T(0);
+        const double loHz = (math::IsFinite(minHz) && minHz > 0.0) ? math::Min(minHz, hiHz) : 0.0;
+        const double clampedHz = math::Clamp(hz, loHz, hiHz);
         const double g = math::Tan(math::kPi * clampedHz / rate);
         return static_cast<T>(g / (1.0 + g));
     }
@@ -809,13 +813,15 @@ struct DcBlocker
 
     void Set(double sampleRate, double cutoffHz = 5.0) noexcept
     {
-        if (!(sampleRate > 0.0) || !(cutoffHz > 0.0))
+        if (!(sampleRate > 0.0) || !(cutoffHz > 0.0) || !math::IsFinite(sampleRate) || !math::IsFinite(cutoffHz))
         {
             r = 0.0;
             gain = 1.0;
             return;
         }
-        const double clampedHz = math::Clamp(cutoffHz, 0.05, sampleRate * 0.45);
+        const double maxHz = sampleRate * 0.45;
+        const double minHz = math::Min(0.05, maxHz);
+        const double clampedHz = math::Clamp(cutoffHz, minHz, maxHz);
         r = math::Exp(-math::kTwoPi * clampedHz / sampleRate);
         gain = 0.5 * (1.0 + r);
     }
@@ -833,18 +839,18 @@ struct DcBlocker
 
     void Flush(double threshold = 1.0e-100) noexcept
     {
-        if (math::Abs(x1) < threshold)
-            x1 = 0.0;
-        if (math::Abs(y1) < threshold)
-            y1 = 0.0;
+        x1 = math::IsFinite(x1) ? math::FlushTiny(x1, threshold) : 0.0;
+        y1 = math::IsFinite(y1) ? math::FlushTiny(y1, threshold) : 0.0;
     }
 
     double Process(double x) noexcept
     {
+        if (!math::IsFinite(x))
+            x = 0.0;
         const double y = gain * (x - x1) + r * y1;
         x1 = x;
-        y1 = math::FlushDenormal(y);
-        return y;
+        y1 = math::IsFinite(y) ? math::FlushTiny(y, 1.0e-100) : 0.0;
+        return math::IsFinite(y) ? y : 0.0;
     }
 };
 

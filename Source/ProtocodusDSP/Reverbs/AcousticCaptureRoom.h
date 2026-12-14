@@ -271,9 +271,10 @@ public:
     void resetWet() noexcept;
     float filterInput(float input) noexcept
     {
+        if (!math::IsFinite(input))
+            input = 0.0f;
         inputState += inputCoefficient * (input - inputState);
-        if (magnitude(inputState) < 1.0e-20f)
-            inputState = 0.0f;
+        inputState = flushFinite(inputState, 1.0e-20f);
         return inputState;
     }
     void step(float input) noexcept;
@@ -287,6 +288,7 @@ protected:
     void prepareWetCalibrated(double hostRate, double rate, int conversionDelay,
                               bool directionalReflections, bool correctedRateConversion, Calibration* calibration) noexcept;
     bool directional { false };
+    bool prepared { false };
 
 private:
     friend struct AcousticCaptureRoomTestAccess; // Inspect internal delay state in low-rate regressions.
@@ -306,9 +308,9 @@ private:
     float lateInput { 1.0f }, outputScale { 1.0f };
     std::array<double, 5> sideHighpassCoefficients {};
     std::array<double, 2> sideHighpassState {};
-    std::array<int, RoomDesign::kLineCount> lengths {}, heads {};
+    std::array<int, RoomDesign::kLineCount> lengths { 1, 1, 1, 1, 1, 1, 1, 1 }, heads {};
     std::array<float, RoomDesign::kLineCount> absorptionGain {}, absorptionPole {}, absorptionState {};
-    std::array<int, 4> diffuserLengths {}, diffuserHeads {};
+    std::array<int, 4> diffuserLengths { 1, 1, 1, 1 }, diffuserHeads {};
     std::array<int, tapCount> tapDelays {};
     std::array<float, tapCount> tapLeft {}, tapRight {};
     std::array<Arrival, tapCount> arrivalsLeft {}, arrivalsRight {};
@@ -323,6 +325,18 @@ private:
     static T magnitude(T value) noexcept
     {
         return math::Abs(value);
+    }
+
+    static float flushFinite(float value, float threshold) noexcept
+    {
+        const std::uint32_t tBits = threshold > 0.0f ? math::BitsOf(threshold) : 0u;
+        const std::uint32_t mag = math::BitsOf(value) & 0x7fffffffu;
+        return (mag >= tBits && mag < 0x7f800000u) ? value : 0.0f;
+    }
+
+    static double flushFinite(double value, double threshold) noexcept
+    {
+        return math::IsFinite(value) ? math::FlushTiny(value, threshold) : 0.0;
     }
 };
 
@@ -362,6 +376,7 @@ inline void AcousticCaptureRoomCore<LongDecay>::prepareWetCalibrated(double host
     absorptionGain = design.absorptionGain;
     inputCoefficient = design.inputCoefficient;
     earlyCoefficient = design.earlyCoefficient;
+    prepared = true;
     if constexpr (LongDecay)
     {
         if (calibration && calibration->rate == rate)
@@ -469,6 +484,14 @@ inline void AcousticCaptureRoomCore<LongDecay>::resetWet() noexcept
 template<bool LongDecay>
 inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
 {
+    if (!prepared)
+    {
+        currentLeft = currentRight = 0.0f;
+        active = false;
+        return;
+    }
+    if (!math::IsFinite(input))
+        input = 0.0f;
     early[static_cast<std::size_t>(earlyHead)] = input;
     if (earlyHead < 3)
         early[static_cast<std::size_t>(earlyHead + earlyCapacity)] = input;
@@ -575,8 +598,7 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
         int& head = diffuserHeads[diffuser];
         const float stored = line[static_cast<std::size_t>(head)];
         float written = late + RoomDesign::kDiffusion * stored;
-        if (magnitude(written) < 1.0e-20f)
-            written = 0.0f;
+        written = flushFinite(written, 1.0e-20f);
         line[static_cast<std::size_t>(head)] = written;
         head = head + 1 == diffuserLengths[diffuser] ? 0 : head + 1;
         late = stored - RoomDesign::kDiffusion * written;
@@ -590,7 +612,9 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
     const auto flush20 = [] (Vector v) noexcept
     {
         const Mask bits = reinterpret_cast<Mask>(v);
-        return reinterpret_cast<Vector>(bits & ~((bits & 0x7fffffff) < floorBits));
+        const Mask mag = bits & 0x7fffffff;
+        const Mask keep = (mag >= floorBits) & (mag < 0x7f800000);
+        return reinterpret_cast<Vector>(bits & keep);
     };
     const auto load4 = [] (const float* p) noexcept
     {
@@ -650,9 +674,7 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
         const float stored = lines[line][static_cast<std::size_t>(heads[line])];
         silent = silent && stored == 0.0f;
         float& state = absorptionState[line];
-        state = absorptionGain[line] * stored + absorptionPole[line] * state;
-        if (magnitude(state) < 1.0e-20f)
-            state = 0.0f;
+        state = flushFinite(absorptionGain[line] * stored + absorptionPole[line] * state, 1.0e-20f);
         outputs[line] = state;
         // Two orthogonal sign patterns, so left and right decorrelate.
         lateLeft += line < 4 ? state : -state;
@@ -663,19 +685,17 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
     {
         // The input enters every line with its own sign (a third pattern).
         const float sign = ((line >> 1u) & 1u) == 0u ? 1.0f : -1.0f;
-        float written = outputs[line] + sign * 0.35355339f * late;
-        if (magnitude(written) < 1.0e-20f)
-            written = 0.0f;
+        float written = flushFinite(outputs[line] + sign * 0.35355339f * late, 1.0e-20f);
         lines[line][static_cast<std::size_t>(heads[line])] = written;
         heads[line] = heads[line] + 1 == lengths[line] ? 0 : heads[line] + 1;
     }
 #endif
-    if (magnitude(earlyLeft) < 1.0e-20f)
-        earlyLeft = 0.0f;
-    if (magnitude(earlyRight) < 1.0e-20f)
-        earlyRight = 0.0f;
-    currentLeft = outputScale * (earlyLeft + 0.35355339f * lateLeft);
-    currentRight = outputScale * (earlyRight + 0.35355339f * lateRight);
+    earlyLeft = flushFinite(earlyLeft, 1.0e-20f);
+    earlyRight = flushFinite(earlyRight, 1.0e-20f);
+    const float outL = outputScale * (earlyLeft + 0.35355339f * lateLeft);
+    const float outR = outputScale * (earlyRight + 0.35355339f * lateRight);
+    currentLeft = math::IsFinite(outL) ? outL : 0.0f;
+    currentRight = math::IsFinite(outR) ? outR : 0.0f;
     silent = silent && earlyLeft == 0.0f && earlyRight == 0.0f;
     quietSamples = silent ? quietSamples + 1 : 0;
     // Past the longest path with nothing in or out, every state is zero.
@@ -687,17 +707,19 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
 template<bool LongDecay>
 inline float AcousticCaptureRoomCore<LongDecay>::coherentSide(float side) noexcept
 {
+    if (!math::IsFinite(side))
+        side = 0.0f;
     const auto& c = sideHighpassCoefficients;
     const double result = c[0] * side + sideHighpassState[0];
     const double first = c[1] * side - c[3] * result + sideHighpassState[1];
     const double second = c[2] * side - c[4] * result;
-    sideHighpassState[0] = magnitude(first) < 1.0e-20 ? 0.0 : first;
-    sideHighpassState[1] = magnitude(second) < 1.0e-20 ? 0.0 : second;
+    sideHighpassState[0] = flushFinite(first, 1.0e-20);
+    sideHighpassState[1] = flushFinite(second, 1.0e-20);
     // The room's source can become silent before this output filter does.
     // Keep advancing its finite tail until the same room floor clears it.
     if (sideHighpassState[0] != 0.0 || sideHighpassState[1] != 0.0)
         active = true;
-    return static_cast<float>(result);
+    return math::IsFinite(result) ? static_cast<float>(result) : 0.0f;
 }
 
 // Wet core for callers that supply their own grid at or below 64 kHz.
@@ -820,6 +842,13 @@ inline void MultirateCaptureRoom::ResetConverter() noexcept
 
 inline void MultirateCaptureRoom::Process(float input, float& left, float& right) noexcept
 {
+    if (!prepared)
+    {
+        left = right = 0.0f;
+        return;
+    }
+    if (!math::IsFinite(input))
+        input = 0.0f;
     // A room that has rung out holds exact zeros everywhere, so silence in
     // is silence out without running it.
     if (!active && input == 0.0f)

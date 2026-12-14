@@ -455,8 +455,11 @@ public:
 
     void Prepare(double engineRate, double hostRate, double beta = 9.0, double maxCutoffHz = 40000.0) noexcept
     {
-        engineRate_ = engineRate > 0.0 ? engineRate : 48000.0;
-        hostRate_ = detail::ClampHostRate(hostRate, 8000.0, 384000.0, engineRate_);
+        engineRate_ = (math::IsFinite(engineRate) && engineRate > 0.0)
+            ? math::Clamp(engineRate, 1000.0, 1536000.0)
+            : 48000.0;
+        hostRate_ = detail::ClampHostRate(hostRate, 8000.0, 384000.0,
+                                          math::Clamp(engineRate_, 8000.0, 384000.0));
         step_ = engineRate_ / hostRate_;
         passthrough_ = math::Abs(hostRate_ - engineRate_) < 1.0e-3;
         rational_ = false;
@@ -467,13 +470,14 @@ public:
         {
             const std::uint64_t engInt = static_cast<std::uint64_t>(math::Round(engineRate_));
             const std::uint64_t hostInt = static_cast<std::uint64_t>(math::Round(hostRate_));
-            if (math::Abs(engineRate_ - static_cast<double>(engInt)) < 1.0e-6 &&
+            if (engInt > 0 && hostInt > 0 &&
+                math::Abs(engineRate_ - static_cast<double>(engInt)) < 1.0e-6 &&
                 math::Abs(hostRate_ - static_cast<double>(hostInt)) < 1.0e-6)
             {
                 const std::uint64_t g = detail::Gcd64(engInt, hostInt);
                 const std::uint64_t num = engInt / g;
                 const std::uint64_t den = hostInt / g;
-                if (den <= static_cast<std::uint64_t>(Phases))
+                if (den <= static_cast<std::uint64_t>(Phases) && num <= 2147483647ull)
                 {
                     rational_ = true;
                     ratNum_ = static_cast<int>(num);
@@ -482,10 +486,12 @@ public:
             }
         }
 
+        const double safeBeta = (math::IsFinite(beta) && beta >= 0.0) ? math::Min(beta, 700.0) : 9.0;
+        const double safeMaxCutoff = (math::IsFinite(maxCutoffHz) && maxCutoffHz > 0.0) ? maxCutoffHz : 40000.0;
         const double cutoff = math::Min(0.5 * hostRate_ - 1300.0,
-                                        math::Min(maxCutoffHz, 0.5 * engineRate_ - 500.0)) / engineRate_;
+                                        math::Min(safeMaxCutoff, 0.5 * engineRate_ - 500.0)) / engineRate_;
         const double clampedCutoff = math::Clamp(cutoff, 0.01, 0.49);
-        const double denom = math::BesselI0(beta);
+        const double denom = math::BesselI0(safeBeta);
         auto buildRow = [&](double frac, float* row) noexcept {
             double sum = 0.0;
             for (int i = 0; i < Taps; ++i)
@@ -494,11 +500,11 @@ public:
                 const double u = math::Clamp(x / static_cast<double>(kHalf), -1.0, 1.0);
                 const double angle = math::kTwoPi * clampedCutoff * x;
                 const double sinc = math::Abs(angle) < 1.0e-9 ? 1.0 : math::Sin(angle) / angle;
-                const double v = sinc * math::BesselI0(beta * math::Sqrt(1.0 - u * u)) / denom;
+                const double v = sinc * math::BesselI0(safeBeta * math::Sqrt(1.0 - u * u)) / denom;
                 row[i] = static_cast<float>(v);
                 sum += v;
             }
-            const double invSum = 1.0 / sum;
+            const double invSum = (math::IsFinite(sum) && math::Abs(sum) > 1.0e-30) ? (1.0 / sum) : 0.0;
             for (int i = 0; i < Taps; ++i)
                 row[i] = static_cast<float>(row[i] * invSum);
         };
@@ -560,6 +566,8 @@ public:
 
     int TicksNeededForFrames(int frames) const noexcept
     {
+        if (frames <= 0)
+            return 0;
         if (passthrough_)
             return frames;
         if (rational_)
@@ -584,6 +592,8 @@ public:
 
     int AdvanceIdle(int frames) noexcept
     {
+        if (frames <= 0)
+            return 0;
         if (passthrough_)
             return frames;
         if (rational_)

@@ -123,7 +123,11 @@ public:
     }
     void Process(double input, double& left, double& right) noexcept
     {
-        if (math::Abs(input) < 1.0e-20)
+        if (!math::IsFinite(input))
+            input = 0.0;
+        else
+            input = math::Clamp(input, -1.0e18, 1.0e18);
+        if (!(math::Abs(input) >= 1.0e-20))
         {
             if (silentWrites >= capacity) { left = right = 0.0; return; }
             ProcessSample<true>(0.0, left, right);
@@ -167,10 +171,10 @@ private:
             const double past = line[static_cast<std::size_t>(
                 (diffuserPosition - diffuserLengths[index]) & (diffuserCapacity - 1))];
             const double fed = delayed + diffuserGains[index] * past;
-            float stored = static_cast<float>(fed);
+            float stored = static_cast<float>(math::IsFinite(fed) ? math::Clamp(fed, -1.0e18, 1.0e18) : 0.0);
             if constexpr (Decaying)
             {
-                stored = math::FlushDenormal(stored);
+                stored = math::FlushTiny(stored, 1.0e-20f);
                 hasDiffuserState |= stored != 0.0f;
             }
             line[static_cast<std::size_t>(diffuserPosition)] = stored;
@@ -206,7 +210,7 @@ private:
                 (1.0 - p[0]) * v[0] + p[0] * past[0],
                 (1.0 - p[1]) * v[1] + p[1] * past[1]);
 #endif
-            const auto state = Decaying ? math::FlushDenormal(filtered) : filtered;
+            const auto state = Decaying ? math::FlushTiny(filtered, 1.0e-100) : filtered;
             state.Store(&filterStates[index]);
             (math::Double2::Load(&gains[index]) * state).Store(&outputs[index]);
         }
@@ -224,8 +228,9 @@ private:
 #endif
         for (std::size_t index = 0; index < lineCount; ++index)
         {
-            const float stored = static_cast<float>((outputs[index] - householder) + inputShare);
-            lines[index][writePos] = Decaying ? math::FlushDenormal(stored) : stored;
+            const double val = (outputs[index] - householder) + inputShare;
+            const float stored = static_cast<float>(math::IsFinite(val) ? math::Clamp(val, -1.0e18, 1.0e18) : 0.0);
+            lines[index][writePos] = Decaying ? math::FlushTiny(stored, 1.0e-20f) : stored;
         }
         if constexpr (Decaying)
         {

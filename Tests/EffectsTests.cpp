@@ -449,6 +449,74 @@ void CheckPackDelay16AndModDelay()
     }
 }
 
+void CheckModDelayAndDcBlockerNanRecovery()
+{
+    const double dNan = std::numeric_limits<double>::quiet_NaN();
+    const double dInf = std::numeric_limits<double>::infinity();
+
+    // Filters/OnePole.h: ComputeGain(NaN/tiny rate) and DcBlocker NaN/Inf recovery.
+    CHECK(filters::OnePole::ComputeGain(dNan, 48000.0) == 0.0);
+    CHECK(filters::OnePole::ComputeGain(1000.0, dNan) == 0.0);
+    CHECK(std::isfinite(filters::OnePole::ComputeGain(100.0, 0.01)));
+    {
+        filters::DcBlocker dc;
+        dc.Set(48000.0, 15.0);
+        CHECK(std::isfinite(dc.Process(dNan)));
+        CHECK(std::isfinite(dc.Process(dInf)));
+        CHECK(std::isfinite(dc.Process(-dInf)));
+        dc.Flush(1.0e-20);
+        double out = 0.0;
+        for (int n = 0; n < 64; ++n)
+            out = dc.Process(0.5 * std::sin(2.0 * kPi * 440.0 * n / 48000.0));
+        CHECK(std::isfinite(out) && std::fabs(out) > 0.01);
+    }
+
+    // StereoModDelay: NaN / +-Inf / 1e20 injection recovers cleanly without killing wet output.
+    {
+        auto mod = std::make_unique<effects::StereoModDelay<4096>>();
+        mod->Prepare(48000.0);
+        effects::StereoModDelay<4096>::Settings s {};
+        s.baseDelayMs = 4.0;
+        s.modDepthMs = 1.0;
+        s.feedback = 0.5;
+        s.level = 0.8;
+        mod->Configure(s, false);
+        mod->Snap();
+        (void)mod->ProcessWet(math::Double2::Of(dNan, dInf));
+        (void)mod->ProcessWet(math::Double2::Of(-dInf, 1.0e20));
+        double maxWet = 0.0;
+        for (int n = 0; n < 1024; ++n)
+        {
+            const double x = 0.5 * std::sin(2.0 * kPi * 440.0 * n / 48000.0);
+            const math::Double2 y = mod->ProcessWet(math::Double2::Of(x, -x));
+            CHECK(std::isfinite(y[0]) && std::isfinite(y[1]));
+            if (n > 512)
+                maxWet = std::fmax(maxWet, std::fmax(std::fabs(y[0]), std::fabs(y[1])));
+        }
+        CHECK(maxWet > 0.01);
+    }
+
+    // PingPongDelay: NaN / +-Inf / 1e20 injection recovers cleanly without killing wet output.
+    {
+        auto pp = std::make_unique<effects::PingPongDelay<4096>>();
+        pp->Prepare(48000.0);
+        pp->Configure(effects::PingPongDelay<4096>::Routing::PingPongLR, 0.01, 0.5, 0.8, 6000.0);
+        pp->Snap();
+        (void)pp->ProcessWet(math::Double2::Of(dNan, dInf));
+        (void)pp->ProcessWet(math::Double2::Of(-dInf, 1.0e20));
+        double maxWet = 0.0;
+        for (int n = 0; n < 2048; ++n)
+        {
+            const double x = 0.5 * std::sin(2.0 * kPi * 440.0 * n / 48000.0);
+            const math::Double2 y = pp->ProcessWet(math::Double2::Of(x, x));
+            CHECK(std::isfinite(y[0]) && std::isfinite(y[1]));
+            if (n > 1024)
+                maxWet = std::fmax(maxWet, std::fmax(std::fabs(y[0]), std::fabs(y[1])));
+        }
+        CHECK(maxWet > 0.01);
+    }
+}
+
 } // namespace
 
 int main()
@@ -457,5 +525,6 @@ int main()
     CheckBbdBucketNoise();
     CheckBbdTransferAndLine();
     CheckPackDelay16AndModDelay();
+    CheckModDelayAndDcBlockerNanRecovery();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Effects");
 }

@@ -31,28 +31,32 @@ namespace detail {
 
 inline float FlushState(float x, float threshold) noexcept
 {
-    return math::FlushTiny(x, threshold);
+    const std::uint32_t tBits = threshold > 0.0f ? math::BitsOf(threshold) : 0u;
+    const std::uint32_t mag = math::BitsOf(x) & 0x7fffffffu;
+    return (mag >= tBits && mag < 0x7f800000u) ? x : 0.0f;
 }
 
 inline double FlushState(double x, double threshold) noexcept
 {
-    return math::FlushTiny(x, threshold);
+    const std::uint64_t tBits = threshold > 0.0 ? math::BitsOf(threshold) : 0ull;
+    const std::uint64_t mag = math::BitsOf(x) & 0x7fffffffffffffffull;
+    return (mag >= tBits && mag < 0x7ff0000000000000ull) ? x : 0.0;
 }
 
 inline math::Double2 FlushState(math::Double2 x, double threshold) noexcept
 {
-    return math::FlushTiny(x, threshold);
+    return math::Double2::Of(FlushState(x[0], threshold), FlushState(x[1], threshold));
 }
 
 inline math::Float2 FlushState(math::Float2 x, float threshold) noexcept
 {
-    return math::FlushTiny(x, threshold);
+    return math::Float2::Of(FlushState(x[0], threshold), FlushState(x[1], threshold));
 }
 
-inline double FlushDenorm(double x) noexcept { return math::FlushDenormal(x); }
-inline float FlushDenorm(float x) noexcept { return math::FlushDenormal(x); }
-inline math::Float2 FlushDenorm(math::Float2 x) noexcept { return math::FlushDenormal(x); }
-inline math::Double2 FlushDenorm(math::Double2 x) noexcept { return math::FlushDenormal(x); }
+inline double FlushDenorm(double x) noexcept { return FlushState(x, 1.0e-100); }
+inline float FlushDenorm(float x) noexcept { return FlushState(x, 1.0e-20f); }
+inline math::Float2 FlushDenorm(math::Float2 x) noexcept { return FlushState(x, 1.0e-20f); }
+inline math::Double2 FlushDenorm(math::Double2 x) noexcept { return FlushState(x, 1.0e-100); }
 
 inline void ClearSampleLane(float& s, int lane) noexcept
 {
@@ -394,7 +398,7 @@ public:
         const float a = static_cast<float>(Profile::kCoeffsA[0]) * (even - y_[0]) + x_[0];
         const float b = static_cast<float>(Profile::kCoeffsB[0]) * (delay_ - y_[1]) + x_[1];
         x_ = { even, delay_ };
-        y_ = { math::FlushDenormal(a), math::FlushDenormal(b) };
+        y_ = { detail::FlushDenorm(a), detail::FlushDenorm(b) };
         delay_ = odd;
         return (a + b) * 0.5f;
     }
@@ -402,9 +406,9 @@ public:
     void FlushTiny(double threshold = 1.0e-20) noexcept
     {
         const float limit = static_cast<float>(threshold);
-        for (auto& sample : x_) sample = math::FlushTiny(sample, limit);
-        for (auto& sample : y_) sample = math::FlushTiny(sample, limit);
-        delay_ = math::FlushTiny(delay_, limit);
+        for (auto& sample : x_) sample = detail::FlushState(sample, limit);
+        for (auto& sample : y_) sample = detail::FlushState(sample, limit);
+        delay_ = detail::FlushState(delay_, limit);
     }
 
     bool HasNoSubnormalState() const noexcept
@@ -456,9 +460,9 @@ public:
     void FlushTiny(double threshold = 1.0e-20) noexcept
     {
         const float limit = static_cast<float>(threshold);
-        for (auto& sample : even_) if (math::Abs(sample) < limit) sample = 0.0f;
-        for (auto& sample : odd_) if (math::Abs(sample) < limit) sample = 0.0f;
-        if (math::Abs(delay_) < limit) delay_ = 0.0f;
+        for (auto& sample : even_) sample = detail::FlushState(sample, limit);
+        for (auto& sample : odd_) sample = detail::FlushState(sample, limit);
+        delay_ = detail::FlushState(delay_, limit);
     }
 
     bool HasNoSubnormalState() const noexcept

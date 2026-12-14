@@ -544,6 +544,29 @@ void ContinuousPluckReleaseAndBending()
     }
 }
 
+void MagneticPickupNanInfRecovery()
+{
+    const float fNan = std::numeric_limits<float>::quiet_NaN();
+    const float fInf = std::numeric_limits<float>::infinity();
+
+    protocodus::dsp::pickups::MagneticPickup pickup;
+    pickup.Prepare(48000.0, 0.0025, 0.00005, 5.0, 1.0, 0.25f);
+
+    float swing = 0.0f, swingTop = 0.0f;
+    float out = pickup.Process(fNan, fInf, 50.0f, 0.0f, 1.0f, swing, swingTop);
+    CHECK(std::isfinite(out) && std::isfinite(swing) && std::isfinite(swingTop));
+
+    out = pickup.Process(fInf, -fInf, 50.0f, 0.0f, 1.0f, swing, swingTop);
+    CHECK(std::isfinite(out) && std::isfinite(swing) && std::isfinite(swingTop));
+
+    // Pre-corrupted swing state recovers cleanly too.
+    swing = fNan;
+    swingTop = fInf;
+    out = pickup.Process(0.1f, 0.05f, 50.0f, 0.0f, 1.0f, swing, swingTop);
+    CHECK(std::isfinite(out) && std::isfinite(swing) && std::isfinite(swingTop));
+    CHECK(std::fabs(out) > 1.0e-4f);
+}
+
 } // namespace
 
 int main()
@@ -556,5 +579,6 @@ int main()
     TwoPlaneMotion();
     InvalidPreparation();
     ContinuousPluckReleaseAndBending();
+    MagneticPickupNanInfRecovery();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Pickups");
 }

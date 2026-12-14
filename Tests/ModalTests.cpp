@@ -1596,6 +1596,108 @@ void BridgeMobilitySilenceReentryAndAdversarial()
     }
 }
 
+void ModalBankAndForceMomentNanRecovery()
+{
+    const double dNan = std::numeric_limits<double>::quiet_NaN();
+    const double dInf = std::numeric_limits<double>::infinity();
+    const float fNan = std::numeric_limits<float>::quiet_NaN();
+    const float fInf = std::numeric_limits<float>::infinity();
+
+    // 1. ModalResonatorPoles non-finite t60 / frequency / sampleRate guards.
+    {
+        double r = 1.0, w = 1.0, a1 = 1.0, a2 = 1.0;
+        ModalResonatorPoles(440.0, dNan, 48000.0, r, w, a1, a2);
+        CHECK(std::isfinite(r) && std::isfinite(w) && std::isfinite(a1) && std::isfinite(a2));
+        ModalResonatorPoles(dNan, 0.5, 48000.0, r, w, a1, a2);
+        CHECK(r == 0.0 && a1 == 0.0 && a2 == 0.0);
+    }
+
+    // 2. ModalBank: NaN/Inf/1e20 force & strikeForce, RetuneMode(NaN), and IsSilent() re-entry.
+    {
+        using Bank = ModalBank<16, 8, 2, 2>;
+        auto bank = std::make_unique<Bank>();
+        bank->Reset();
+        std::array<float, 16> strikeShape {};
+        for (std::size_t m = 0; m < 8; ++m)
+        {
+            const double p[2] { 0.5, -0.3 };
+            bank->ConfigureMode(m, 220.0 + 90.0 * static_cast<double>(m), 0.02, 48000.0, 1.0, p, 2, 0.5, 0.4, true);
+            strikeShape[m] = 0.5f;
+        }
+        bank->FinalizeGroups();
+        bank->RetuneMode(0, dNan, dNan);
+
+        // NaN force while silent must not wake or poison the bank.
+        double oL = 0.0, oR = 0.0;
+        const double badF[2] { dNan, dInf };
+        bank->Process(badF, oL, oR, nullptr, strikeShape.data(), dNan);
+        CHECK(bank->IsSilent() && oL == 0.0 && oR == 0.0);
+
+        // Excite, inject NaN/Inf/1e20, then drain and verify IsSilent() re-enters true.
+        const double impulse[2] { 1.0, 0.5 };
+        bank->Process(impulse, oL, oR);
+        CHECK(!bank->IsSilent() && std::isfinite(oL) && std::isfinite(oR));
+        const double infF[2] { -dInf, 1.0e20 };
+        bank->Process(badF, oL, oR, nullptr, strikeShape.data(), dInf);
+        CHECK(std::isfinite(oL) && std::isfinite(oR));
+        bank->Process(infF, oL, oR);
+        CHECK(std::isfinite(oL) && std::isfinite(oR));
+        bank->RunModesPrecise(badF, oL, oR);
+        CHECK(std::isfinite(oL) && std::isfinite(oR));
+
+        const double zeroF[2] { 0.0, 0.0 };
+        for (int n = 0; n < 24000; ++n)
+        {
+            bank->Process(zeroF, oL, oR);
+            CHECK(std::isfinite(oL) && std::isfinite(oR));
+            if ((n & 255) == 255 && bank->FlushDenormals(1.0e-20))
+                break;
+        }
+        CHECK(bank->IsSilent());
+    }
+
+    // 3. ForceMomentBank: NaN/Inf/1e20f force & moment recovery and IsQuiet() re-entry.
+    {
+        auto fmb = std::make_unique<ForceMomentBank<8>>();
+        std::array<ForceMomentMode, 8> modes {};
+        for (std::size_t i = 0; i < 8; ++i)
+        {
+            const double w = 2.0 * 3.14159265358979323846 * (200.0 + 70.0 * static_cast<double>(i)) / 48000.0;
+            const double r = 0.99;
+            modes[i].poleReal = static_cast<float>(r * std::cos(w));
+            modes[i].poleImaginary = static_cast<float>(r * std::sin(w));
+            modes[i].leftReal = 0.25f;
+            modes[i].rightReal = -0.25f;
+            modes[i].leftMomentReal = 0.1f;
+            modes[i].rightMomentReal = 0.1f;
+        }
+        std::array<bool, ForceMomentBank<8>::groups> heard {};
+        heard.fill(true);
+        fmb->Load(modes, 8, 8, heard);
+        fmb->Clear();
+
+        auto s0 = fmb->Render(1.0f, 0.5f);
+        CHECK(std::isfinite(s0.left) && std::isfinite(s0.right));
+        auto sBad1 = fmb->Render(fNan, fInf);
+        auto sBad2 = fmb->Render(-fInf, fNan);
+        CHECK(std::isfinite(sBad1.left) && std::isfinite(sBad1.right));
+        CHECK(std::isfinite(sBad2.left) && std::isfinite(sBad2.right));
+
+        bool quiet = false;
+        for (int n = 0; n < 16000; ++n)
+        {
+            const auto st = fmb->Render(0.0f, 0.0f);
+            CHECK(std::isfinite(st.left) && std::isfinite(st.right));
+            if (fmb->IsQuiet())
+            {
+                quiet = true;
+                break;
+            }
+        }
+        CHECK(quiet);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1632,5 +1734,6 @@ int main()
     BridgeMatrixSimdDispatchParity();
     SurfaceRadiationAndUniformBarChecks();
     BridgeMobilitySilenceReentryAndAdversarial();
+    ModalBankAndForceMomentNanRecovery();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Modal");
 }

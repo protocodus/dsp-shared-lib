@@ -847,16 +847,18 @@ public:
 
     inline double ReadHermite(double delaySamples) const noexcept
     {
-        const double d = math::Clamp(delaySamples, 1.0, static_cast<double>(kMaxDelaySamples - 4));
-        const double readPos = static_cast<double>(writeIdx) - d;
+        const double safeDelay = math::IsFinite(delaySamples) ? delaySamples : 1.0;
+        const double d = math::Clamp(safeDelay, 1.0, static_cast<double>(kMaxDelaySamples - 4));
+        const std::size_t writeSlot = writeIdx & kMask;
+        const double readPos = static_cast<double>(writeSlot + kMaxDelaySamples) - d;
         const double idxFloor = math::Floor(readPos);
         const double frac = readPos - idxFloor;
-        const int i0 = static_cast<int>(idxFloor);
+        const std::size_t i0 = static_cast<std::size_t>(idxFloor);
 
-        const double ym1 = buffer[static_cast<std::size_t>(i0 - 1) & kMask];
-        const double y0  = buffer[static_cast<std::size_t>(i0)     & kMask];
-        const double y1  = buffer[static_cast<std::size_t>(i0 + 1) & kMask];
-        const double y2  = buffer[static_cast<std::size_t>(i0 + 2) & kMask];
+        const double ym1 = buffer[(i0 - 1u) & kMask];
+        const double y0  = buffer[i0 & kMask];
+        const double y1  = buffer[(i0 + 1u) & kMask];
+        const double y2  = buffer[(i0 + 2u) & kMask];
 
         const double c0 = y0;
         const double c1 = 0.5 * (y1 - ym1);
@@ -867,22 +869,26 @@ public:
 
     inline double Process(double x, double wowDepth, double amDepth) noexcept
     {
+        const double safeX = math::IsFinite(x) ? x : 0.0;
+        const double safeWow = math::IsFinite(wowDepth) ? wowDepth : 0.0;
+        const double safeAm = math::IsFinite(amDepth) ? amDepth : 0.0;
         amOsc.Tick();
-        const double amGain = 1.0 + (amDepth * 0.015) * amOsc.s;
-        buffer[writeIdx & kMask] = x * amGain;
+        const double amGain = 1.0 + (safeAm * 0.015) * amOsc.s;
+        buffer[writeIdx & kMask] = safeX * amGain;
 
         wowOsc.Tick();
         flutterOsc.Tick();
         driftState = detail::FlushDenormal(driftState * driftCoeff + (1.0 - driftCoeff) * rng.Bipolar());
 
-        const double modMs = wowDepth * (0.45 * wowOsc.s + 0.14 * flutterOsc.s + 0.35 * driftState);
+        const double modMs = safeWow * (0.45 * wowOsc.s + 0.14 * flutterOsc.s + 0.35 * driftState);
         const double delaySamps = baseDelaySamples + (modMs * 0.001 * sampleRate);
         const double out = ReadHermite(delaySamps);
-        ++writeIdx;
+        writeIdx = (writeIdx + 1u) & kMask;
         return out;
     }
 
 private:
+    friend struct WowFlutterTestAccess;
     std::array<double, kMaxDelaySamples> buffer{};
     std::size_t writeIdx = 0;
     double sampleRate = 48000.0;

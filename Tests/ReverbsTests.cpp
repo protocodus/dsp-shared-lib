@@ -2067,6 +2067,200 @@ void EarlyReflectionScatterAllpassAndReset()
                 energy);
 }
 
+void ReverbsWave11AdversarialRegressions()
+{
+    const float fNan = std::numeric_limits<float>::quiet_NaN();
+    const float fInf = std::numeric_limits<float>::infinity();
+    const double dNan = std::numeric_limits<double>::quiet_NaN();
+    const double dInf = std::numeric_limits<double>::infinity();
+
+    // 1. B3: Pre-Prepare Process safety for MultirateCaptureRoom, AcousticCaptureRoom, LongCaptureRoom.
+    {
+        auto multi = std::make_unique<reverbs::MultirateCaptureRoom>();
+        for (int n = 0; n < 64; ++n)
+        {
+            float l = 1.0f, r = 1.0f;
+            multi->Process(1.0f, l, r);
+            CHECK(l == 0.0f && r == 0.0f);
+        }
+        auto core = std::make_unique<reverbs::AcousticCaptureRoom>();
+        for (int n = 0; n < 64; ++n)
+        {
+            core->step(1.0f);
+            CHECK(core->currentLeft == 0.0f && core->currentRight == 0.0f);
+        }
+        auto longRoom = std::make_unique<reverbs::LongCaptureRoom>();
+        for (int n = 0; n < 64; ++n)
+        {
+            double l = 1.0, r = 1.0;
+            longRoom->Process(1.0, l, r);
+            CHECK(l == 0.0 && r == 0.0);
+        }
+    }
+
+    // 2. B3: Pre-Prepare ConcertHall48k safety (no OOB / L->R ring bleed).
+    {
+        auto hall48 = std::make_unique<reverbs::ConcertHall48k>();
+        std::vector<float> inL(2048, 0.0f);
+        std::vector<float> inR(2048, 0.0f);
+        std::vector<float> outL(2048, 0.0f);
+        std::vector<float> outR(2048, 0.0f);
+        inL[0] = 1.0f;
+        hall48->ProcessBlock(inL.data(), inR.data(), outL.data(), outR.data(), 2048);
+        for (int i = 0; i < 2048; ++i)
+            CHECK(std::isfinite(outL[i]) && std::isfinite(outR[i]));
+    }
+
+    // 3. B5: MultirateCaptureRoom & LongCaptureRoom NaN/Inf/1e20f recovery.
+    for (bool corrected : { false, true })
+    {
+        auto multi = std::make_unique<reverbs::MultirateCaptureRoom>();
+        multi->Prepare(96000.0, true, corrected);
+        float l = 0.0f, r = 0.0f;
+        multi->Process(1.0f, l, r);
+        multi->Process(fNan, l, r);
+        multi->Process(fInf, l, r);
+        multi->Process(-fInf, l, r);
+        multi->Process(1.0e20f, l, r);
+        for (int n = 0; n < 512; ++n)
+        {
+            multi->Process(0.1f * std::sin(0.05f * n), l, r);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+        }
+        const float sideOut = multi->coherentSide(fNan);
+        CHECK(std::isfinite(sideOut));
+        CHECK(std::isfinite(multi->coherentSide(0.25f)));
+    }
+    {
+        auto longRoom = std::make_unique<reverbs::LongCaptureRoom>();
+        longRoom->Prepare(48000.0);
+        double l = 0.0, r = 0.0;
+        longRoom->Process(1.0, l, r);
+        longRoom->Process(dNan, l, r);
+        longRoom->Process(dInf, l, r);
+        longRoom->Process(-dInf, l, r);
+        longRoom->Process(1.0e40, l, r);
+        for (int n = 0; n < 512; ++n)
+        {
+            longRoom->Process(0.1 * std::sin(0.05 * n), l, r);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+        }
+    }
+
+    // 4. B5: HouseholderRoom & StudioRoom (DiffuseField) NaN/Inf/1e20 recovery.
+    {
+        auto hh = std::make_unique<reverbs::HouseholderRoom>();
+        hh->Prepare(48000.0);
+        double l = 0.0, r = 0.0;
+        hh->Process(1.0, l, r);
+        hh->Process(dNan, l, r);
+        hh->Process(dInf, l, r);
+        hh->Process(-dInf, l, r);
+        hh->Process(1.0e40, l, r);
+        for (int n = 0; n < 1024; ++n)
+        {
+            hh->Process(0.1 * std::sin(0.05 * n), l, r);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+        }
+    }
+    {
+        auto df = std::make_unique<reverbs::DiffuseField>();
+        df->Prepare(reverbs::kLivingRoom, 48000.0);
+        df->SetSeparation(0.5);
+        double f = 0.0, s = 0.0;
+        df->Process(1.0, f, s);
+        df->ProcessWithSeparation(dNan, f, s, dNan);
+        df->Process(dInf, f, s);
+        df->Process(-dInf, f, s);
+        df->Process(1.0e20, f, s);
+        for (int n = 0; n < 1024; ++n)
+        {
+            df->Process(0.1 * std::sin(0.05 * n), f, s);
+            CHECK(std::isfinite(f) && std::isfinite(s));
+        }
+    }
+
+    // 5. B5: Church NaN/Inf recovery, IsResting() re-entry, and parameter guards.
+    {
+        auto church = std::make_unique<reverbs::Church48k>();
+        church->SetArchitecture(reverbs::Church48k::kArchChurch);
+        church->SetSampleRate(dNan);
+        church->Set(2.0, 0.0, 0.3, 0.0, 0.8); // bass=0, size=0 guarded
+        church->Set(dNan, dNan, dNan, dNan, dNan, dNan);
+        church->Set(0.25, 1.0, 0.3, 0.5, 0.8);
+        church->Clear();
+
+        float l = 0.0f, r = 0.0f;
+        church->Process(1.0f, 1.0f, l, r);
+        church->Process(fNan, fInf, l, r);
+        church->Process(-fInf, fNan, l, r);
+        float badOthers[reverbs::Church48k::kSources - 1] { fNan, fInf, -fInf };
+        church->Process(0.0f, 0.0f, l, r, badOthers, badOthers);
+        CHECK(std::isfinite(l) && std::isfinite(r));
+
+        bool rested = false;
+        for (int n = 0; n < 120000; ++n)
+        {
+            church->Process(0.0f, 0.0f, l, r);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+            if (church->IsResting())
+            {
+                rested = true;
+                break;
+            }
+        }
+        CHECK(rested);
+    }
+
+    // 6. W4: SpringReverb (drive=0 + 1e40 > FLT_MAX) & DiffuseRoomSized (1e40 > FLT_MAX).
+    {
+        auto spring = std::make_unique<reverbs::SpringReverb>();
+        reverbs::SpringReverbConfig cfg {};
+        cfg.drive = 0.0;
+        cfg.decaySeconds = 0.4;
+        spring->Prepare(cfg, 48000.0);
+        CHECK(std::isfinite(spring->Process(1.0e40)));
+        CHECK(std::isfinite(spring->Process(-1.0e40)));
+        CHECK(std::isfinite(spring->Process(dNan)));
+        CHECK(std::isfinite(spring->Process(dInf)));
+        bool rested = false;
+        for (int n = 0; n < 240000; ++n)
+        {
+            const double y = spring->Process(0.0);
+            CHECK(std::isfinite(y));
+            if (spring->IsResting())
+            {
+                rested = true;
+                break;
+            }
+        }
+        CHECK(rested);
+    }
+    {
+        auto room = std::make_unique<reverbs::DiffuseRoom>();
+        reverbs::DiffuseRoomConfig cfg {};
+        cfg.rt60 = 0.15;
+        room->Prepare(cfg, 48000.0);
+        double l = 0.0, r = 0.0;
+        room->Process(1.0e40, -1.0e40, l, r);
+        CHECK(std::isfinite(l) && std::isfinite(r));
+        room->Process(dNan, dInf, l, r);
+        CHECK(std::isfinite(l) && std::isfinite(r));
+        bool rested = false;
+        for (int n = 0; n < 240000; ++n)
+        {
+            room->Process(0.0, 0.0, l, r);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+            if (room->IsResting())
+            {
+                rested = true;
+                break;
+            }
+        }
+        CHECK(rested);
+    }
+}
+
 } // namespace
 
 int main()
@@ -2097,5 +2291,6 @@ int main()
     HighRateReverbTailsAndReset();
     AirAbsorptionIsoAndShelfFit();
     EarlyReflectionScatterAllpassAndReset();
+    ReverbsWave11AdversarialRegressions();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");
 }

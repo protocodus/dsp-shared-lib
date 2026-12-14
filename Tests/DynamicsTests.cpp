@@ -1018,6 +1018,40 @@ int main() {
             CHECK(sm.Push(dNan, 0, 8) == 0.0);
             CHECK(sm.Empty());
         }
+
+        // 6. VuMeter & VuMeterPair: NaN / +-Inf / 1e20 / Prepare(NaN) resilience.
+        {
+            const double dInf = std::numeric_limits<double>::infinity();
+            dyn::VuMeter vu;
+            vu.Prepare(dNan, dNan);
+            CHECK(std::isfinite(vu.Decibels()));
+            vu.Prepare(48000.0, -18.0);
+            vu.Push(dNan);
+            vu.Push(dInf);
+            vu.Push(-dInf);
+            vu.Push(1.0e20);
+            CHECK(std::isfinite(vu.Decibels()));
+            vu.Reset();
+            vu.Push(dNan);
+            for (int n = 0; n < 48000; ++n)
+                vu.Push(0.12589254117941673 * std::sqrt(2.0) * std::sin(2.0 * kPi * 1000.0 * n / 48000.0));
+            CHECK(std::isfinite(vu.Decibels()) && std::fabs(vu.Decibels() - 0.0) < 0.15);
+
+            dyn::VuMeterPair vup;
+            vup.Prepare(48000.0, -18.0);
+            vup.Push(protocodus::dsp::math::Double2::Of(dNan, dInf));
+            vup.Push(protocodus::dsp::math::Double2::Of(-dInf, 1.0e20));
+            CHECK(std::isfinite(vup.Decibels(0)) && std::isfinite(vup.Decibels(1)));
+            vup.Reset();
+            vup.Push(protocodus::dsp::math::Double2::Of(dNan, 0.0));
+            for (int n = 0; n < 48000; ++n)
+            {
+                const double s = 0.12589254117941673 * std::sqrt(2.0) * std::sin(2.0 * kPi * 1000.0 * n / 48000.0);
+                vup.Push(protocodus::dsp::math::Double2::Of(s, s));
+            }
+            CHECK(std::isfinite(vup.Decibels(0)) && std::fabs(vup.Decibels(0) - 0.0) < 0.15);
+            CHECK(std::isfinite(vup.Decibels(1)) && std::fabs(vup.Decibels(1) - 0.0) < 0.15);
+        }
     }
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Dynamics");

@@ -72,7 +72,7 @@ inline double AlgebraicSoftClip(double x, double limit, double exponent) noexcep
 // instead of overflowing u*u to +inf and folding back to 0.
 inline double AlgebraicSoftClip2(double x, double limit) noexcept
 {
-    if (!(limit > 0.0) || !math::IsFinite(x))
+    if (!(limit > 0.0) || !math::IsFinite(limit) || !math::IsFinite(x))
         return 0.0;
     const double u = x / limit;
     if (math::Abs(u) > 1.0e100)
@@ -82,8 +82,13 @@ inline double AlgebraicSoftClip2(double x, double limit) noexcept
 
 inline math::Double2 AlgebraicSoftClip2(math::Double2 x, double limit) noexcept
 {
-    if (!(limit > 0.0))
+    if (!(limit > 0.0) || !math::IsFinite(limit))
         return math::Double2::Splat(0.0);
+    const bool f0 = math::IsFinite(x[0]);
+    const bool f1 = math::IsFinite(x[1]);
+    if (!f0 || !f1)
+        return math::Double2::Of(f0 ? AlgebraicSoftClip2(x[0], limit) : 0.0,
+                                 f1 ? AlgebraicSoftClip2(x[1], limit) : 0.0);
     const math::Double2 u = x * (1.0 / limit);
     const math::Double2 clamped = math::Copysign(math::Double2::Splat(limit), x);
     const math::Double2 shaped = x / math::Sqrt(math::MulAdd(math::Double2::Splat(1.0), u, u));
@@ -93,7 +98,7 @@ inline math::Double2 AlgebraicSoftClip2(math::Double2 x, double limit) noexcept
 // Fast p = 4 algebraic soft limiter: x / (1 + (x / limit)^4)^(1/4).
 inline double AlgebraicSoftClip4(double x, double limit) noexcept
 {
-    if (!(limit > 0.0))
+    if (!(limit > 0.0) || !math::IsFinite(limit) || !math::IsFinite(x))
         return 0.0;
     const double u = x / limit;
     const double u2 = u * u;
@@ -104,8 +109,13 @@ inline double AlgebraicSoftClip4(double x, double limit) noexcept
 
 inline math::Double2 AlgebraicSoftClip4(math::Double2 x, double limit) noexcept
 {
-    if (!(limit > 0.0))
+    if (!(limit > 0.0) || !math::IsFinite(limit))
         return math::Double2::Splat(0.0);
+    const bool f0 = math::IsFinite(x[0]);
+    const bool f1 = math::IsFinite(x[1]);
+    if (!f0 || !f1)
+        return math::Double2::Of(f0 ? AlgebraicSoftClip4(x[0], limit) : 0.0,
+                                 f1 ? AlgebraicSoftClip4(x[1], limit) : 0.0);
     const math::Double2 invL = math::Double2::Splat(1.0 / limit);
     const math::Double2 u = x * invL;
     const math::Double2 u2 = u * u;
@@ -117,7 +127,7 @@ inline math::Double2 AlgebraicSoftClip4(math::Double2 x, double limit) noexcept
 // Fast p = 8 algebraic soft limiter: x / (1 + (x / limit)^8)^(1/8) via 3 Sqrts.
 inline double AlgebraicSoftClip8(double x, double limit) noexcept
 {
-    if (!(limit > 0.0))
+    if (!(limit > 0.0) || !math::IsFinite(limit) || !math::IsFinite(x))
         return 0.0;
     const double u = x / limit;
     const double u2 = u * u;
@@ -129,8 +139,13 @@ inline double AlgebraicSoftClip8(double x, double limit) noexcept
 
 inline math::Double2 AlgebraicSoftClip8(math::Double2 x, double limit) noexcept
 {
-    if (!(limit > 0.0))
+    if (!(limit > 0.0) || !math::IsFinite(limit))
         return math::Double2::Splat(0.0);
+    const bool f0 = math::IsFinite(x[0]);
+    const bool f1 = math::IsFinite(x[1]);
+    if (!f0 || !f1)
+        return math::Double2::Of(f0 ? AlgebraicSoftClip8(x[0], limit) : 0.0,
+                                 f1 ? AlgebraicSoftClip8(x[1], limit) : 0.0);
     const math::Double2 u = x * (1.0 / limit);
     const math::Double2 u2 = u * u;
     const math::Double2 u4 = u2 * u2;
@@ -146,7 +161,7 @@ inline math::Double2 AlgebraicSoftClip8(math::Double2 x, double limit) noexcept
 inline double AlgebraicSoftClipAsym10Share(double v, double above, double below) noexcept
 {
     const double lim = v > 0.0 ? above : below;
-    if (!(lim > 0.0) || !math::IsFinite(v))
+    if (!(lim > 0.0) || !math::IsFinite(lim) || !math::IsFinite(v))
         return 0.0;
     const double u = math::Abs(v) / lim;
     if (u > 1.0e4)
@@ -164,6 +179,8 @@ inline double AlgebraicSoftClipAsym10Share(double v, double above, double below)
 
 inline double AlgebraicSoftClipAsym10(double v, double above, double below) noexcept
 {
+    if (!math::IsFinite(v))
+        return 0.0;
     return v * AlgebraicSoftClipAsym10Share(v, above, below);
 }
 
@@ -186,6 +203,12 @@ class CubicRailAdaa2
 public:
     static constexpr double kDefaultDcBlockHz = 20.0;
     static constexpr double kTinyState = 1.0e-20;
+    static constexpr double kMaxEval = 1.0e100; // Keeps Primitive2(x) ~ x^2/3 << DBL_MAX
+
+    static double BoundInput(double x) noexcept
+    {
+        return math::IsFinite(x) ? math::Clamp(x, -kMaxEval, kMaxEval) : 0.0;
+    }
 
     static double Curve(double x) noexcept
     {
@@ -214,6 +237,8 @@ public:
     // Falling triangular-kernel half over [p, q] weighting f(p + t(q - p)) by (1 - t).
     static double FallingHalf(double p, double q) noexcept
     {
+        p = BoundInput(p);
+        q = BoundInput(q);
         if (p >= -1.0 && p <= 1.0 && q >= -1.0 && q <= 1.0)
         {
             return (2.0 * p + q) / 6.0
@@ -232,6 +257,8 @@ public:
     // Rising triangular-kernel half over [p, q] weighting f(p + t(q - p)) by t.
     static double RisingHalf(double p, double q) noexcept
     {
+        p = BoundInput(p);
+        q = BoundInput(q);
         if (p >= -1.0 && p <= 1.0 && q >= -1.0 && q <= 1.0)
         {
             return (p + 2.0 * q) / 6.0
@@ -247,7 +274,8 @@ public:
 
     void Prepare(double sampleRate, double dcBlockHz = kDefaultDcBlockHz) noexcept
     {
-        dcBlocker_.Set(math::Max(1.0, sampleRate), dcBlockHz);
+        const double safeRate = (math::IsFinite(sampleRate) && sampleRate > 0.0) ? math::Max(1.0, sampleRate) : 48000.0;
+        dcBlocker_.Set(safeRate, dcBlockHz);
         Reset();
     }
 
@@ -261,14 +289,14 @@ public:
     void FlushTiny(double threshold = kTinyState) noexcept
     {
         dcBlocker_.Flush(threshold);
-        if (math::Abs(prev_) < threshold) prev_ = 0.0;
-        if (math::Abs(prev2_) < threshold) prev2_ = 0.0;
+        prev_ = math::IsFinite(prev_) ? math::FlushTiny(prev_, threshold) : 0.0;
+        prev2_ = math::IsFinite(prev2_) ? math::FlushTiny(prev2_, threshold) : 0.0;
     }
 
     // Pure ADAA2 evaluation of Curve(x) (no bias, blend, or DC blocker).
     double ProcessRaw(double x) noexcept
     {
-        const double safe = math::IsFinite(x) ? x : 0.0;
+        const double safe = BoundInput(x);
         const double b = prev_;
         const double c = prev2_;
         prev2_ = b;

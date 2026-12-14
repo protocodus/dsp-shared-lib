@@ -30,6 +30,15 @@ public:
 
     void Process(double input, double& left, double& right) noexcept
     {
+        if (!prepared)
+        {
+            left = right = 0.0;
+            return;
+        }
+        if (!math::IsFinite(input))
+            input = 0.0;
+        else
+            input = math::Clamp(input, -1.0e18, 1.0e18);
         if (!active && input == 0.0)
         {
             left = right = 0.0;

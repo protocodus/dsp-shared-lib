@@ -1138,6 +1138,51 @@ void WindowsMatchHarrisNuttallSidelobesAndMetrics()
     CHECK(std::isfinite(spectral::CoherentGain(nanBuf, 2)));
     CHECK(std::isfinite(spectral::EquivalentNoiseBandwidth(nanBuf, 2)));
 
+    // W6 regression: exact bit-for-bit mirror symmetry for float & double windows (including
+    // BlackmanNuttall4 N=1024 periodic=false: 0/1024 mirror mismatches) and SkewedHann non-finite guards.
+    {
+        for (std::size_t n : { std::size_t(1024), std::size_t(1025) })
+        {
+            std::vector<float> wf(n);
+            std::vector<double> wd(n);
+            for (auto type : allTypes)
+            {
+                const double sfSym = spectral::BuildWindow(type, wf.data(), n, false);
+                const double sdSym = spectral::BuildWindow(type, wd.data(), n, false);
+                CHECK(std::isfinite(sfSym) && std::isfinite(sdSym));
+                std::size_t floatMismatches = 0;
+                std::size_t doubleMismatches = 0;
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    if (wf[i] != wf[n - 1 - i]) ++floatMismatches;
+                    if (wd[i] != wd[n - 1 - i]) ++doubleMismatches;
+                }
+                CHECK(floatMismatches == 0);
+                CHECK(doubleMismatches == 0);
+
+                const double sfPer = spectral::BuildWindow(type, wf.data(), n, true);
+                const double sdPer = spectral::BuildWindow(type, wd.data(), n, true);
+                CHECK(std::isfinite(sfPer) && std::isfinite(sdPer));
+                for (std::size_t i = 1; i < n; ++i)
+                {
+                    CHECK(wf[i] == wf[n - i]);
+                    CHECK(wd[i] == wd[n - i]);
+                }
+            }
+        }
+        const double dNan = std::numeric_limits<double>::quiet_NaN();
+        const double dInf = std::numeric_limits<double>::infinity();
+        std::array<float, 64> skf {};
+        for (double badPeak : { dNan, dInf, -dInf })
+            for (double badExp : { dNan, dInf, -dInf, -2.0 })
+            {
+                const double s = spectral::BuildSkewedHannWindow(skf.data(), skf.size(), badPeak, badExp);
+                CHECK(std::isfinite(s) && s > 0.0);
+                for (float v : skf)
+                    CHECK(std::isfinite(v) && v >= 0.0f && v <= 1.0f);
+            }
+    }
+
     // Float4 SIMD window path parity vs double across all 11 types and non-multiple-of-4 sizes.
     for (std::size_t winLen : {std::size_t(17), std::size_t(64), std::size_t(255)})
     {

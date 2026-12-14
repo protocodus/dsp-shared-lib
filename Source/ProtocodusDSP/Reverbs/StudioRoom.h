@@ -157,6 +157,8 @@ public:
     void SetSeparation(double metres) noexcept
     {
         previous = current;
+        if (!math::IsFinite(metres))
+            metres = 0.0;
         const double hertz = metres > 0.0 ? 1.8955 * speakers::kSoundSpeed / (math::kTwoPi * metres) : rate;
         current.shared = hertz >= 0.45 * rate;
         if (current.shared)
@@ -194,6 +196,10 @@ public:
     // one after SetSeparation before requesting another new separation.
     void ProcessWithSeparation(double input, double& first, double& second, double separationWeight) noexcept
     {
+        if (!math::IsFinite(input))
+            input = 0.0;
+        if (!math::IsFinite(separationWeight))
+            separationWeight = 1.0;
         head = (head + 1) & (kLength - 1);
         for (int m = 0; m < 4; ++m)
         {
@@ -203,7 +209,7 @@ public:
             const double x1 = (length[m + 4] <= samplesWritten)
                 ? lines[(head - length[m + 4]) & (kLength - 1)][m][1]
                 : 0.0;
-            state[m] = math::FlushDenormal(math::MulAdd(gain[m] * math::Double2::Of(x0, x1), pole[m], state[m]));
+            state[m] = math::FlushTiny(math::MulAdd(gain[m] * math::Double2::Of(x0, x1), pole[m], state[m]), 1.0e-100);
         }
         Mix(state, input * inputGain, first, second);
         if (samplesWritten < kLength)
@@ -225,8 +231,9 @@ private:
                 return first;
             // Keep the first field below the corner and the second above.
             const double d = first - second;
-            out = math::FlushDenormal(gain * (d + in) + pole * out);
-            in = d;
+            const double next = gain * (d + in) + pole * out;
+            out = math::IsFinite(next) ? math::FlushTiny(next, 1.0e-100) : 0.0;
+            in = math::IsFinite(d) ? d : 0.0;
             return second + out;
         }
     };

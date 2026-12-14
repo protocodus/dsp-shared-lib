@@ -40,10 +40,10 @@ struct VuMeterT
 
     void Prepare(double sampleRate, double zeroVuDbfs = kDefaultZeroVuDbfs) noexcept
     {
-        const double fs = math::Max(10.0, sampleRate);
+        const double fs = (math::IsFinite(sampleRate) && sampleRate > 0.0) ? math::Max(10.0, sampleRate) : 48000.0;
         ballistics.SetCoefficients(
             filters::Design(filters::Shape::LowPass, kBallisticsHz, kBallisticsQ, 0.0, fs));
-        calOffsetDb = -zeroVuDbfs;
+        calOffsetDb = math::IsFinite(zeroVuDbfs) ? -zeroVuDbfs : -kDefaultZeroVuDbfs;
         Reset();
     }
 
@@ -56,24 +56,30 @@ struct VuMeterT
 
     inline void Push(T x) noexcept
     {
-        const T rect = math::Abs(x) * math::detail::Splat<T>(kRectifierToRms);
         if constexpr (std::is_same_v<T, math::Double2>)
         {
+            const math::Double2 safeMag = math::Double2::Of(
+                math::IsFinite(x[0]) ? math::Min(math::Abs(x[0]), 1.0e150) : 0.0,
+                math::IsFinite(x[1]) ? math::Min(math::Abs(x[1]), 1.0e150) : 0.0);
+            const math::Double2 rect = safeMag * math::Double2::Splat(kRectifierToRms);
             const math::Double2 y = math::MulAdd(z1, math::Double2::Splat(ballistics.b0), rect);
-            z1 = math::FlushDenormal(math::MulSub(
+            z1 = math::FlushTiny(math::MulSub(
                 math::MulAdd(z2, math::Double2::Splat(ballistics.b1), rect),
-                math::Double2::Splat(ballistics.a1), y));
-            z2 = math::FlushDenormal(math::MulSub(
+                math::Double2::Splat(ballistics.a1), y), 1.0e-100);
+            z2 = math::FlushTiny(math::MulSub(
                 math::Double2::Splat(ballistics.b2) * rect,
-                math::Double2::Splat(ballistics.a2), y));
-            level = y;
+                math::Double2::Splat(ballistics.a2), y), 1.0e-100);
+            level = math::Double2::Of(math::IsFinite(y[0]) ? y[0] : 0.0,
+                                      math::IsFinite(y[1]) ? y[1] : 0.0);
         }
         else
         {
+            const double safeMag = math::IsFinite(x) ? math::Min(math::Abs(x), 1.0e150) : 0.0;
+            const double rect = safeMag * kRectifierToRms;
             const double y = ballistics.b0 * rect + z1;
-            z1 = math::FlushDenormal(ballistics.b1 * rect + z2 - ballistics.a1 * y);
-            z2 = math::FlushDenormal(ballistics.b2 * rect - ballistics.a2 * y);
-            level = y;
+            z1 = math::FlushTiny(ballistics.b1 * rect + z2 - ballistics.a1 * y, 1.0e-100);
+            z2 = math::FlushTiny(ballistics.b2 * rect - ballistics.a2 * y, 1.0e-100);
+            level = math::IsFinite(y) ? y : 0.0;
         }
     }
 
@@ -82,10 +88,11 @@ struct VuMeterT
     {
         double value = 0.0;
         if constexpr (std::is_same_v<T, math::Double2>)
-            value = level[lane];
+            value = (lane == 1) ? level[1] : level[0];
         else
             value = (void(lane), level);
-        return math::GainToDecibels(math::Max(1.0e-7, value)) + calOffsetDb;
+        const double safeValue = math::IsFinite(value) ? value : 0.0;
+        return math::GainToDecibels(math::Max(1.0e-7, safeValue)) + calOffsetDb;
     }
 };
 

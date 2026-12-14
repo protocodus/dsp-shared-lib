@@ -50,6 +50,29 @@ constexpr double kMaxKaiserBeta = 700.0;
 constexpr double kDefaultKaiserBeta = 8.6; // [estimate] ~-62 dB sidelobe default
 constexpr double kDefaultTukeyAlpha = 0.5; // [estimate] 50% cosine taper default
 
+// Mirrors the computed unique half [0, fillCount) into the upper half of `out`,
+// guaranteeing bit-exact symmetry (w[i] == w[N-1-i] for symmetric, w[i] == w[N-i]
+// for periodic) for both float and double while halving transcendental evaluations.
+template <typename T>
+inline double MirrorWindowAndSum(T* out, std::size_t size, bool periodic, double halfSum) noexcept
+{
+    if (!periodic)
+    {
+        const std::size_t pairs = size / 2;
+        for (std::size_t k = 0; k < pairs; ++k)
+            out[size - 1 - k] = out[k];
+        return (size & 1u) != 0u
+            ? (2.0 * halfSum - static_cast<double>(out[size / 2]))
+            : (2.0 * halfSum);
+    }
+    const std::size_t limit = (size + 1) / 2;
+    for (std::size_t k = 1; k < limit; ++k)
+        out[size - k] = out[k];
+    return (size & 1u) != 0u
+        ? (2.0 * halfSum - static_cast<double>(out[0]))
+        : (2.0 * halfSum - static_cast<double>(out[0]) - static_cast<double>(out[size / 2]));
+}
+
 template <typename T>
 inline double BuildCosineSum3(T* out, std::size_t size, bool periodic,
                               double a0, double a1, double a2) noexcept
@@ -62,6 +85,7 @@ inline double BuildCosineSum3(T* out, std::size_t size, bool periodic,
         return 1.0;
     }
     const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
+    const std::size_t fillCount = periodic ? (size / 2 + 1) : ((size + 1) / 2);
     double sum = 0.0;
     std::size_t i = 0;
     if constexpr (std::is_same<T, float>::value)
@@ -72,7 +96,7 @@ inline double BuildCosineSum3(T* out, std::size_t size, bool periodic,
         const math::Float4 va2 = math::Float4::Splat(static_cast<float>(a2));
         const math::Float4 vTwo = math::Float4::Splat(2.0f);
         const math::Float4 vNegOne = math::Float4::Splat(-1.0f);
-        for (; i + 4 <= size; i += 4)
+        for (; i + 4 <= fillCount; i += 4)
         {
             const float base = static_cast<float>(i);
             const math::Float4 phi = math::Float4::Of(base, base + 1.0f, base + 2.0f, base + 3.0f) * invF;
@@ -91,7 +115,7 @@ inline double BuildCosineSum3(T* out, std::size_t size, bool periodic,
         const math::Double2 va2 = math::Double2::Splat(a2);
         const math::Double2 vTwo = math::Double2::Splat(2.0);
         const math::Double2 vNegOne = math::Double2::Splat(-1.0);
-        for (; i + 2 <= size; i += 2)
+        for (; i + 2 <= fillCount; i += 2)
         {
             const double base = static_cast<double>(i);
             const math::Double2 phi = math::Double2::Of(base, base + 1.0) * invDenom;
@@ -103,16 +127,16 @@ inline double BuildCosineSum3(T* out, std::size_t size, bool periodic,
             sum += w[0] + w[1];
         }
     }
-    for (; i < size; ++i)
+    for (; i < fillCount; ++i)
     {
         const double phi = static_cast<double>(i) * invDenom;
         const double c1 = math::CosTurns(phi);
         const double c2 = 2.0 * c1 * c1 - 1.0;
         const double w = a0 - a1 * c1 + a2 * c2;
         out[i] = static_cast<T>(w);
-        sum += w;
+        sum += static_cast<double>(out[i]);
     }
-    return sum;
+    return MirrorWindowAndSum(out, size, periodic, sum);
 }
 
 template <typename T>
@@ -127,6 +151,7 @@ inline double BuildCosineSum4(T* out, std::size_t size, bool periodic,
         return 1.0;
     }
     const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
+    const std::size_t fillCount = periodic ? (size / 2 + 1) : ((size + 1) / 2);
     double sum = 0.0;
     std::size_t i = 0;
     if constexpr (std::is_same<T, float>::value)
@@ -138,7 +163,7 @@ inline double BuildCosineSum4(T* out, std::size_t size, bool periodic,
         const math::Float4 va3 = math::Float4::Splat(static_cast<float>(a3));
         const math::Float4 vTwo = math::Float4::Splat(2.0f);
         const math::Float4 vNegOne = math::Float4::Splat(-1.0f);
-        for (; i + 4 <= size; i += 4)
+        for (; i + 4 <= fillCount; i += 4)
         {
             const float base = static_cast<float>(i);
             const math::Float4 phi = math::Float4::Of(base, base + 1.0f, base + 2.0f, base + 3.0f) * invF;
@@ -159,7 +184,7 @@ inline double BuildCosineSum4(T* out, std::size_t size, bool periodic,
         const math::Double2 va3 = math::Double2::Splat(a3);
         const math::Double2 vTwo = math::Double2::Splat(2.0);
         const math::Double2 vNegOne = math::Double2::Splat(-1.0);
-        for (; i + 2 <= size; i += 2)
+        for (; i + 2 <= fillCount; i += 2)
         {
             const double base = static_cast<double>(i);
             const math::Double2 phi = math::Double2::Of(base, base + 1.0) * invDenom;
@@ -172,7 +197,7 @@ inline double BuildCosineSum4(T* out, std::size_t size, bool periodic,
             sum += w[0] + w[1];
         }
     }
-    for (; i < size; ++i)
+    for (; i < fillCount; ++i)
     {
         const double phi = static_cast<double>(i) * invDenom;
         const double c1 = math::CosTurns(phi);
@@ -180,9 +205,9 @@ inline double BuildCosineSum4(T* out, std::size_t size, bool periodic,
         const double c3 = c1 * (2.0 * c2 - 1.0);
         const double w = a0 - a1 * c1 + a2 * c2 - a3 * c3;
         out[i] = static_cast<T>(w);
-        sum += w;
+        sum += static_cast<double>(out[i]);
     }
-    return sum;
+    return MirrorWindowAndSum(out, size, periodic, sum);
 }
 
 template <typename T>
@@ -197,6 +222,7 @@ inline double BuildCosineSum5(T* out, std::size_t size, bool periodic,
         return 1.0;
     }
     const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
+    const std::size_t fillCount = periodic ? (size / 2 + 1) : ((size + 1) / 2);
     double sum = 0.0;
     std::size_t i = 0;
     if constexpr (std::is_same<T, float>::value)
@@ -209,7 +235,7 @@ inline double BuildCosineSum5(T* out, std::size_t size, bool periodic,
         const math::Float4 va4 = math::Float4::Splat(static_cast<float>(a4));
         const math::Float4 vTwo = math::Float4::Splat(2.0f);
         const math::Float4 vNegOne = math::Float4::Splat(-1.0f);
-        for (; i + 4 <= size; i += 4)
+        for (; i + 4 <= fillCount; i += 4)
         {
             const float base = static_cast<float>(i);
             const math::Float4 phi = math::Float4::Of(base, base + 1.0f, base + 2.0f, base + 3.0f) * invF;
@@ -233,7 +259,7 @@ inline double BuildCosineSum5(T* out, std::size_t size, bool periodic,
         const math::Double2 va4 = math::Double2::Splat(a4);
         const math::Double2 vTwo = math::Double2::Splat(2.0);
         const math::Double2 vNegOne = math::Double2::Splat(-1.0);
-        for (; i + 2 <= size; i += 2)
+        for (; i + 2 <= fillCount; i += 2)
         {
             const double base = static_cast<double>(i);
             const math::Double2 phi = math::Double2::Of(base, base + 1.0) * invDenom;
@@ -248,7 +274,7 @@ inline double BuildCosineSum5(T* out, std::size_t size, bool periodic,
             sum += w[0] + w[1];
         }
     }
-    for (; i < size; ++i)
+    for (; i < fillCount; ++i)
     {
         const double phi = static_cast<double>(i) * invDenom;
         const double c1 = math::CosTurns(phi);
@@ -257,9 +283,9 @@ inline double BuildCosineSum5(T* out, std::size_t size, bool periodic,
         const double c4 = 2.0 * c2 * c2 - 1.0;
         const double w = a0 - a1 * c1 + a2 * c2 - a3 * c3 + a4 * c4;
         out[i] = static_cast<T>(w);
-        sum += w;
+        sum += static_cast<double>(out[i]);
     }
-    return sum;
+    return MirrorWindowAndSum(out, size, periodic, sum);
 }
 
 } // namespace detail
@@ -288,15 +314,16 @@ inline double BuildBartlettWindow(T* out, std::size_t size, bool periodic = true
         return 1.0;
     }
     const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
+    const std::size_t fillCount = periodic ? (size / 2 + 1) : ((size + 1) / 2);
     double sum = 0.0;
-    for (std::size_t i = 0; i < size; ++i)
+    for (std::size_t i = 0; i < fillCount; ++i)
     {
         const double phi = static_cast<double>(i) * invDenom;
         const double w = math::Max(0.0, 1.0 - math::Abs(2.0 * phi - 1.0));
         out[i] = static_cast<T>(w);
-        sum += w;
+        sum += static_cast<double>(out[i]);
     }
-    return sum;
+    return detail::MirrorWindowAndSum(out, size, periodic, sum);
 }
 
 // Periodic or symmetric Hann window: 0.5 * (1 - cos(2*pi*i / denom)).
@@ -313,6 +340,7 @@ inline double BuildHannWindow(T* out, std::size_t size, bool periodic = true) no
         return 1.0;
     }
     const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
+    const std::size_t fillCount = periodic ? (size / 2 + 1) : ((size + 1) / 2);
     double sum = 0.0;
     std::size_t i = 0;
     if constexpr (std::is_same<T, float>::value)
@@ -320,7 +348,7 @@ inline double BuildHannWindow(T* out, std::size_t size, bool periodic = true) no
         const float invF = static_cast<float>(invDenom);
         const math::Float4 vHalf = math::Float4::Splat(0.5f);
         const math::Float4 vOne = math::Float4::Splat(1.0f);
-        for (; i + 4 <= size; i += 4)
+        for (; i + 4 <= fillCount; i += 4)
         {
             const float base = static_cast<float>(i);
             const math::Float4 c = math::CosTurns(
@@ -335,7 +363,7 @@ inline double BuildHannWindow(T* out, std::size_t size, bool periodic = true) no
     {
         const math::Double2 vHalf = math::Double2::Splat(0.5);
         const math::Double2 vOne = math::Double2::Splat(1.0);
-        for (; i + 2 <= size; i += 2)
+        for (; i + 2 <= fillCount; i += 2)
         {
             const double base = static_cast<double>(i);
             const math::Double2 c = math::CosTurns(math::Double2::Of(base, base + 1.0) * invDenom);
@@ -345,13 +373,13 @@ inline double BuildHannWindow(T* out, std::size_t size, bool periodic = true) no
             sum += w[0] + w[1];
         }
     }
-    for (; i < size; ++i)
+    for (; i < fillCount; ++i)
     {
         const double w = 0.5 * (1.0 - math::CosTurns(static_cast<double>(i) * invDenom));
         out[i] = static_cast<T>(w);
-        sum += w;
+        sum += static_cast<double>(out[i]);
     }
-    return sum;
+    return detail::MirrorWindowAndSum(out, size, periodic, sum);
 }
 
 // Square-root Hann window: amplitude * sin(pi * i / denom).
@@ -369,13 +397,14 @@ inline double BuildSqrtHannWindow(T* out, std::size_t size, double amplitude = 1
         return amplitude;
     }
     const double halfInvDenom = 0.5 / static_cast<double>(periodic ? size : (size - 1));
+    const std::size_t fillCount = periodic ? (size / 2 + 1) : ((size + 1) / 2);
     double sum = 0.0;
     std::size_t i = 0;
     if constexpr (std::is_same<T, float>::value)
     {
         const float stepF = static_cast<float>(halfInvDenom);
         const math::Float4 vAmp = math::Float4::Splat(static_cast<float>(amplitude));
-        for (; i + 4 <= size; i += 4)
+        for (; i + 4 <= fillCount; i += 4)
         {
             const float base = static_cast<float>(i);
             const math::Float4 w = vAmp * math::SinTurns(
@@ -388,7 +417,7 @@ inline double BuildSqrtHannWindow(T* out, std::size_t size, double amplitude = 1
     else
     {
         const math::Double2 vAmp = math::Double2::Splat(amplitude);
-        for (; i + 2 <= size; i += 2)
+        for (; i + 2 <= fillCount; i += 2)
         {
             const double base = static_cast<double>(i);
             const math::Double2 w = vAmp * math::SinTurns(math::Double2::Of(base, base + 1.0) * halfInvDenom);
@@ -397,13 +426,13 @@ inline double BuildSqrtHannWindow(T* out, std::size_t size, double amplitude = 1
             sum += w[0] + w[1];
         }
     }
-    for (; i < size; ++i)
+    for (; i < fillCount; ++i)
     {
         const double w = amplitude * math::SinTurns(static_cast<double>(i) * halfInvDenom);
         out[i] = static_cast<T>(w);
-        sum += w;
+        sum += static_cast<double>(out[i]);
     }
-    return sum;
+    return detail::MirrorWindowAndSum(out, size, periodic, sum);
 }
 
 // Causal-skewed Hann window: sin(pi * u^(ln(0.5)/ln(uPeak)))^exponent with u = (i + 0.5)/N.
@@ -419,7 +448,8 @@ inline double BuildSkewedHannWindow(T* out, std::size_t size, double uPeak = 0.7
         out[0] = static_cast<T>(1.0);
         return 1.0;
     }
-    const double peak = math::Clamp(uPeak, 1.0e-6, 1.0 - 1.0e-6);
+    const double peak = math::IsFinite(uPeak) ? math::Clamp(uPeak, 1.0e-6, 1.0 - 1.0e-6) : 0.76;
+    const double safeExp = (math::IsFinite(exponent) && exponent >= 0.0) ? exponent : 2.0;
     const double skewPow = math::Log(0.5) / math::Log(peak);
     const double invSize = 1.0 / static_cast<double>(size);
     double sum = 0.0;
@@ -430,10 +460,10 @@ inline double BuildSkewedHannWindow(T* out, std::size_t size, double uPeak = 0.7
         const double base = static_cast<double>(i);
         const math::Double2 u = math::Double2::Of(base + 0.5, base + 1.5) * invSize;
         const math::Double2 s = math::Max(vZero, math::SinTurns(0.5 * math::Pow(u, skewPow)));
-        const math::Double2 w = (exponent == 2.0)
+        const math::Double2 w = (safeExp == 2.0)
             ? (s * s)
-            : math::Double2::Of(s[0] > 0.0 ? math::Pow(s[0], exponent) : 0.0,
-                                s[1] > 0.0 ? math::Pow(s[1], exponent) : 0.0);
+            : math::Double2::Of(s[0] > 0.0 ? math::Pow(s[0], safeExp) : 0.0,
+                                s[1] > 0.0 ? math::Pow(s[1], safeExp) : 0.0);
         out[i] = static_cast<T>(w[0]);
         out[i + 1] = static_cast<T>(w[1]);
         sum += w[0] + w[1];
@@ -442,7 +472,7 @@ inline double BuildSkewedHannWindow(T* out, std::size_t size, double uPeak = 0.7
     {
         const double u = (static_cast<double>(i) + 0.5) * invSize;
         const double s = math::Max(0.0, math::SinTurns(0.5 * math::Pow(u, skewPow)));
-        const double w = (exponent == 2.0) ? (s * s) : (s > 0.0 ? math::Pow(s, exponent) : 0.0);
+        const double w = (safeExp == 2.0) ? (s * s) : (s > 0.0 ? math::Pow(s, safeExp) : 0.0);
         out[i] = static_cast<T>(w);
         sum += w;
     }
@@ -515,17 +545,18 @@ inline double BuildKaiserWindow(T* out, std::size_t size, double beta, bool peri
         return 1.0;
     }
     const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
+    const std::size_t fillCount = periodic ? (size / 2 + 1) : ((size + 1) / 2);
     const double invI0Beta = 1.0 / math::BesselI0(safeBeta);
     double sum = 0.0;
-    for (std::size_t i = 0; i < size; ++i)
+    for (std::size_t i = 0; i < fillCount; ++i)
     {
         const double u = 2.0 * static_cast<double>(i) * invDenom - 1.0;
         const double rad = math::Max(0.0, 1.0 - u * u);
         const double w = math::BesselI0(safeBeta * math::Sqrt(rad)) * invI0Beta;
         out[i] = static_cast<T>(w);
-        sum += w;
+        sum += static_cast<double>(out[i]);
     }
-    return sum;
+    return detail::MirrorWindowAndSum(out, size, periodic, sum);
 }
 
 // Tukey (tapered cosine) window (Harris 1978, Eq. 38).
@@ -549,10 +580,11 @@ inline double BuildTukeyWindow(T* out, std::size_t size, double alpha, bool peri
         return BuildHannWindow(out, size, periodic);
 
     const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
+    const std::size_t fillCount = periodic ? (size / 2 + 1) : ((size + 1) / 2);
     const double halfAlpha = 0.5 * safeAlpha;
     const double invAlpha = 1.0 / safeAlpha;
     double sum = 0.0;
-    for (std::size_t i = 0; i < size; ++i)
+    for (std::size_t i = 0; i < fillCount; ++i)
     {
         const double phi = static_cast<double>(i) * invDenom;
         double w = 1.0;
@@ -561,9 +593,9 @@ inline double BuildTukeyWindow(T* out, std::size_t size, double alpha, bool peri
         else if (phi > 1.0 - halfAlpha)
             w = 0.5 * (1.0 - math::CosTurns((1.0 - phi) * invAlpha));
         out[i] = static_cast<T>(w);
-        sum += w;
+        sum += static_cast<double>(out[i]);
     }
-    return sum;
+    return detail::MirrorWindowAndSum(out, size, periodic, sum);
 }
 
 // Unified window builder for all standard `WindowType` curves.

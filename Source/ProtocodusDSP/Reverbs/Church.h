@@ -125,7 +125,9 @@ public:
     bool IsResting() const { return resting; }
 
     void SetSampleRate(double hz) {
-        const double safeHz = math::Clamp(hz, 22050.0, kReferenceRate * MaximumRateMultiple);
+        const double safeHz = math::IsFinite(hz)
+            ? math::Clamp(hz, 22050.0, kReferenceRate * MaximumRateMultiple)
+            : kReferenceRate;
         if (math::Abs(safeHz - sampleRate) < 0.1) return;
         sampleRate = safeHz;
         rateRatio = sampleRate / kReferenceRate;
@@ -147,12 +149,12 @@ public:
 
     void SetCharacter(double newModDepth, double newEarlyScale, double newLateScale, double newElevation,
                       bool newFreeze, double newDistance = 0.0) {
-        modDepth = math::Clamp(newModDepth, 0.0, 1.0);
-        earlyScaleAsked = static_cast<float>(math::Clamp(newEarlyScale, 0.0, 2.5));
-        lateScaleAsked = static_cast<float>(math::Clamp(newLateScale, 0.0, 2.5));
-        elevationAsked = static_cast<float>(math::Clamp(newElevation, 0.0, 1.0) * 0.32);
+        modDepth = math::IsFinite(newModDepth) ? math::Clamp(newModDepth, 0.0, 1.0) : 0.0;
+        earlyScaleAsked = static_cast<float>(math::IsFinite(newEarlyScale) ? math::Clamp(newEarlyScale, 0.0, 2.5) : 1.0);
+        lateScaleAsked = static_cast<float>(math::IsFinite(newLateScale) ? math::Clamp(newLateScale, 0.0, 2.5) : 1.0);
+        elevationAsked = static_cast<float>((math::IsFinite(newElevation) ? math::Clamp(newElevation, 0.0, 1.0) : 0.0) * 0.32);
         freezeAsked = newFreeze;
-        const double d = math::Clamp(newDistance, 0.0, 1.0);
+        const double d = math::IsFinite(newDistance) ? math::Clamp(newDistance, 0.0, 1.0) : 0.0;
         if (useArchScale) {
             naveFeedAsked = static_cast<float>(0.98 + 0.24 * d);
             tranFeedAsked = static_cast<float>(1.02 - 0.36 * d);
@@ -164,6 +166,12 @@ public:
     }
 
     void Set(double rt60, double bass, double treble, double size, double width, double seat = 0.0) {
+        if (!math::IsFinite(rt60) || rt60 <= 0.0) rt60 = 2.0;
+        if (!math::IsFinite(bass) || bass <= 0.0) bass = 1.0;
+        if (!math::IsFinite(treble)) treble = 0.5;
+        size = (math::IsFinite(size) && size > 0.0) ? math::Clamp(size, 0.05, 2.0) : 1.0;
+        if (!math::IsFinite(width)) width = 0.0;
+        if (!math::IsFinite(seat)) seat = 0.0;
         const BuildingSpec& spec = SpecFor(architecture, useArchScale);
         const double sr = sampleRate;
         const double modOver = math::Max(0.0, (modDepth - 0.25) / 0.75);
@@ -199,7 +207,7 @@ public:
 
                 const double lenSec = lineScale * kLineSamples[i] / kReferenceRate;
                 const double cost = -3.0 * lenSec / lineRt, mid = PowerOfTen(cost);
-                const double low = math::Sqrt(PowerOfTen(cost * (1.0 / bass - 1.0)));
+                const double low = math::Max(1.0e-12, math::Sqrt(PowerOfTen(cost * (1.0 / bass - 1.0))));
                 const double a0 = 1.0 + k / low;
                 const double top = PowerOfTen(-3.0 * lenSec * (1.0 / safeTopRt - 1.0 / lineRt));
                 const double at = PowerOfTen(-3.0 * lenSec * (1.0 / safe4kRt - 1.0 / lineRt));
@@ -401,6 +409,8 @@ public:
 
     void Process(float left, float right, float& roomLeft, float& roomRight,
                  const float* others = nullptr, const float* othersDiff = nullptr) {
+        if (!math::IsFinite(left)) left = 0.0f;
+        if (!math::IsFinite(right)) right = 0.0f;
         const bool hasInput = left != 0.0f || right != 0.0f || HasSourceInput(others) || HasSourceInput(othersDiff);
         if (resting) {
             if (!hasInput) {
@@ -479,7 +489,7 @@ public:
                 const Float4 fa = Lanes(freezeApA, i), fc = Lanes(freezeApC, i), fz = Lanes(freezeApState, i);
                 const Float4 fy = fa * heard + fc * fz;
                 const Float4 fzNext = fc * heard - fa * fz;
-                Keep(freezeApState, i, math::FlushDenormal(math::Float4 { fzNext }).v);
+                Keep(freezeApState, i, math::FlushTiny(math::Float4 { fzNext }, 1.0e-20f).v);
                 out[g] = shelved + freezeKeep * (fy - shelved);
             } else {
                 Keep(freezeApState, i, heard);
@@ -539,8 +549,10 @@ public:
         const float input = 0.5f * (inL + inR), inputDiff = 0.5f * (inL - inR);
         float first = input, firstDiff = inputDiff;
         for (std::size_t source = 1; source < kSources; ++source) {
-            const float from = others != nullptr ? dryFeedScale * others[source - 1] : 0.0f;
-            const float fromDiff = othersDiff != nullptr ? dryFeedScale * othersDiff[source - 1] : 0.0f;
+            const float rawFrom = (others != nullptr && math::IsFinite(others[source - 1])) ? others[source - 1] : 0.0f;
+            const float rawDiff = (othersDiff != nullptr && math::IsFinite(othersDiff[source - 1])) ? othersDiff[source - 1] : 0.0f;
+            const float from = dryFeedScale * rawFrom;
+            const float fromDiff = dryFeedScale * rawDiff;
             first -= from;
             firstDiff -= fromDiff;
             Hear(source, from, fromDiff);
@@ -709,7 +721,7 @@ public:
                 const Float4 sv = Lanes(coupApV, i);
                 const Float4 v2 = ap4 * v1 + sv;
                 const Float4 svNext = v1 - ap4 * v2;
-                Keep(coupApV, i, math::FlushDenormal(math::Float4 { svNext }).v);
+                Keep(coupApV, i, math::FlushTiny(math::Float4 { svNext }, 1.0e-20f).v);
                 fb[g]     = hc * u1 - hs * v2;
                 fb[g + 4] = hs * u1 + hc * v2;
             }
@@ -740,7 +752,7 @@ public:
 
         auto writeGroup = [&](auto& tierArr, std::size_t g, std::size_t laneOff, std::size_t wAt, const Float4& sp) PROTOCODUSDSP_CHURCH_ALWAYS_INLINE {
             const Float4 mixed = fb[g] + (Float4)((UInt4)sp ^ SignMask4(kInputSigns, g << 2));
-            const Float4 in = math::FlushDenormal(math::Float4 { mixed }).v;
+            const Float4 in = math::FlushTiny(math::Float4 { mixed }, 1.0e-20f).v;
             tierArr[laneOff + 0][wAt] = in[0];
             tierArr[laneOff + 1][wAt] = in[1];
             tierArr[laneOff + 2][wAt] = in[2];
@@ -847,10 +859,10 @@ public:
         roomLeft = earlyGainScaled * earEarlyL + lateL;
         roomRight = earlyGainScaled * earEarlyR + lateR;
 
-        quiet = quiet && math::Abs(earEarlyL) < 1.1754944e-38f && math::Abs(earEarlyR) < 1.1754944e-38f
-                      && math::Abs(stEarlyWarmL) < 1.1754944e-38f && math::Abs(stEarlyWarmR) < 1.1754944e-38f
-                      && math::Abs(stOverL) < 1.1754944e-38f && math::Abs(stOverR) < 1.1754944e-38f
-                      && math::Abs(stMidLow) < 1.1754944e-38f && math::Abs(scatSide) < 1.1754944e-38f;
+        quiet = quiet && !(math::Abs(earEarlyL) >= 1.1754944e-38f) && !(math::Abs(earEarlyR) >= 1.1754944e-38f)
+                      && !(math::Abs(stEarlyWarmL) >= 1.1754944e-38f) && !(math::Abs(stEarlyWarmR) >= 1.1754944e-38f)
+                      && !(math::Abs(stOverL) >= 1.1754944e-38f) && !(math::Abs(stOverR) >= 1.1754944e-38f)
+                      && !(math::Abs(stMidLow) >= 1.1754944e-38f) && !(math::Abs(scatSide) >= 1.1754944e-38f);
         quietFor = quiet ? quietFor + 1 : 0;
         if (quietFor >= RingSize(kLongCap)) {
             resting = true;
@@ -924,7 +936,7 @@ private:
     static bool HasSourceInput(const float* sources) {
         if (sources == nullptr) return false;
         for (int i = 0; i < kSources - 1; ++i)
-            if (sources[i] != 0.0f) return true;
+            if (math::IsFinite(sources[i]) && sources[i] != 0.0f) return true;
         return false;
     }
 
@@ -965,7 +977,7 @@ private:
     struct Place { double forward = 0.0, higher = 0.0, listenerY = -1.0; };
     enum : std::size_t { kB0, kB1, kA1, kT0, kT1, kTa, kLossTerms };
 
-    static float Settled(float x) { return math::FlushDenormal(x); }
+    static float Settled(float x) { return math::IsFinite(x) ? math::FlushTiny(x, 1.0e-20f) : 0.0f; }
     int LineCap(std::size_t i) const { return (i & 8u) ? RingSize(kLongCap) : RingSize(kShortCap); }
 #if defined(PROTOCODUSDSP_VECTOR_LANES)
     static constexpr UInt4 SignMask4(std::uint32_t bits, std::size_t base) {
@@ -987,7 +999,8 @@ private:
     }
 
     void ApplyWidthForSize(double s) {
-        const double sizeEnergyNorm = math::Sqrt(LineScale(s) / s);
+        const double safeS = (math::IsFinite(s) && s > 0.0) ? s : 1.0;
+        const double sizeEnergyNorm = math::Sqrt(LineScale(safeS) / safeS);
         lateMidAsked = static_cast<float>(sizeEnergyNorm * lateM0Asked);
         lateSideAsked = static_cast<float>(sizeEnergyNorm * lateS0Asked);
     }

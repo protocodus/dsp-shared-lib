@@ -200,10 +200,14 @@ void CheckCompactDecimators()
     }
 
     const auto checkFlush = [](auto stage) {
+        const float fNan = std::numeric_limits<float>::quiet_NaN();
         stage.Decimate(0.0f, std::numeric_limits<float>::denorm_min());
         CHECK(!stage.HasNoSubnormalState());
         stage.FlushTiny();
         CHECK(stage.HasNoSubnormalState());
+        CHECK(stage.Decimate(0.0f, 0.0f) == 0.0f);
+        stage.Decimate(fNan, fNan);
+        stage.FlushTiny();
         CHECK(stage.Decimate(0.0f, 0.0f) == 0.0f);
         stage.Decimate(0.25f, 0.5f);
         stage.Reset();
@@ -2263,6 +2267,68 @@ int main()
             CHECK(c1.consumed == c2.consumed && c1.produced == c2.produced);
             for (std::size_t i = 0; i < c1.produced; ++i)
                 CHECK(out1[i] == out2[i]);
+        }
+
+        // Wave 11 regressions: RateBridge negative-frame AdvanceIdle / extreme Prepare,
+        // and PolyphaseHalfband2x / AdaptivePolyphaseOversampler NaN/Inf self-healing.
+        {
+            const double dNan = std::numeric_limits<double>::quiet_NaN();
+            const double dInf = std::numeric_limits<double>::infinity();
+
+            auto wsr = std::make_unique<oversampling::WindowedSincResampler<64, 256>>();
+            wsr->Prepare(48000.0, 44100.0);
+            CHECK(wsr->IsRational());
+            CHECK(wsr->TicksNeededForFrames(-5) == 0);
+            CHECK(wsr->TicksNeededForFrames(0) == 0);
+            CHECK(wsr->AdvanceIdle(-2) == 0);
+            CHECK(wsr->AdvanceIdle(0) == 0);
+            for (int n = 0; n < 128; ++n)
+            {
+                float oL = 0.0f, oR = 0.0f;
+                wsr->Process([](double& l, double& r) { l = 0.5; r = -0.5; }, oL, oR);
+                CHECK(std::isfinite(oL) && std::isfinite(oR));
+            }
+
+            // Non-rational and extreme Prepare (no float-cast-overflow, no +Inf BesselI0).
+            wsr->Prepare(1.0e25, 48000.0, 800.0, dNan);
+            CHECK(wsr->TicksNeededForFrames(-1) == 0);
+            CHECK(wsr->AdvanceIdle(-3) == 0);
+            for (int n = 0; n < 32; ++n)
+            {
+                float oL = 0.0f, oR = 0.0f;
+                wsr->Process([](double& l, double& r) { l = 0.25; r = 0.25; }, oL, oR);
+                CHECK(std::isfinite(oL) && std::isfinite(oR));
+            }
+            wsr->Prepare(dNan, dNan, dNan, -10.0);
+            {
+                float oL = 0.0f, oR = 0.0f;
+                wsr->Process([](double& l, double& r) { l = 0.25; r = 0.25; }, oL, oR);
+                CHECK(std::isfinite(oL) && std::isfinite(oR));
+            }
+
+            // PolyphaseHalfband2x & AdaptivePolyphaseOversampler recover from NaN/Inf without FlushTiny.
+            oversampling::Elliptic12Halfband2x<double> hb;
+            double u0 = 0.0, u1 = 0.0;
+            hb.Upsample(dNan, u0, u1);
+            (void)hb.Downsample(u0, u1);
+            hb.Upsample(dInf, u0, u1);
+            (void)hb.Downsample(u0, u1);
+            double last = 1.0;
+            for (int n = 0; n < 64; ++n)
+            {
+                hb.Upsample(0.0, u0, u1);
+                last = hb.Downsample(u0, u1);
+            }
+            CHECK(std::isfinite(last) && last == 0.0);
+
+            oversampling::AdaptivePolyphaseOversampler<double> chain;
+            chain.Prepare(48000.0, true);
+            (void)chain.ProcessSample(dNan, [](double v) { return v; });
+            (void)chain.ProcessSample(dInf, [](double v) { return v; });
+            double chainOut = 1.0;
+            for (int n = 0; n < 64; ++n)
+                chainOut = chain.ProcessSample(0.0, [](double v) { return v; });
+            CHECK(std::isfinite(chainOut) && chainOut == 0.0);
         }
     }
 

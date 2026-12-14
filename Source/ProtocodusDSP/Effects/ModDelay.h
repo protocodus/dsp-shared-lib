@@ -322,16 +322,18 @@ public:
 
         // Fade in at the ring input after a reset so the emerging wavefront
         // always ramps smoothly from zero regardless of baseDelayMs.
-        const double monoIn = 0.5 * (dry[0] + dry[1]) * inFade_;
+        const double d0 = math::IsFinite(dry[0]) ? dry[0] : 0.0;
+        const double d1 = math::IsFinite(dry[1]) ? dry[1] : 0.0;
+        const double monoIn = 0.5 * (d0 + d1) * inFade_;
         const double hpIn = inputHpf_.High(monoIn);
         const double fbFiltered = fbLpf_.Low(tapR * active_.feedback);
-        double toRing = dcBlocker_.Process(math::Clamp(hpIn + fbFiltered, -1.0, 1.0));
-        if (math::Abs(toRing) < 1.0e-20)
-            toRing = 0.0;
+        const double sumIn = hpIn + fbFiltered;
+        double toRing = dcBlocker_.Process(math::IsFinite(sumIn) ? math::Clamp(sumIn, -1.0, 1.0) : 0.0);
+        toRing = math::IsFinite(toRing) ? math::FlushTiny(toRing, 1.0e-20) : 0.0;
         ring_.Write(toRing);
         dcBlocker_.Flush(1.0e-20);
-        fbLpf_.s = math::FlushTiny(fbLpf_.s, 1.0e-20);
-        inputHpf_.s = math::FlushTiny(inputHpf_.s, 1.0e-20);
+        fbLpf_.s = math::IsFinite(fbLpf_.s) ? math::FlushTiny(fbLpf_.s, 1.0e-20) : 0.0;
+        inputHpf_.s = math::IsFinite(inputHpf_.s) ? math::FlushTiny(inputHpf_.s, 1.0e-20) : 0.0;
 
         const double wL = tapL * level_;
         const double wR = tapR * level_;
@@ -482,14 +484,16 @@ public:
         const double tap1 = ring_.ReadLinear(delay_);
         const double tap2 = ring_.ReadLinear(math::Max(1.0, 0.5 * delay_));
 
-        const double mono = 0.5 * (input[0] + input[1]);
-        const double sIn = math::Clamp(mono + tap1 * fb_, -1.0, 1.0);
+        const double in0 = math::IsFinite(input[0]) ? input[0] : 0.0;
+        const double in1 = math::IsFinite(input[1]) ? input[1] : 0.0;
+        const double mono = 0.5 * (in0 + in1);
+        const double sumIn = mono + tap1 * fb_;
+        const double sIn = math::IsFinite(sumIn) ? math::Clamp(sumIn, -1.0, 1.0) : 0.0;
         double damped = dcBlocker_.Process(fbLpf_.Low(sIn));
-        if (math::Abs(damped) < 1.0e-20)
-            damped = 0.0;
+        damped = math::IsFinite(damped) ? math::FlushTiny(damped, 1.0e-20) : 0.0;
         ring_.Write(damped);
         dcBlocker_.Flush(1.0e-20);
-        fbLpf_.s = math::FlushTiny(fbLpf_.s, 1.0e-20);
+        fbLpf_.s = math::IsFinite(fbLpf_.s) ? math::FlushTiny(fbLpf_.s, 1.0e-20) : 0.0;
 
         const double w1 = tap1 * lvl_;
         const double w2 = tap2 * lvl_;

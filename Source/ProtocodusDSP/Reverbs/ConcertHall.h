@@ -743,14 +743,14 @@ struct ConcertHallDesign
         earlyDiffAt = (earlyDiffAt + frames) & earlyDiffMask;
     }
 
-    int maxRateMultiple = 4;
+    int maxRateMultiple = 1;
     double sampleRate = C::kReferenceRate;
-    int preMask = C::kPreCapacity48k * 4 - 1;
-    int diffMask = C::kDiffCapacity48k * 4 - 1;
-    int innerDiffMask = C::kInnerDiffCapacity48k * 4 - 1;
-    int earlyDiffMask = C::kEarlyDiffCapacity48k * 4 - 1;
-    int earlyMask = C::kEarlyCapacity48k * 4 - 1;
-    int longestRingMask = C::kLongestRing48k * 4 - 1;
+    int preMask = C::kPreCapacity48k - 1;
+    int diffMask = C::kDiffCapacity48k - 1;
+    int innerDiffMask = C::kInnerDiffCapacity48k - 1;
+    int earlyDiffMask = C::kEarlyDiffCapacity48k - 1;
+    int earlyMask = C::kEarlyCapacity48k - 1;
+    int longestRingMask = C::kLongestRing48k - 1;
 
     int preAt = 0, diffAt = 0, innerDiffAt = 0, ringAt = 0, earlyAt = 0, earlyDiffAt = 0;
     int gliding = 0;

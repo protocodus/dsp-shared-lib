@@ -394,6 +394,118 @@ void SoftClipSuite()
     }
 }
 
+void AdaaShaperAndSoftClipAdversarial()
+{
+    using namespace protocodus::dsp::waveshapers;
+    const double dNan = std::numeric_limits<double>::quiet_NaN();
+    const double dInf = std::numeric_limits<double>::infinity();
+
+    // 1. B5: Adaa1, Adaa1Pair, Adaa2, Adaa2Pair, DroopCompensator NaN/Inf/1e20 recovery.
+    {
+        AdaaTable<256> table;
+        CHECK(table.Build([](double x) { return std::tanh(x); }, -8.0, 8.0));
+
+        Adaa1 a1;
+        a1.Reset(table, 0.0);
+        CHECK(a1.Process(table, dNan) == 0.0);
+        CHECK(a1.Process(table, dInf) == 0.0);
+        CHECK(a1.Process(table, -dInf) == 0.0);
+        CHECK(std::isfinite(a1.Process(table, 1.0e20)));
+        double last1 = 0.0;
+        for (int n = 0; n < 32; ++n)
+        {
+            last1 = a1.Process(table, 0.5 * std::sin(0.2 * n));
+            CHECK(std::isfinite(last1));
+        }
+        CHECK(std::fabs(last1) > 1.0e-3);
+
+        Adaa1Pair a1p;
+        a1p.Reset(table, 0.0);
+        const math::Double2 r1 = a1p.Process(table, math::Double2::Of(dNan, 0.5));
+        CHECK(r1[0] == 0.0 && std::isfinite(r1[1]) && std::fabs(r1[1]) > 0.01);
+        const math::Double2 r1b = a1p.Process(table, math::Double2::Of(dInf, -dInf));
+        CHECK(r1b[0] == 0.0 && r1b[1] == 0.0);
+        for (int n = 0; n < 32; ++n)
+        {
+            const math::Double2 y = a1p.Process(table, math::Double2::Of(0.4, -0.4));
+            CHECK(std::isfinite(y[0]) && std::isfinite(y[1]));
+        }
+
+        Adaa2 a2;
+        a2.Reset(table, 0.0);
+        CHECK(a2.Process(table, dNan) == 0.0);
+        CHECK(a2.Process(table, dInf) == 0.0);
+        CHECK(a2.Process(table, -dInf) == 0.0);
+        CHECK(std::isfinite(a2.Process(table, 1.0e20)));
+        CHECK(std::isfinite(a2.Process(table, 1.0e160)));
+        double last2 = 0.0;
+        for (int n = 0; n < 32; ++n)
+        {
+            last2 = a2.Process(table, 0.5 * std::sin(0.2 * n));
+            CHECK(std::isfinite(last2));
+        }
+        CHECK(std::fabs(last2) > 1.0e-3);
+
+        Adaa2Pair a2p;
+        a2p.Reset(table, 0.0);
+        const math::Double2 r2 = a2p.Process(table, math::Double2::Of(dNan, 0.5));
+        CHECK(r2[0] == 0.0 && std::isfinite(r2[1]));
+        const math::Double2 r2b = a2p.Process(table, math::Double2::Of(dInf, 1.0e160));
+        CHECK(std::isfinite(r2b[0]) && std::isfinite(r2b[1]));
+        for (int n = 0; n < 32; ++n)
+        {
+            const math::Double2 y = a2p.Process(table, math::Double2::Of(0.4, -0.4));
+            CHECK(std::isfinite(y[0]) && std::isfinite(y[1]));
+        }
+
+        DroopCompensator<double> dc;
+        CHECK(dc.Process(dNan) == 0.0);
+        CHECK(dc.Process(dInf) == 0.0);
+        CHECK(std::isfinite(dc.Process(0.5)));
+
+        DroopCompensator<math::Double2> dcp;
+        const math::Double2 dcOut = dcp.Process(math::Double2::Of(dNan, 0.5));
+        CHECK(dcOut[0] == 0.0 && std::isfinite(dcOut[1]) && dcOut[1] > 0.1);
+    }
+
+    // 2. W4: SoftClip scalar vs Double2 parity on NaN/Inf/extreme, Asym10(+-Inf), CubicRailAdaa2(1e160).
+    {
+        for (double bad : { dNan, dInf, -dInf })
+        {
+            CHECK(AlgebraicSoftClip2(bad, 1.0) == 0.0);
+            CHECK(AlgebraicSoftClip4(bad, 1.0) == 0.0);
+            CHECK(AlgebraicSoftClip8(bad, 1.0) == 0.0);
+
+            const math::Double2 p2 = AlgebraicSoftClip2(math::Double2::Of(bad, 0.5), 1.0);
+            const math::Double2 p4 = AlgebraicSoftClip4(math::Double2::Of(bad, 0.5), 1.0);
+            const math::Double2 p8 = AlgebraicSoftClip8(math::Double2::Of(bad, 0.5), 1.0);
+            CHECK(p2[0] == 0.0 && std::fabs(p2[1] - AlgebraicSoftClip2(0.5, 1.0)) < 1.0e-15);
+            CHECK(p4[0] == 0.0 && std::fabs(p4[1] - AlgebraicSoftClip4(0.5, 1.0)) < 1.0e-15);
+            CHECK(p8[0] == 0.0 && std::fabs(p8[1] - AlgebraicSoftClip8(0.5, 1.0)) < 1.0e-15);
+
+            CHECK(AlgebraicSoftClipAsym10(bad, 1.0, 1.0) == 0.0);
+            CHECK(AlgebraicSoftClipAsym10Share(bad, 1.0, 1.0) == 0.0);
+        }
+        CHECK(AlgebraicSoftClip2(0.5, dNan) == 0.0);
+        CHECK(AlgebraicSoftClip4(0.5, dNan) == 0.0);
+        CHECK(AlgebraicSoftClip8(0.5, dNan) == 0.0);
+        CHECK(AlgebraicSoftClip2(math::Double2::Splat(0.5), dNan)[0] == 0.0);
+        CHECK(AlgebraicSoftClip4(math::Double2::Splat(0.5), dNan)[0] == 0.0);
+        CHECK(AlgebraicSoftClip8(math::Double2::Splat(0.5), dNan)[0] == 0.0);
+
+        CubicRailAdaa2 rail;
+        rail.Prepare(48000.0);
+        const double rPos = rail.ProcessRaw(1.0e160);
+        const double rNeg = rail.ProcessRaw(-1.0e160);
+        const double rZero = rail.ProcessRaw(0.0);
+        CHECK(std::isfinite(rPos) && std::isfinite(rNeg) && std::isfinite(rZero));
+        CHECK(std::fabs(CubicRailAdaa2::FallingHalf(0.0, 1.0e160) - (1.0 / 3.0)) < 1.0e-12);
+        CHECK(std::fabs(CubicRailAdaa2::RisingHalf(-1.0e160, 1.0e160) - (1.0 / 6.0)) < 1.0e-12);
+        CHECK(std::isfinite(rail.Process(1.0e160, 10.0, 1.0, 1.0, 1.0, false)));
+        CHECK(std::isfinite(rail.Process(0.0, 10.0, 1.0, 1.0, 1.0, false)));
+    }
+}
+
 } // namespace
 
 int main()
@@ -403,5 +515,6 @@ int main()
     AdaaSuppressesAliasingAndMatchesPair();
     Adaa1AlgebraicCancellationFreeAndPairParity();
     SoftClipSuite();
+    AdaaShaperAndSoftClipAdversarial();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Waveshapers");
 }

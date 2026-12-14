@@ -156,6 +156,10 @@ struct ForceMomentBank
 
     Stereo Render(float force, float moment, ForceMomentTier tier = ForceMomentTier::Baseline) noexcept
     {
+        if (!math::IsFinite(force))
+            force = 0.0f;
+        if (!math::IsFinite(moment))
+            moment = 0.0f;
         const bool flushing = ++flushPhase >= flushPeriod;
         if (flushing)
             flushPhase = 0;
@@ -290,16 +294,15 @@ private:
         {
             // IEEE binary32 magnitude bits increase with finite positive value.
             // 0x0da24260 is exactly the float 1e-30 threshold; equality is
-            // retained. NaN/Inf magnitudes lie above it, while either zero sign
-            // flushes to +0.
+            // retained. Values below 1e-30, -0.0, NaN, and +-Inf flush to +0.
             static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559,
                           "body state flush requires IEEE binary32");
             const auto flush = [&] (Lanes& values, int index)
             {
                 const Mask bits = reinterpret_cast<Mask>(load(values, index));
                 const Mask magnitude = bits & 0x7fffffff;
-                const Mask tiny = magnitude < 0x0da24260;
-                store(values, index, reinterpret_cast<Vector>(bits & ~tiny));
+                const Mask keep = (magnitude >= 0x0da24260) & (magnitude < 0x7f800000);
+                store(values, index, reinterpret_cast<Vector>(bits & keep));
             };
             for (int index = 0; index < soundingCount; index += lanes)
             {
@@ -344,9 +347,9 @@ private:
         output.right = 2.0f * ((rightSum[0] + rightSum[1]) + (rightSum[2] + rightSum[3]));
         if (flushing)
         {
-            const auto flushed = [] (float value)
+            const auto flushed = [] (float value) noexcept
             {
-                return math::Abs(value) < 1.0e-30f ? 0.0f : value;
+                return math::IsFinite(value) ? math::FlushTiny(value, 1.0e-30f) : 0.0f;
             };
             for (int index = 0; index < soundingCount; ++index)
             {
@@ -622,8 +625,8 @@ private:
                 __builtin_memcpy(&raw, channel->data() + index, sizeof(raw));
                 const Mask8 bits = reinterpret_cast<Mask8>(raw);
                 const Mask8 magnitude = bits & 0x7fffffff;
-                const Mask8 tiny = magnitude < 0x0da24260;
-                const Vector8 cleared = reinterpret_cast<Vector8>(bits & ~tiny);
+                const Mask8 keep = (magnitude >= 0x0da24260) & (magnitude < 0x7f800000);
+                const Vector8 cleared = reinterpret_cast<Vector8>(bits & keep);
                 __builtin_memcpy(channel->data() + index, &cleared, sizeof(cleared));
             }
         }
@@ -635,8 +638,8 @@ private:
                 __builtin_memcpy(&raw, channel->data() + index, sizeof(raw));
                 const Mask4 bits = reinterpret_cast<Mask4>(raw);
                 const Mask4 magnitude = bits & 0x7fffffff;
-                const Mask4 tiny = magnitude < 0x0da24260;
-                const Vector4 cleared = reinterpret_cast<Vector4>(bits & ~tiny);
+                const Mask4 keep = (magnitude >= 0x0da24260) & (magnitude < 0x7f800000);
+                const Vector4 cleared = reinterpret_cast<Vector4>(bits & keep);
                 __builtin_memcpy(channel->data() + index, &cleared, sizeof(cleared));
             }
         }

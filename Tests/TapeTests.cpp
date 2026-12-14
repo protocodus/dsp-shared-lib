@@ -5732,6 +5732,13 @@ void CheckTapeBiquadShelfAdversarial()
 
 } // namespace
 
+namespace protocodus::dsp::tape {
+struct WowFlutterTestAccess
+{
+    static void AddOffset(WowFlutterAndAm& wf, std::size_t off) noexcept { wf.writeIdx += off; }
+};
+} // namespace protocodus::dsp::tape
+
 int main()
 {
     CheckAlignmentAndLayout();
@@ -5825,5 +5832,47 @@ int main()
     CheckDeckDocumentsT92();
     CheckVuBallisticsT93();
     CheckTapeBiquadShelfAdversarial();
+    // B4 regression: WowFlutterAndAm high-writeIdx (> 2^31) & wraparound + NaN/Inf resilience.
+    {
+        auto wf = std::make_unique<protocodus::dsp::tape::WowFlutterAndAm>();
+        auto wfHigh = std::make_unique<protocodus::dsp::tape::WowFlutterAndAm>();
+        wf->Prepare(48000.0, 0.25, 0x123456789abcdef0ull);
+        wfHigh->Prepare(48000.0, 0.25, 0x123456789abcdef0ull);
+        const double dNan = std::numeric_limits<double>::quiet_NaN();
+        const double dInf = std::numeric_limits<double>::infinity();
+
+        // Exercise multiple full buffer wraps (3 * 8192 samples) with smooth sine.
+        constexpr int kTotal = static_cast<int>(protocodus::dsp::tape::WowFlutterAndAm::kMaxDelaySamples) * 3 + 512;
+        double prev = 0.0;
+        for (int n = 0; n < kTotal; ++n)
+        {
+            const double x = 0.5 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * n / 48000.0);
+            const double y = wf->Process(x, 0.5, 0.5);
+            CHECK(std::isfinite(y));
+            if (n > 256)
+                CHECK(std::fabs(y - prev) < 0.25); // no wrap discontinuity at 8192/16384/24576
+            prev = y;
+        }
+        // Directly jump writeIdx past 2^31 and 2^33 to prove zero float-cast-overflow / signed overflow
+        // and exact equivalence with masked slot index.
+        *wfHigh = *wf;
+        for (std::size_t highBase : { std::size_t(1) << 31, (std::size_t(1) << 33) + 8192u })
+        {
+            protocodus::dsp::tape::WowFlutterTestAccess::AddOffset(*wfHigh, highBase);
+            for (int n = 0; n < 256; ++n)
+            {
+                const double x = 0.4 * std::cos(0.11 * n);
+                const double yRef = wf->Process(x, 0.6, 0.4);
+                const double yHi = wfHigh->Process(x, 0.6, 0.4);
+                CHECK(std::isfinite(yHi) && yHi == yRef);
+            }
+        }
+        // NaN / Inf inputs and delay queries never poison output.
+        CHECK(std::isfinite(wf->ReadHermite(dNan)));
+        CHECK(std::isfinite(wf->ReadHermite(dInf)));
+        CHECK(std::isfinite(wf->Process(dNan, dNan, dInf)));
+        for (int n = 0; n < 256; ++n)
+            CHECK(std::isfinite(wf->Process(0.25, 0.2, 0.2)));
+    }
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Tape");
 }

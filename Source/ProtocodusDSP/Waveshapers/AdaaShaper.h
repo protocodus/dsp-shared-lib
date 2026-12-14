@@ -302,15 +302,73 @@ struct DroopCompensator
 
     T Process(T x) noexcept
     {
-        y1 = x + kPole * (x - y1);
-        y2 = y1 + kPole * (y1 - y2);
-        return y2;
+        if constexpr (std::is_same<T, math::Double2>::value)
+        {
+            const bool fin0 = math::IsFinite(x[0]);
+            const bool fin1 = math::IsFinite(x[1]);
+            if (!fin0 || !fin1)
+            {
+                if (!fin0 && !fin1)
+                {
+                    Reset();
+                    return Zero();
+                }
+                const double x0 = fin0 ? x[0] : 0.0;
+                const double x1 = fin1 ? x[1] : 0.0;
+                if (!fin0)
+                {
+                    y1 = math::Double2::Of(0.0, y1[1]);
+                    y2 = math::Double2::Of(0.0, y2[1]);
+                }
+                else
+                {
+                    y1 = math::Double2::Of(y1[0], 0.0);
+                    y2 = math::Double2::Of(y2[0], 0.0);
+                }
+                const math::Double2 safeX = math::Double2::Of(x0, x1);
+                y1 = safeX + kPole * (safeX - y1);
+                y2 = y1 + kPole * (y1 - y2);
+                return math::Double2::Of(fin0 ? y2[0] : 0.0, fin1 ? y2[1] : 0.0);
+            }
+            y1 = x + kPole * (x - y1);
+            y2 = y1 + kPole * (y1 - y2);
+            if (!math::IsFinite(y2[0]) || !math::IsFinite(y2[1]))
+            {
+                if (!math::IsFinite(y2[0]))
+                {
+                    y1 = math::Double2::Of(0.0, y1[1]);
+                    y2 = math::Double2::Of(0.0, y2[1]);
+                }
+                if (!math::IsFinite(y2[1]))
+                {
+                    y1 = math::Double2::Of(y1[0], 0.0);
+                    y2 = math::Double2::Of(y2[0], 0.0);
+                }
+            }
+            return y2;
+        }
+        else
+        {
+            if (!math::IsFinite(x))
+            {
+                Reset();
+                return Zero();
+            }
+            y1 = x + kPole * (x - y1);
+            y2 = y1 + kPole * (y1 - y2);
+            if (!math::IsFinite(y2))
+            {
+                Reset();
+                return Zero();
+            }
+            return y2;
+        }
     }
 
     void Flush() noexcept
     {
-        y1 = math::FlushDenormal(y1);
-        y2 = math::FlushDenormal(y2);
+        y1 = math::FlushTiny(y1);
+        y2 = math::FlushTiny(y2);
     }
 
 private:
@@ -341,18 +399,34 @@ public:
     template <class Table>
     double Process(const Table& table, double x, double compensation = kDefaultCompensation) noexcept
     {
+        if (!math::IsFinite(x))
+        {
+            Reset(table, 0.0);
+            return 0.0;
+        }
+        const double comp = math::IsFinite(compensation) ? compensation : kDefaultCompensation;
         const double f = table.Integral(x);
         const double d = x - x1_;
         const double averaged = math::Abs(d) > tolerance_
                               ? (f - f1_) / d
                               : table.Value(0.5 * (x + x1_));
+        if (!math::IsFinite(f) || !math::IsFinite(averaged))
+        {
+            Reset(table, 0.0);
+            return 0.0;
+        }
         x1_ = x;
         f1_ = f;
-        y1_ = (1.0 + compensation) * averaged - compensation * y1_;
+        y1_ = (1.0 + comp) * averaged - comp * y1_;
+        if (!math::IsFinite(y1_))
+        {
+            Reset(table, 0.0);
+            return 0.0;
+        }
         return y1_;
     }
 
-    void Flush() noexcept { y1_ = math::FlushDenormal(y1_); }
+    void Flush() noexcept { y1_ = math::FlushTiny(y1_); }
 
 private:
     double x1_ = 0.0;
@@ -378,6 +452,33 @@ public:
     math::Double2 Process(const Table& table, math::Double2 x,
                           double compensation = Adaa1::kDefaultCompensation) noexcept
     {
+        const double comp = math::IsFinite(compensation) ? compensation : Adaa1::kDefaultCompensation;
+        const bool fin0 = math::IsFinite(x[0]);
+        const bool fin1 = math::IsFinite(x[1]);
+        if (!fin0 || !fin1)
+        {
+            if (!fin0 && !fin1)
+            {
+                Reset(table, 0.0);
+                return math::Double2::Splat(0.0);
+            }
+            const double f0 = table.Integral(0.0);
+            const double v0 = table.Value(0.0);
+            if (!fin0)
+            {
+                x1_ = math::Double2::Of(0.0, x1_[1]);
+                f1_ = math::Double2::Of(f0, f1_[1]);
+                y1_ = math::Double2::Of(v0, y1_[1]);
+            }
+            else
+            {
+                x1_ = math::Double2::Of(x1_[0], 0.0);
+                f1_ = math::Double2::Of(f1_[0], f0);
+                y1_ = math::Double2::Of(y1_[0], v0);
+            }
+            const math::Double2 out = Process(table, math::Double2::Of(fin0 ? x[0] : 0.0, fin1 ? x[1] : 0.0), comp);
+            return math::Double2::Of(fin0 ? out[0] : 0.0, fin1 ? out[1] : 0.0);
+        }
         const math::Double2 f = table.Integral(x);
         const math::Double2 d = x - x1_;
         const math::Double2 ad = math::Abs(d);
@@ -396,13 +497,25 @@ public:
                 ad[0] > tolerance_ ? (f[0] - f1_[0]) / d[0] : table.Value(0.5 * (x[0] + x1_[0])),
                 ad[1] > tolerance_ ? (f[1] - f1_[1]) / d[1] : table.Value(0.5 * (x[1] + x1_[1])));
         }
+        const math::Double2 nextY = (1.0 + comp) * averaged - comp * y1_;
+        const bool ok0 = math::IsFinite(f[0]) && math::IsFinite(nextY[0]);
+        const bool ok1 = math::IsFinite(f[1]) && math::IsFinite(nextY[1]);
+        if (!ok0 || !ok1)
+        {
+            const double f0 = table.Integral(0.0);
+            const double v0 = table.Value(0.0);
+            x1_ = math::Double2::Of(ok0 ? x[0] : 0.0, ok1 ? x[1] : 0.0);
+            f1_ = math::Double2::Of(ok0 ? f[0] : f0, ok1 ? f[1] : f0);
+            y1_ = math::Double2::Of(ok0 ? nextY[0] : v0, ok1 ? nextY[1] : v0);
+            return math::Double2::Of(ok0 ? nextY[0] : 0.0, ok1 ? nextY[1] : 0.0);
+        }
         x1_ = x;
         f1_ = f;
-        y1_ = (1.0 + compensation) * averaged - compensation * y1_;
+        y1_ = nextY;
         return y1_;
     }
 
-    void Flush() noexcept { y1_ = math::FlushDenormal(y1_); }
+    void Flush() noexcept { y1_ = math::FlushTiny(y1_); }
 
 private:
     math::Double2 x1_ = math::Double2::Splat(0.0);
@@ -609,6 +722,11 @@ public:
     template <class Table>
     double Process(const Table& table, double x, bool compensate = true) noexcept
     {
+        if (!math::IsFinite(x))
+        {
+            Reset(table, 0.0);
+            return 0.0;
+        }
         const auto cur = table.GetIntegrals(x);
         const double d = x - x1_;
         double rightHalf = 0.0;
@@ -626,6 +744,12 @@ public:
             nextLeft = 0.5 * table.Value(x - (1.0 / 3.0) * d);
         }
         const double averaged = leftHalf_ + rightHalf;
+        if (!math::IsFinite(cur.f1) || !math::IsFinite(cur.f2)
+            || !math::IsFinite(averaged) || !math::IsFinite(nextLeft))
+        {
+            Reset(table, 0.0);
+            return 0.0;
+        }
         leftHalf_ = nextLeft;
         x1_ = x;
         f1_ = cur.f1;
@@ -638,7 +762,7 @@ public:
     void Flush() noexcept
     {
         droop_.Flush();
-        leftHalf_ = math::FlushDenormal(leftHalf_);
+        leftHalf_ = math::FlushTiny(leftHalf_);
     }
 
 private:
@@ -670,6 +794,38 @@ public:
     template <class Table>
     math::Double2 Process(const Table& table, math::Double2 x, bool compensate = true) noexcept
     {
+        const bool fin0 = math::IsFinite(x[0]);
+        const bool fin1 = math::IsFinite(x[1]);
+        if (!fin0 || !fin1)
+        {
+            if (!fin0 && !fin1)
+            {
+                Reset(table, 0.0);
+                return math::Double2::Splat(0.0);
+            }
+            const auto init = table.GetIntegrals(0.0);
+            const double v0 = table.Value(0.0);
+            if (!fin0)
+            {
+                x1_ = math::Double2::Of(0.0, x1_[1]);
+                f1_ = math::Double2::Of(init.f1, f1_[1]);
+                f2_ = math::Double2::Of(init.f2, f2_[1]);
+                leftHalf_ = math::Double2::Of(0.5 * v0, leftHalf_[1]);
+                droop_.y1 = math::Double2::Of(v0, droop_.y1[1]);
+                droop_.y2 = math::Double2::Of(v0, droop_.y2[1]);
+            }
+            else
+            {
+                x1_ = math::Double2::Of(x1_[0], 0.0);
+                f1_ = math::Double2::Of(f1_[0], init.f1);
+                f2_ = math::Double2::Of(f2_[0], init.f2);
+                leftHalf_ = math::Double2::Of(leftHalf_[0], 0.5 * v0);
+                droop_.y1 = math::Double2::Of(droop_.y1[0], v0);
+                droop_.y2 = math::Double2::Of(droop_.y2[0], v0);
+            }
+            const math::Double2 out = Process(table, math::Double2::Of(fin0 ? x[0] : 0.0, fin1 ? x[1] : 0.0), compensate);
+            return math::Double2::Of(fin0 ? out[0] : 0.0, fin1 ? out[1] : 0.0);
+        }
         const auto cur = table.GetIntegrals(x);
         const math::Double2 d = x - x1_;
         const math::Double2 ad = math::Abs(d);
@@ -710,6 +866,32 @@ public:
             nextLeft = math::Double2::Of(nl[0], nl[1]);
         }
         const math::Double2 averaged = leftHalf_ + rightHalf;
+        const bool ok0 = math::IsFinite(cur.f1[0]) && math::IsFinite(cur.f2[0])
+                      && math::IsFinite(averaged[0]) && math::IsFinite(nextLeft[0]);
+        const bool ok1 = math::IsFinite(cur.f1[1]) && math::IsFinite(cur.f2[1])
+                      && math::IsFinite(averaged[1]) && math::IsFinite(nextLeft[1]);
+        if (!ok0 || !ok1)
+        {
+            const auto init = table.GetIntegrals(0.0);
+            const double v0 = table.Value(0.0);
+            leftHalf_ = math::Double2::Of(ok0 ? nextLeft[0] : 0.5 * v0, ok1 ? nextLeft[1] : 0.5 * v0);
+            x1_ = math::Double2::Of(ok0 ? x[0] : 0.0, ok1 ? x[1] : 0.0);
+            f1_ = math::Double2::Of(ok0 ? cur.f1[0] : init.f1, ok1 ? cur.f1[1] : init.f1);
+            f2_ = math::Double2::Of(ok0 ? cur.f2[0] : init.f2, ok1 ? cur.f2[1] : init.f2);
+            const math::Double2 safeAvg = math::Double2::Of(ok0 ? averaged[0] : 0.0, ok1 ? averaged[1] : 0.0);
+            if (!ok0)
+            {
+                droop_.y1 = math::Double2::Of(v0, droop_.y1[1]);
+                droop_.y2 = math::Double2::Of(v0, droop_.y2[1]);
+            }
+            if (!ok1)
+            {
+                droop_.y1 = math::Double2::Of(droop_.y1[0], v0);
+                droop_.y2 = math::Double2::Of(droop_.y2[0], v0);
+            }
+            const math::Double2 out = compensate ? droop_.Process(safeAvg) : safeAvg;
+            return math::Double2::Of(ok0 ? out[0] : 0.0, ok1 ? out[1] : 0.0);
+        }
         leftHalf_ = nextLeft;
         x1_ = x;
         f1_ = cur.f1;
@@ -722,7 +904,7 @@ public:
     void Flush() noexcept
     {
         droop_.Flush();
-        leftHalf_ = math::FlushDenormal(leftHalf_);
+        leftHalf_ = math::FlushTiny(leftHalf_);
     }
 
 private:

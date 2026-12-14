@@ -1646,27 +1646,21 @@ public:
     void FlushTiny() noexcept
     {
         for (double& low : lineLow_)
-            if (math::Abs(low) < 1.0e-20)
-                low = 0.0;
+            low = math::IsFinite(low) ? math::FlushTiny(low, 1.0e-20) : 0.0;
         for (auto& ap : absorptionPairs_)
             ap.Flush(1.0e-20);
         coherenceFilter_.Flush(1.0e-20);
-        if (math::Abs(earlyL_) < 1.0e-20)
-            earlyL_ = 0.0;
-        if (math::Abs(earlyR_) < 1.0e-20)
-            earlyR_ = 0.0;
-        if (math::Abs(late_) < 1.0e-20)
-            late_ = 0.0;
+        earlyL_ = math::IsFinite(earlyL_) ? math::FlushTiny(earlyL_, 1.0e-20) : 0.0;
+        earlyR_ = math::IsFinite(earlyR_) ? math::FlushTiny(earlyR_, 1.0e-20) : 0.0;
+        late_ = math::IsFinite(late_) ? math::FlushTiny(late_, 1.0e-20) : 0.0;
     }
 
     bool IsResting() const noexcept { return resting_; }
 
     void Process(double left, double right, double& roomLeft, double& roomRight) noexcept
     {
-        if (!math::IsFinite(left))
-            left = 0.0;
-        if (!math::IsFinite(right))
-            right = 0.0;
+        left = math::IsFinite(left) ? math::Clamp(left, -1.0e100, 1.0e100) : 0.0;
+        right = math::IsFinite(right) ? math::Clamp(right, -1.0e100, 1.0e100) : 0.0;
 
         if (widthRemaining_ > 0)
         {
@@ -1784,14 +1778,11 @@ public:
         earlyWrite_ = (earlyWrite_ + 1) & (kMaxEarly - 1);
         earlyL_ = reflectedL + earlyPole_ * (earlyL_ - reflectedL);
         earlyR_ = reflectedR + earlyPole_ * (earlyR_ - reflectedR);
-        if (math::Abs(earlyL_) < kSettled)
-            earlyL_ = 0.0;
-        if (math::Abs(earlyR_) < kSettled)
-            earlyR_ = 0.0;
+        earlyL_ = math::IsFinite(earlyL_) ? math::FlushTiny(earlyL_, kSettled) : 0.0;
+        earlyR_ = math::IsFinite(earlyR_) ? math::FlushTiny(earlyR_, kSettled) : 0.0;
 
         late_ = input + latePole_ * (late_ - input);
-        if (math::Abs(late_) < kSettled)
-            late_ = 0.0;
+        late_ = math::IsFinite(late_) ? math::FlushTiny(late_, kSettled) : 0.0;
         input = late_;
         const double dGain = config_.diffuserGain;
         for (Diffuser& d : diffusers_)
@@ -1877,10 +1868,13 @@ public:
 
 private:
     static constexpr double kSettled = 1.1754943508222875e-38; // FLT_MIN
+    static constexpr double kMaxDelayWrite = 1.0e18;
 
     static float Settled(double x) noexcept
     {
-        return math::Abs(x) < kSettled ? 0.0f : static_cast<float>(x);
+        if (!math::IsFinite(x) || !(math::Abs(x) >= kSettled))
+            return 0.0f;
+        return static_cast<float>(math::Clamp(x, -kMaxDelayWrite, kMaxDelayWrite));
     }
 
     void ApplyDecayCoefficients() noexcept

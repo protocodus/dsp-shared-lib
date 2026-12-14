@@ -123,7 +123,7 @@ public:
 
     double Process(double input) noexcept
     {
-        const double x = math::IsFinite(input) ? input : 0.0;
+        const double x = math::IsFinite(input) ? math::Clamp(input, -1.0e100, 1.0e100) : 0.0;
         if (resting_)
         {
             if (x == 0.0)
@@ -135,7 +135,7 @@ public:
         // Input driver: 140 Hz transformer HPF + 2.4 kHz bright-cap peak + coil saturation.
         const double bp = inLpf_.Low(inPeak_.Process(inHpf_.Process(x)));
         const double driveAmt = config_.drive;
-        const double sat = bp / (1.0 + driveAmt * (0.95 * math::Abs(bp) + 0.24 * bp));
+        const double sat = BoundDelayWrite(bp / (1.0 + driveAmt * (0.95 * math::Abs(bp) + 0.24 * bp)));
 
         // Parallel fast longitudinal HF metallic shimmer path (~11.7 ms * tankScale).
         const int longRead = (longWrite_ - longDelaySamples_) & (kMaxLongDelay - 1);
@@ -143,7 +143,7 @@ public:
             ? static_cast<double>(longBuffer_[static_cast<std::size_t>(longRead)])
             : 0.0;
         const double longFiltered = longHpf_.High(longDelayed);
-        longBuffer_[static_cast<std::size_t>(longWrite_)] = static_cast<float>(sat + 0.38 * longFiltered);
+        longBuffer_[static_cast<std::size_t>(longWrite_)] = static_cast<float>(BoundDelayWrite(sat + 0.38 * longFiltered));
         longWrite_ = (longWrite_ + 1) & (kMaxLongDelay - 1);
         longPrev_ = longFiltered;
 
@@ -159,7 +159,7 @@ public:
                 : 0.0;
 
             // Write new coil drive + end-bar coupled feedback into the spring loop.
-            sp.delay[static_cast<std::size_t>(sp.write)] = static_cast<float>(sat + sp.feedbackVal);
+            sp.delay[static_cast<std::size_t>(sp.write)] = static_cast<float>(BoundDelayWrite(sat + sp.feedbackVal));
             sp.write = (sp.write + 1) & (kMaxDelay - 1);
 
             // Sample-rate-invariant LF spring splash dispersion (4 1st-order allpasses).
@@ -200,7 +200,7 @@ public:
         const double tankMix = (0.40 * outs[0] - 0.35 * outs[1] + 0.37 * outs[2]) + config_.shimmer * longPrev_;
         const double wet = kOutputTrim * outLpf_.Process(outPeak_.Process(tankMix));
 
-        if (x == 0.0 && math::Abs(wet) < 1.0e-8 && math::Abs(longPrev_) < 1.0e-8)
+        if (x == 0.0 && !(math::Abs(wet) >= 1.0e-8) && !(math::Abs(longPrev_) >= 1.0e-8))
         {
             if (++quietFor_ >= sleepLimitSamples_)
                 Reset();
@@ -223,6 +223,12 @@ public:
 
 private:
     static constexpr double kOutputTrim = 1.65;
+    static constexpr double kMaxDelayWrite = 1.0e18;
+
+    static double BoundDelayWrite(double v) noexcept
+    {
+        return math::IsFinite(v) ? math::Clamp(v, -kMaxDelayWrite, kMaxDelayWrite) : 0.0;
+    }
 
     static SpringReverbConfig SanitizeConfig(const SpringReverbConfig& raw) noexcept
     {
