@@ -193,12 +193,15 @@ Reference guide for choosing, placing, and integrating the 146 headers across 24
 
 | When to choose | Header | Key symbols |
 |---|---|---|
+| Fast O(N log N) DCT-II/III (ortho & unscaled) and Princen-Bradley TDAC MDCT/IMDCT (Sine & KBD windows, O(1) `Reset()`) | `Spectral/Dct.h` | `DctNorm`, `Dct<T, Size>`, `MdctWindow`, `Mdct<T, BlockSize>` |
 | Fixed-size/runtime zero-alloc complex & real FFTs, `Double2` `RealPairFft`, WOLA windows, and DIF/DIT unordered convolution | `Spectral/Fft.h` | `ComplexFft<T, Size>`, `RealFft<T, Size>`, `RealPairFft<MaxSize>`, `BuildHannWindow`, `BuildSqrtHannWindow`, `BuildSkewedHannWindow` |
+| Generalized integer & non-integer-bin Goertzel single-frequency complex DTFT, magnitude, and power detector (scalar & `Double2`) | `Spectral/Goertzel.h` | `GoertzelDetector`, `GoertzelDetectorPair` |
 | Packed-stereo real-cepstrum minimum-phase causal FIR synthesizer with truncation tapers | `Spectral/MinPhaseCepstrum.h` | `MinPhaseCepstrum<MaxFftSize>` (`SynthesizeStereo`, `SynthesizeMono`) |
 | Fixed-capacity uniform partitioned overlap-save convolver | `Spectral/PartitionedConvolver.h` | `PartitionedConvolver<T, MaxBlockSize, MaxPartitions>` |
 | O(1)/bin prefix-sum variable-width ERB/log-frequency running mean & arithmetic/geometric spectral flatness (scalar + `Double2`) | `Spectral/PrefixAverage.h` | `ErbBandwidthHz`, `UniformBoxAverage`, `LogFrequencyAveragePlan<MaxBins>`, `BuildFlatnessPrefixes`, `EvaluateSpectralFlatness` |
 | Four-wide `Float4` SoA 128-point real FFT for batched 64-sample partitioned convolution | `Spectral/RealFft4.h` | `RealFft4`, `RealFft4::Spectrum` (`Forward`, `Inverse`, `MultiplyAccumulate`) |
 | Ring-buffered 2x/4x/8x COLA stereo WOLA STFT engine with unity/silent fast paths, O(1) `Reset()`, and sub-frame transient pre-echo guard | `Spectral/StereoWola.h` | `StereoWola<MaxFftSize>`, `StereoWola::HopFrame` |
+| Standard periodic/symmetric analysis & FIR window builders (Harris/Nuttall/FlatTop/Kaiser/Tukey) + `CoherentGain` & `EquivalentNoiseBandwidth` | `Spectral/Windows.h` | `WindowType`, `BuildWindow`, `BuildKaiserWindow`, `BuildTukeyWindow`, `CoherentGain`, `EquivalentNoiseBandwidth`, `ApplyWindow` |
 | Tabulated ADAA1/ADAA2 + cancellation-free `Adaa1Algebraic<T>` waveshaping with `r = 2 - sqrt(3)` allpass droop compensator (`double` + `Double2`) | `Waveshapers/AdaaShaper.h` | `AdaaTable<MaxSize>`, `DroopCompensator<T>`, `Adaa1`, `Adaa1Pair`, `Adaa2`, `Adaa2Pair`, `Adaa1Algebraic<T>` |
 | Generalized algebraic p-norm soft limiters (`p=2/4/8/asym10`), closed-form Beta-integral `CubicRailAdaa2`, and residual `Double2` ADAA1 + `(1.32, -0.32)` droop compensator | `Waveshapers/SoftClip.h` | `AlgebraicSoftClip`, `AlgebraicSoftClip2`/`4`/`8`, `AlgebraicSoftClipAsym10`, `CubicRailAdaa2`, `ResidualAdaa1Algebraic` |
 | Analytic PolyBLEP/PolyBLAMP, 3-tap `EdgeLevel`, 4-point Lagrange `PolyBlep4`, fixed-ring `SincStepBuffer`, and 64-bit `FixedPointSincStepBuffer` | `Oscillators/Blep.h` | `PolyBlep`, `PolyBlamp`, `EdgeLevel`, `PolyBlep4`, `SincStepBuffer<HalfWidth, Phases>`, `FixedPointSincStepBuffer` |

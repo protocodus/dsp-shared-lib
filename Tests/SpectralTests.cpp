@@ -5,12 +5,15 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Spectral/Dct.h"
 #include "ProtocodusDSP/Spectral/Fft.h"
+#include "ProtocodusDSP/Spectral/Goertzel.h"
 #include "ProtocodusDSP/Spectral/MinPhaseCepstrum.h"
 #include "ProtocodusDSP/Spectral/PartitionedConvolver.h"
 #include "ProtocodusDSP/Spectral/PrefixAverage.h"
 #include "ProtocodusDSP/Spectral/RealFft4.h"
 #include "ProtocodusDSP/Spectral/StereoWola.h"
+#include "ProtocodusDSP/Spectral/Windows.h"
 
 #include <array>
 #include <cmath>
@@ -941,6 +944,481 @@ void StereoWolaColaUnityPreEchoAndO1Reset()
     std::printf("Spectral: StereoWola, PrefixAverage, MinPhaseCepstrum & RealFft4 verified\n");
 }
 
+void WindowsMatchHarrisNuttallSidelobesAndMetrics()
+{
+    constexpr std::size_t kWinN = 256;
+    constexpr std::size_t kPadN = 4096; // 16x zero-padding for accurate sidelobe measurement
+    auto fft = std::make_unique<ComplexFft<double, kPadN>>();
+
+    auto measurePeakSidelobeDb = [&](const std::array<double, kWinN>& win, double mainLobeBins) {
+        std::array<double, kPadN> re {};
+        std::array<double, kPadN> im {};
+        for (std::size_t i = 0; i < kWinN; ++i)
+            re[i] = win[i];
+        fft->Forward(re.data(), im.data());
+        const double dcMag = std::hypot(re[0], im[0]);
+        CHECK(dcMag > 0.0);
+        const std::size_t startBin = static_cast<std::size_t>(std::ceil(mainLobeBins * (kPadN / kWinN)));
+        double maxSide = 0.0;
+        for (std::size_t k = startBin; k <= kPadN / 2; ++k)
+        {
+            const double mag = std::hypot(re[k], im[k]);
+            if (mag > maxSide)
+                maxSide = mag;
+        }
+        return 20.0 * std::log10(std::max(maxSide / dcMag, 1.0e-15));
+    };
+
+    // Symmetry check (symmetric mode: w[i] == w[N-1-i]; periodic mode: w[i] == w[N-i] for i >= 1).
+    const spectral::WindowType allTypes[] = {
+        spectral::WindowType::Rectangular,
+        spectral::WindowType::Bartlett,
+        spectral::WindowType::Hann,
+        spectral::WindowType::SqrtHann,
+        spectral::WindowType::Hamming,
+        spectral::WindowType::Blackman,
+        spectral::WindowType::BlackmanHarris4,
+        spectral::WindowType::BlackmanNuttall4,
+        spectral::WindowType::FlatTop,
+        spectral::WindowType::Kaiser,
+        spectral::WindowType::Tukey,
+    };
+    for (auto type : allTypes)
+    {
+        std::array<double, kWinN> sym {};
+        const double symSum = spectral::BuildWindow(type, sym.data(), kWinN, false);
+        CHECK(std::isfinite(symSum));
+        double checkSum = 0.0;
+        for (std::size_t i = 0; i < kWinN; ++i)
+        {
+            CHECK(std::isfinite(sym[i]));
+            checkSum += sym[i];
+            CHECK(std::fabs(sym[i] - sym[kWinN - 1 - i]) < 1.0e-13);
+        }
+        CHECK(std::fabs(checkSum - symSum) < 1.0e-12);
+
+        std::array<double, kWinN> per {};
+        const double perSum = spectral::BuildWindow(type, per.data(), kWinN, true);
+        CHECK(std::isfinite(perSum));
+        for (std::size_t i = 1; i < kWinN; ++i)
+            CHECK(std::fabs(per[i] - per[kWinN - i]) < 1.0e-13);
+    }
+
+    // Coherent gain, ENBW, and sidelobe checks against Harris (1978) / Nuttall (1981) / Heinzel (2002).
+    std::array<double, kWinN> w {};
+
+    spectral::BuildWindow(spectral::WindowType::Rectangular, w.data(), kWinN, true);
+    CHECK(std::fabs(spectral::CoherentGain(w.data(), kWinN) - 1.0) < 1.0e-12);
+    CHECK(std::fabs(spectral::EquivalentNoiseBandwidth(w.data(), kWinN) - 1.0) < 1.0e-12);
+
+    spectral::BuildWindow(spectral::WindowType::Bartlett, w.data(), kWinN, true);
+    CHECK(std::fabs(spectral::CoherentGain(w.data(), kWinN) - 0.5) < 1.0e-12);
+    CHECK(std::fabs(spectral::EquivalentNoiseBandwidth(w.data(), kWinN) - (4.0 / 3.0)) < 1.0e-3);
+
+    spectral::BuildWindow(spectral::WindowType::Hann, w.data(), kWinN, true);
+    CHECK(std::fabs(spectral::CoherentGain(w.data(), kWinN) - 0.5) < 1.0e-12);
+    CHECK(std::fabs(spectral::EquivalentNoiseBandwidth(w.data(), kWinN) - 1.5) < 1.0e-12);
+    CHECK(measurePeakSidelobeDb(w, 2.0) < -31.0);
+
+    spectral::BuildWindow(spectral::WindowType::SqrtHann, w.data(), kWinN, true);
+    CHECK(std::fabs(spectral::CoherentGain(w.data(), kWinN) - (2.0 / math::kPi)) < 1.0e-4);
+    CHECK(std::fabs(spectral::EquivalentNoiseBandwidth(w.data(), kWinN) - (math::kPi * math::kPi / 8.0)) < 1.0e-3);
+
+    spectral::BuildWindow(spectral::WindowType::Hamming, w.data(), kWinN, true);
+    CHECK(std::fabs(spectral::CoherentGain(w.data(), kWinN) - 0.54) < 1.0e-12);
+    CHECK(std::fabs(spectral::EquivalentNoiseBandwidth(w.data(), kWinN) - 1.3628257887517147) < 1.0e-10);
+    CHECK(measurePeakSidelobeDb(w, 2.0) < -42.0);
+
+    spectral::BuildWindow(spectral::WindowType::Blackman, w.data(), kWinN, true);
+    CHECK(std::fabs(spectral::CoherentGain(w.data(), kWinN) - 0.42) < 1.0e-12);
+    CHECK(std::fabs(spectral::EquivalentNoiseBandwidth(w.data(), kWinN) - 1.7267573696145125) < 1.0e-10);
+    CHECK(measurePeakSidelobeDb(w, 3.0) < -57.0);
+
+    spectral::BuildWindow(spectral::WindowType::BlackmanHarris4, w.data(), kWinN, true);
+    CHECK(std::fabs(spectral::CoherentGain(w.data(), kWinN) - 0.35875) < 1.0e-12);
+    CHECK(std::fabs(spectral::EquivalentNoiseBandwidth(w.data(), kWinN) - 2.0043529329172295) < 1.0e-8);
+    CHECK(measurePeakSidelobeDb(w, 4.0) < -91.0);
+
+    spectral::BuildWindow(spectral::WindowType::BlackmanNuttall4, w.data(), kWinN, true);
+    CHECK(std::fabs(spectral::CoherentGain(w.data(), kWinN) - 0.3635819) < 1.0e-12);
+    // Exact ENBW = (a0^2 + 0.5*(a1^2 + a2^2 + a3^2)) / a0^2 = 1.9761092851647788.
+    CHECK(std::fabs(spectral::EquivalentNoiseBandwidth(w.data(), kWinN) - 1.9761092851647788) < 1.0e-10);
+    CHECK(measurePeakSidelobeDb(w, 4.0) < -97.0);
+
+    // FlatTop: verify -93 dB sidelobes AND < 0.015 dB amplitude calibration across fractional bin offset.
+    spectral::BuildWindow(spectral::WindowType::FlatTop, w.data(), kWinN, true);
+    const double ftCg = spectral::CoherentGain(w.data(), kWinN);
+    CHECK(std::fabs(ftCg - 0.21557895) < 1.0e-10);
+    CHECK(std::fabs(spectral::EquivalentNoiseBandwidth(w.data(), kWinN) - 3.770241) < 1.0e-4);
+    CHECK(measurePeakSidelobeDb(w, 5.0) < -92.0);
+    {
+        auto toneFft = std::make_unique<ComplexFft<double, kWinN>>();
+        std::array<double, kWinN> re {};
+        std::array<double, kWinN> im {};
+        constexpr double kAmp = 1.75;
+        constexpr double kFracBin = 24.5; // worst-case half-bin scalloping
+        for (std::size_t n = 0; n < kWinN; ++n)
+            re[n] = kAmp * std::cos(kTwoPi * kFracBin * static_cast<double>(n) / static_cast<double>(kWinN)) * w[n];
+        toneFft->Forward(re.data(), im.data());
+        const double peakBin = std::max(std::hypot(re[24], im[24]), std::hypot(re[25], im[25]));
+        const double estAmp = 2.0 * peakBin / (static_cast<double>(kWinN) * ftCg);
+        const double errDb = std::fabs(20.0 * std::log10(estAmp / kAmp));
+        CHECK(errDb < 0.015);
+    }
+
+    // Kaiser: beta=0 -> Rectangular; beta=14 -> deep sidelobes < -105 dB; non-finite/huge beta stays finite.
+    spectral::BuildKaiserWindow(w.data(), kWinN, 0.0, false);
+    for (double v : w)
+        CHECK(std::fabs(v - 1.0) < 1.0e-14);
+    spectral::BuildKaiserWindow(w.data(), kWinN, 14.0, true);
+    CHECK(measurePeakSidelobeDb(w, 5.5) < -105.0);
+    spectral::BuildKaiserWindow(w.data(), kWinN, std::numeric_limits<double>::quiet_NaN(), true);
+    for (double v : w)
+        CHECK(std::isfinite(v));
+    spectral::BuildKaiserWindow(w.data(), kWinN, 1.0e6, true);
+    for (double v : w)
+        CHECK(std::isfinite(v));
+
+    // Tukey: alpha=0 -> Rectangular, alpha=1 -> Hann, alpha=0.5 flat plateau == 1.0.
+    std::array<double, kWinN> hannRef {};
+    spectral::BuildWindow(spectral::WindowType::Hann, hannRef.data(), kWinN, false);
+    spectral::BuildTukeyWindow(w.data(), kWinN, 1.0, false);
+    for (std::size_t i = 0; i < kWinN; ++i)
+        CHECK(std::fabs(w[i] - hannRef[i]) < 1.0e-14);
+    spectral::BuildTukeyWindow(w.data(), kWinN, 0.0, false);
+    for (double v : w)
+        CHECK(std::fabs(v - 1.0) < 1.0e-14);
+    spectral::BuildTukeyWindow(w.data(), kWinN, 0.5, false);
+    for (std::size_t i = kWinN / 3; i < (2 * kWinN) / 3; ++i)
+        CHECK(std::fabs(w[i] - 1.0) < 1.0e-14);
+
+    // ApplyWindow aliasing safety & edge cases (size 0/1, NaN in metrics).
+    std::array<double, kWinN> buf {};
+    for (std::size_t i = 0; i < kWinN; ++i)
+        buf[i] = 2.0;
+    spectral::ApplyWindow(buf.data(), w.data(), buf.data(), kWinN);
+    for (std::size_t i = 0; i < kWinN; ++i)
+        CHECK(std::fabs(buf[i] - 2.0 * w[i]) < 1.0e-14);
+
+    double single = -1.0;
+    CHECK(spectral::BuildWindow(spectral::WindowType::BlackmanHarris4, &single, 1, false) == 1.0);
+    CHECK(single == 1.0);
+    CHECK(spectral::BuildWindow<double>(spectral::WindowType::Hann, nullptr, 16) == 0.0);
+    const double nanBuf[2] = {std::numeric_limits<double>::quiet_NaN(), 1.0};
+    CHECK(std::isfinite(spectral::CoherentGain(nanBuf, 2)));
+    CHECK(std::isfinite(spectral::EquivalentNoiseBandwidth(nanBuf, 2)));
+
+    std::printf("Spectral: Windows (11 types, sidelobes, CG/ENBW) verified\n");
+}
+
+void GoertzelMatchesDirectDtftIntegerAndFractionalBins()
+{
+    auto directDtft = [](const std::vector<double>& x, double normFreq) {
+        std::complex<double> acc(0.0, 0.0);
+        for (std::size_t n = 0; n < x.size(); ++n)
+        {
+            const double angle = -kTwoPi * normFreq * static_cast<double>(n);
+            acc += x[n] * std::polar(1.0, angle);
+        }
+        return acc;
+    };
+
+    // 1. Test integer bin, non-integer fractional bin, low-freq near DC, and near-Nyquist
+    // across odd and even lengths and 8 kHz / 48 kHz / 192 kHz sample rates.
+    struct Case
+    {
+        double sampleRate;
+        double targetHz;
+        std::size_t count;
+    };
+    const Case cases[] = {
+        {48000.0, 48000.0 * 13.0 / 256.0, 256},  // exact integer bin
+        {48000.0, 48000.0 * 13.37 / 257.0, 257}, // fractional bin, odd length
+        {8000.0, 697.0, 205},                    // DTMF fractional bin at 8 kHz
+        {192000.0, 12.5, 4096},                  // very low normalized freq (checks cancellation)
+        {192000.0, 192000.0 * 0.495, 64},        // near Nyquist
+        {48000.0, 1000.0, 1},                    // single sample
+    };
+
+    spectral::GoertzelDetector det;
+    for (const auto& c : cases)
+    {
+        std::vector<double> x(c.count);
+        for (std::size_t n = 0; n < c.count; ++n)
+        {
+            const double t = static_cast<double>(n);
+            x[n] = 0.7 * std::cos(kTwoPi * (c.targetHz / c.sampleRate) * t + 0.35) +
+                   0.3 * std::sin(0.41 * t) - 0.15 * std::cos(1.23 * t);
+        }
+
+        // Verify SetTargetFrequency BEFORE Prepare(sampleRate) works identically.
+        det.SetTargetFrequency(c.targetHz);
+        det.Prepare(c.sampleRate);
+        det.ProcessBlock(x.data(), x.size());
+
+        const math::Complex got = det.Result();
+        const std::complex<double> ref = directDtft(x, c.targetHz / c.sampleRate);
+        const double scale = std::max(1.0, std::abs(ref));
+        CHECK(std::fabs(got.re - ref.real()) < 1.0e-12 * scale);
+        CHECK(std::fabs(got.im - ref.imag()) < 1.0e-12 * scale);
+        CHECK(std::fabs(det.Magnitude() - std::abs(ref)) < 1.0e-12 * scale);
+        CHECK(std::fabs(det.Power() - std::norm(ref)) < 1.0e-11 * scale * scale);
+        CHECK(std::fabs(det.NormalizedMagnitude() - std::abs(ref) / static_cast<double>(c.count)) < 1.0e-12 * scale);
+    }
+
+    // 2. GoertzelDetectorPair (Double2) matches two independent scalar detectors on
+    // both dual-frequency mono and 2-channel stereo inputs.
+    constexpr std::size_t kLen = 512;
+    std::vector<double> mono(kLen);
+    std::vector<math::Double2> stereo(kLen);
+    for (std::size_t n = 0; n < kLen; ++n)
+    {
+        const double t = static_cast<double>(n);
+        mono[n] = 0.6 * std::sin(kTwoPi * 697.0 * t / 48000.0) + 0.5 * std::cos(kTwoPi * 1209.0 * t / 48000.0);
+        stereo[n] = math::Double2::Of(mono[n], 0.8 * std::sin(kTwoPi * 1209.0 * t / 48000.0 + 0.9));
+    }
+
+    spectral::GoertzelDetectorPair pair;
+    pair.SetTargetFrequencies(697.0, 1209.0);
+    pair.Prepare(48000.0);
+    pair.ProcessBlock(mono.data(), kLen);
+
+    const std::complex<double> ref0 = directDtft(mono, 697.0 / 48000.0);
+    const std::complex<double> ref1 = directDtft(mono, 1209.0 / 48000.0);
+    math::Complex p0, p1;
+    pair.ResultPair(p0, p1);
+    CHECK(std::fabs(p0.re - ref0.real()) < 1.0e-10 * std::abs(ref0));
+    CHECK(std::fabs(p0.im - ref0.imag()) < 1.0e-10 * std::abs(ref0));
+    CHECK(std::fabs(p1.re - ref1.real()) < 1.0e-10 * std::abs(ref1));
+    CHECK(std::fabs(p1.im - ref1.imag()) < 1.0e-10 * std::abs(ref1));
+
+    // Stereo 2-channel check
+    pair.Reset();
+    pair.ProcessBlock(stereo.data(), kLen);
+    std::vector<double> ch1(kLen);
+    for (std::size_t n = 0; n < kLen; ++n)
+        ch1[n] = stereo[n][1];
+    const std::complex<double> refStereo1 = directDtft(ch1, 1209.0 / 48000.0);
+    CHECK(std::fabs(pair.Result(1).re - refStereo1.real()) < 1.0e-10 * std::abs(refStereo1));
+    CHECK(std::fabs(pair.Result(1).im - refStereo1.imag()) < 1.0e-10 * std::abs(refStereo1));
+
+    // Dual-frequency lane parity (one lane near DC, one lane near Nyquist -> tests mixed sigma signs).
+    spectral::GoertzelDetectorPair mixedPair;
+    mixedPair.Prepare(192000.0, 12.5, 192000.0 * 0.495);
+    mixedPair.ProcessBlock(mono.data(), kLen);
+    const std::complex<double> refLow = directDtft(mono, 12.5 / 192000.0);
+    const std::complex<double> refHigh = directDtft(mono, 0.495);
+    CHECK(std::fabs(mixedPair.Result(0).re - refLow.real()) < 1.0e-12 * std::max(1.0, std::abs(refLow)));
+    CHECK(std::fabs(mixedPair.Result(0).im - refLow.imag()) < 1.0e-12 * std::max(1.0, std::abs(refLow)));
+    CHECK(std::fabs(mixedPair.Result(1).re - refHigh.real()) < 1.0e-12 * std::max(1.0, std::abs(refHigh)));
+    CHECK(std::fabs(mixedPair.Result(1).im - refHigh.imag()) < 1.0e-12 * std::max(1.0, std::abs(refHigh)));
+
+    // 3. Adversarial: NaN / Inf / +36 dBFS / 1e20f / bad sample rates + O(1) Reset() equivalence.
+    spectral::GoertzelDetector dirty;
+    dirty.Prepare(0.0, std::numeric_limits<double>::quiet_NaN());
+    dirty.ProcessSample(std::numeric_limits<double>::quiet_NaN());
+    dirty.ProcessSample(std::numeric_limits<double>::infinity());
+    dirty.ProcessSample(-std::numeric_limits<double>::infinity());
+    dirty.ProcessSample(1.0e20);
+    CHECK(math::IsFinite(dirty.Result()));
+    CHECK(std::isfinite(dirty.Power()));
+
+    dirty.Prepare(48000.0, 1000.0);
+    dirty.ProcessSample(std::numeric_limits<double>::quiet_NaN());
+    dirty.ProcessSample(64.0); // +36 dBFS
+    dirty.Reset();
+    CHECK(dirty.IsSilent());
+    CHECK(dirty.SampleCount() == 0);
+
+    spectral::GoertzelDetector fresh;
+    fresh.Prepare(48000.0, 1000.0);
+    dirty.ProcessBlock(mono.data(), kLen);
+    fresh.ProcessBlock(mono.data(), kLen);
+    CHECK(dirty.Result() == fresh.Result());
+
+    pair.ProcessSample(math::Double2::Of(std::numeric_limits<double>::quiet_NaN(),
+                                         std::numeric_limits<double>::infinity()));
+    CHECK(math::IsFinite(pair.Result(0)) && math::IsFinite(pair.Result(1)));
+    pair.Reset();
+    CHECK(pair.IsSilent());
+
+    std::printf("Spectral: GoertzelDetector & GoertzelDetectorPair verified\n");
+}
+
+template <typename T, std::size_t Size>
+void DctMatchesDirectMatrixAndRoundTrips(double tolerance)
+{
+    auto dct = std::make_unique<spectral::Dct<T, Size>>();
+    std::array<T, Size> input {};
+    for (std::size_t n = 0; n < Size; ++n)
+    {
+        const double t = static_cast<double>(n);
+        input[n] = static_cast<T>(0.65 * std::sin(0.29 * t) - 0.35 * std::cos(0.73 * t) + 0.2 * std::sin(1.41 * t));
+    }
+
+    // Independent O(N^2) direct DCT-II & DCT-III reference.
+    std::array<double, Size> refUnscaled {};
+    std::array<double, Size> refOrtho {};
+    const double nD = static_cast<double>(Size);
+    for (std::size_t k = 0; k < Size; ++k)
+    {
+        double sum = 0.0;
+        for (std::size_t n = 0; n < Size; ++n)
+        {
+            const double angle = math::kPi * (2.0 * static_cast<double>(n) + 1.0) * static_cast<double>(k) / (2.0 * nD);
+            sum += static_cast<double>(input[n]) * std::cos(angle);
+        }
+        refUnscaled[k] = sum;
+        const double alpha = (k == 0) ? std::sqrt(1.0 / nD) : std::sqrt(2.0 / nD);
+        refOrtho[k] = alpha * sum;
+    }
+
+    // 1. Unscaled forward + inverse roundtrip (including in-place aliasing).
+    std::array<T, Size> coeffs = input;
+    dct->Forward(coeffs.data(), coeffs.data(), spectral::DctNorm::Unscaled);
+    for (std::size_t k = 0; k < Size; ++k)
+        CHECK(std::fabs(static_cast<double>(coeffs[k]) - refUnscaled[k]) < tolerance * nD);
+
+    std::array<T, Size> back = coeffs;
+    dct->Inverse(back.data(), back.data(), spectral::DctNorm::Unscaled);
+    for (std::size_t n = 0; n < Size; ++n)
+        CHECK(std::fabs(static_cast<double>(back[n]) - static_cast<double>(input[n])) < tolerance);
+
+    // 2. Orthonormal forward + Parseval energy + inverse roundtrip.
+    dct->Forward(input.data(), coeffs.data(), spectral::DctNorm::Ortho);
+    double timeE = 0.0;
+    double dctE = 0.0;
+    for (std::size_t k = 0; k < Size; ++k)
+    {
+        CHECK(std::fabs(static_cast<double>(coeffs[k]) - refOrtho[k]) < tolerance * std::sqrt(nD));
+        timeE += static_cast<double>(input[k]) * static_cast<double>(input[k]);
+        dctE += static_cast<double>(coeffs[k]) * static_cast<double>(coeffs[k]);
+    }
+    CHECK(std::fabs(dctE - timeE) < tolerance * nD);
+
+    dct->Inverse(coeffs.data(), back.data(), spectral::DctNorm::Ortho);
+    for (std::size_t n = 0; n < Size; ++n)
+        CHECK(std::fabs(static_cast<double>(back[n]) - static_cast<double>(input[n])) < tolerance);
+
+    // 3. NaN / Inf sanitization stays finite.
+    std::array<T, Size> nanIn {};
+    nanIn.fill(std::numeric_limits<T>::quiet_NaN());
+    nanIn[0] = std::numeric_limits<T>::infinity();
+    std::array<T, Size> nanOut {};
+    dct->Forward(nanIn.data(), nanOut.data());
+    for (T v : nanOut)
+        CHECK(std::isfinite(static_cast<double>(v)));
+    dct->Inverse(nanIn.data(), nanOut.data());
+    for (T v : nanOut)
+        CHECK(std::isfinite(static_cast<double>(v)));
+}
+
+template <typename T, std::size_t BlockSize>
+void MdctMatchesDirectMatrixAndTdacPerfectReconstruction(double tolerance)
+{
+    constexpr std::size_t kHop = BlockSize / 2;
+    auto mdct = std::make_unique<spectral::Mdct<T, BlockSize>>();
+
+    for (auto winType : {spectral::MdctWindow::Sine, spectral::MdctWindow::Kbd})
+    {
+        mdct->Prepare(winType, 4.0);
+
+        // 1. Verify Princen-Bradley window conditions: symmetry + w[n]^2 + w[n+M]^2 == 1.
+        const T* w = mdct->Window();
+        for (std::size_t n = 0; n < kHop; ++n)
+        {
+            CHECK(std::fabs(static_cast<double>(w[n]) - static_cast<double>(w[BlockSize - 1 - n])) < tolerance);
+            const double pSum = static_cast<double>(w[n]) * static_cast<double>(w[n]) +
+                                static_cast<double>(w[n + kHop]) * static_cast<double>(w[n + kHop]);
+            CHECK(std::fabs(pSum - 1.0) < tolerance);
+        }
+
+        // 2. Verify block Forward & Inverse against independent O(N^2) direct cosine matrix.
+        std::array<T, BlockSize> frame {};
+        for (std::size_t n = 0; n < BlockSize; ++n)
+            frame[n] = static_cast<T>(0.7 * std::sin(0.21 * static_cast<double>(n)) +
+                                      0.3 * std::cos(0.83 * static_cast<double>(n)));
+
+        std::array<T, kHop> spec {};
+        mdct->Forward(frame.data(), spec.data(), true);
+
+        const double mD = static_cast<double>(kHop);
+        for (std::size_t k = 0; k < kHop; ++k)
+        {
+            double ref = 0.0;
+            for (std::size_t n = 0; n < BlockSize; ++n)
+            {
+                const double angle = (math::kPi / mD) * (static_cast<double>(n) + 0.5 + 0.5 * mD) *
+                                     (static_cast<double>(k) + 0.5);
+                ref += static_cast<double>(frame[n]) * static_cast<double>(w[n]) * std::cos(angle);
+            }
+            CHECK(std::fabs(static_cast<double>(spec[k]) - ref) < tolerance * mD);
+        }
+
+        std::array<T, BlockSize> imdctOut {};
+        mdct->Inverse(spec.data(), imdctOut.data(), false);
+        for (std::size_t n = 0; n < BlockSize; ++n)
+        {
+            double ref = 0.0;
+            for (std::size_t k = 0; k < kHop; ++k)
+            {
+                const double angle = (math::kPi / mD) * (static_cast<double>(n) + 0.5 + 0.5 * mD) *
+                                     (static_cast<double>(k) + 0.5);
+                ref += static_cast<double>(spec[k]) * std::cos(angle);
+            }
+            ref *= (2.0 / mD);
+            CHECK(std::fabs(static_cast<double>(imdctOut[n]) - ref) < tolerance * mD);
+        }
+
+        // 3. Verify exact streaming TDAC perfect reconstruction across 12 consecutive hops.
+        constexpr std::size_t kHops = 12;
+        constexpr std::size_t kTotal = kHops * kHop;
+        std::vector<T> signal(kTotal);
+        for (std::size_t n = 0; n < kTotal; ++n)
+        {
+            const double t = static_cast<double>(n);
+            signal[n] = static_cast<T>(0.55 * std::sin(0.13 * t) + 0.35 * std::cos(0.47 * t) -
+                                       0.2 * std::sin(1.11 * t));
+        }
+
+        auto runStream = [&](spectral::Mdct<T, BlockSize>& m) {
+            std::vector<T> reconstructed(kTotal, T(0));
+            std::array<T, kHop> bins {};
+            for (std::size_t h = 0; h < kHops; ++h)
+            {
+                m.ForwardHop(signal.data() + h * kHop, bins.data());
+                m.InverseHop(bins.data(), reconstructed.data() + h * kHop);
+            }
+            return reconstructed;
+        };
+
+        const auto recon = runStream(*mdct);
+        const std::size_t latency = mdct->LatencySamples();
+        CHECK(latency == kHop);
+        for (std::size_t n = latency; n < kTotal; ++n)
+            CHECK(std::fabs(static_cast<double>(recon[n]) - static_cast<double>(signal[n - latency])) < tolerance);
+
+        // 4. NaN / +Inf / 1e20 injection followed by O(1) Reset() matches fresh instance bit-for-bit.
+        std::array<T, kHop> poison {};
+        poison.fill(std::numeric_limits<T>::quiet_NaN());
+        poison[0] = std::numeric_limits<T>::infinity();
+        std::array<T, kHop> poisonBins {};
+        std::array<T, kHop> poisonOut {};
+        mdct->ForwardHop(poison.data(), poisonBins.data());
+        mdct->InverseHop(poisonBins.data(), poisonOut.data());
+        for (T v : poisonOut)
+            CHECK(std::isfinite(static_cast<double>(v)));
+
+        mdct->Reset();
+        const auto afterReset = runStream(*mdct);
+        auto fresh = std::make_unique<spectral::Mdct<T, BlockSize>>();
+        fresh->Prepare(winType, 4.0);
+        const auto fromFresh = runStream(*fresh);
+        for (std::size_t n = 0; n < kTotal; ++n)
+            CHECK(afterReset[n] == fromFresh[n]);
+    }
+}
+
 } // namespace
 
 int main()
@@ -965,6 +1443,16 @@ int main()
     PrefixAverageAndFlatnessMatchDirectReference();
     MinPhaseCepstrumMatchesMagnitudeAndBeatsLinearPhaseGroupDelay();
     StereoWolaColaUnityPreEchoAndO1Reset();
+
+    WindowsMatchHarrisNuttallSidelobesAndMetrics();
+    GoertzelMatchesDirectDtftIntegerAndFractionalBins();
+    DctMatchesDirectMatrixAndRoundTrips<float, 64>(5.0e-5);
+    DctMatchesDirectMatrixAndRoundTrips<double, 64>(1.0e-12);
+    DctMatchesDirectMatrixAndRoundTrips<double, 256>(1.0e-12);
+    MdctMatchesDirectMatrixAndTdacPerfectReconstruction<float, 128>(5.0e-5);
+    MdctMatchesDirectMatrixAndTdacPerfectReconstruction<double, 64>(1.0e-12);
+    MdctMatchesDirectMatrixAndTdacPerfectReconstruction<double, 256>(1.0e-12);
+    std::printf("Spectral: Dct & Mdct (TDAC Sine/KBD) verified\n");
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Spectral");
 }
