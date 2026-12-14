@@ -11,6 +11,7 @@
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Filters/Crossover.h"
 #include "ProtocodusDSP/Filters/DelayLine.h"
+#include "ProtocodusDSP/Filters/FirDesign.h"
 #include "ProtocodusDSP/Filters/FixedDerivative.h"
 #include "ProtocodusDSP/Filters/FretFriction.h"
 #include "ProtocodusDSP/Filters/HannSincDesign.h"
@@ -41,6 +42,7 @@
 #include "ProtocodusDSP/Filters/WaveguideSplit.h"
 #include "ProtocodusDSP/Filters/WaveguideStorage.h"
 #include "ProtocodusDSP/Filters/WaveguideTap.h"
+#include "ProtocodusDSP/Filters/ZeroPhaseIir.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Random.h"
 
@@ -6643,6 +6645,616 @@ int main()
             mm.ProcessBlock(b64.data(), b64.data(), b64.size());
             mm.ProcessBlock(b4096.data(), b4096.data(), b4096.size());
             CHECK(std::isfinite(b1[0]) && std::isfinite(b64[63]) && std::isfinite(b4096[4095]));
+        }
+    }
+
+    // =========================================================================
+    // FirDesign.h: windowed-sinc FIR designers, Kaiser helpers, SymmetricFir,
+    // and SymmetricFirPair (Double2)
+    // =========================================================================
+    {
+        auto dftAt = [](const double* h, std::size_t n, double freqHz, double fs) -> std::complex<double> {
+            const double omega = 2.0 * kPi * (freqHz / fs);
+            std::complex<double> acc(0.0, 0.0);
+            for (std::size_t k = 0; k < n; ++k)
+                acc += h[k] * std::polar(1.0, -omega * static_cast<double>(k));
+            return acc;
+        };
+
+        // 1. Self-contained windows: exact symmetry and boundary properties.
+        {
+            const filters::FirWindow windows[] = {
+                filters::FirWindow::Hann,
+                filters::FirWindow::Hamming,
+                filters::FirWindow::Blackman,
+                filters::FirWindow::BlackmanHarris4,
+                filters::FirWindow::BlackmanNuttall4,
+                filters::FirWindow::Kaiser,
+            };
+            for (const auto w : windows)
+            {
+                CHECK(filters::EvaluateFirWindow(w, 0, 1, 8.0) == 1.0);
+                CHECK(filters::EvaluateFirWindow(w, 5, 5, 8.0) == 0.0);
+                for (std::size_t n : { std::size_t(16), std::size_t(31), std::size_t(65) })
+                {
+                    for (std::size_t i = 0; i < n; ++i)
+                    {
+                        const double a = filters::EvaluateFirWindow(w, i, n, 8.5);
+                        const double b = filters::EvaluateFirWindow(w, n - 1u - i, n, 8.5);
+                        CHECK(std::isfinite(a));
+                        CHECK(a == b);
+                    }
+                    if ((n & 1u) != 0u)
+                    {
+                        const double mid = filters::EvaluateFirWindow(w, n / 2u, n, 8.5);
+                        CHECK(std::fabs(mid - 1.0) < 1.0e-6);
+                    }
+                }
+            }
+            // Kaiser non-finite / negative beta degrades cleanly to rectangular 1.0.
+            CHECK(filters::EvaluateFirWindow(filters::FirWindow::Kaiser, 3, 17, -2.0) == 1.0);
+            CHECK(filters::EvaluateFirWindow(filters::FirWindow::Kaiser, 3, 17, std::numeric_limits<double>::quiet_NaN()) == 1.0);
+            CHECK(std::isfinite(filters::EvaluateFirWindow(filters::FirWindow::Kaiser, 3, 17, 1.0e6)));
+        }
+
+        // 2. Kaiser (1974) closed-form EstimateKaiserBeta & EstimateKaiserTaps.
+        {
+            CHECK(filters::EstimateKaiserBeta(15.0) == 0.0);
+            CHECK(filters::EstimateKaiserBeta(21.0) == 0.0);
+            CHECK(filters::EstimateKaiserBeta(std::numeric_limits<double>::quiet_NaN()) == 0.0);
+            const double beta35 = filters::EstimateKaiserBeta(35.0);
+            const double refBeta35 = 0.5842 * std::pow(14.0, 0.4) + 0.07886 * 14.0;
+            CHECK(std::fabs(beta35 - refBeta35) < 1.0e-12);
+            const double beta60 = filters::EstimateKaiserBeta(60.0);
+            CHECK(std::fabs(beta60 - 0.1102 * (60.0 - 8.7)) < 1.0e-12);
+            const double beta100 = filters::EstimateKaiserBeta(100.0);
+            CHECK(std::fabs(beta100 - 0.1102 * (100.0 - 8.7)) < 1.0e-12);
+
+            const std::size_t taps60 = filters::EstimateKaiserTaps(60.0, 2400.0, 48000.0);
+            CHECK((taps60 & 1u) == 1u);
+            CHECK(taps60 >= 73u && taps60 <= 79u);
+            CHECK(filters::EstimateKaiserTaps(60.0, 0.0, 48000.0) == 3u);
+            CHECK(filters::EstimateKaiserTaps(std::numeric_limits<double>::quiet_NaN(), 1000.0, 48000.0) == 3u);
+        }
+
+        // 3. LowPass: unity DC, -6 dB linear-phase corner, Kaiser stopband spec match.
+        {
+            const double fs = 48000.0;
+            const double fc = 6000.0;
+            for (const double targetDb : { 60.0, 80.0, 100.0 })
+            {
+                const double transHz = 2400.0;
+                const double beta = filters::EstimateKaiserBeta(targetDb);
+                const std::size_t numTaps = filters::EstimateKaiserTaps(targetDb, transHz, fs);
+                std::vector<double> h(numTaps, 0.0);
+                CHECK(filters::DesignLowPass(h.data(), numTaps, fc, fs, filters::FirWindow::Kaiser, beta));
+
+                // Exact symmetry and DC unity.
+                double dc = 0.0;
+                for (std::size_t i = 0; i < numTaps; ++i)
+                {
+                    CHECK(h[i] == h[numTaps - 1u - i]);
+                    dc += h[i];
+                }
+                CHECK(std::fabs(dc - 1.0) < 1.0e-13);
+
+                // Passband flatness & linear phase.
+                const double alpha = 0.5 * static_cast<double>(numTaps - 1u);
+                for (double f = 200.0; f <= fc - 0.5 * transHz; f += 600.0)
+                {
+                    const auto H = dftAt(h.data(), numTaps, f, fs);
+                    const double magDb = 20.0 * std::log10(std::abs(H));
+                    CHECK(std::fabs(magDb) < 0.05);
+                    // Zero-phase rotated response must be purely real positive.
+                    const double omega = 2.0 * kPi * (f / fs);
+                    const auto zeroPhase = H * std::polar(1.0, omega * alpha);
+                    CHECK(std::fabs(zeroPhase.imag()) < 1.0e-12);
+                    CHECK(zeroPhase.real() > 0.99);
+                }
+
+                // -6.02 dB corner at fc.
+                const double cornerMag = std::abs(dftAt(h.data(), numTaps, fc, fs));
+                CHECK(std::fabs(cornerMag - 0.5) < 0.02);
+
+                // Stopband attenuation matches Kaiser spec.
+                double worstStop = 0.0;
+                for (double f = fc + 0.55 * transHz; f <= 0.5 * fs; f += 150.0)
+                    worstStop = std::max(worstStop, std::abs(dftAt(h.data(), numTaps, f, fs)));
+                const double stopDb = -20.0 * std::log10(std::max(worstStop, 1.0e-15));
+                CHECK(stopDb >= targetDb - 2.0);
+            }
+
+            // Even-length Type II LowPass also works cleanly.
+            std::array<double, 64> hEven {};
+            CHECK(filters::DesignLowPass(hEven.data(), hEven.size(), 4000.0, fs, filters::FirWindow::BlackmanHarris4));
+            CHECK(std::fabs(std::abs(dftAt(hEven.data(), hEven.size(), 0.0, fs)) - 1.0) < 1.0e-13);
+            CHECK(std::abs(dftAt(hEven.data(), hEven.size(), 0.5 * fs, fs)) < 1.0e-13); // Type II Nyquist zero
+            CHECK(std::fabs(std::abs(dftAt(hEven.data(), hEven.size(), 4000.0, fs)) - 0.5) < 0.03);
+        }
+
+        // 4. HighPass: unity Nyquist, -6 dB corner, Kaiser stopband, rejects even tap count.
+        {
+            const double fs = 48000.0;
+            const double fc = 8000.0;
+            const double transHz = 2400.0;
+            const double beta = filters::EstimateKaiserBeta(70.0);
+            const std::size_t numTaps = filters::EstimateKaiserTaps(70.0, transHz, fs);
+            std::vector<double> h(numTaps, 0.0);
+            CHECK(!filters::DesignHighPass(h.data(), 64u, fc, fs)); // even rejected
+            CHECK(filters::DesignHighPass(h.data(), numTaps, fc, fs, filters::FirWindow::Kaiser, beta));
+            CHECK(std::fabs(std::abs(dftAt(h.data(), numTaps, 0.5 * fs, fs)) - 1.0) < 1.0e-13);
+            CHECK(std::fabs(std::abs(dftAt(h.data(), numTaps, fc, fs)) - 0.5) < 0.02);
+            double worstStop = 0.0;
+            for (double f = 0.0; f <= fc - 0.55 * transHz; f += 150.0)
+                worstStop = std::max(worstStop, std::abs(dftAt(h.data(), numTaps, f, fs)));
+            CHECK(-20.0 * std::log10(std::max(worstStop, 1.0e-15)) >= 68.0);
+        }
+
+        // 5. BandPass & BandStop: passband unity, -6 dB corners, stopband rejection.
+        {
+            const double fs = 48000.0;
+            const double f1 = 4000.0;
+            const double f2 = 10000.0;
+            const double fMid = 0.5 * (f1 + f2);
+            const double transHz = 2000.0;
+            const double beta = filters::EstimateKaiserBeta(75.0);
+            const std::size_t numTaps = filters::EstimateKaiserTaps(75.0, transHz, fs);
+
+            std::vector<double> bp(numTaps, 0.0);
+            CHECK(filters::DesignBandPass(bp.data(), numTaps, f1, f2, fs, filters::FirWindow::Kaiser, beta));
+            CHECK(std::fabs(std::abs(dftAt(bp.data(), numTaps, fMid, fs)) - 1.0) < 1.0e-13);
+            CHECK(std::fabs(std::abs(dftAt(bp.data(), numTaps, f1, fs)) - 0.5) < 0.025);
+            CHECK(std::fabs(std::abs(dftAt(bp.data(), numTaps, f2, fs)) - 0.5) < 0.025);
+            CHECK(-20.0 * std::log10(std::max(std::abs(dftAt(bp.data(), numTaps, 1000.0, fs)), 1.0e-15)) >= 72.0);
+            CHECK(-20.0 * std::log10(std::max(std::abs(dftAt(bp.data(), numTaps, 15000.0, fs)), 1.0e-15)) >= 72.0);
+
+            std::vector<double> bs(numTaps, 0.0);
+            CHECK(!filters::DesignBandStop(bs.data(), 64u, f1, f2, fs)); // even rejected
+            CHECK(filters::DesignBandStop(bs.data(), numTaps, f1, f2, fs, filters::FirWindow::Kaiser, beta));
+            CHECK(std::fabs(std::abs(dftAt(bs.data(), numTaps, 0.0, fs)) - 1.0) < 1.0e-13);
+            CHECK(std::fabs(std::abs(dftAt(bs.data(), numTaps, 0.5 * fs, fs)) - 1.0) < 0.01);
+            CHECK(std::fabs(std::abs(dftAt(bs.data(), numTaps, f1, fs)) - 0.5) < 0.025);
+            CHECK(std::fabs(std::abs(dftAt(bs.data(), numTaps, f2, fs)) - 0.5) < 0.025);
+            CHECK(-20.0 * std::log10(std::max(std::abs(dftAt(bs.data(), numTaps, fMid, fs)), 1.0e-15)) >= 72.0);
+        }
+
+        // 6. Differentiator & Hilbert (odd Type III & even Type IV).
+        {
+            const double fs = 48000.0;
+            std::array<double, 65> diffOdd {};
+            CHECK(filters::DesignDifferentiator(diffOdd.data(), diffOdd.size(), filters::FirWindow::Kaiser, 8.0));
+            CHECK(diffOdd[32] == 0.0);
+            for (std::size_t i = 0; i < 32u; ++i)
+                CHECK(diffOdd[i] == -diffOdd[64u - i]);
+            for (double f : { 1000.0, 4000.0, 10000.0, 16000.0 })
+            {
+                const double omega = 2.0 * kPi * (f / fs);
+                const auto H = dftAt(diffOdd.data(), diffOdd.size(), f, fs);
+                const auto zeroPhase = H * std::polar(1.0, omega * 32.0);
+                CHECK(std::fabs(zeroPhase.real()) < 1.0e-12);
+                CHECK(std::fabs(zeroPhase.imag() - omega) < 0.01);
+            }
+
+            std::array<double, 64> diffEven {};
+            CHECK(filters::DesignDifferentiator(diffEven.data(), diffEven.size(), filters::FirWindow::Kaiser, 8.0));
+            for (double f : { 2000.0, 10000.0, 20000.0 })
+            {
+                const double omega = 2.0 * kPi * (f / fs);
+                const auto H = dftAt(diffEven.data(), diffEven.size(), f, fs);
+                const auto zeroPhase = H * std::polar(1.0, omega * 31.5);
+                CHECK(std::fabs(zeroPhase.real()) < 1.0e-12);
+                CHECK(std::fabs(zeroPhase.imag() - omega) < 0.015);
+            }
+
+            std::array<double, 65> hilbOdd {};
+            CHECK(filters::DesignHilbert(hilbOdd.data(), hilbOdd.size(), filters::FirWindow::Kaiser, 8.0));
+            CHECK(hilbOdd[32] == 0.0);
+            for (std::size_t i = 0; i < 32u; ++i)
+                CHECK(hilbOdd[i] == -hilbOdd[64u - i]);
+            for (double f : { 4000.0, 8000.0, 12000.0, 18000.0 })
+            {
+                const double omega = 2.0 * kPi * (f / fs);
+                const auto H = dftAt(hilbOdd.data(), hilbOdd.size(), f, fs);
+                const auto zeroPhase = H * std::polar(1.0, omega * 32.0);
+                CHECK(std::fabs(zeroPhase.real()) < 1.0e-12);
+                CHECK(std::fabs(zeroPhase.imag() - (-1.0)) < 0.01);
+            }
+
+            // EvaluateFirResponse matches std::complex DFT.
+            double re = 0.0, im = 0.0;
+            filters::EvaluateFirResponse(hilbOdd.data(), hilbOdd.size(), 6000.0, fs, re, im);
+            const auto Href = dftAt(hilbOdd.data(), hilbOdd.size(), 6000.0, fs);
+            CHECK(std::fabs(re - Href.real()) < 1.0e-12);
+            CHECK(std::fabs(im - Href.imag()) < 1.0e-12);
+        }
+
+        // 7. SymmetricFir (double + float) & SymmetricFirPair vs direct convolution < 1e-13.
+        {
+            static_assert(alignof(filters::SymmetricFir<double, 128>) <= 8);
+            static_assert(alignof(filters::SymmetricFir<float, 128>) <= 8);
+            static_assert(alignof(filters::SymmetricFirPair<128>) <= 8);
+
+            const std::size_t lengths[] = { 1u, 2u, 3u, 7u, 16u, 31u, 63u, 64u, 127u };
+            for (const std::size_t N : lengths)
+            {
+                for (int mode = 0; mode < 2; ++mode)
+                {
+                    if (mode == 1 && N < 2u)
+                        continue;
+                    std::vector<double> taps(N, 0.0);
+                    const auto sym = (mode == 0) ? filters::FirSymmetry::Symmetric
+                                                 : filters::FirSymmetry::Antisymmetric;
+                    if (mode == 0)
+                        CHECK(filters::DesignLowPass(taps.data(), N, 5000.0, 48000.0, filters::FirWindow::Kaiser, 7.5));
+                    else
+                        CHECK(filters::DesignHilbert(taps.data(), N, filters::FirWindow::Kaiser, 7.5));
+
+                    filters::SymmetricFir<double, 128> firD;
+                    filters::SymmetricFir<float, 128> firF;
+                    filters::SymmetricFirPair<128> firP;
+                    CHECK(firD.SetTaps(taps.data(), N, sym));
+                    CHECK(firF.SetTaps(taps.data(), N, sym));
+                    CHECK(firP.SetTaps(taps.data(), N, sym));
+                    CHECK(firD.TapCount() == N);
+                    CHECK(firD.GroupDelaySamples() == 0.5 * static_cast<double>(N - 1u));
+
+                    constexpr std::size_t kSamples = 320u;
+                    std::vector<double> inL(kSamples), inR(kSamples);
+                    for (std::size_t i = 0; i < kSamples; ++i)
+                    {
+                        inL[i] = std::sin(0.19 * static_cast<double>(i)) + 0.4 * std::cos(0.73 * static_cast<double>(i));
+                        inR[i] = std::cos(0.31 * static_cast<double>(i)) - 0.3 * std::sin(1.11 * static_cast<double>(i));
+                    }
+
+                    double maxErrD = 0.0;
+                    double maxErrPairL = 0.0;
+                    double maxErrPairR = 0.0;
+                    float maxErrF = 0.0f;
+                    for (std::size_t n = 0; n < kSamples; ++n)
+                    {
+                        double refL = 0.0, refR = 0.0;
+                        for (std::size_t k = 0; k < N && k <= n; ++k)
+                        {
+                            refL += taps[k] * inL[n - k];
+                            refR += taps[k] * inR[n - k];
+                        }
+                        const double yD = firD.Process(inL[n]);
+                        const float yF = firF.Process(static_cast<float>(inL[n]));
+                        const math::Double2 yP = firP.Process(math::Double2::Of(inL[n], inR[n]));
+                        maxErrD = std::max(maxErrD, std::fabs(yD - refL));
+                        maxErrPairL = std::max(maxErrPairL, std::fabs(yP.v[0] - refL));
+                        maxErrPairR = std::max(maxErrPairR, std::fabs(yP.v[1] - refR));
+                        maxErrF = std::max(maxErrF, std::fabs(yF - static_cast<float>(refL)));
+                    }
+                    CHECK(maxErrD < 1.0e-13);
+                    CHECK(maxErrPairL < 1.0e-13);
+                    CHECK(maxErrPairR < 1.0e-13);
+                    CHECK(maxErrF < 2.0e-5f);
+                }
+            }
+        }
+
+        // 8. Adversarial matrix: O(1) Reset() bit-equivalence, IsSilent() re-entry,
+        //    NaN/Inf/1e20 recovery, rates 8k/192k, block sizes 1/64/4096.
+        {
+            const double nan = std::numeric_limits<double>::quiet_NaN();
+            const double inf = std::numeric_limits<double>::infinity();
+            for (const double fs : { 8000.0, 192000.0 })
+            {
+                std::array<double, 63> taps {};
+                CHECK(filters::DesignLowPass(taps.data(), taps.size(), 0.2 * fs, fs, filters::FirWindow::BlackmanNuttall4));
+
+                filters::SymmetricFir<double, 64> fir, fresh;
+                filters::SymmetricFirPair<64> pair, freshPair;
+                CHECK(fir.SetTaps(taps.data(), taps.size()));
+                CHECK(fresh.SetTaps(taps.data(), taps.size()));
+                CHECK(pair.SetTaps(taps.data(), taps.size()));
+                CHECK(freshPair.SetTaps(taps.data(), taps.size()));
+
+                // Reject invalid taps safely.
+                double badTaps[3] = { 0.25, nan, 0.25 };
+                CHECK(!fir.SetTaps(badTaps, 3u));
+                CHECK(!fir.SetTaps(nullptr, 3u));
+                CHECK(!fir.SetTaps(taps.data(), 65u));
+
+                // Starts silent, wakes on impulse, re-enters silence after exactly N zeros.
+                CHECK(fir.IsSilent());
+                CHECK(pair.IsSilent());
+                (void)fir.Process(1.0);
+                (void)pair.Process(math::Double2::Of(1.0, 0.0));
+                CHECK(!fir.IsSilent());
+                CHECK(!pair.IsSilent());
+                for (std::size_t i = 1; i < taps.size(); ++i)
+                {
+                    (void)fir.Process(0.0);
+                    (void)pair.Process(math::Double2::Splat(0.0));
+                    CHECK(!fir.IsSilent());
+                    CHECK(!pair.IsSilent());
+                }
+                CHECK(fir.Process(0.0) == 0.0);
+                const math::Double2 sOut = pair.Process(math::Double2::Splat(0.0));
+                CHECK(sOut.v[0] == 0.0 && sOut.v[1] == 0.0);
+                CHECK(fir.IsSilent());
+                CHECK(pair.IsSilent());
+
+                // Dirty state with non-finite + hot spikes, verify recovery to clean signal.
+                CHECK(std::isfinite(fir.Process(nan)));
+                CHECK(std::isfinite(fir.Process(inf)));
+                CHECK(std::isfinite(fir.Process(-inf)));
+                CHECK(std::isfinite(fir.Process(1.0e20)));
+                const math::Double2 bp0 = pair.Process(math::Double2::Of(nan, inf));
+                const math::Double2 bp1 = pair.Process(math::Double2::Of(-inf, 1.0e20));
+                CHECK(std::isfinite(bp0.v[0]) && std::isfinite(bp0.v[1]));
+                CHECK(std::isfinite(bp1.v[0]) && std::isfinite(bp1.v[1]));
+
+                // Flush FIR length with clean sine, verify clean finite output.
+                for (std::size_t i = 0; i < taps.size() + 32u; ++i)
+                {
+                    const double s = 0.5 * std::sin(0.1 * static_cast<double>(i));
+                    CHECK(std::isfinite(fir.Process(s)));
+                    const auto yp = pair.Process(math::Double2::Of(s, -s));
+                    CHECK(std::isfinite(yp.v[0]) && std::isfinite(yp.v[1]));
+                }
+
+                // O(1) Reset() bit-exact equivalence to fresh instance.
+                fir.Reset();
+                pair.Reset();
+                CHECK(fir.IsSilent());
+                CHECK(pair.IsSilent());
+                for (std::size_t i = 0; i < 160u; ++i)
+                {
+                    const double x = std::sin(0.23 * static_cast<double>(i));
+                    const double y1 = fir.Process(x);
+                    const double y2 = fresh.Process(x);
+                    CHECK(y1 == y2);
+                    const auto p1 = pair.Process(math::Double2::Of(x, -0.5 * x));
+                    const auto p2 = freshPair.Process(math::Double2::Of(x, -0.5 * x));
+                    CHECK(p1.v[0] == p2.v[0] && p1.v[1] == p2.v[1]);
+                }
+
+                // Block sizes 1, 64, 4096 match sample-by-sample.
+                for (const std::size_t blockSize : { std::size_t(1), std::size_t(64), std::size_t(4096) })
+                {
+                    std::vector<double> in(blockSize), outA(blockSize), outB(blockSize);
+                    for (std::size_t i = 0; i < blockSize; ++i)
+                        in[i] = 0.5 * std::sin(0.07 * static_cast<double>(i));
+                    fir.Reset();
+                    fresh.Reset();
+                    fir.ProcessBlock(in.data(), outA.data(), blockSize);
+                    for (std::size_t i = 0; i < blockSize; ++i)
+                        outB[i] = fresh.Process(in[i]);
+                    for (std::size_t i = 0; i < blockSize; ++i)
+                        CHECK(outA[i] == outB[i]);
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // ZeroPhaseIir.h: Gustafsson (1996) forward-backward zero-phase FiltFilt
+    // =========================================================================
+    {
+        auto evalSosH = [](const filters::IirSosLayout<>& layout, double freqHz, double fs) -> std::complex<double> {
+            const double omega = 2.0 * kPi * (freqHz / fs);
+            const std::complex<double> z1 = std::polar(1.0, -omega);
+            const std::complex<double> z2 = z1 * z1;
+            std::complex<double> H(1.0, 0.0);
+            for (std::size_t s = 0; s < layout.numSections; ++s)
+            {
+                const auto& b = layout.sections[s];
+                const std::complex<double> num = b.b0 + b.b1 * z1 + b.b2 * z2;
+                const std::complex<double> den = 1.0 + b.a1 * z1 + b.a2 * z2;
+                H *= (num / den);
+            }
+            return H;
+        };
+
+        // 1. Exact zero phase shift & |H(w)|^2 magnitude response on sine waves.
+        for (const double fs : { 8000.0, 48000.0, 192000.0 })
+        {
+            const double fc = 0.1 * fs;
+            const auto butt4 = filters::DesignButterworth(filters::IirResponse::LowPass, 4, fs, fc);
+            CHECK(butt4.valid);
+
+            constexpr std::size_t kLen = 2048u;
+            std::vector<double> in(kLen), out(kLen);
+            for (const double freqRatio : { 0.03, 0.10, 0.16 })
+            {
+                const double f = freqRatio * fs;
+                const double omega = 2.0 * kPi * (f / fs);
+                for (std::size_t n = 0; n < kLen; ++n)
+                    in[n] = std::sin(omega * static_cast<double>(n));
+
+                CHECK(filters::FiltFilt(butt4, in.data(), out.data(), kLen));
+
+                // Measure interior steady-state amplitude & phase via exact 2x2 least-squares fit
+                // of out[n] = aSin * sin(omega*n) + aCos * cos(omega*n) (immune to non-integer cycles).
+                double ss = 0.0, cc = 0.0, sc = 0.0, ys = 0.0, yc = 0.0;
+                const std::size_t start = 512u, end = 1536u;
+                for (std::size_t n = start; n < end; ++n)
+                {
+                    const double s = std::sin(omega * static_cast<double>(n));
+                    const double c = std::cos(omega * static_cast<double>(n));
+                    ss += s * s;
+                    cc += c * c;
+                    sc += s * c;
+                    ys += out[n] * s;
+                    yc += out[n] * c;
+                }
+                const double det = ss * cc - sc * sc;
+                const double aSin = (cc * ys - sc * yc) / det;
+                const double aCos = (-sc * ys + ss * yc) / det;
+                const double measMag = std::hypot(aSin, aCos);
+                const double measPhase = std::atan2(aCos, aSin); // 0 when output == A * sin(omega*n)
+
+                const auto H = evalSosH(butt4, f, fs);
+                const double expectedMag = std::norm(H); // |H(w)|^2
+                CHECK(std::fabs(measMag - expectedMag) < 1.0e-12);
+                CHECK(std::fabs(measPhase) < 1.0e-12);
+            }
+
+            // Centered unit impulse produces strictly symmetric (zero-phase) impulse response.
+            std::fill(in.begin(), in.end(), 0.0);
+            const std::size_t center = kLen / 2u;
+            in[center] = 1.0;
+            CHECK(filters::FiltFilt(butt4, in.data(), out.data(), kLen));
+            double maxAsym = 0.0;
+            for (std::size_t k = 1; k < 256u; ++k)
+                maxAsym = std::max(maxAsym, std::fabs(out[center + k] - out[center - k]));
+            CHECK(maxAsym < 1.0e-13);
+        }
+
+        // 2. Exact DC steady-state (zero edge transient) on LP, HP, and LowShelf.
+        {
+            const double fs = 48000.0;
+            constexpr std::size_t kLen = 512u;
+            std::vector<double> dc(kLen, 3.25), out(kLen, 0.0);
+
+            const auto lp4 = filters::DesignButterworth(filters::IirResponse::LowPass, 4, fs, 1200.0);
+            CHECK(filters::FiltFilt(lp4, dc.data(), out.data(), kLen));
+            for (std::size_t n = 0; n < kLen; ++n)
+                CHECK(std::fabs(out[n] - 3.25) < 1.0e-11);
+
+            const auto hp4 = filters::DesignButterworth(filters::IirResponse::HighPass, 4, fs, 1200.0);
+            CHECK(filters::FiltFilt(hp4, dc.data(), out.data(), kLen));
+            for (std::size_t n = 0; n < kLen; ++n)
+                CHECK(std::fabs(out[n]) < 1.0e-11);
+
+            const auto shelf = filters::DesignButterworth(filters::IirResponse::LowShelf, 2, fs, 800.0, 0.0, 6.0);
+            CHECK(shelf.valid);
+            const double expectedDc = 3.25 * std::norm(evalSosH(shelf, 0.0, fs));
+            CHECK(filters::FiltFilt(shelf, dc.data(), out.data(), kLen));
+            for (std::size_t n = 0; n < kLen; ++n)
+                CHECK(std::fabs(out[n] - expectedDc) < 1.0e-11);
+        }
+
+        // 3. Linear ramp & step edge transient reduction vs unpadded zero-state filtfilt.
+        {
+            const double fs = 48000.0;
+            const auto lp4 = filters::DesignButterworth(filters::IirResponse::LowPass, 4, fs, 2000.0);
+            constexpr std::size_t kLen = 512u;
+            std::vector<double> ramp(kLen), outOdd(kLen), outNaive(kLen);
+            for (std::size_t n = 0; n < kLen; ++n)
+                ramp[n] = 2.0 + 0.005 * static_cast<double>(n);
+
+            CHECK(filters::FiltFilt(lp4, ramp.data(), outOdd.data(), kLen));
+            // Naive zero-state forward-backward (no padding, zero zi) for comparison.
+            auto runZeroState = [&](const std::vector<double>& src, std::vector<double>& dst) {
+                filters::IirCascade<> c;
+                c.SetLayout(lp4);
+                c.Clear();
+                for (std::size_t n = 0; n < kLen; ++n)
+                    dst[n] = c.Process(src[n]);
+                c.Clear();
+                for (std::size_t n = kLen; n > 0u; --n)
+                    dst[n - 1u] = c.Process(dst[n - 1u]);
+            };
+            runZeroState(ramp, outNaive);
+
+            const double oddEdgeErr = std::max(std::fabs(outOdd[0] - ramp[0]),
+                                               std::fabs(outOdd[kLen - 1u] - ramp[kLen - 1u]));
+            const double naiveEdgeErr = std::max(std::fabs(outNaive[0] - ramp[0]),
+                                                 std::fabs(outNaive[kLen - 1u] - ramp[kLen - 1u]));
+            // Default pad (15 samples at fc/fs = 0.0417) reduces edge error >1000x vs naive zero-state.
+            CHECK(oddEdgeErr < 5.0e-3);
+            CHECK(oddEdgeErr < naiveEdgeErr * 0.001);
+            // With custom pad >= filter settling time (128 samples), linear-ramp edge error < 1e-7.
+            std::vector<double> outLongPad(kLen, 0.0);
+            std::array<filters::BiquadCoefficients, 2> lpCoeffs { lp4.Coefficients(0), lp4.Coefficients(1) };
+            std::array<double, 128> longScratch {};
+            CHECK(filters::FiltFilt<2>(lpCoeffs.data(), 2u, ramp.data(), outLongPad.data(), kLen,
+                                       longScratch.data(), longScratch.size(), { filters::FiltFiltPadMode::Odd, 128u }));
+            CHECK(std::max(std::fabs(outLongPad[0] - ramp[0]),
+                           std::fabs(outLongPad[kLen - 1u] - ramp[kLen - 1u])) < 1.0e-7);
+
+            // Step response is antisymmetric around midpoint and clean at edges.
+            std::vector<double> step(kLen, 0.0), outStep(kLen, 0.0);
+            for (std::size_t n = kLen / 2u; n < kLen; ++n)
+                step[n] = 1.0;
+            CHECK(filters::FiltFilt(lp4, step.data(), outStep.data(), kLen));
+            CHECK(std::fabs(outStep[0]) < 1.0e-6);
+            CHECK(std::fabs(outStep[kLen - 1u] - 1.0) < 1.0e-6);
+            CHECK(std::fabs((outStep[kLen / 2u - 1u] + outStep[kLen / 2u]) - 1.0) < 1.0e-6);
+        }
+
+        // 4. In-place bit-exactness, float overload, custom scratch, Biquad* overload,
+        //    and adversarial rejection / NaN recovery.
+        {
+            const double fs = 48000.0;
+            const auto cheb6 = filters::DesignChebyshevI(filters::IirResponse::LowPass, 6, fs, 3000.0, 0.5);
+            CHECK(cheb6.valid);
+
+            constexpr std::size_t kLen = 300u;
+            std::vector<double> in(kLen), outA(kLen), outInPlace(kLen), outScratch(kLen);
+            std::vector<float> inF(kLen), outF(kLen), outFInPlace(kLen);
+            for (std::size_t n = 0; n < kLen; ++n)
+            {
+                in[n] = 0.5 + 0.3 * std::sin(0.11 * static_cast<double>(n));
+                inF[n] = static_cast<float>(in[n]);
+            }
+            outInPlace = in;
+            outFInPlace = inF;
+
+            CHECK(filters::FiltFilt(cheb6, in.data(), outA.data(), kLen));
+            CHECK(filters::FiltFilt(cheb6, outInPlace.data(), outInPlace.data(), kLen));
+            for (std::size_t n = 0; n < kLen; ++n)
+                CHECK(outA[n] == outInPlace[n]);
+
+            // Custom scratch overload: exact bit-for-bit match at default pad, and finite at larger custom pad.
+            std::array<filters::BiquadCoefficients, 10> coeffs {};
+            for (std::size_t s = 0; s < cheb6.numSections; ++s)
+                coeffs[s] = cheb6.Coefficients(s);
+            std::array<double, 128> customScratch {};
+            CHECK(filters::FiltFilt(coeffs.data(), cheb6.numSections, in.data(), outScratch.data(), kLen,
+                                    customScratch.data(), customScratch.size()));
+            for (std::size_t n = 0; n < kLen; ++n)
+                CHECK(outScratch[n] == outA[n]);
+            filters::FiltFiltOptions customOpts { filters::FiltFiltPadMode::Odd, 100u };
+            CHECK(filters::FiltFilt(coeffs.data(), cheb6.numSections, in.data(), outScratch.data(), kLen,
+                                    customScratch.data(), customScratch.size(), customOpts));
+            CHECK(std::fabs(outScratch[kLen / 2u] - outA[kLen / 2u]) < 1.0e-3);
+
+            // Float buffer in-place & out-of-place parity.
+            CHECK(filters::FiltFilt(cheb6, inF.data(), outF.data(), kLen));
+            CHECK(filters::FiltFilt(cheb6, outFInPlace.data(), outFInPlace.data(), kLen));
+            for (std::size_t n = 0; n < kLen; ++n)
+            {
+                CHECK(outF[n] == outFInPlace[n]);
+                CHECK(std::fabs(static_cast<double>(outF[n]) - outA[n]) < 1.0e-5);
+            }
+
+            // Short lengths (1, 2, 3), PadMode::None, PadMode::Even, PadMode::Constant.
+            for (const std::size_t shortLen : { std::size_t(1), std::size_t(2), std::size_t(3) })
+            {
+                std::vector<double> sOut(shortLen, 0.0);
+                CHECK(filters::FiltFilt(cheb6, in.data(), sOut.data(), shortLen));
+                for (double v : sOut)
+                    CHECK(std::isfinite(v));
+            }
+            for (const auto pm : { filters::FiltFiltPadMode::Even, filters::FiltFiltPadMode::Constant, filters::FiltFiltPadMode::None })
+            {
+                std::vector<double> pOut(kLen, 0.0);
+                CHECK(filters::FiltFilt(cheb6, in.data(), pOut.data(), kLen, { pm, 0u }));
+                for (double v : pOut)
+                    CHECK(std::isfinite(v));
+            }
+
+            // Unstable biquad & NaN coefficients rejected cleanly.
+            filters::Biquad unstable { 1.0, 0.0, 0.0, 0.0, 1.5, 0.0, 0.0 };
+            CHECK(!filters::FiltFilt(&unstable, 1u, in.data(), outA.data(), kLen));
+            filters::Biquad nanSec { std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+            CHECK(!filters::FiltFilt(&nanSec, 1u, in.data(), outA.data(), kLen));
+
+            // NaN / Inf / hot spike inputs sanitized to all-finite output.
+            std::vector<double> dirty = in;
+            dirty[0] = std::numeric_limits<double>::quiet_NaN();
+            dirty[10] = std::numeric_limits<double>::infinity();
+            dirty[20] = -std::numeric_limits<double>::infinity();
+            dirty[30] = 1.0e20;
+            dirty[kLen - 1u] = std::numeric_limits<double>::quiet_NaN();
+            CHECK(filters::FiltFilt(cheb6, dirty.data(), outA.data(), kLen));
+            for (double v : outA)
+                CHECK(std::isfinite(v));
         }
     }
 
