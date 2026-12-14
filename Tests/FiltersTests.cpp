@@ -4263,6 +4263,18 @@ void TptSvfDouble2ParityAndIndependentLanes()
             CHECK(std::fabs(yp[0] - sL.Process(xl)) < 1.0e-14);
             CHECK(std::fabs(yp[1] - sR.Process(xr)) < 1.0e-14);
         }
+
+        // Mixed valid/invalid lanes in Double2 Design / FromPrewarped match scalar fallback.
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const auto mixedD2 = filters::TptSvfSection<math::Double2>::Design(
+            mode, math::Double2::Of(nan, 1200.0), math::Double2::Of(1.2, nan),
+            math::Double2::Of(nan, 4.5), kRate);
+        const auto mL = filters::TptSvfSection<double>::Design(mode, nan, 1.2, nan, kRate);
+        const auto mR = filters::TptSvfSection<double>::Design(mode, 1200.0, nan, 4.5, kRate);
+        CHECK(std::fabs(mixedD2.a1[0] - mL.a1) < 1.0e-14 && std::fabs(mixedD2.a1[1] - mR.a1) < 1.0e-14);
+        CHECK(std::fabs(mixedD2.m0[0] - mL.m0) < 1.0e-14 && std::fabs(mixedD2.m0[1] - mR.m0) < 1.0e-14);
+        CHECK(std::fabs(mixedD2.m1[0] - mL.m1) < 1.0e-14 && std::fabs(mixedD2.m1[1] - mR.m1) < 1.0e-14);
+        CHECK(std::fabs(mixedD2.m2[0] - mL.m2) < 1.0e-14 && std::fabs(mixedD2.m2[1] - mR.m2) < 1.0e-14);
     }
 }
 
@@ -4434,6 +4446,24 @@ void OtaSvfPrototypeNonlinearAndPairParity()
             p0, p1, math::Double2::Of(x0, x1), math::Double2::Of(f0, f1), false, net);
         CHECK(std::fabs(rp[0] - r0) < 1.0e-13);
         CHECK(std::fabs(rp[1] - r1) < 1.0e-13);
+    }
+
+    // 3b. Modulated cutoffs crossing the prewarp knee (both miss cache -> Double2 Tan path).
+    {
+        filters::OtaSvf ms0, ms1, mp0, mp1;
+        for (int n = 0; n < 128; ++n)
+        {
+            const double x0 = 0.8 * std::sin(0.23 * n);
+            const double x1 = 0.9 * std::cos(0.31 * n);
+            const double f0 = 600.0 + 180.0 * static_cast<double>(n);   // crosses 0.22*48k = 10.56 kHz
+            const double f1 = 15000.0 - 100.0 * static_cast<double>(n); // crosses knee downward
+            const double r0 = ms0.Process(x0, f0, false, net);
+            const double r1 = ms1.Process(x1, f1, false, net);
+            const math::Double2 rp = filters::OtaSvf::ProcessPair(
+                mp0, mp1, math::Double2::Of(x0, x1), math::Double2::Of(f0, f1), false, net);
+            CHECK(std::fabs(rp[0] - r0) < 1.0e-13);
+            CHECK(std::fabs(rp[1] - r1) < 1.0e-13);
+        }
     }
 
     // 4. ProcessQuad (interleaved Double2 Newton chains with TanhEstrin) parity with scalar Process,

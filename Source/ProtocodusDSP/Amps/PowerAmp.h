@@ -42,6 +42,7 @@
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/HermiteTable.h"
+#include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Semiconductors/Diode.h"
 #include "ProtocodusDSP/Speakers/Loudspeaker.h"
 #include "ProtocodusDSP/Tubes/Pentode.h"
@@ -574,8 +575,9 @@ private:
             const double rawB = gDriveB * vIn - gFbB * vFb;
             const double limA = rawA >= 0.0 ? vCutADyn : vDropADyn;
             const double limB = rawB >= 0.0 ? vCutBDyn : vDropBDyn;
-            const double tA = math::TanhFast(rawA / limA);
-            const double tB = math::TanhFast(rawB / limB);
+            const math::Double2 tAB = math::TanhFast(math::Double2::Of(rawA / limA, rawB / limB));
+            const double tA = tAB[0];
+            const double tB = tAB[1];
             swingA = limA * tA;
             swingB = limB * tB;
             const double dSwingA_diSec = (1.0 - tA * tA) * gFbA * rFb;

@@ -160,6 +160,8 @@ struct TptSvfSection
     {
         if constexpr (std::is_same<T, math::Double2>::value)
         {
+            if (math::IsFinite(g[0]) && g[0] > 0.0 && math::IsFinite(g[1]) && g[1] > 0.0)
+                return FromPrewarpedDouble2(mode, g, q, amplitudeSqrt);
             const TptSvfSection<double> s0 = TptSvfSection<double>::FromPrewarped(
                 mode, g[0], q[0], amplitudeSqrt[0]);
             const TptSvfSection<double> s1 = TptSvfSection<double>::FromPrewarped(
@@ -188,7 +190,9 @@ struct TptSvfSection
 
     static TptSvfSection Design(TptSvfMode mode, double hertz, double q, double decibels, double sampleRate) noexcept
     {
-        const double a = math::IsFinite(decibels) ? math::DecibelsToGain(0.5 * math::Clamp(decibels, -120.0, 120.0)) : 1.0;
+        const double a = (ModeUsesAmplitude(mode) && math::IsFinite(decibels))
+            ? math::DecibelsToGain(0.5 * math::Clamp(decibels, -120.0, 120.0))
+            : 1.0;
         return DesignFromAmplitude(mode, hertz, q, a, sampleRate);
     }
 
@@ -197,6 +201,14 @@ struct TptSvfSection
     static TptSvfSection DesignFromAmplitude(TptSvfMode mode, math::Double2 hertz, math::Double2 q,
                                              math::Double2 amplitudeSqrt, double sampleRate) noexcept
     {
+        if (sampleRate > 0.0 && math::IsFinite(sampleRate)
+            && hertz[0] > 0.0 && math::IsFinite(hertz[0])
+            && hertz[1] > 0.0 && math::IsFinite(hertz[1]))
+        {
+            const math::Double2 ratio = math::Clamp(hertz * (1.0 / sampleRate), 1.0e-6, 0.49);
+            const math::Double2 g = math::Tan(math::kPi * ratio);
+            return FromPrewarpedDouble2(mode, g, q, amplitudeSqrt);
+        }
         return FromPair(
             TptSvfSection<double>::DesignFromAmplitude(mode, hertz[0], q[0], amplitudeSqrt[0], sampleRate),
             TptSvfSection<double>::DesignFromAmplitude(mode, hertz[1], q[1], amplitudeSqrt[1], sampleRate));
@@ -206,9 +218,13 @@ struct TptSvfSection
     static TptSvfSection Design(TptSvfMode mode, math::Double2 hertz, math::Double2 q,
                                 math::Double2 decibels, double sampleRate) noexcept
     {
-        return FromPair(
-            TptSvfSection<double>::Design(mode, hertz[0], q[0], decibels[0], sampleRate),
-            TptSvfSection<double>::Design(mode, hertz[1], q[1], decibels[1], sampleRate));
+        if (!ModeUsesAmplitude(mode))
+            return DesignFromAmplitude(mode, hertz, q, math::Double2::Splat(1.0), sampleRate);
+        const math::Double2 safeDb = math::Double2::Of(
+            math::IsFinite(decibels[0]) ? math::Clamp(decibels[0], -120.0, 120.0) : 0.0,
+            math::IsFinite(decibels[1]) ? math::Clamp(decibels[1], -120.0, 120.0) : 0.0);
+        const math::Double2 a = math::DecibelsToGain(0.5 * safeDb);
+        return DesignFromAmplitude(mode, hertz, q, a, sampleRate);
     }
 
     template <typename Flush>
@@ -227,6 +243,85 @@ struct TptSvfSection
 
 private:
     friend struct TptSvfSection<math::Double2>;
+
+    static constexpr bool ModeUsesAmplitude(TptSvfMode mode) noexcept
+    {
+        return mode == TptSvfMode::Peak || mode == TptSvfMode::LowShelf || mode == TptSvfMode::HighShelf;
+    }
+
+    template <typename U = T, typename std::enable_if<std::is_same<U, math::Double2>::value, int>::type = 0>
+    static TptSvfSection FromPrewarpedDouble2(TptSvfMode mode, math::Double2 gRaw,
+                                              math::Double2 qRaw, math::Double2 aRaw) noexcept
+    {
+        const math::Double2 one = math::Double2::Splat(1.0);
+        const math::Double2 zero = math::Double2::Splat(0.0);
+        const math::Double2 gSafe = math::Clamp(gRaw, 1.0e-6, 1.0e3);
+        const math::Double2 qSafe = math::Double2::Of(
+            math::IsFinite(qRaw[0]) && qRaw[0] > 0.0 ? math::Clamp(qRaw[0], 1.0e-3, 1.0e3) : 0.7071067811865476,
+            math::IsFinite(qRaw[1]) && qRaw[1] > 0.0 ? math::Clamp(qRaw[1], 1.0e-3, 1.0e3) : 0.7071067811865476);
+        math::Double2 k = one / qSafe;
+        math::Double2 gd = gSafe;
+        math::Double2 cm0 = one;
+        math::Double2 cm1 = zero;
+        math::Double2 cm2 = zero;
+
+        switch (mode)
+        {
+            case TptSvfMode::LowPass:
+                cm0 = zero;
+                cm2 = one;
+                break;
+            case TptSvfMode::BandPass:
+                cm0 = zero;
+                cm1 = k;
+                break;
+            case TptSvfMode::HighPass:
+                cm1 = -k;
+                cm2 = math::Double2::Splat(-1.0);
+                break;
+            case TptSvfMode::Notch:
+                cm1 = -k;
+                break;
+            case TptSvfMode::AllPass:
+                cm1 = -2.0 * k;
+                break;
+            case TptSvfMode::Peak:
+            {
+                const math::Double2 aSafe = math::Double2::Of(
+                    math::IsFinite(aRaw[0]) && aRaw[0] > 0.0 ? math::Clamp(aRaw[0], 1.0e-4, 1.0e4) : 1.0,
+                    math::IsFinite(aRaw[1]) && aRaw[1] > 0.0 ? math::Clamp(aRaw[1], 1.0e-4, 1.0e4) : 1.0);
+                k = one / (qSafe * aSafe);
+                cm1 = k * (aSafe * aSafe - one);
+                break;
+            }
+            case TptSvfMode::LowShelf:
+            {
+                const math::Double2 aSafe = math::Double2::Of(
+                    math::IsFinite(aRaw[0]) && aRaw[0] > 0.0 ? math::Clamp(aRaw[0], 1.0e-4, 1.0e4) : 1.0,
+                    math::IsFinite(aRaw[1]) && aRaw[1] > 0.0 ? math::Clamp(aRaw[1], 1.0e-4, 1.0e4) : 1.0);
+                gd = gSafe / math::Sqrt(aSafe);
+                cm1 = k * (aSafe - one);
+                cm2 = aSafe * aSafe - one;
+                break;
+            }
+            case TptSvfMode::HighShelf:
+            {
+                const math::Double2 aSafe = math::Double2::Of(
+                    math::IsFinite(aRaw[0]) && aRaw[0] > 0.0 ? math::Clamp(aRaw[0], 1.0e-4, 1.0e4) : 1.0,
+                    math::IsFinite(aRaw[1]) && aRaw[1] > 0.0 ? math::Clamp(aRaw[1], 1.0e-4, 1.0e4) : 1.0);
+                gd = gSafe * math::Sqrt(aSafe);
+                cm0 = aSafe * aSafe;
+                cm1 = k * aSafe * (one - aSafe);
+                cm2 = one - cm0;
+                break;
+            }
+        }
+
+        const math::Double2 ca1 = one / math::MulAdd(one, gd, gd + k);
+        const math::Double2 ca2 = gd * ca1;
+        const math::Double2 ca3 = gd * ca2;
+        return { ca1, ca2, ca3, cm0, cm1, cm2 };
+    }
 
     static TptSvfSection Broadcast(const TptSvfSection<double>& s) noexcept
     {

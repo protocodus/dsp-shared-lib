@@ -92,20 +92,30 @@ constexpr double kMaxKaiserBeta = 700.0;
     }
 
     const double phase = math::kTwoPi * static_cast<double>(sym) / denom;
+    const double c1 = math::Cos(phase);
     switch (window)
     {
     case FirWindow::Hann:
-        return 0.5 - 0.5 * math::Cos(phase);
+        return 0.5 - 0.5 * c1;
     case FirWindow::Hamming:
-        return 0.54 - 0.46 * math::Cos(phase);
+        return 0.54 - 0.46 * c1;
     case FirWindow::Blackman:
-        return 0.42 - 0.5 * math::Cos(phase) + 0.08 * math::Cos(2.0 * phase);
+    {
+        const double c2 = 2.0 * c1 * c1 - 1.0;
+        return 0.42 - 0.5 * c1 + 0.08 * c2;
+    }
     case FirWindow::BlackmanHarris4:
-        return 0.35875 - 0.48829 * math::Cos(phase) + 0.14128 * math::Cos(2.0 * phase)
-               - 0.01168 * math::Cos(3.0 * phase);
+    {
+        const double c2 = 2.0 * c1 * c1 - 1.0;
+        const double c3 = c1 * (2.0 * c2 - 1.0);
+        return 0.35875 - 0.48829 * c1 + 0.14128 * c2 - 0.01168 * c3;
+    }
     case FirWindow::BlackmanNuttall4:
-        return 0.3635819 - 0.4891775 * math::Cos(phase) + 0.1365995 * math::Cos(2.0 * phase)
-               - 0.0106411 * math::Cos(3.0 * phase);
+    {
+        const double c2 = 2.0 * c1 * c1 - 1.0;
+        const double c3 = c1 * (2.0 * c2 - 1.0);
+        return 0.3635819 - 0.4891775 * c1 + 0.1365995 * c2 - 0.0106411 * c3;
+    }
     case FirWindow::Kaiser:
         break;
     }

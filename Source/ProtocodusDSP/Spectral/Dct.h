@@ -24,10 +24,12 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Spectral/Fft.h"
 
 #include <array>
 #include <cstddef>
+#include <type_traits>
 
 namespace protocodus::dsp::spectral {
 
@@ -65,14 +67,32 @@ public:
     {
         realFft_.Prepare();
         const double invFourN = 0.25 / static_cast<double>(Size);
-        for (std::size_t k = 0; k < kHalf; ++k)
+        if constexpr (std::is_same<T, float>::value)
         {
-            double s = 0.0;
-            double c = 1.0;
-            // exp(-j * pi * k / (2*N)) = cos(2*pi * k/(4*N)) - j*sin(2*pi * k/(4*N))
-            math::SinCosTurns(static_cast<double>(k) * invFourN, s, c);
-            twCos_[k] = static_cast<T>(c);
-            twSin_[k] = static_cast<T>(s);
+            const float step = static_cast<float>(invFourN);
+            for (std::size_t k = 0; k < kHalf; k += 4)
+            {
+                const float base = static_cast<float>(k);
+                math::Float4 s = math::Float4::Splat(0.0f);
+                math::Float4 c = math::Float4::Splat(1.0f);
+                math::SinCosTurns(math::Float4::Of(base, base + 1.0f, base + 2.0f, base + 3.0f) * step, s, c);
+                c.Store(twCos_.data() + k);
+                s.Store(twSin_.data() + k);
+            }
+        }
+        else
+        {
+            for (std::size_t k = 0; k < kHalf; k += 2)
+            {
+                const double base = static_cast<double>(k);
+                math::Double2 s = math::Double2::Splat(0.0);
+                math::Double2 c = math::Double2::Splat(1.0);
+                math::SinCosTurns(math::Double2::Of(base, base + 1.0) * invFourN, s, c);
+                twCos_[k] = static_cast<T>(c[0]);
+                twCos_[k + 1] = static_cast<T>(c[1]);
+                twSin_[k] = static_cast<T>(s[0]);
+                twSin_[k + 1] = static_cast<T>(s[1]);
+            }
         }
         const double nD = static_cast<double>(Size);
         orthoScale0_ = static_cast<T>(math::Sqrt(1.0 / nD));
@@ -223,13 +243,32 @@ public:
         // Precompute DCT-IV pre/post twiddles for L = BlockSize / 4:
         //   exp(-j * pi / (2*L) * (r + 1/8)) = exp(-j * 2*pi * (r + 0.125) / (4*L))
         const double invFourL = 1.0 / static_cast<double>(BlockSize);
-        for (std::size_t r = 0; r < kQuarter; ++r)
+        if constexpr (std::is_same<T, float>::value)
         {
-            double s = 0.0;
-            double c = 1.0;
-            math::SinCosTurns((static_cast<double>(r) + 0.125) * invFourL, s, c);
-            twCos_[r] = static_cast<T>(c);
-            twSin_[r] = static_cast<T>(s);
+            const float step = static_cast<float>(invFourL);
+            for (std::size_t r = 0; r < kQuarter; r += 4)
+            {
+                const float base = static_cast<float>(r) + 0.125f;
+                math::Float4 s = math::Float4::Splat(0.0f);
+                math::Float4 c = math::Float4::Splat(1.0f);
+                math::SinCosTurns(math::Float4::Of(base, base + 1.0f, base + 2.0f, base + 3.0f) * step, s, c);
+                c.Store(twCos_.data() + r);
+                s.Store(twSin_.data() + r);
+            }
+        }
+        else
+        {
+            for (std::size_t r = 0; r < kQuarter; r += 2)
+            {
+                const double base = static_cast<double>(r) + 0.125;
+                math::Double2 s = math::Double2::Splat(0.0);
+                math::Double2 c = math::Double2::Splat(1.0);
+                math::SinCosTurns(math::Double2::Of(base, base + 1.0) * invFourL, s, c);
+                twCos_[r] = static_cast<T>(c[0]);
+                twCos_[r + 1] = static_cast<T>(c[1]);
+                twSin_[r] = static_cast<T>(s[0]);
+                twSin_[r + 1] = static_cast<T>(s[1]);
+            }
         }
 
         BuildWindowTable();
@@ -375,8 +414,26 @@ private:
         {
             // [spec] Princen-Bradley (1986) sine window: sin(pi * (n + 0.5) / N).
             const double invTwoN = 0.5 / static_cast<double>(BlockSize);
-            for (std::size_t n = 0; n < BlockSize; ++n)
-                window_[n] = static_cast<T>(math::SinTurns((static_cast<double>(n) + 0.5) * invTwoN));
+            if constexpr (std::is_same<T, float>::value)
+            {
+                const float step = static_cast<float>(invTwoN);
+                for (std::size_t n = 0; n < BlockSize; n += 4)
+                {
+                    const float base = static_cast<float>(n) + 0.5f;
+                    math::SinTurns(math::Float4::Of(base, base + 1.0f, base + 2.0f, base + 3.0f) * step)
+                        .Store(window_.data() + n);
+                }
+            }
+            else
+            {
+                for (std::size_t n = 0; n < BlockSize; n += 2)
+                {
+                    const double base = static_cast<double>(n) + 0.5;
+                    const math::Double2 w = math::SinTurns(math::Double2::Of(base, base + 1.0) * invTwoN);
+                    window_[n] = static_cast<T>(w[0]);
+                    window_[n + 1] = static_cast<T>(w[1]);
+                }
+            }
             return;
         }
 

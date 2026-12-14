@@ -25,6 +25,7 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Spectral/Fft.h"
 
 #include <array>
@@ -123,19 +124,20 @@ public:
         const double m0Nyq = sanitizeMag(mag0[half - 1]);
         const double m1Nyq = sanitizeMag(mag1[half - 1]);
 
-        cepRe_[0] = math::Log(m0Dc);
-        cepIm_[0] = math::Log(m1Dc);
-        cepRe_[half - 1] = math::Log(m0Nyq);
-        cepIm_[half - 1] = math::Log(m1Nyq);
+        const math::Double2 logDc = math::Log(math::Double2::Of(m0Dc, m1Dc));
+        const math::Double2 logNyq = math::Log(math::Double2::Of(m0Nyq, m1Nyq));
+        cepRe_[0] = logDc[0];
+        cepIm_[0] = logDc[1];
+        cepRe_[half - 1] = logNyq[0];
+        cepIm_[half - 1] = logNyq[1];
 
         for (std::size_t k = 1; k < half - 1; ++k)
         {
-            const double lm0 = math::Log(sanitizeMag(mag0[k]));
-            const double lm1 = math::Log(sanitizeMag(mag1[k]));
-            cepRe_[k] = lm0;
-            cepRe_[n - k] = lm0;
-            cepIm_[k] = lm1;
-            cepIm_[n - k] = lm1;
+            const math::Double2 lm = math::Log(math::Double2::Of(sanitizeMag(mag0[k]), sanitizeMag(mag1[k])));
+            cepRe_[k] = lm[0];
+            cepRe_[n - k] = lm[0];
+            cepIm_[k] = lm[1];
+            cepIm_[n - k] = lm[1];
         }
 
         // Packed real cepstrum via single complex IDFT of even-symmetric log magnitudes.
@@ -170,19 +172,16 @@ public:
 
         for (std::size_t k = 1; k < half - 1; ++k)
         {
-            const double a0 = sanitizeMag(mag0[k]);
-            double s0 = 0.0;
-            double c0 = 1.0;
-            math::SinCos(phase0Im_[k], s0, c0);
-            outH0Re[k] = a0 * c0;
-            outH0Im[k] = a0 * s0;
-
-            const double a1 = sanitizeMag(mag1[k]);
-            double s1 = 0.0;
-            double c1 = 1.0;
-            math::SinCos(phase1Im_[k], s1, c1);
-            outH1Re[k] = a1 * c1;
-            outH1Im[k] = a1 * s1;
+            const math::Double2 mag = math::Double2::Of(sanitizeMag(mag0[k]), sanitizeMag(mag1[k]));
+            math::Double2 s = math::Double2::Splat(0.0);
+            math::Double2 c = math::Double2::Splat(1.0);
+            math::SinCos(math::Double2::Of(phase0Im_[k], phase1Im_[k]), s, c);
+            const math::Double2 re = mag * c;
+            const math::Double2 im = mag * s;
+            outH0Re[k] = re[0];
+            outH0Im[k] = im[0];
+            outH1Re[k] = re[1];
+            outH1Im[k] = im[1];
         }
 
         const bool wantIr = (outIr0 != nullptr || outIr1 != nullptr);

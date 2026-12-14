@@ -27,11 +27,13 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Spectral/Fft.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace protocodus::dsp::spectral {
 
@@ -86,7 +88,46 @@ public:
         const std::uint64_t twoN = 2ull * static_cast<std::uint64_t>(size_);
         const double invTwoN = 1.0 / static_cast<double>(twoN);
 
-        for (std::size_t n = 0; n < size_; ++n)
+        std::size_t n = 0;
+        if constexpr (std::is_same<T, float>::value)
+        {
+            for (; n + 4 <= size_; n += 4)
+            {
+                const std::uint64_t n0 = static_cast<std::uint64_t>(n);
+                const std::uint64_t n1 = n0 + 1ull;
+                const std::uint64_t n2 = n0 + 2ull;
+                const std::uint64_t n3 = n0 + 3ull;
+                const math::Float4 turns = math::Float4::Of(
+                    static_cast<float>(static_cast<double>((n0 * n0) % twoN) * invTwoN),
+                    static_cast<float>(static_cast<double>((n1 * n1) % twoN) * invTwoN),
+                    static_cast<float>(static_cast<double>((n2 * n2) % twoN) * invTwoN),
+                    static_cast<float>(static_cast<double>((n3 * n3) % twoN) * invTwoN));
+                math::Float4 s = math::Float4::Splat(0.0f);
+                math::Float4 c = math::Float4::Splat(1.0f);
+                math::SinCosTurns(turns, s, c);
+                c.Store(chirpCos_.data() + n);
+                (-s).Store(chirpSin_.data() + n);
+            }
+        }
+        else
+        {
+            for (; n + 2 <= size_; n += 2)
+            {
+                const std::uint64_t n0 = static_cast<std::uint64_t>(n);
+                const std::uint64_t n1 = n0 + 1ull;
+                const math::Double2 turns = math::Double2::Of(
+                    static_cast<double>((n0 * n0) % twoN) * invTwoN,
+                    static_cast<double>((n1 * n1) % twoN) * invTwoN);
+                math::Double2 s = math::Double2::Splat(0.0);
+                math::Double2 c = math::Double2::Splat(1.0);
+                math::SinCosTurns(turns, s, c);
+                chirpCos_[n] = static_cast<T>(c[0]);
+                chirpCos_[n + 1] = static_cast<T>(c[1]);
+                chirpSin_[n] = static_cast<T>(-s[0]);
+                chirpSin_[n + 1] = static_cast<T>(-s[1]);
+            }
+        }
+        for (; n < size_; ++n)
         {
             const std::uint64_t n64 = static_cast<std::uint64_t>(n);
             // Exact modular reduction keeps turns in [0, 1) with zero precision loss.

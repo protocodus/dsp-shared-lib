@@ -103,9 +103,9 @@ public:
         w2_ = w0_ * w0_;
         invW2_ = math::Double2::Splat(1.0) / w2_;
 
-        const double gL = math::Tan(math::kPi * math::Clamp(coilHz * leftScale, 1.0, rate_ * 0.49) / rate_);
-        const double gR = math::Tan(math::kPi * math::Clamp(coilHz * rightScale, 1.0, rate_ * 0.49) / rate_);
-        coilG0_ = math::Double2::Of(gL, gR);
+        const math::Double2 clampedCoil = math::Clamp(
+            math::Double2::Of(coilHz * leftScale, coilHz * rightScale), 1.0, rate_ * 0.49);
+        coilG0_ = math::Tan(clampedCoil * (math::kPi / rate_));
     }
 
     // O(1) audio-thread-safe reset.

@@ -58,10 +58,16 @@ public:
         thresholdDb_ = math::IsFinite(thresholdDb) ? thresholdDb : -12.0;
         kneeDb_ = math::IsFinite(kneeDb) ? math::Max(kneeDb, 0.0) : 0.0;
         slope_ = 1.0 / safeRatio - 1.0;
-        attack_ = math::Exp(-interval_ / (safeAttack * 1.0e-3));
-        release_ = math::Exp(-interval_ / (safeRelease * 1.0e-3));
-        slowAttack_ = math::Exp(-interval_ / 0.150);
-        slowRelease_ = math::Exp(-interval_ / (6.0 * safeRelease * 1.0e-3));
+        const math::Double2 eFast = math::Exp(math::Double2::Of(
+            -interval_ / (safeAttack * 1.0e-3),
+            -interval_ / (safeRelease * 1.0e-3)));
+        const math::Double2 eSlow = math::Exp(math::Double2::Of(
+            -interval_ / 0.150,
+            -interval_ / (6.0 * safeRelease * 1.0e-3)));
+        attack_ = eFast[0];
+        release_ = eFast[1];
+        slowAttack_ = eSlow[0];
+        slowRelease_ = eSlow[1];
         makeupTarget_ = safeMakeup;
         makeupGlide_ = -math::Expm1(-interval_ / 0.025);
     }
@@ -111,12 +117,12 @@ public:
             peak[0] = peak[1] = math::Max(peak[0], peak[1]);
         const double nextMakeup = makeupDb_ + makeupGlide_ * (makeupTarget_ - makeupDb_);
         makeupDb_ = math::Abs(makeupTarget_ - nextMakeup) < 1.0e-9 ? makeupTarget_ : nextMakeup;
-        double aim[2];
+        const math::Double2 pVec = math::Max(math::Double2::Of(peak[0], peak[1]), math::Double2::Splat(1.0e-10));
+        const math::Double2 levelDb = kDbPerOctave * math::Log2(pVec);
         for (int lane = 0; lane < 2; ++lane)
         {
-            const double p = math::IsFinite(peak[lane]) ? peak[lane] : 0.0;
-            const double levelDb = kDbPerOctave * math::Log2(math::Max(p, 1.0e-10));
-            const double want = math::IsFinite(levelDb) ? Reduction(levelDb) : 0.0;
+            const double lDb = levelDb[lane];
+            const double want = math::IsFinite(lDb) ? Reduction(lDb) : 0.0;
             double fast = want + (want > fast_[lane] ? attack_ : release_) * (fast_[lane] - want);
             fast = (math::IsFinite(fast) && fast >= 1.0e-9) ? fast : 0.0;
             double slow = fast + (fast > slow_[lane] ? slowAttack_ : slowRelease_) * (slow_[lane] - fast);
@@ -127,12 +133,15 @@ public:
             fast_[lane] = fast;
             slow_[lane] = slow;
             reduction_[lane] = reduction;
-            aim[lane] = Gain(reduction);
         }
-        const math::Double2 gap = math::Double2::Of(aim[0], aim[1]) - gain_;
+        const math::Double2 dbVec = math::Double2::Of(makeupDb_ - reduction_[0], makeupDb_ - reduction_[1]);
+        const math::Double2 aimVec = (dbVec[0] == 0.0 && dbVec[1] == 0.0)
+            ? math::Double2::Splat(1.0)
+            : math::Exp2(dbVec * (1.0 / kDbPerOctave));
+        const math::Double2 gap = aimVec - gain_;
         if (math::Abs(gap[0]) < 1.0e-12 && math::Abs(gap[1]) < 1.0e-12)
         {
-            gain_ = math::Double2::Of(aim[0], aim[1]);
+            gain_ = aimVec;
             step_ = math::Double2::Splat(0.0);
         }
         else

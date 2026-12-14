@@ -337,9 +337,9 @@ struct OtaSvf
         const math::Double2 qConstant = ((1.0 - qBlend) * sz + qBlend * (1.0 - sourceBlend) * (input - ratio * sy))
                                       / divisor;
 
-        const double firstNonlinear = first.NonlinearGain(firstFrequency, network);
-        const double secondNonlinear = second.NonlinearGain(secondFrequency, network);
-        const math::Double2 nonlinear = math::Double2::Of(firstNonlinear, secondNonlinear);
+        const math::Double2 nonlinear = NonlinearGainPair(first, second, firstFrequency, secondFrequency, network);
+        const double firstNonlinear = nonlinear[0];
+        const double secondNonlinear = nonlinear[1];
         const math::Double2 decramp = math::Double2::Of(first.cachedDecramp, second.cachedDecramp);
         const math::Double2 sl = math::Double2::Of(first.sl, second.sl);
         const math::Double2 sb = math::Double2::Of(first.sb, second.sb);
@@ -521,6 +521,83 @@ struct OtaSvf
     }
 
 private:
+    static math::Double2 NonlinearGainPair(OtaSvf& first, OtaSvf& second,
+                                           double firstFrequency, double secondFrequency,
+                                           const OtaSvfNetwork& network) noexcept
+    {
+        if (!(network.fs > 0.0) || !math::IsFinite(network.fs))
+        {
+            first.cachedDecramp = 0.0;
+            second.cachedDecramp = 0.0;
+            return math::Double2::Splat(0.0);
+        }
+        const double maxCutoff = kPrewarpCeiling * network.fs;
+        const double c0 = math::Clamp(firstFrequency == firstFrequency ? firstFrequency : 0.0, 0.0, maxCutoff);
+        const double c1 = math::Clamp(secondFrequency == secondFrequency ? secondFrequency : 0.0, 0.0, maxCutoff);
+        const bool miss0 = (c0 != first.cachedCutoff || network.fs != first.cachedRate || network.damping != first.cachedDamping);
+        const bool miss1 = (c1 != second.cachedCutoff || network.fs != second.cachedRate || network.damping != second.cachedDamping);
+        if (miss0 && miss1)
+        {
+            const double knee = kPrewarpKnee * network.fs;
+            const math::Double2 cut = math::Double2::Of(c0, c1);
+            const math::Double2 t = (math::kPi / network.fs) * cut;
+            math::Double2 g {};
+            if (c0 <= knee && c1 <= knee)
+            {
+                g = math::Tan(t);
+            }
+            else
+            {
+                const double kneeTan = math::Tan(math::kPi * kPrewarpKnee);
+                const double invKnee = 1.0 / knee;
+                g = math::Double2::Of(
+                    c0 <= knee ? math::Tan(t[0]) : kneeTan * (c0 * invKnee),
+                    c1 <= knee ? math::Tan(t[1]) : kneeTan * (c1 * invKnee));
+            }
+            const math::Double2 nonlin = math::Max(math::Double2::Splat(0.0), g - network.linear);
+            const math::Double2 t2 = t * t;
+            const math::Double2 dec = (0.69 * t2)
+                / math::MulAdd(math::MulAdd(math::Double2::Splat(1.0), math::Double2::Splat(0.63 * network.damping * network.damping), t2),
+                               math::Double2::Splat(0.18), t2 * t2);
+            first.cachedG = g[0];
+            first.cachedNonlinear = nonlin[0];
+            first.cachedDecramp = dec[0];
+            first.cachedCutoff = c0;
+            first.cachedRate = network.fs;
+            first.cachedDamping = network.damping;
+            second.cachedG = g[1];
+            second.cachedNonlinear = nonlin[1];
+            second.cachedDecramp = dec[1];
+            second.cachedCutoff = c1;
+            second.cachedRate = network.fs;
+            second.cachedDamping = network.damping;
+            if (!first.previousTanhReady && !second.previousTanhReady)
+            {
+                const math::Double2 th = math::Tanh(math::Double2::Of(first.previousB, second.previousB));
+                first.previousTanhB = th[0];
+                second.previousTanhB = th[1];
+                first.previousTanhReady = true;
+                second.previousTanhReady = true;
+            }
+            else
+            {
+                if (!first.previousTanhReady)
+                {
+                    first.previousTanhB = math::Tanh(first.previousB);
+                    first.previousTanhReady = true;
+                }
+                if (!second.previousTanhReady)
+                {
+                    second.previousTanhB = math::Tanh(second.previousB);
+                    second.previousTanhReady = true;
+                }
+            }
+            return nonlin;
+        }
+        return math::Double2::Of(first.NonlinearGain(firstFrequency, network),
+                                 second.NonlinearGain(secondFrequency, network));
+    }
+
     struct PairSolve
     {
         OtaSvf* first;
@@ -563,9 +640,9 @@ private:
                                    math::Double2::Splat(qBlend * (1.0 - sourceBlend)),
                                    math::MulSub(p.input, math::Double2::Splat(ratio), p.sy))
                     / math::Double2::Splat(divisor);
-        p.firstNonlinear = first.NonlinearGain(firstFrequency, network);
-        p.secondNonlinear = second.NonlinearGain(secondFrequency, network);
-        p.nonlinear = math::Double2::Of(p.firstNonlinear, p.secondNonlinear);
+        p.nonlinear = NonlinearGainPair(first, second, firstFrequency, secondFrequency, network);
+        p.firstNonlinear = p.nonlinear[0];
+        p.secondNonlinear = p.nonlinear[1];
         p.decramp = math::Double2::Of(first.cachedDecramp, second.cachedDecramp);
         p.sl = math::Double2::Of(first.sl, second.sl);
         p.sb = math::Double2::Of(first.sb, second.sb);

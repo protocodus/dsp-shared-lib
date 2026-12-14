@@ -1138,6 +1138,30 @@ void WindowsMatchHarrisNuttallSidelobesAndMetrics()
     CHECK(std::isfinite(spectral::CoherentGain(nanBuf, 2)));
     CHECK(std::isfinite(spectral::EquivalentNoiseBandwidth(nanBuf, 2)));
 
+    // Float4 SIMD window path parity vs double across all 11 types and non-multiple-of-4 sizes.
+    for (std::size_t winLen : {std::size_t(17), std::size_t(64), std::size_t(255)})
+    {
+        std::vector<double> refD(winLen);
+        std::vector<float> gotF(winLen);
+        for (auto type : allTypes)
+        {
+            for (bool per : {true, false})
+            {
+                const double sumD = spectral::BuildWindow(type, refD.data(), winLen, per);
+                const double sumF = spectral::BuildWindow(type, gotF.data(), winLen, per);
+                CHECK(std::isfinite(sumF));
+                CHECK(std::fabs(sumF - sumD) < 1.0e-4 * static_cast<double>(winLen));
+                for (std::size_t i = 0; i < winLen; ++i)
+                    CHECK(std::fabs(static_cast<double>(gotF[i]) - refD[i]) < 5.0e-6);
+            }
+        }
+        const double skD = spectral::BuildSkewedHannWindow(refD.data(), winLen);
+        const double skF = spectral::BuildSkewedHannWindow(gotF.data(), winLen);
+        CHECK(std::fabs(skF - skD) < 1.0e-4 * static_cast<double>(winLen));
+        for (std::size_t i = 0; i < winLen; ++i)
+            CHECK(std::fabs(static_cast<double>(gotF[i]) - refD[i]) < 5.0e-6);
+    }
+
     std::printf("Spectral: Windows (11 types, sidelobes, CG/ENBW) verified\n");
 }
 
@@ -1813,6 +1837,32 @@ void PsychophysicalScalesAndSpectralDescriptorsMatchClosedForms()
     CHECK(spectral::SpectralCrest(poisoned.data(), 8) == 0.0);
     CHECK(spectral::SpectralFlatness(poisoned.data(), 8) == 0.0);
     CHECK(spectral::SpectralFlux(poisoned.data(), poisoned.data(), 8) == 0.0);
+
+    // Float4 SIMD SpectralFlatness parity vs double across odd/even sizes, subnormals, NaN/Inf, and tiny floor.
+    for (std::size_t n : {std::size_t(17), std::size_t(255), std::size_t(257)})
+    {
+        std::vector<double> dSpec(n);
+        std::vector<float> fSpec(n);
+        for (std::size_t k = 0; k < n; ++k)
+        {
+            const float val = 0.01f + std::exp(-static_cast<float>(k) / 40.0f);
+            fSpec[k] = val;
+            dSpec[k] = static_cast<double>(val);
+        }
+        fSpec[3] = std::numeric_limits<float>::quiet_NaN();
+        dSpec[3] = std::numeric_limits<double>::quiet_NaN();
+        fSpec[5] = -2.0f;
+        dSpec[5] = -2.0;
+        fSpec[7] = std::numeric_limits<float>::infinity();
+        dSpec[7] = std::numeric_limits<double>::infinity();
+        const double sfF = spectral::SpectralFlatness(fSpec.data(), n);
+        const double sfD = spectral::SpectralFlatness(dSpec.data(), n);
+        CHECK(std::isfinite(sfF) && std::fabs(sfF - sfD) < 1.0e-5);
+        // Tiny floor below 1e-30 exercises scalar fallback cleanly.
+        const double sfTinyF = spectral::SpectralFlatness(fSpec.data(), n, 1.0e-35);
+        const double sfTinyD = spectral::SpectralFlatness(dSpec.data(), n, 1.0e-35);
+        CHECK(std::isfinite(sfTinyF) && std::fabs(sfTinyF - sfTinyD) < 1.0e-5);
+    }
 
     std::printf("Spectral: Descriptors (Bark/ERB/Mel + MPEG-7) verified\n");
 }

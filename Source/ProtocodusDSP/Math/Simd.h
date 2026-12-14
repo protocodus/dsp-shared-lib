@@ -919,8 +919,19 @@ inline bool AnyMagBitsExceed(Float4 a, Float4 b, Float4 c, Float4 d, std::uint32
 
 inline bool AnyMagBitsExceed(Double2 x, std::uint64_t limitBits) noexcept
 {
+#if defined(PROTOCODUSDSP_VECTOR_LANES)
+    typedef std::uint64_t U2 __attribute__((vector_size(16)));
+    typedef std::int64_t I2 __attribute__((vector_size(16)));
+    U2 bits;
+    MemCopy(&bits, &x, sizeof bits);
+    const I2 exceeded = (bits & U2{0x7fffffffffffffffull, 0x7fffffffffffffffull}) > U2{limitBits, limitBits};
+    std::uint64_t lanes[2] {};
+    MemCopy(lanes, &exceeded, sizeof lanes);
+    return (lanes[0] | lanes[1]) != 0;
+#else
     return ((BitsOf(x.v[0]) & 0x7fffffffffffffffull) > limitBits)
         || ((BitsOf(x.v[1]) & 0x7fffffffffffffffull) > limitBits);
+#endif
 }
 
 inline Double2 FlushTiny(Double2 x, double threshold = 1.0e-100) noexcept
@@ -1272,6 +1283,9 @@ inline Double2 CatmullRom(Double2 ym1, Double2 y0, Double2 y1, Double2 y2, doubl
     return CatmullRom(ym1, y0, y1, y2, Double2::Splat(t));
 }
 
+inline Double2 Exp2(Double2 x) noexcept;
+inline Double2 Log(Double2 x) noexcept;
+
 namespace detail {
 
 inline Double2 FromExp2Table(std::int64_t k0, std::int64_t k1, Double2 p) noexcept
@@ -1283,6 +1297,58 @@ inline Double2 FromExp2Table(std::int64_t k0, std::int64_t k1, Double2 p) noexce
     const Double2 scale = Double2::Of(PowerOfTwo(static_cast<int>(k0 >> 7)), PowerOfTwo(static_cast<int>(k1 >> 7)));
     return (hi + MulAdd(lo, hi, p)) * scale;
 }
+
+#if defined(__GNUC__) || defined(__clang__)
+#define PROTOCODUSDSP_COLD_FALLBACK __attribute__((noinline))
+#else
+#define PROTOCODUSDSP_COLD_FALLBACK
+#endif
+
+PROTOCODUSDSP_COLD_FALLBACK inline Double2 Exp2Fallback(Double2 x) noexcept
+{
+    return Double2::Of(Exp2(x.v[0]), Exp2(x.v[1]));
+}
+PROTOCODUSDSP_COLD_FALLBACK inline Double2 ExpFallback(Double2 x) noexcept
+{
+    return Double2::Of(Exp(x.v[0]), Exp(x.v[1]));
+}
+PROTOCODUSDSP_COLD_FALLBACK inline Double2 Log2Fallback(Double2 x) noexcept
+{
+    return Double2::Of(Log2(x.v[0]), Log2(x.v[1]));
+}
+PROTOCODUSDSP_COLD_FALLBACK inline Double2 LogFallback(Double2 x) noexcept
+{
+    return Double2::Of(Log(x.v[0]), Log(x.v[1]));
+}
+PROTOCODUSDSP_COLD_FALLBACK inline Double2 Log1pLarge(Double2 u) noexcept
+{
+    const Double2 a = Abs(u);
+    if (a.v[0] >= 0.25 && u.v[0] > -1.0 && u.v[0] < kInfinity
+        && a.v[1] >= 0.25 && u.v[1] > -1.0 && u.v[1] < kInfinity)
+    {
+        return Log(Double2::Splat(1.0) + u);
+    }
+    return Double2::Of(Log1p(u.v[0]), Log1p(u.v[1]));
+}
+PROTOCODUSDSP_COLD_FALLBACK inline Double2 TanhLarge(Double2 x) noexcept
+{
+    const Double2 a = Abs(x);
+    if (a.v[0] >= 0.625 && a.v[0] <= 22.0 && a.v[1] >= 0.625 && a.v[1] <= 22.0)
+        return Copysign(Double2::Splat(1.0) - Double2::Splat(2.0) / (Exp2(Double2::Splat(2.0 * kLog2e) * a) + Double2::Splat(1.0)), x);
+    if (a.v[0] > 22.0 && a.v[1] > 22.0)
+        return Copysign(Double2::Splat(1.0), x);
+    return Double2::Of(Tanh(x.v[0]), Tanh(x.v[1]));
+}
+PROTOCODUSDSP_COLD_FALLBACK inline Double2 TanhFastFallback(Double2 x) noexcept
+{
+    return Double2::Of(TanhFast(x.v[0]), TanhFast(x.v[1]));
+}
+PROTOCODUSDSP_COLD_FALLBACK inline Double2 TanhEstrinFallback(Double2 x) noexcept
+{
+    return Double2::Of(TanhEstrin(x.v[0]), TanhEstrin(x.v[1]));
+}
+
+#undef PROTOCODUSDSP_COLD_FALLBACK
 
 } // namespace detail
 
@@ -1307,7 +1373,7 @@ inline Double2 Exp2(Double2 x) noexcept
                                        + r2 * 1.33335581464284434234e-03));
         return detail::FromExp2Table(k0, k1, p);
     }
-    return Double2::Of(Exp2(x.v[0]), Exp2(x.v[1]));
+    return detail::Exp2Fallback(x);
 }
 
 inline Double2 Exp(Double2 x) noexcept
@@ -1330,7 +1396,7 @@ inline Double2 Exp(Double2 x) noexcept
                                         + r2 * MulAdd(Double2::Splat(1.0 / 24.0), r, Double2::Splat(1.0 / 120.0)));
         return detail::FromExp2Table(k0, k1, p);
     }
-    return Double2::Of(Exp(x.v[0]), Exp(x.v[1]));
+    return detail::ExpFallback(x);
 }
 
 inline Double2 Log2(Double2 x) noexcept
@@ -1346,15 +1412,18 @@ inline Double2 Log2(Double2 x) noexcept
         const Double2 uHi = Double2::Of(DoubleFromBits(BitsOf(r0.u) & 0xffffffff00000000ull),
                                         DoubleFromBits(BitsOf(r1.u) & 0xffffffff00000000ull));
         const Double2 v = uHi * detail::kLog2eHi;
-        const Double2 vLo = (u - uHi) * detail::kLog2eHi + u * detail::kLog2eLo;
+        const Double2 vLo = MulAdd((u - uHi) * detail::kLog2eHi, u, Double2::Splat(detail::kLog2eLo));
         const Double2 sum = hi + v;
         const Double2 carry = (hi - sum) + v;
         const Double2 u2 = u * u;
-        const Double2 tail = u2 * ((-0.5 + u * (1.0 / 3.0)) + u2 * ((-0.25 + u * 0.2)
-                                   + u2 * ((-1.0 / 6.0 + u * (1.0 / 7.0)) - u2 * 0.125)));
-        return sum + (carry + (vLo + lo + tail * kLog2e));
+        const Double2 t0 = MulAdd(Double2::Splat(-0.5), u, Double2::Splat(1.0 / 3.0));
+        const Double2 t1 = MulAdd(Double2::Splat(-0.25), u, Double2::Splat(0.2));
+        const Double2 t2 = MulSub(MulAdd(Double2::Splat(-1.0 / 6.0), u, Double2::Splat(1.0 / 7.0)),
+                                  u2, Double2::Splat(0.125));
+        const Double2 tail = u2 * MulAdd(t0, u2, MulAdd(t1, u2, t2));
+        return sum + (carry + MulAdd(vLo + lo, tail, Double2::Splat(kLog2e)));
     }
-    return Double2::Of(Log2(x.v[0]), Log2(x.v[1]));
+    return detail::Log2Fallback(x);
 }
 
 inline Double2 Log(Double2 x) noexcept
@@ -1377,7 +1446,7 @@ inline Double2 Log(Double2 x) noexcept
         const Double2 tail = u2 * MulAdd(t0, u2, MulAdd(t1, u2, t2));
         return sum + (carry + (MulAdd(lo, e, Double2::Splat(detail::kLn2Lo)) + tail));
     }
-    return Double2::Of(Log(x.v[0]), Log(x.v[1]));
+    return detail::LogFallback(x);
 }
 
 inline Double2 Atan(Double2 x) noexcept
@@ -1447,11 +1516,11 @@ inline Double2 TanhFast(Double2 x) noexcept
         const Double2 c2 = Double2::Of(p0.c2, p1.c2);
         const Double2 c1 = Double2::Of(p0.c1, p1.c1);
         const Double2 c0 = Double2::Of(p0.c0, p1.c0);
-        return Copysign(((c3 * t + c2) * t + c1) * t + c0, x);
+        return Copysign(MulAdd(c0, t, MulAdd(c1, t, MulAdd(c2, t, c3))), x);
     }
     if (a.v[0] >= 19.0 && a.v[1] >= 19.0)
         return Copysign(Double2::Splat(1.0), x);
-    return Double2::Of(TanhFast(x.v[0]), TanhFast(x.v[1]));
+    return detail::TanhFastFallback(x);
 }
 
 inline Float4 TanhFast(Float4 x) noexcept
@@ -1498,16 +1567,15 @@ inline Double2 Tanh(Double2 x) noexcept
     if (!AnyMagBitsExceed(x, 0x3fe3ffffffffffffull)) // both lanes |x| < 0.625
     {
         const Double2 z = x * x;
-        const Double2 p = (-9.64399179425052238628e-1 * z - 9.92877231001918586564e1) * z - 1.61468768441708447952e3;
-        const Double2 q = ((z + 1.12811678491632931402e2) * z + 2.23548839060100448583e3) * z + 4.84406305325125486048e3;
-        return x + x * z * (p / q);
+        const Double2 p = MulAdd(Double2::Splat(-1.61468768441708447952e3), z,
+                                 MulAdd(Double2::Splat(-9.92877231001918586564e1), z,
+                                        Double2::Splat(-9.64399179425052238628e-1)));
+        Double2 q = z + 1.12811678491632931402e2;
+        q = MulAdd(Double2::Splat(2.23548839060100448583e3), q, z);
+        q = MulAdd(Double2::Splat(4.84406305325125486048e3), q, z);
+        return MulAdd(x, x * z, p / q);
     }
-    const Double2 a = Abs(x);
-    if (a.v[0] >= 0.625 && a.v[0] <= 22.0 && a.v[1] >= 0.625 && a.v[1] <= 22.0)
-        return Copysign(Double2::Splat(1.0) - Double2::Splat(2.0) / (Exp2(Double2::Splat(2.0 * kLog2e) * a) + Double2::Splat(1.0)), x);
-    if (a.v[0] > 22.0 && a.v[1] > 22.0)
-        return Copysign(Double2::Splat(1.0), x);
-    return Double2::Of(Tanh(x.v[0]), Tanh(x.v[1]));
+    return detail::TanhLarge(x);
 }
 
 inline Double2 TanhEstrin(Double2 x) noexcept
@@ -1528,7 +1596,7 @@ inline Double2 TanhEstrin(Double2 x) noexcept
         const Double2 r = MulAdd(MulAdd(p03, s4, p47), s4 * s4, p8a);
         return x * MulAdd(Double2::Splat(1.0), s, r);
     }
-    return Double2::Of(TanhEstrin(x.v[0]), TanhEstrin(x.v[1]));
+    return detail::TanhEstrinFallback(x);
 }
 
 inline Double2 Log2Fast(Double2 x) noexcept
@@ -1719,7 +1787,8 @@ inline Double2 SinKernel(Double2 x, Double2 y) noexcept
     r = MulAdd(Double2::Splat(2.75573137070700676789e-06), z, r);
     r = MulAdd(Double2::Splat(-1.98412698298579493134e-04), z, r);
     r = MulAdd(Double2::Splat(8.33333333332248946124e-03), z, r);
-    return x - ((z * (0.5 * y - v * r) - y) - v * -1.66666666666666324348e-01);
+    const Double2 inner = MulSub(0.5 * y, v, r);
+    return x - (MulSub(z * inner - y, v, Double2::Splat(-1.66666666666666324348e-01)));
 }
 
 inline Double2 CosKernel(Double2 x, Double2 y) noexcept
@@ -1732,7 +1801,7 @@ inline Double2 CosKernel(Double2 x, Double2 y) noexcept
     r = z * MulAdd(Double2::Splat(4.16666666666666019037e-02), z, r);
     const Double2 hz = 0.5 * z;
     const Double2 w = Double2::Splat(1.0) - hz;
-    return w + (((Double2::Splat(1.0) - w) - hz) + (z * r - x * y));
+    return w + (((Double2::Splat(1.0) - w) - hz) + MulSub(z * r, x, y));
 }
 
 inline void SinCosQuadrantFromSum(Double2 sum, std::uint64_t shifterBits, Double2 r, Double2 rLo, Double2& s, Double2& c) noexcept
@@ -1790,7 +1859,7 @@ inline Double2 TanKernel(Double2 r) noexcept
     q = MulAdd(Double2::Splat(-1.32089234440210967447e6), q, z);
     q = MulAdd(Double2::Splat(2.50083801823357915839e7), q, z);
     q = MulAdd(Double2::Splat(-5.38695755929454629881e7), q, z);
-    return r + r * z * (p / q);
+    return MulAdd(r, r * z, p / q);
 }
 
 inline Float4 LogNaturalPartsF4(Float4 x, Float4& logM) noexcept
@@ -1901,15 +1970,9 @@ inline Double2 Expm1(Double2 x) noexcept
 
 inline Double2 Log1p(Double2 u) noexcept
 {
-    const Double2 a = Abs(u);
-    if (a.v[0] < 0.25 && a.v[1] < 0.25)
+    if (!AnyMagBitsExceed(u, 0x3fcfffffffffffffull)) // both lanes finite and |u| < 0.25
         return detail::TwiceAtanh(u / (Double2::Splat(2.0) + u));
-    if (a.v[0] >= 0.25 && u.v[0] > -1.0 && u.v[0] < detail::kInfinity
-        && a.v[1] >= 0.25 && u.v[1] > -1.0 && u.v[1] < detail::kInfinity)
-    {
-        return Log(Double2::Splat(1.0) + u);
-    }
-    return Double2::Of(Log1p(u.v[0]), Log1p(u.v[1]));
+    return detail::Log1pLarge(u);
 }
 
 inline Double2 Sinh(Double2 x) noexcept
@@ -1947,26 +2010,17 @@ inline Double2 Cosh(Double2 x) noexcept
 
 inline void SinCos(Double2 x, Double2& s, Double2& c) noexcept
 {
-    if (!AnyMagBitsExceed(x, 0x430c6bf526340000ull)) // both lanes finite and |x| <= 1e15
-    {
-        constexpr double kShifter = 6755399441055744.0;
-        const Double2 shifter = Double2::Splat(kShifter);
-        const Double2 sum = x * Double2::Splat(0.63661977236758134308) + shifter;
-        const Double2 nf = sum - shifter;
-        const Double2 t = x - nf * Double2::Splat(1.57079632673412561417e+00);
-        const Double2 w0 = nf * Double2::Splat(6.07710050630396597660e-11);
-        const Double2 r = t - w0;
-        const Double2 w = nf * Double2::Splat(2.02226624879595063154e-21) - ((t - r) - w0);
-        const Double2 y = r - w;
-        const Double2 rLo = (r - y) - w;
-        detail::SinCosQuadrantFromSum(sum, BitsOf(kShifter), y, rLo, s, c);
-        return;
-    }
-    double s0 = 0.0, c0 = 0.0, s1 = 0.0, c1 = 0.0;
-    SinCos(x.v[0], s0, c0);
-    SinCos(x.v[1], s1, c1);
-    s = Double2::Of(s0, s1);
-    c = Double2::Of(c0, c1);
+    constexpr double kShifter = 6755399441055744.0;
+    const Double2 shifter = Double2::Splat(kShifter);
+    const Double2 sum = MulAdd(shifter, x, Double2::Splat(0.63661977236758134308));
+    const Double2 nf = sum - shifter;
+    const Double2 t = MulSub(x, nf, Double2::Splat(1.57079632673412561417e+00));
+    const Double2 w0 = nf * Double2::Splat(6.07710050630396597660e-11);
+    const Double2 r = t - w0;
+    const Double2 w = MulAdd(-((t - r) - w0), nf, Double2::Splat(2.02226624879595063154e-21));
+    const Double2 y = r - w;
+    const Double2 rLo = (r - y) - w;
+    detail::SinCosQuadrantFromSum(sum, BitsOf(kShifter), y, rLo, s, c);
 }
 
 inline Double2 Sin(Double2 x) noexcept
@@ -1985,33 +2039,25 @@ inline Double2 Cos(Double2 x) noexcept
 
 inline void SinCosTurns(Double2 p, Double2& s, Double2& c) noexcept
 {
-    if (!AnyMagBitsExceed(p, 0x42d6bcc41e900000ull)) // both lanes finite and |p| <= 1e14
-    {
-        constexpr double kShifter = 6755399441055744.0;
-        const Double2 shifter = Double2::Splat(kShifter);
-        const Double2 p4 = 4.0 * p;
-        const Double2 sum = p4 + shifter;
-        const Double2 nf = sum - shifter;
-        const Double2 f = p4 - nf;
+    constexpr double kShifter = 6755399441055744.0;
+    const Double2 shifter = Double2::Splat(kShifter);
+    const Double2 p4 = 4.0 * p;
+    const Double2 sum = p4 + shifter;
+    const Double2 nf = sum - shifter;
+    const Double2 f = p4 - nf;
 #if defined(PROTOCODUSDSP_VECTOR_LANES)
-        typedef std::uint64_t U2 __attribute__((vector_size(16)));
-        const Double2 fHi = {(Double2::Lanes)((U2)f.v & U2{0xfffffffff8000000ull, 0xfffffffff8000000ull})};
+    typedef std::uint64_t U2 __attribute__((vector_size(16)));
+    const Double2 fHi = {(Double2::Lanes)((U2)f.v & U2{0xfffffffff8000000ull, 0xfffffffff8000000ull})};
 #else
-        const Double2 fHi = Double2::Of(DoubleFromBits(BitsOf(f.v[0]) & 0xfffffffff8000000ull),
-                                        DoubleFromBits(BitsOf(f.v[1]) & 0xfffffffff8000000ull));
+    const Double2 fHi = Double2::Of(DoubleFromBits(BitsOf(f.v[0]) & 0xfffffffff8000000ull),
+                                    DoubleFromBits(BitsOf(f.v[1]) & 0xfffffffff8000000ull));
 #endif
-        constexpr double halfPiHi = 0x1.921fb54p+0;
-        constexpr double halfPiLo = 0x1.10b4611a62633p-30;
-        const Double2 r = f * kHalfPi;
-        const Double2 rLo = (fHi * halfPiHi - r) + ((f - fHi) * halfPiHi + f * halfPiLo);
-        detail::SinCosQuadrantFromSum(sum, BitsOf(kShifter), r, rLo, s, c);
-        return;
-    }
-    double s0 = 0.0, c0 = 0.0, s1 = 0.0, c1 = 0.0;
-    SinCosTurns(p.v[0], s0, c0);
-    SinCosTurns(p.v[1], s1, c1);
-    s = Double2::Of(s0, s1);
-    c = Double2::Of(c0, c1);
+    constexpr double halfPiHi = 0x1.921fb54p+0;
+    constexpr double halfPiLo = 0x1.10b4611a62633p-30;
+    const Double2 r = f * kHalfPi;
+    const Double2 rLo = MulSub(-r, fHi, Double2::Splat(-halfPiHi))
+                      + MulAdd((f - fHi) * halfPiHi, f, Double2::Splat(halfPiLo));
+    detail::SinCosQuadrantFromSum(sum, BitsOf(kShifter), r, rLo, s, c);
 }
 
 inline Double2 SinTurns(Double2 p) noexcept
@@ -2030,15 +2076,15 @@ inline Double2 CosTurns(Double2 p) noexcept
 
 inline Double2 Tan(Double2 x) noexcept
 {
-    if (Abs(x.v[0]) <= 0.78539816339744830962 && Abs(x.v[1]) <= 0.78539816339744830962)
+    if (!AnyMagBitsExceed(x, 0x3fe921fb54442d18ull)) // both lanes finite and |x| <= pi/4
         return detail::TanKernel(x);
-    if (Abs(x.v[0]) < 1.0e15 && Abs(x.v[1]) < 1.0e15)
+    if (!AnyMagBitsExceed(x, 0x430c6bf526340000ull)) // both lanes finite and |x| <= 1e15
     {
         std::int64_t n0 = 0, n1 = 0;
         Double2 rLo = Double2::Splat(0.0);
         const Double2 r = detail::ReduceHalfPi(x, n0, n1, rLo);
         const Double2 tr = detail::TanKernel(r);
-        const Double2 t = Copysign(tr + rLo * (Double2::Splat(1.0) + tr * tr), tr);
+        const Double2 t = Copysign(MulAdd(tr, rLo, MulAdd(Double2::Splat(1.0), tr, tr)), tr);
         if ((n0 & 1) && (n1 & 1))
             return Double2::Splat(-1.0) / t;
         if (!(n0 & 1) && !(n1 & 1))

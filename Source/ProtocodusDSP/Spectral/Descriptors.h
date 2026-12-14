@@ -26,8 +26,10 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
 
 #include <cstddef>
+#include <type_traits>
 
 namespace protocodus::dsp::spectral {
 
@@ -388,7 +390,48 @@ inline double SpectralFlatness(const T* spectrum, std::size_t bins,
     double rawSum = 0.0;
     double arithSum = 0.0;
     double log2Sum = 0.0;
-    for (std::size_t k = 0; k < bins; ++k)
+    std::size_t k = 0;
+    if constexpr (std::is_same<T, float>::value)
+    {
+        if (eps >= 1.0e-30 && eps <= 1.0e30)
+        {
+            const math::Float4 vEps = math::Float4::Splat(static_cast<float>(eps));
+            const math::Float4 vZero = math::Float4::Splat(0.0f);
+            const math::UInt4 vInf = math::UInt4::Splat(0x7f800000u);
+            const math::UInt4 vAbsMask = math::UInt4::Splat(0x7fffffffu);
+            for (; k + 4 <= bins; k += 4)
+            {
+                const math::Float4 raw = math::Float4::Load(spectrum + k);
+                const math::Int4 fin = (math::BitsOf(raw) & vAbsMask) < vInf;
+                const math::Float4 v = math::Select(fin & (raw > vZero), raw, vZero);
+                const math::Float4 floored = v + vEps;
+                const math::Float4 lg = math::Log2(floored);
+                rawSum += static_cast<double>(v[0]) + static_cast<double>(v[1])
+                        + static_cast<double>(v[2]) + static_cast<double>(v[3]);
+                arithSum += static_cast<double>(floored[0]) + static_cast<double>(floored[1])
+                          + static_cast<double>(floored[2]) + static_cast<double>(floored[3]);
+                log2Sum += static_cast<double>(lg[0]) + static_cast<double>(lg[1])
+                         + static_cast<double>(lg[2]) + static_cast<double>(lg[3]);
+            }
+        }
+    }
+    else
+    {
+        const math::Double2 vEps = math::Double2::Splat(eps);
+        for (; k + 2 <= bins; k += 2)
+        {
+            const double r0 = static_cast<double>(spectrum[k]);
+            const double r1 = static_cast<double>(spectrum[k + 1]);
+            const double v0 = (math::IsFinite(r0) && r0 > 0.0) ? r0 : 0.0;
+            const double v1 = (math::IsFinite(r1) && r1 > 0.0) ? r1 : 0.0;
+            rawSum += v0 + v1;
+            const math::Double2 floored = math::Double2::Of(v0, v1) + vEps;
+            arithSum += floored[0] + floored[1];
+            const math::Double2 lg = math::Log2(floored);
+            log2Sum += lg[0] + lg[1];
+        }
+    }
+    for (; k < bins; ++k)
     {
         const double raw = static_cast<double>(spectrum[k]);
         const double v = (math::IsFinite(raw) && raw > 0.0) ? raw : 0.0;

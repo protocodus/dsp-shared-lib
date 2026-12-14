@@ -20,8 +20,10 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
 
 #include <cstddef>
+#include <type_traits>
 
 namespace protocodus::dsp::spectral {
 
@@ -61,11 +63,51 @@ inline double BuildCosineSum3(T* out, std::size_t size, bool periodic,
     }
     const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
     double sum = 0.0;
-    for (std::size_t i = 0; i < size; ++i)
+    std::size_t i = 0;
+    if constexpr (std::is_same<T, float>::value)
+    {
+        const float invF = static_cast<float>(invDenom);
+        const math::Float4 va0 = math::Float4::Splat(static_cast<float>(a0));
+        const math::Float4 va1 = math::Float4::Splat(static_cast<float>(a1));
+        const math::Float4 va2 = math::Float4::Splat(static_cast<float>(a2));
+        const math::Float4 vTwo = math::Float4::Splat(2.0f);
+        const math::Float4 vNegOne = math::Float4::Splat(-1.0f);
+        for (; i + 4 <= size; i += 4)
+        {
+            const float base = static_cast<float>(i);
+            const math::Float4 phi = math::Float4::Of(base, base + 1.0f, base + 2.0f, base + 3.0f) * invF;
+            const math::Float4 c1 = math::CosTurns(phi);
+            const math::Float4 c2 = math::MulAdd(vNegOne, vTwo * c1, c1);
+            const math::Float4 w = math::MulAdd(math::MulSub(va0, va1, c1), va2, c2);
+            w.Store(out + i);
+            sum += static_cast<double>(w[0]) + static_cast<double>(w[1])
+                 + static_cast<double>(w[2]) + static_cast<double>(w[3]);
+        }
+    }
+    else
+    {
+        const math::Double2 va0 = math::Double2::Splat(a0);
+        const math::Double2 va1 = math::Double2::Splat(a1);
+        const math::Double2 va2 = math::Double2::Splat(a2);
+        const math::Double2 vTwo = math::Double2::Splat(2.0);
+        const math::Double2 vNegOne = math::Double2::Splat(-1.0);
+        for (; i + 2 <= size; i += 2)
+        {
+            const double base = static_cast<double>(i);
+            const math::Double2 phi = math::Double2::Of(base, base + 1.0) * invDenom;
+            const math::Double2 c1 = math::CosTurns(phi);
+            const math::Double2 c2 = math::MulAdd(vNegOne, vTwo * c1, c1);
+            const math::Double2 w = math::MulAdd(math::MulSub(va0, va1, c1), va2, c2);
+            out[i] = static_cast<T>(w[0]);
+            out[i + 1] = static_cast<T>(w[1]);
+            sum += w[0] + w[1];
+        }
+    }
+    for (; i < size; ++i)
     {
         const double phi = static_cast<double>(i) * invDenom;
         const double c1 = math::CosTurns(phi);
-        const double c2 = math::CosTurns(2.0 * phi);
+        const double c2 = 2.0 * c1 * c1 - 1.0;
         const double w = a0 - a1 * c1 + a2 * c2;
         out[i] = static_cast<T>(w);
         sum += w;
@@ -86,12 +128,56 @@ inline double BuildCosineSum4(T* out, std::size_t size, bool periodic,
     }
     const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
     double sum = 0.0;
-    for (std::size_t i = 0; i < size; ++i)
+    std::size_t i = 0;
+    if constexpr (std::is_same<T, float>::value)
+    {
+        const float invF = static_cast<float>(invDenom);
+        const math::Float4 va0 = math::Float4::Splat(static_cast<float>(a0));
+        const math::Float4 va1 = math::Float4::Splat(static_cast<float>(a1));
+        const math::Float4 va2 = math::Float4::Splat(static_cast<float>(a2));
+        const math::Float4 va3 = math::Float4::Splat(static_cast<float>(a3));
+        const math::Float4 vTwo = math::Float4::Splat(2.0f);
+        const math::Float4 vNegOne = math::Float4::Splat(-1.0f);
+        for (; i + 4 <= size; i += 4)
+        {
+            const float base = static_cast<float>(i);
+            const math::Float4 phi = math::Float4::Of(base, base + 1.0f, base + 2.0f, base + 3.0f) * invF;
+            const math::Float4 c1 = math::CosTurns(phi);
+            const math::Float4 c2 = math::MulAdd(vNegOne, vTwo * c1, c1);
+            const math::Float4 c3 = c1 * math::MulAdd(vNegOne, vTwo, c2);
+            const math::Float4 w = math::MulSub(math::MulAdd(math::MulSub(va0, va1, c1), va2, c2), va3, c3);
+            w.Store(out + i);
+            sum += static_cast<double>(w[0]) + static_cast<double>(w[1])
+                 + static_cast<double>(w[2]) + static_cast<double>(w[3]);
+        }
+    }
+    else
+    {
+        const math::Double2 va0 = math::Double2::Splat(a0);
+        const math::Double2 va1 = math::Double2::Splat(a1);
+        const math::Double2 va2 = math::Double2::Splat(a2);
+        const math::Double2 va3 = math::Double2::Splat(a3);
+        const math::Double2 vTwo = math::Double2::Splat(2.0);
+        const math::Double2 vNegOne = math::Double2::Splat(-1.0);
+        for (; i + 2 <= size; i += 2)
+        {
+            const double base = static_cast<double>(i);
+            const math::Double2 phi = math::Double2::Of(base, base + 1.0) * invDenom;
+            const math::Double2 c1 = math::CosTurns(phi);
+            const math::Double2 c2 = math::MulAdd(vNegOne, vTwo * c1, c1);
+            const math::Double2 c3 = c1 * math::MulAdd(vNegOne, vTwo, c2);
+            const math::Double2 w = math::MulSub(math::MulAdd(math::MulSub(va0, va1, c1), va2, c2), va3, c3);
+            out[i] = static_cast<T>(w[0]);
+            out[i + 1] = static_cast<T>(w[1]);
+            sum += w[0] + w[1];
+        }
+    }
+    for (; i < size; ++i)
     {
         const double phi = static_cast<double>(i) * invDenom;
         const double c1 = math::CosTurns(phi);
-        const double c2 = math::CosTurns(2.0 * phi);
-        const double c3 = math::CosTurns(3.0 * phi);
+        const double c2 = 2.0 * c1 * c1 - 1.0;
+        const double c3 = c1 * (2.0 * c2 - 1.0);
         const double w = a0 - a1 * c1 + a2 * c2 - a3 * c3;
         out[i] = static_cast<T>(w);
         sum += w;
@@ -112,13 +198,63 @@ inline double BuildCosineSum5(T* out, std::size_t size, bool periodic,
     }
     const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
     double sum = 0.0;
-    for (std::size_t i = 0; i < size; ++i)
+    std::size_t i = 0;
+    if constexpr (std::is_same<T, float>::value)
+    {
+        const float invF = static_cast<float>(invDenom);
+        const math::Float4 va0 = math::Float4::Splat(static_cast<float>(a0));
+        const math::Float4 va1 = math::Float4::Splat(static_cast<float>(a1));
+        const math::Float4 va2 = math::Float4::Splat(static_cast<float>(a2));
+        const math::Float4 va3 = math::Float4::Splat(static_cast<float>(a3));
+        const math::Float4 va4 = math::Float4::Splat(static_cast<float>(a4));
+        const math::Float4 vTwo = math::Float4::Splat(2.0f);
+        const math::Float4 vNegOne = math::Float4::Splat(-1.0f);
+        for (; i + 4 <= size; i += 4)
+        {
+            const float base = static_cast<float>(i);
+            const math::Float4 phi = math::Float4::Of(base, base + 1.0f, base + 2.0f, base + 3.0f) * invF;
+            const math::Float4 c1 = math::CosTurns(phi);
+            const math::Float4 c2 = math::MulAdd(vNegOne, vTwo * c1, c1);
+            const math::Float4 c3 = c1 * math::MulAdd(vNegOne, vTwo, c2);
+            const math::Float4 c4 = math::MulAdd(vNegOne, vTwo * c2, c2);
+            const math::Float4 w = math::MulAdd(
+                math::MulSub(math::MulAdd(math::MulSub(va0, va1, c1), va2, c2), va3, c3), va4, c4);
+            w.Store(out + i);
+            sum += static_cast<double>(w[0]) + static_cast<double>(w[1])
+                 + static_cast<double>(w[2]) + static_cast<double>(w[3]);
+        }
+    }
+    else
+    {
+        const math::Double2 va0 = math::Double2::Splat(a0);
+        const math::Double2 va1 = math::Double2::Splat(a1);
+        const math::Double2 va2 = math::Double2::Splat(a2);
+        const math::Double2 va3 = math::Double2::Splat(a3);
+        const math::Double2 va4 = math::Double2::Splat(a4);
+        const math::Double2 vTwo = math::Double2::Splat(2.0);
+        const math::Double2 vNegOne = math::Double2::Splat(-1.0);
+        for (; i + 2 <= size; i += 2)
+        {
+            const double base = static_cast<double>(i);
+            const math::Double2 phi = math::Double2::Of(base, base + 1.0) * invDenom;
+            const math::Double2 c1 = math::CosTurns(phi);
+            const math::Double2 c2 = math::MulAdd(vNegOne, vTwo * c1, c1);
+            const math::Double2 c3 = c1 * math::MulAdd(vNegOne, vTwo, c2);
+            const math::Double2 c4 = math::MulAdd(vNegOne, vTwo * c2, c2);
+            const math::Double2 w = math::MulAdd(
+                math::MulSub(math::MulAdd(math::MulSub(va0, va1, c1), va2, c2), va3, c3), va4, c4);
+            out[i] = static_cast<T>(w[0]);
+            out[i + 1] = static_cast<T>(w[1]);
+            sum += w[0] + w[1];
+        }
+    }
+    for (; i < size; ++i)
     {
         const double phi = static_cast<double>(i) * invDenom;
         const double c1 = math::CosTurns(phi);
-        const double c2 = math::CosTurns(2.0 * phi);
-        const double c3 = math::CosTurns(3.0 * phi);
-        const double c4 = math::CosTurns(4.0 * phi);
+        const double c2 = 2.0 * c1 * c1 - 1.0;
+        const double c3 = c1 * (2.0 * c2 - 1.0);
+        const double c4 = 2.0 * c2 * c2 - 1.0;
         const double w = a0 - a1 * c1 + a2 * c2 - a3 * c3 + a4 * c4;
         out[i] = static_cast<T>(w);
         sum += w;
@@ -176,14 +312,42 @@ inline double BuildHannWindow(T* out, std::size_t size, bool periodic = true) no
         out[0] = static_cast<T>(1.0);
         return 1.0;
     }
-    const double denom = periodic ? static_cast<double>(size) : static_cast<double>(size - 1);
+    const double invDenom = 1.0 / static_cast<double>(periodic ? size : (size - 1));
     double sum = 0.0;
-    for (std::size_t i = 0; i < size; ++i)
+    std::size_t i = 0;
+    if constexpr (std::is_same<T, float>::value)
     {
-        double s = 0.0;
-        double c = 1.0;
-        math::SinCosTurns(static_cast<double>(i) / denom, s, c);
-        const double w = 0.5 * (1.0 - c);
+        const float invF = static_cast<float>(invDenom);
+        const math::Float4 vHalf = math::Float4::Splat(0.5f);
+        const math::Float4 vOne = math::Float4::Splat(1.0f);
+        for (; i + 4 <= size; i += 4)
+        {
+            const float base = static_cast<float>(i);
+            const math::Float4 c = math::CosTurns(
+                math::Float4::Of(base, base + 1.0f, base + 2.0f, base + 3.0f) * invF);
+            const math::Float4 w = vHalf * (vOne - c);
+            w.Store(out + i);
+            sum += static_cast<double>(w[0]) + static_cast<double>(w[1])
+                 + static_cast<double>(w[2]) + static_cast<double>(w[3]);
+        }
+    }
+    else
+    {
+        const math::Double2 vHalf = math::Double2::Splat(0.5);
+        const math::Double2 vOne = math::Double2::Splat(1.0);
+        for (; i + 2 <= size; i += 2)
+        {
+            const double base = static_cast<double>(i);
+            const math::Double2 c = math::CosTurns(math::Double2::Of(base, base + 1.0) * invDenom);
+            const math::Double2 w = vHalf * (vOne - c);
+            out[i] = static_cast<T>(w[0]);
+            out[i + 1] = static_cast<T>(w[1]);
+            sum += w[0] + w[1];
+        }
+    }
+    for (; i < size; ++i)
+    {
+        const double w = 0.5 * (1.0 - math::CosTurns(static_cast<double>(i) * invDenom));
         out[i] = static_cast<T>(w);
         sum += w;
     }
@@ -204,11 +368,38 @@ inline double BuildSqrtHannWindow(T* out, std::size_t size, double amplitude = 1
         out[0] = static_cast<T>(amplitude);
         return amplitude;
     }
-    const double denom = periodic ? static_cast<double>(size) : static_cast<double>(size - 1);
+    const double halfInvDenom = 0.5 / static_cast<double>(periodic ? size : (size - 1));
     double sum = 0.0;
-    for (std::size_t i = 0; i < size; ++i)
+    std::size_t i = 0;
+    if constexpr (std::is_same<T, float>::value)
     {
-        const double w = amplitude * math::SinTurns(0.5 * static_cast<double>(i) / denom);
+        const float stepF = static_cast<float>(halfInvDenom);
+        const math::Float4 vAmp = math::Float4::Splat(static_cast<float>(amplitude));
+        for (; i + 4 <= size; i += 4)
+        {
+            const float base = static_cast<float>(i);
+            const math::Float4 w = vAmp * math::SinTurns(
+                math::Float4::Of(base, base + 1.0f, base + 2.0f, base + 3.0f) * stepF);
+            w.Store(out + i);
+            sum += static_cast<double>(w[0]) + static_cast<double>(w[1])
+                 + static_cast<double>(w[2]) + static_cast<double>(w[3]);
+        }
+    }
+    else
+    {
+        const math::Double2 vAmp = math::Double2::Splat(amplitude);
+        for (; i + 2 <= size; i += 2)
+        {
+            const double base = static_cast<double>(i);
+            const math::Double2 w = vAmp * math::SinTurns(math::Double2::Of(base, base + 1.0) * halfInvDenom);
+            out[i] = static_cast<T>(w[0]);
+            out[i + 1] = static_cast<T>(w[1]);
+            sum += w[0] + w[1];
+        }
+    }
+    for (; i < size; ++i)
+    {
+        const double w = amplitude * math::SinTurns(static_cast<double>(i) * halfInvDenom);
         out[i] = static_cast<T>(w);
         sum += w;
     }
@@ -230,10 +421,26 @@ inline double BuildSkewedHannWindow(T* out, std::size_t size, double uPeak = 0.7
     }
     const double peak = math::Clamp(uPeak, 1.0e-6, 1.0 - 1.0e-6);
     const double skewPow = math::Log(0.5) / math::Log(peak);
+    const double invSize = 1.0 / static_cast<double>(size);
     double sum = 0.0;
-    for (std::size_t i = 0; i < size; ++i)
+    std::size_t i = 0;
+    const math::Double2 vZero = math::Double2::Splat(0.0);
+    for (; i + 2 <= size; i += 2)
     {
-        const double u = (static_cast<double>(i) + 0.5) / static_cast<double>(size);
+        const double base = static_cast<double>(i);
+        const math::Double2 u = math::Double2::Of(base + 0.5, base + 1.5) * invSize;
+        const math::Double2 s = math::Max(vZero, math::SinTurns(0.5 * math::Pow(u, skewPow)));
+        const math::Double2 w = (exponent == 2.0)
+            ? (s * s)
+            : math::Double2::Of(s[0] > 0.0 ? math::Pow(s[0], exponent) : 0.0,
+                                s[1] > 0.0 ? math::Pow(s[1], exponent) : 0.0);
+        out[i] = static_cast<T>(w[0]);
+        out[i + 1] = static_cast<T>(w[1]);
+        sum += w[0] + w[1];
+    }
+    for (; i < size; ++i)
+    {
+        const double u = (static_cast<double>(i) + 0.5) * invSize;
         const double s = math::Max(0.0, math::SinTurns(0.5 * math::Pow(u, skewPow)));
         const double w = (exponent == 2.0) ? (s * s) : (s > 0.0 ? math::Pow(s, exponent) : 0.0);
         out[i] = static_cast<T>(w);

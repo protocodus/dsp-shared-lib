@@ -138,8 +138,9 @@ public:
         fLowHz_ = math::Clamp(rawLow, kMinLowHz, kMaxLowSampleRateRatio * sampleRate_);
         fHighHz_ = math::Clamp(rawHigh, fLowHz_ * kMinHighToLowRatio, kMaxHighSampleRateRatio * sampleRate_);
 
-        const double gLow = math::Tan(math::kPi * fLowHz_ / sampleRate_);
-        const double gHigh = math::Tan(math::kPi * fHighHz_ / sampleRate_);
+        const math::Double2 g = math::Tan(math::Double2::Of(fLowHz_, fHighHz_) * (math::kPi / sampleRate_));
+        const double gLow = g[0];
+        const double gHigh = g[1];
         cLow_ = TptSvfCoefficients<math::Double2>::FromPrewarped(gLow, kButterworthDamping);
         cHigh_ = TptSvfCoefficients<math::Double2>::FromPrewarped(gHigh, kButterworthDamping);
         apHigh_ = TptSvfSection<math::Double2>::FromPrewarped(
@@ -232,8 +233,9 @@ public:
         const double rawHigh = math::IsFinite(fHighHz) ? fHighHz : 2200.0;
         fLowHz_ = math::Clamp(rawLow, kMinLowHz, kMaxLowSampleRateRatio * sampleRate_);
         fHighHz_ = math::Clamp(rawHigh, fLowHz_ * kMinHighToLowRatio, kMaxHighSampleRateRatio * sampleRate_);
-        gLow_ = math::Tan(math::kPi * fLowHz_ / sampleRate_);
-        gHigh_ = math::Tan(math::kPi * fHighHz_ / sampleRate_);
+        const math::Double2 g = math::Tan(math::Double2::Of(fLowHz_, fHighHz_) * (math::kPi / sampleRate_));
+        gLow_ = g[0];
+        gHigh_ = g[1];
         unityLow_ = BroadcastSection(
             TptSvfSection<double>::FromPrewarped(TptSvfMode::LowShelf, gLow_, kShelfQ, 1.0));
         unityHigh_ = BroadcastSection(

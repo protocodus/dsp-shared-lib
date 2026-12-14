@@ -533,6 +533,11 @@ int main()
         rowF4("F4 Tan", [](m::Float4 x, m::Float4) { return m::Tan(x * 0.25f); }, [](float x, float) { return static_cast<float>(m::Tan(static_cast<double>(x * 0.25f))); });
         rowF4("F4 Atan2", [](m::Float4 x, m::Float4 y) { return m::Atan2(x, y); }, [](float x, float y) { return m::Atan2(x, y); });
 
+        rowD2("D2 Exp", [](m::Double2 x, m::Double2) { return m::Exp(x); }, [](double x, double) { return m::Exp(x); });
+        rowD2("D2 Log2", [](m::Double2, m::Double2 y) { return m::Log2(y); }, [](double, double y) { return m::Log2(y); });
+        rowD2("D2 Tanh", [](m::Double2 x, m::Double2) { return m::Tanh(x * 0.2); }, [](double x, double) { return m::Tanh(x * 0.2); });
+        rowD2("D2 TanhFast", [](m::Double2 x, m::Double2) { return m::TanhFast(x * 0.2); }, [](double x, double) { return m::TanhFast(x * 0.2); });
+        rowD2("D2 TanhEst", [](m::Double2 x, m::Double2) { return m::TanhEstrin(x * 0.2); }, [](double x, double) { return m::TanhEstrin(x * 0.2); });
         rowD2("D2 Expm1", [](m::Double2 x, m::Double2) { return m::Expm1(x * 0.2); }, [](double x, double) { return m::Expm1(x * 0.2); });
         rowD2("D2 Log1p", [](m::Double2 x, m::Double2) { return m::Log1p(x * 0.08); }, [](double x, double) { return m::Log1p(x * 0.08); });
         rowD2("D2 Sinh", [](m::Double2 x, m::Double2) { return m::Sinh(x); }, [](double x, double) { return m::Sinh(x); });

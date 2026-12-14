@@ -130,10 +130,13 @@ struct BbdAsymmetricTransfer
         }
         const double inv = 1.0 / mag;
         const double sgn = u < 0.0 ? -1.0 : 1.0;
+        const double invPm2 = math::Pow(inv, exponent - 2.0);
+        const double invPm1 = invPm2 * inv;
+        const double invP = invPm1 * inv;
         const double term = 1.0
-            + linear * sgn * math::Pow(inv, exponent - 1.0)
-            + quadratic * math::Pow(inv, exponent - 2.0)
-            + math::Pow(inv, exponent);
+            + linear * sgn * invPm1
+            + quadratic * invPm2
+            + invP;
         const double corr = term > 0.0 ? math::Pow(term, 1.0 / exponent) : 1.0;
         return math::Copysign(level / corr, input);
     }

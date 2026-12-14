@@ -51,13 +51,16 @@ inline void RetuneDirectResonatorState(double y1, double& y2,
                                        double rOld, double wOld,
                                        double rNew, double wNew) noexcept
 {
-    const double sinOld = math::Sin(wOld);
-    if (!(rNew > 0.0) || !(rOld > 0.0) || math::Abs(sinOld) < 1.0e-12)
+    if (!(rNew > 0.0) || !(rOld > 0.0))
         return;
-    const double cosOld = math::Cos(wOld);
-    const double cosNew = math::Cos(wNew);
-    const double k = math::Sin(wNew) / sinOld;
-    y2 = (y1 * cosNew + (rOld * y2 - y1 * cosOld) * k) / rNew;
+    math::Double2 s = math::Double2::Splat(0.0);
+    math::Double2 c = math::Double2::Splat(1.0);
+    math::SinCos(math::Double2::Of(wOld, wNew), s, c);
+    const double sinOld = s[0];
+    if (math::Abs(sinOld) < 1.0e-12)
+        return;
+    const double k = s[1] / sinOld;
+    y2 = (y1 * c[1] + (rOld * y2 - y1 * c[0]) * k) / rNew;
 }
 
 // Phase-independent squared amplitude of y[n] = A r^n cos(wn + phi).
@@ -404,18 +407,22 @@ public:
         const double rNew = math::Clamp(newRadius, 0.0, 0.999999999);
         const double wNew = math::Clamp(newOmega, 1.0e-9, 0.98 * math::kPi);
 
-        g.a1[lane] = -2.0 * rNew * math::Cos(wNew);
+        math::Double2 s = math::Double2::Splat(0.0);
+        math::Double2 c = math::Double2::Splat(1.0);
+        math::SinCos(math::Double2::Of(wOld, wNew), s, c);
+
+        g.a1[lane] = -2.0 * rNew * c[1];
         g.a2[lane] = rNew * rNew;
         g.radius[lane] = rNew;
         g.omega[lane] = wNew;
 
-        const double sinOld = math::Sin(wOld);
+        const double sinOld = s[0];
         if (rOld > 0.0 && rNew > 0.0 && math::Abs(sinOld) >= 1.0e-12)
         {
             const double s1 = g.s1[lane];
             const double s2Old = g.s2[lane];
-            const double aSinPhi = (-s2Old / rOld - s1 * math::Cos(wOld)) / sinOld;
-            g.s2[lane] = -rNew * (s1 * math::Cos(wNew) + aSinPhi * math::Sin(wNew));
+            const double aSinPhi = (-s2Old / rOld - s1 * c[0]) / sinOld;
+            g.s2[lane] = -rNew * (s1 * c[1] + aSinPhi * s[1]);
         }
     }
 

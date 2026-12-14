@@ -106,6 +106,19 @@ void CheckBbdTransferAndLine()
         // Odd symmetry vs asymmetric H2 breaking.
         CHECK(std::fabs(sym(0.7) + sym(-0.7)) < 1.0e-14);
         CHECK(std::fabs(asym(0.7) + asym(-0.7)) > 1.0e-3);
+        // Closed-form reference check for overdriven |u| > 1 branch.
+        for (double x : { -8.0, -2.5, -1.2, 1.2, 2.5, 8.0 })
+        {
+            const double u = x / asym.level;
+            const double inv = 1.0 / std::fabs(u);
+            const double sgn = u < 0.0 ? -1.0 : 1.0;
+            const double term = 1.0
+                + asym.linear * sgn * std::pow(inv, asym.exponent - 1.0)
+                + asym.quadratic * std::pow(inv, asym.exponent - 2.0)
+                + std::pow(inv, asym.exponent);
+            const double ref = std::copysign(asym.level / std::pow(term, 1.0 / asym.exponent), x);
+            CHECK(std::fabs(asym(x) - ref) < 1.0e-13);
+        }
     }
 
     // 2. Exact centre delay of 256-stage BBD (128 pairs): delay = 128 / f_CP = 192.0 samples.
