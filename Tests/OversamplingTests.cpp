@@ -1704,6 +1704,33 @@ int main()
                 }
                 const double centroid = num / den;
                 const double expected = static_cast<double>(kImp) * (outRate / inRate) + src->GroupDelayOutputSamples();
+                // Uncapped beta = 10.5 keeps the |t| = 1 window endpoint below 4e-4 (< 1e-3 sample centroid error);
+                // when capped to MaxTaps = 128 at 192k -> 44.1k, beta scales to 4.74 (1/I0(4.74) ≈ 0.045),
+                // giving ~0.0016 output-sample discrete truncation asymmetry at the half-open [-half, +half) edge.
+                const double centroidTol = src->IsKernelTruncated() ? 5.0e-3 : 1.0e-3;
+                CHECK(std::fabs(centroid - expected) < centroidTol);
+            }
+
+            // Uncapped 192k -> 44.1k High (280 taps <= MaxTaps = 288) stays strictly < 1e-3 samples.
+            {
+                auto uncapped = std::make_unique<oversampling::PolyphaseResampler<double, 288, 256>>();
+                uncapped->Prepare(192000.0, 44100.0, oversampling::ResamplerQuality::High);
+                CHECK(!uncapped->IsKernelTruncated());
+                CHECK(uncapped->ActiveTaps() == 280u);
+                constexpr std::size_t kIn = 1024u;
+                constexpr std::size_t kImp = 320u;
+                std::vector<double> in(kIn, 0.0);
+                in[kImp] = 1.0;
+                std::vector<double> out(uncapped->MaxOutputFrames(kIn), 0.0);
+                const auto counts = uncapped->Process(in.data(), kIn, out.data(), out.size());
+                double num = 0.0, den = 0.0;
+                for (std::size_t m = 0; m < counts.produced; ++m)
+                {
+                    num += static_cast<double>(m) * out[m];
+                    den += out[m];
+                }
+                const double centroid = num / den;
+                const double expected = static_cast<double>(kImp) * (44100.0 / 192000.0) + uncapped->GroupDelayOutputSamples();
                 CHECK(std::fabs(centroid - expected) < 1.0e-3);
             }
         }
@@ -1756,6 +1783,8 @@ int main()
                     { oversampling::ResamplerQuality::Draft,     12000.0, 0.20, 22200.0,  50.0 },
                     { oversampling::ResamplerQuality::Normal,    14000.0, 0.15, 22200.0,  76.0 },
                     { oversampling::ResamplerQuality::High,      17000.0, 0.10, 22200.0,  98.0 },
+                    // Mastering 18.5 kHz sits near the upper edge of the 128-tap (stretched) Kaiser passband
+                    // (0.05 dB allows for the slight Kaiser window passband roll-off before the 19.5-22.05 kHz transition).
                     { oversampling::ResamplerQuality::Mastering, 18500.0, 0.05, 22200.0, 118.0 },
                 };
                 for (const double inRate : { 48000.0, 96000.0, 192000.0 })
@@ -1765,6 +1794,9 @@ int main()
                     {
                         downSrc->Prepare(inRate, outRate, dt.q);
                         CHECK(downSrc->IsExactRational());
+                        CHECK(!downSrc->IsKernelTruncated());
+                        CHECK(downSrc->DesiredTaps() == downSrc->ActiveTaps());
+                        CHECK(downSrc->EffectiveBeta() == oversampling::QualitySpec(dt.q).beta);
                         const std::size_t kIn = (inRate >= 192000.0) ? 16384u : 8192u;
                         const std::size_t margin = static_cast<std::size_t>(
                             std::ceil(static_cast<double>(downSrc->ActiveTaps()) * (outRate / inRate))) + 32u;
@@ -1810,6 +1842,90 @@ int main()
                             CHECK(rejDb >= dt.minStopRejDb);
                         }
                     }
+                }
+            }
+
+            // 3b2. Default template PolyphaseResampler<> (MaxTaps = 128) at 96k->44.1k and
+            //      192k->44.1k: verify IsKernelTruncated(), EffectiveBeta() scaling, monotone
+            //      non-degrading passband across Draft <= Normal <= High <= Mastering (zero
+            //      passband collapse or tier inversion), and > 55 dB near-Nyquist rejection.
+            {
+                auto defSrc = std::make_unique<oversampling::PolyphaseResampler<>>();
+                const oversampling::ResamplerQuality allTiers[4] = {
+                    oversampling::ResamplerQuality::Draft,
+                    oversampling::ResamplerQuality::Normal,
+                    oversampling::ResamplerQuality::High,
+                    oversampling::ResamplerQuality::Mastering,
+                };
+                for (const double inRate : { 96000.0, 192000.0 })
+                {
+                    const double outRate = 44100.0;
+                    const std::size_t kIn = (inRate >= 192000.0) ? 16384u : 8192u;
+                    const double passFreqs[3] = { 15000.0, 18000.0, 20000.0 };
+                    double tierPassDb[4][3] {};
+
+                    for (std::size_t ti = 0u; ti < 4u; ++ti)
+                    {
+                        const auto q = allTiers[ti];
+                        defSrc->Prepare(inRate, outRate, q);
+                        const auto spec = oversampling::QualitySpec(q);
+                        const bool expectTruncated =
+                            (inRate == 96000.0) ? (ti >= 2u) : (ti >= 1u);
+                        CHECK(defSrc->IsKernelTruncated() == expectTruncated);
+                        if (expectTruncated)
+                        {
+                            CHECK(defSrc->ActiveTaps() == defSrc->kMaxTaps);
+                            CHECK(defSrc->DesiredTaps() > defSrc->kMaxTaps);
+                            CHECK(defSrc->EffectiveBeta() < spec.beta);
+                            CHECK(defSrc->EffectiveBeta() > 0.0);
+                        }
+                        else
+                        {
+                            CHECK(defSrc->DesiredTaps() == defSrc->ActiveTaps());
+                            CHECK(defSrc->EffectiveBeta() == spec.beta);
+                        }
+
+                        const std::size_t margin = static_cast<std::size_t>(
+                            std::ceil(static_cast<double>(defSrc->ActiveTaps()) * (outRate / inRate))) + 32u;
+                        std::vector<double> inBuf(kIn);
+                        std::vector<double> outBuf(defSrc->MaxOutputFrames(kIn), 0.0);
+
+                        for (std::size_t fi = 0u; fi < 3u; ++fi)
+                        {
+                            defSrc->Reset();
+                            for (std::size_t i = 0; i < kIn; ++i)
+                                inBuf[i] = std::sin(2.0 * kPi * (passFreqs[fi] / inRate) * static_cast<double>(i));
+                            const auto c = defSrc->Process(inBuf.data(), kIn, outBuf.data(), outBuf.size());
+                            double mag = 0.0, resid = 0.0;
+                            fitSine(outBuf, margin, c.produced - margin, passFreqs[fi] / outRate, mag, resid);
+                            tierPassDb[ti][fi] = 20.0 * std::log10(std::max(mag, 1.0e-15));
+                        }
+
+                        // Near-Nyquist alias rejection at 22.2 kHz stays strong (> 55 dB) even when truncated.
+                        defSrc->Reset();
+                        for (std::size_t i = 0; i < kIn; ++i)
+                            inBuf[i] = std::sin(2.0 * kPi * (22200.0 / inRate) * static_cast<double>(i));
+                        const auto cStop = defSrc->Process(inBuf.data(), kIn, outBuf.data(), outBuf.size());
+                        double sum2 = 0.0;
+                        const std::size_t start = margin, end = cStop.produced - margin;
+                        for (std::size_t i = start; i < end; ++i)
+                            sum2 += outBuf[i] * outBuf[i];
+                        const double rmsStop = std::sqrt(sum2 / static_cast<double>(end - start));
+                        const double rejDb = -20.0 * std::log10(std::max(rmsStop / (1.0 / std::sqrt(2.0)), 1.0e-16));
+                        CHECK(rejDb >= 55.0);
+                    }
+
+                    // Passband must NEVER degrade as quality tier increases (with 0.05 dB ripple allowance
+                    // around 0 dB for low-beta truncated Kaiser windows).
+                    for (std::size_t fi = 0u; fi < 3u; ++fi)
+                    {
+                        for (std::size_t ti = 1u; ti < 4u; ++ti)
+                            CHECK(tierPassDb[ti][fi] >= tierPassDb[ti - 1u][fi] - 0.05);
+                    }
+                    // Mastering passband stays flat at 15/18 kHz and avoids collapse at 20 kHz.
+                    CHECK(std::fabs(tierPassDb[3][0]) < 0.05);
+                    CHECK(std::fabs(tierPassDb[3][1]) < 0.10);
+                    CHECK(tierPassDb[3][2] > -2.5);
                 }
             }
 

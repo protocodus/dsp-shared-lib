@@ -59,7 +59,7 @@ namespace detail {
     return math::Sin(arg) / arg;
 }
 
-// Matches Spectral/Windows.h::detail::kMaxKaiserBeta so FastMath::BesselI0 stays strictly finite.
+// [estimate] Matches Spectral/Windows.h::detail::kMaxKaiserBeta so FastMath::BesselI0 stays strictly finite.
 constexpr double kMaxKaiserBeta = 700.0;
 
 [[nodiscard]] inline double SanitizeKaiserBeta(double beta) noexcept

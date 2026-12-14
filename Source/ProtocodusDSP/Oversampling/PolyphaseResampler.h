@@ -18,8 +18,11 @@
 //       * High      (64-tap,  beta=10.5, ~104 dB Kaiser stopband)
 //       * Mastering (128-tap, beta=12.5, ~122 dB Kaiser stopband)
 //     For high-ratio downsampling (e.g. 96k/192k -> 44.1k Mastering) without
-//     transition-band widening, instantiate with MaxTaps >= ceil(taps / ratio)
-//     (e.g. MaxTaps = 512 or 560).
+//     stopband-depth scaling, instantiate with MaxTaps >= ceil(taps / ratio)
+//     (e.g. MaxTaps = 512 or 560). When desired taps exceed MaxTaps, Kaiser beta
+//     is automatically scaled down to preserve the tier's transition bandwidth
+//     (trading stopband depth gracefully instead of collapsing passband), and
+//     IsKernelTruncated() reports true.
 //   - Exact integer rational phase stepping when L = outRate / gcd(in, out) <= Phases
 //     (44.1k <-> 48k, 44.1k <-> 88.2k, 44.1k <-> 96k, 192k -> 44.1k, 48k <-> 96k/192k),
 //     plus linear sub-phase interpolation across uniform polyphase branches for
@@ -340,6 +343,9 @@ public:
 
     [[nodiscard]] double Ratio() const noexcept { return ratio_; }
     [[nodiscard]] std::size_t ActiveTaps() const noexcept { return activeTaps_; }
+    [[nodiscard]] std::size_t DesiredTaps() const noexcept { return desiredTaps_; }
+    [[nodiscard]] double EffectiveBeta() const noexcept { return beta_; }
+    [[nodiscard]] bool IsKernelTruncated() const noexcept { return truncated_; }
     [[nodiscard]] ResamplerQuality Quality() const noexcept { return quality_; }
     [[nodiscard]] bool IsExactRational() const noexcept { return exactRational_; }
     [[nodiscard]] bool IsPrepared() const noexcept { return prepared_; }
@@ -473,21 +479,48 @@ private:
         const double safeNyq = math::Clamp(nyqRatio, kMinRatio, 1.0);
         // Smith (2002) bandlimited downsampling: stretch kernel span by 1/ratio
         // so the transition bandwidth remains constant relative to output Nyquist.
-        // Capped at MaxTaps; if stretched > MaxTaps, transition band widens
-        // proportionally while keeping stopband attenuation at output Nyquist.
+        // When the stretched span exceeds MaxTaps, keep the tier's target
+        // transition bandwidth by scaling Kaiser attenuation/beta down to fit
+        // activeTaps_ (gracefully trading stopband depth instead of collapsing
+        // the passband or inverting quality tiers). Under extreme downsampling
+        // ratios on a small MaxTaps where even rectangular beta = 0 cannot fit
+        // inside nyqRatio, ComputeCutoffNyq clamps at 0.01 * nyqRatio and the
+        // stopband widens past output Nyquist.
         const double stretched = (safeNyq < 1.0)
             ? (static_cast<double>(spec.taps) / safeNyq)
             : static_cast<double>(spec.taps);
-        std::size_t taps = MaxTaps;
-        if (stretched < static_cast<double>(MaxTaps))
-            taps = static_cast<std::size_t>(math::Ceil(stretched * 0.5)) * 2u;
-        if (taps > MaxTaps)
-            taps = MaxTaps;
+        std::size_t desired = static_cast<std::size_t>(math::Ceil(stretched * 0.5)) * 2u;
+        if (desired < 4u)
+            desired = 4u;
+        desiredTaps_ = desired;
+        truncated_ = (desired > MaxTaps);
+
+        std::size_t taps = truncated_ ? MaxTaps : desired;
         taps &= ~std::size_t(1u);
         if (taps < 4u)
             taps = 4u;
         activeTaps_ = taps;
-        beta_ = spec.beta;
+
+        // Kaiser (1974) stopband attenuation A (dB) for the preset's beta.
+        const double aSpec = (spec.beta > 0.0) ? (spec.beta / 0.1102 + 8.7) : 21.0;
+        if (!truncated_)
+        {
+            beta_ = spec.beta;
+            effectiveAttenDb_ = aSpec;
+        }
+        else
+        {
+            const double scale = static_cast<double>(activeTaps_ - 1u)
+                               / static_cast<double>(desiredTaps_ - 1u);
+            const double aEff = 8.0 + (aSpec - 8.0) * scale;
+            effectiveAttenDb_ = math::Max(21.0, aEff);
+            if (aEff > 50.0)
+                beta_ = 0.1102 * (aEff - 8.7);
+            else if (aEff >= 21.0)
+                beta_ = 0.5842 * math::Pow(aEff - 21.0, 0.4) + 0.07886 * (aEff - 21.0);
+            else
+                beta_ = 0.0;
+        }
     }
 
     [[nodiscard]] double ComputeCutoffNyq(double nyqRatio) const noexcept
@@ -496,9 +529,10 @@ private:
         // relative to output Nyquist (nyqRatio in units of input Nyquist 0.5*inRate):
         //   halfTransOutNyq = (A - 8) / (2.285 * 2*pi * (activeTaps - 1) * nyqRatio)
         //   cutoffInputNyq  = nyqRatio * (1 - halfTransOutNyq) = nyqRatio - halfTransInputNyq
-        const double approxA = (beta_ > 0.0) ? (beta_ / 0.1102 + 8.7) : 21.0;
+        // Note: on extreme ratios with a capped MaxTaps where halfTransInputNyq
+        // approaches nyqRatio, clamping at 0.01 * nyqRatio widens stopband past Nyquist.
         const double halfTransInputNyq =
-            (approxA - 8.0) / (2.285 * math::kTwoPi * static_cast<double>(activeTaps_ - 1u));
+            (effectiveAttenDb_ - 8.0) / (2.285 * math::kTwoPi * static_cast<double>(activeTaps_ - 1u));
         const double shifted = nyqRatio - halfTransInputNyq;
         return math::Clamp(shifted, 0.01 * nyqRatio, nyqRatio);
     }
@@ -507,7 +541,7 @@ private:
     {
         const std::size_t half = activeTaps_ / 2u;
         const double halfD = static_cast<double>(half);
-        std::array<double, MaxTaps> row {};
+        std::array<double, MaxTaps> row;
         double sum = 0.0;
 
         for (std::size_t j = 0; j < activeTaps_; ++j)
@@ -694,17 +728,20 @@ private:
     double step_ = 1.0;
     double cutoffNyq_ = 0.9;
     double beta_ = 10.5;
+    double effectiveAttenDb_ = 103.98;
     double phase_ = 0.0;
     std::uint64_t rationalL_ = 1u;
     std::uint64_t rationalM_ = 1u;
     std::uint64_t phaseNum_ = 0u;
     std::size_t activeTaps_ = (MaxTaps >= 64u) ? 64u : MaxTaps;
+    std::size_t desiredTaps_ = 64u;
     std::size_t write_ = 0u;
     std::size_t validSamples_ = 0u;
     std::size_t silentSamples_ = kRingSize;
     std::size_t pendingInputNeeded_ = 1u;
     ResamplerQuality quality_ = ResamplerQuality::High;
     bool exactRational_ = false;
+    bool truncated_ = false;
     bool prepared_ = false;
 };
 

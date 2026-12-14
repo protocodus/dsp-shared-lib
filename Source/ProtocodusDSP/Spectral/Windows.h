@@ -35,14 +35,14 @@ enum class WindowType
     Blackman,
     BlackmanHarris4,  // Minimum 4-term Blackman-Harris (-92 dB peak sidelobe)
     BlackmanNuttall4, // 4-term Blackman-Nuttall (-98 dB peak sidelobe)
-    FlatTop,          // 5-term flat-top for exact amplitude calibration (< 0.01 dB scalloping)
+    FlatTop,          // 5-term flat-top for exact amplitude calibration (< 0.015 dB scalloping)
     Kaiser,           // Parameterized by beta >= 0 (default beta = 8.6)
     Tukey             // Tapered cosine parameterized by alpha in [0, 1] (default alpha = 0.5)
 };
 
 namespace detail {
 
-// [spec] Maximum safe Kaiser beta so Math/FastMath.h::BesselI0(beta) stays
+// [estimate] Maximum safe Kaiser beta so Math/FastMath.h::BesselI0(beta) stays
 // strictly finite (BesselI0 overflows to +Inf at ~713.98).
 constexpr double kMaxKaiserBeta = 700.0;
 constexpr double kDefaultKaiserBeta = 8.6; // [estimate] ~-62 dB sidelobe default

@@ -37,7 +37,10 @@ constexpr double kALawDefaultA = 87.6;    // spec: ITU-T G.711 continuous A
 [[nodiscard]] constexpr std::uint8_t MuLawEncode(std::int16_t pcm14) noexcept
 {
     const bool negative = pcm14 < 0;
-    // Unsigned negation avoids signed overflow on INT16_MIN.
+    // Follows Sun/CCITT reference g711.c two's-complement magnitude (-pcm14),
+    // distinct from ALawEncode below which follows ITU-T G.191 / Sun g711.c
+    // one's-complement magnitude (-pcm13 - 1). Unsigned negation avoids signed
+    // overflow UB on INT16_MIN.
     std::uint32_t mag = negative
         ? (0u - static_cast<std::uint32_t>(static_cast<std::int32_t>(pcm14)))
         : static_cast<std::uint32_t>(static_cast<std::int32_t>(pcm14));
