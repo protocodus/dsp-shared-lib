@@ -463,5 +463,65 @@ int main()
             prevPeak = peak;
         }
     }
+    // Adversarial Microphone safety: OOB sections, SetNearField(0/NaN), SetAngle(NaN), NaN/Inf/1e20 recovery.
+    {
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        const double pinf = std::numeric_limits<double>::infinity();
+
+        // 1. OOB sections clamped to [0, 7] without stack-buffer-overflow.
+        MicrophoneParameters badHigh = microphones::kShureSm57;
+        badHigh.sections = 10;
+        Microphone micOob;
+        micOob.Prepare(badHigh, kRate);
+        for (int n = 0; n < 32; ++n)
+            CHECK(std::isfinite(micOob.Process(0.1 * std::sin(2.0 * kPi * 440.0 * n / kRate))));
+
+        MicrophoneParameters badNeg = microphones::kShureSm57;
+        badNeg.sections = -2;
+        micOob.Prepare(badNeg, kRate);
+        CHECK(std::isfinite(micOob.Process(0.1)));
+
+        // 2. SetNearField(0 / -1 / NaN) and SetAngle(NaN / Inf) keep coefficients and outputs finite.
+        Microphone micParam;
+        micParam.Prepare(microphones::kSchoepsMk4, kRate);
+        micParam.SetNearField(0.0, 343.2);
+        micParam.SetNearField(-0.5, 343.2);
+        micParam.SetNearField(qnan, 343.2);
+        micParam.SetAngle(qnan);
+        micParam.SetAngle(pinf);
+        for (int n = 0; n < 64; ++n)
+            CHECK(std::isfinite(micParam.Process(0.1 * std::sin(2.0 * kPi * 1000.0 * n / kRate))));
+
+        // 3. NaN / +-Inf / 1e20 / 1e160 injection + clean recovery across presets.
+        for (const MicrophoneParameters* mp : {&microphones::kDpa4006A, &microphones::kShureSm57,
+                                               &microphones::kRoyerR121, &microphones::kNeumannU87Ai,
+                                               &microphones::kHighSplFetCondenser})
+        {
+            Microphone mic;
+            mic.Prepare(*mp, kRate);
+            mic.SetNearField(0.05, 343.2);
+            mic.SetAngle(0.7);
+            for (double bad : {qnan, pinf, -pinf, 1.0e20, -1.0e20, 1.0e160})
+            {
+                CHECK(std::isfinite(mic.Process(bad, 0.0, 0.0)));
+                CHECK(std::isfinite(mic.Process(0.0, bad, bad)));
+            }
+            double peak = 0.0;
+            for (int n = 0; n < 2048; ++n)
+            {
+                const double y = mic.Process(0.5 * std::sin(2.0 * kPi * 500.0 * n / kRate));
+                CHECK(std::isfinite(y));
+                if (n >= 1024)
+                    peak = std::fmax(peak, std::fabs(y));
+            }
+            CHECK(peak > 1.0e-3 && peak < 1.0e4);
+            // Zero drain must stay finite (never latch NaN).
+            for (int n = 0; n < 4096; ++n)
+                CHECK(std::isfinite(mic.Process(0.0)));
+            mic.FlushTiny(1.0e-12);
+            CHECK(std::isfinite(mic.Process(0.0)));
+        }
+        std::printf("Adversarial Microphone safety checks passed\n");
+    }
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Microphones");
 }

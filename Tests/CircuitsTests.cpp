@@ -1441,6 +1441,60 @@ void CompanderG711Checks()
     CHECK(cir::MuLawExpand(0.5, nan) == 0.5 && cir::ALawExpand(0.5, nan) == 0.5);
 }
 
+void PiezoPreampHotInputAndNonFiniteSafety()
+{
+    using protocodus::dsp::circuits::PiezoPreamp;
+    using protocodus::dsp::circuits::GatedPiezoPreamp;
+    static_assert(alignof(PiezoPreamp) <= 8, "PiezoPreamp alignment > 8");
+
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double pinf = std::numeric_limits<double>::infinity();
+
+    PiezoPreamp circuit;
+    circuit.Prepare(48000.0);
+    circuit.AddRestingVoltage(qnan);
+    circuit.AddRestingVoltage(1.0e20);
+    circuit.Reset();
+
+    for (double bad : {qnan, pinf, -pinf, 1.0e20, -1.0e20})
+    {
+        const double y = circuit.Process(bad);
+        CHECK(std::isfinite(y) && std::fabs(y) < 100.0);
+    }
+    // Feed silence after 1e20 spikes: output stays bounded and IsQuiet() recovers promptly.
+    bool recoveredQuiet = false;
+    for (int n = 0; n < 48000 * 12; ++n)
+    {
+        const double y = circuit.Process(0.0);
+        CHECK(std::isfinite(y) && std::fabs(y) < 100.0);
+        if (circuit.IsQuiet())
+        {
+            recoveredQuiet = true;
+            break;
+        }
+    }
+    CHECK(recoveredQuiet);
+
+    // GatedPiezoPreamp also recovers cleanly from 1e20 spikes.
+    GatedPiezoPreamp gated;
+    gated.Prepare(48000.0);
+    CHECK(std::isfinite(gated.Process(1.0e20)));
+    CHECK(std::isfinite(gated.Process(-1.0e20)));
+    bool gatedQuiet = false;
+    for (int n = 0; n < 48000 * 12; ++n)
+    {
+        const double y = gated.Process(0.0);
+        CHECK(std::isfinite(y) && std::fabs(y) < 100.0);
+        if (gated.IsQuiet())
+        {
+            gatedQuiet = true;
+            break;
+        }
+    }
+    CHECK(gatedQuiet);
+    std::printf("PiezoPreamp hot-input (1e20) & non-finite containment verified\n");
+}
+
 } // namespace
 
 int main()
@@ -1456,6 +1510,7 @@ int main()
     PiezoSaddleTransmission();
     PiezoLoadedFrequencyResponse();
     PiezoOverloadAndRecovery();
+    PiezoPreampHotInputAndNonFiniteSafety();
     MatrixExpPade13Identities();
     StateSpaceRcStepAndRampExact();
     StateSpaceRlcDampedOscillation();

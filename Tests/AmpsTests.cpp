@@ -269,7 +269,14 @@ void VoltagesSolveAsCurrents()
     for (int n = 0; n < samples; ++n)
     {
         const double a = currents.Process(n), b = voltages.Process(n);
-        CHECK(a == spare.Process(n));
+        const double s = spare.Process(n);
+#if defined(PROTOCODUSDSP_SCALAR_LANES)
+        // Scalar-lane arrays can contract FMA differently between fixed-bound
+        // SolveCurrents<true> and runtime-bound SolveCurrents<false> (~1 ULP).
+        CHECK(std::fabs(a - s) <= 1.0e-11);
+#else
+        CHECK(a == s);
+#endif
         worst = std::fmax(worst, std::fabs(a - b));
         low = std::fmin(low, a);
         high = std::fmax(high, a);
@@ -1061,6 +1068,195 @@ void PowerAmpFastImplicitAndModeSwitch()
     std::printf("PowerAmp FastImplicit & FullCircuit mode switching verified\n");
 }
 
+void AdversarialAmpsRecoveryAndLifecycle()
+{
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double pinf = std::numeric_limits<double>::infinity();
+    const double ninf = -pinf;
+
+    // 1. TubeCircuit: NaN / +-Inf / 1e20 injection + clean recovery.
+    {
+        Stage stage;
+        for (double bad : {qnan, pinf, ninf, 1.0e20, -1.0e20})
+        {
+            stage.circuit.SetInput(stage.grid, bad);
+            stage.circuit.Process();
+            CHECK(std::isfinite(stage.circuit.Output(stage.plateOut)));
+            CHECK(std::isfinite(stage.circuit.Output(stage.cathodeOut)));
+        }
+        double peak = 0.0;
+        for (int n = 0; n < 4096; ++n)
+        {
+            stage.circuit.SetInput(stage.grid, 0.2 * std::sin(2.0 * kPi * 440.0 * n / Stage::kSupply));
+            stage.circuit.Process();
+            const double vp = stage.circuit.Output(stage.plateOut);
+            CHECK(std::isfinite(vp));
+            peak = std::fmax(peak, std::fabs(vp));
+        }
+        CHECK(peak > 100.0 && peak < 400.0);
+    }
+
+    tubes::TriodeModel preampTube, invTube, t6sl7, t12au7;
+    preampTube.Prepare(tubes::k12AX7EHX);
+    invTube.Prepare(tubes::k12AX7);
+    t6sl7.Prepare(tubes::k6SL7);
+    t12au7.Prepare(tubes::k12AU7);
+    tubes::PentodeModel p6l6, p6550;
+    p6l6.Prepare(tubes::k6L6GC);
+    p6550.Prepare(tubes::InParallel(tubes::k6550, 3));
+
+    // 2. HotRodPreamp / BritishPreamp / CaliforniaPreamp: NaN / Inf / 1e20 recovery & re-Prepare bit-exactness.
+    {
+        auto hot = std::make_unique<amps::HotRodPreamp>();
+        hot->Build(preampTube);
+        hot->Prepare(48000.0, 345.0);
+        for (double bad : {qnan, pinf, ninf, 1.0e20, -1.0e20})
+        {
+            CHECK(std::isfinite(hot->Process(bad)));
+            CHECK(std::isfinite(hot->SupplyCurrent()));
+        }
+        double tailPeak = 0.0;
+        for (int n = 0; n < 48000; ++n)
+        {
+            const double y = hot->Process(0.0);
+            CHECK(std::isfinite(y));
+            if (n >= 47000)
+                tailPeak = std::fmax(tailPeak, std::fabs(y));
+        }
+        CHECK(tailPeak < 1.0);
+
+        // W5: re-Prepare(96k -> 48k) matches fresh Prepare(48k) bit-for-bit.
+        auto reprep = std::make_unique<amps::HotRodPreamp>();
+        auto fresh = std::make_unique<amps::HotRodPreamp>();
+        reprep->Build(preampTube);
+        fresh->Build(preampTube);
+        reprep->Prepare(96000.0, 345.0);
+        for (int n = 0; n < 256; ++n)
+            (void)reprep->Process(0.5 * std::sin(2.0 * kPi * 440.0 * n / 96000.0));
+        reprep->Prepare(48000.0, 345.0);
+        fresh->Prepare(48000.0, 345.0);
+        for (int n = 0; n < 64; ++n)
+        {
+            const double x = 0.1 * std::sin(2.0 * kPi * 330.0 * n / 48000.0);
+            CHECK(reprep->Process(x) == fresh->Process(x));
+        }
+
+        auto brit = std::make_unique<amps::BritishPreamp>();
+        brit->Build(preampTube);
+        brit->Prepare(48000.0, 345.0);
+        auto cali = std::make_unique<amps::CaliforniaPreamp>();
+        cali->Build(preampTube);
+        cali->Prepare(48000.0, 345.0);
+        for (double bad : {qnan, pinf, ninf, 1.0e20, -1.0e20})
+        {
+            CHECK(std::isfinite(brit->Process(bad)));
+            CHECK(std::isfinite(cali->Process(bad)));
+        }
+        double britTail = 0.0, caliTail = 0.0;
+        for (int n = 0; n < 48000; ++n)
+        {
+            const double yb = brit->Process(0.0);
+            const double yc = cali->Process(0.0);
+            CHECK(std::isfinite(yb) && std::isfinite(yc));
+            if (n >= 47000)
+            {
+                britTail = std::fmax(britTail, std::fabs(yb));
+                caliTail = std::fmax(caliTail, std::fabs(yc));
+            }
+        }
+        CHECK(britTail < 1.0 && caliTail < 1.0);
+    }
+
+    // 3. PushPullAmp FullCircuit & FastImplicit: NaN / Inf / 1e8 / 1e20 recovery, Reset bit-exact, SetPresence before Prepare.
+    {
+        for (auto mode : {amps::PowerAmpMode::FullCircuit, amps::PowerAmpMode::FastImplicit})
+        {
+            auto amp = std::make_unique<amps::PushPullAmp>();
+            amp->Build(invTube, p6l6, amps::HotRodDeluxe(), &speakers::kCelestionAType, {});
+            amp->SetMode(mode);
+            amp->Prepare(48000.0, kPreampAmps);
+            for (double bad : {qnan, pinf, ninf, 1.0e8, 1.0e20, -1.0e20})
+            {
+                CHECK(std::isfinite(amp->Process(bad, kPreampAmps)));
+                CHECK(std::isfinite(amp->Process(0.0, bad)));
+                CHECK(std::isfinite(amp->ConeVelocity()));
+            }
+            double peak = 0.0;
+            for (int n = 0; n < 2048; ++n)
+            {
+                const double v = amp->Process(1.0 * std::sin(2.0 * kPi * 220.0 * n / 48000.0), kPreampAmps);
+                CHECK(std::isfinite(v));
+                if (n >= 1024)
+                    peak = std::fmax(peak, std::fabs(v));
+            }
+            CHECK(peak > 0.5 && peak < 100.0);
+        }
+
+        // W5: FullCircuit Reset() is bit-exact vs fresh instance (RestoreIdle clears factored).
+        auto a = std::make_unique<amps::PushPullAmp>();
+        auto b = std::make_unique<amps::PushPullAmp>();
+        a->Build(invTube, p6l6, amps::HotRodDeluxe(), &speakers::kCelestionAType, {});
+        b->Build(invTube, p6l6, amps::HotRodDeluxe(), &speakers::kCelestionAType, {});
+        a->Prepare(48000.0, kPreampAmps);
+        b->Prepare(48000.0, kPreampAmps);
+        for (int n = 0; n < 256; ++n)
+            (void)a->Process(4.0 * std::sin(2.0 * kPi * 440.0 * n / 48000.0), kPreampAmps);
+        a->Reset();
+        for (int n = 0; n < 128; ++n)
+        {
+            const double x = 0.5 * std::sin(2.0 * kPi * 330.0 * n / 48000.0);
+            CHECK(a->Process(x, kPreampAmps) == b->Process(x, kPreampAmps));
+        }
+
+        // W5: SetPresence called before Build/Prepare is preserved after Prepare (not stuck at 0).
+        auto preBefore = std::make_unique<amps::PushPullAmp>();
+        auto preAfter = std::make_unique<amps::PushPullAmp>();
+        preBefore->SetPresence(0.95);
+        preBefore->Build(invTube, p6l6, amps::HotRodDeluxe(), nullptr, {});
+        preBefore->Prepare(48000.0, kPreampAmps);
+        preBefore->SetPresence(0.95); // same value again must not stay stuck at 0
+
+        preAfter->Build(invTube, p6l6, amps::HotRodDeluxe(), nullptr, {});
+        preAfter->Prepare(48000.0, kPreampAmps);
+        preAfter->SetPresence(0.95);
+        preAfter->Settle();
+        for (int n = 0; n < 256; ++n)
+        {
+            const double x = 0.5 * std::sin(2.0 * kPi * 4000.0 * n / 48000.0);
+            CHECK(std::fabs(preBefore->Process(x, kPreampAmps) - preAfter->Process(x, kPreampAmps)) < 1.0e-12);
+        }
+    }
+
+    // 4. BassAmplifier (TubeStudio, RockStack, SolidPunch): NaN / Inf / 1e7 / 1e15 / 1e20 recovery.
+    {
+        auto bass = std::make_unique<amps::BassAmplifier>();
+        bass->Build(preampTube, invTube, p6l6, p6550, speakers::kBass15Driver, {1, 1, 0.16, 42.0, 5.5}, &t6sl7, &t12au7);
+        bass->Prepare(48000.0);
+        for (auto model : {amps::BassModel::TubeStudio, amps::BassModel::RockStack, amps::BassModel::SolidPunch})
+        {
+            bass->SetModel(model);
+            bass->Reset();
+            for (double bad : {qnan, pinf, ninf, 1.0e7, 1.0e15, 1.0e20, -1.0e20})
+            {
+                double vSpk = 0.0;
+                const double vel = bass->Process(bad, &vSpk);
+                CHECK(std::isfinite(vel) && std::isfinite(vSpk));
+            }
+            double peak = 0.0;
+            for (int n = 0; n < 2048; ++n)
+            {
+                double vSpk = 0.0;
+                const double vel = bass->Process(0.2 * std::sin(2.0 * kPi * 110.0 * n / 48000.0), &vSpk);
+                CHECK(std::isfinite(vel) && std::isfinite(vSpk));
+                if (n >= 1024)
+                    peak = std::fmax(peak, std::fabs(vel));
+            }
+            CHECK(peak > 1.0e-4 && peak < 100.0);
+        }
+    }
+    std::printf("Adversarial amps NaN/Inf/1e20 recovery and lifecycle checks passed\n");
+}
+
 } // namespace
 
 int main()
@@ -1083,5 +1279,6 @@ int main()
     BritishAndCaliforniaAmpsWork();
     BassAmpEqSlewIsClickFree();
     PowerAmpFastImplicitAndModeSwitch();
+    AdversarialAmpsRecoveryAndLifecycle();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Amps");
 }

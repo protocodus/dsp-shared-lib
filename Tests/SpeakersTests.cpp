@@ -709,6 +709,61 @@ void NonlinearSpeakerPhysicsChecks()
     }
 }
 
+void AdversarialRadiationSafety()
+{
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double pinf = std::numeric_limits<double>::infinity();
+
+    // 1. Out-of-bounds ConeParameters::sections must be clamped to [0, 7] without stack overflow.
+    {
+        speakers::ConeParameters badHigh = speakers::kATypeCone;
+        badHigh.sections = 10;
+        auto cone = std::make_unique<speakers::Cone>();
+        cone->Prepare(badHigh, speakers::kCelestionAType, 48000.0);
+        for (int n = 0; n < 32; ++n)
+        {
+            cone->Process(0.01 * std::sin(2.0 * kPi * 440.0 * n / 48000.0));
+            CHECK(std::isfinite(cone->Low(4.0)) && std::isfinite(cone->High(4.0)));
+        }
+
+        speakers::ConeParameters badNeg = speakers::kATypeCone;
+        badNeg.sections = -3;
+        cone->Prepare(badNeg, speakers::kCelestionAType, 48000.0);
+        cone->Process(0.01);
+        CHECK(std::isfinite(cone->Low(4.0)) && std::isfinite(cone->High(4.0)));
+    }
+
+    // 2. MakeTap(NaN / Inf / huge) must never trigger float-cast-overflow.
+    for (double d : {qnan, pinf, -pinf, 1.0e20, -1.0e20})
+    {
+        const auto tap = speakers::Cone::MakeTap(d);
+        CHECK(tap.whole >= 1 && tap.whole <= speakers::Cone::kHistory - 3);
+        CHECK(std::isfinite(tap.w0) && std::isfinite(tap.w1) && std::isfinite(tap.w2) && std::isfinite(tap.w3));
+    }
+
+    // 3. Cone::Process NaN / +-Inf / 1e20 injection must not latch.
+    {
+        auto cone = std::make_unique<speakers::Cone>();
+        cone->Prepare(speakers::kVintage30Cone, speakers::kCelestionVintage30, 48000.0);
+        for (double bad : {qnan, pinf, -pinf, 1.0e20, -1.0e20})
+        {
+            cone->Process(bad);
+            CHECK(std::isfinite(cone->Low(2.5)) && std::isfinite(cone->High(2.5)));
+        }
+        double peak = 0.0;
+        for (int n = 0; n < 2048; ++n)
+        {
+            cone->Process(0.05 * std::sin(2.0 * kPi * 500.0 * n / 48000.0));
+            const double lo = cone->Low(2.5), hi = cone->High(2.5);
+            CHECK(std::isfinite(lo) && std::isfinite(hi));
+            if (n >= 1024)
+                peak = std::fmax(peak, std::fabs(lo + hi));
+        }
+        CHECK(peak > 1.0e-3 && peak < 1.0e5);
+    }
+    std::printf("Adversarial Radiation safety checks passed\n");
+}
+
 } // namespace
 
 int main()
@@ -725,5 +780,6 @@ int main()
     PowerFollowsThePiston();
     VentedBoxModelsSmallImpedanceAndHorizonClear();
     NonlinearSpeakerPhysicsChecks();
+    AdversarialRadiationSafety();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Speakers");
 }

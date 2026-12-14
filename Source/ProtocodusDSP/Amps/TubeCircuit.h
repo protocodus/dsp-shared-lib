@@ -138,8 +138,14 @@ public:
 
     // ---- Running it -----------------------------------------------------
 
-    void SetInput(int input, double value) noexcept { u[input] = value; }
-    void SetCathode(int device, double volts) noexcept { devices[device].cathode = volts; }
+    void SetInput(int input, double value) noexcept
+    {
+        u[input] = math::IsFinite(value) ? math::Clamp(value, -kMaxInputVolts, kMaxInputVolts) : 0.0;
+    }
+    void SetCathode(int device, double volts) noexcept
+    {
+        devices[device].cathode = math::IsFinite(volts) ? math::Clamp(volts, -kMaxInputVolts, kMaxInputVolts) : 0.0;
+    }
 
     // After a pot or resistor change on Circuit(); cheap when nothing changed.
     void Update() noexcept { network.Update(); }
@@ -156,12 +162,19 @@ public:
         if (network.Version() != version)
             Refresh();
         // v = base + D x, where base holds everything but the tube currents.
+        double baseMag = 0.0;
         for (int s = 0; s < sensedCount; ++s)
         {
             double sum = network.Offset(sensed[s]);
             for (int e = 0; e < externalCount; ++e)
                 sum += network.D(sensed[s], external[e]) * u[external[e]];
             base[s] = sum;
+            baseMag += math::Abs(sum);
+        }
+        if (!math::IsFinite(baseMag) || baseMag >= kMaxStateMagnitude)
+        {
+            RecoverFromNonFinite();
+            return;
         }
         if (forVoltages)
             ProcessForVoltages();
@@ -176,8 +189,20 @@ public:
             }
             Solve(kSampleIterations, true);
         }
+        double stateMag = 0.0;
         for (int k = 0; k < currentCount; ++k)
-            u[currentInput[k]] = x[k];
+        {
+            const double cur = x[k];
+            u[currentInput[k]] = cur;
+            stateMag += math::Abs(cur);
+        }
+        for (int s = 0; s < sensedCount; ++s)
+            stateMag += math::Abs(voltage[s]);
+        if (!math::IsFinite(stateMag) || stateMag >= kMaxStateMagnitude)
+        {
+            RecoverFromNonFinite();
+            return;
+        }
         if (readyOutputs >= 0)
             prevState = network.SaveState();
         network.Advance(u.data());
@@ -251,6 +276,7 @@ public:
         for (int i = 0; i < kMaxSensed; ++i)
             voltage[i] = s.voltage[i];
         started = false;
+        factored = false;
     }
 
     // The operating point for the external inputs as they are: the tube
@@ -280,6 +306,9 @@ public:
             prevState = network.SaveState();
         version = -1;
         started = false;
+        factored = false;
+        settledIdle = SaveIdle();
+        hasSettledIdle = true;
     }
 
 private:
@@ -1417,6 +1446,11 @@ private:
                 step[s] = -step[s];
                 size = math::Max(size, math::Abs(step[s]));
             }
+            if (!math::IsFinite(size))
+            {
+                factored = false;
+                return false;
+            }
             if (size < kQuickVolts)
             {
                 // Newton's next step would be of the order of this one's
@@ -1488,6 +1522,39 @@ private:
         return squares;
     }
 
+    void RecoverFromNonFinite() noexcept
+    {
+        if (hasSettledIdle)
+        {
+            RestoreIdle(settledIdle);
+        }
+        else
+        {
+            network.Reset();
+            if (readyOutputs >= 0)
+                prevState = network.SaveState();
+            x.fill(0.0);
+            before.fill(0.0);
+            model.fill(0.0);
+            voltage.fill(0.0);
+            voltageLast.fill(0.0);
+            voltageBefore.fill(0.0);
+            base.fill(0.0);
+            baseLast.fill(0.0);
+            baseBefore.fill(0.0);
+            started = false;
+            factored = false;
+        }
+        for (int k = 0; k < currentCount; ++k)
+            u[currentInput[k]] = x[k];
+    }
+
+    // Physical safety bounds: well above any vacuum-tube supply or flyback
+    // excursion (so in-range samples are bit-identical), while containing
+    // non-finite or runaway inputs before they corrupt reactive history.
+    static constexpr double kMaxInputVolts = 2000.0;
+    static constexpr double kMaxStateMagnitude = 1.0e9;
+
     // Currents to a picoamp, or a part in 1e9 of the largest.
     static constexpr double kTolerance = 1.0e-12;
     static constexpr double kRelativeTolerance = 1.0e-9;
@@ -1532,6 +1599,8 @@ private:
     std::array<double, kMaxCurrents> invDiag {};
     std::array<int, kMaxCurrents> pivots {};
     std::array<std::array<double, MaxInputs + kMaxCurrents>, MaxOutputs + kMaxSensed> steady {};
+    IdleState settledIdle {};
+    bool hasSettledIdle = false;
 };
 
 } // namespace protocodus::dsp::amps

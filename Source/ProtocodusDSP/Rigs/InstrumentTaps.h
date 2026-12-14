@@ -78,6 +78,8 @@ public:
     }
     void Push(const Buffers& buffers, int i, int sub, int factor, const float (&emf)[N]) noexcept
     {
+        if (i < 0 || (factor != 1 && factor != 2 && factor != 4) || sub < 0 || sub >= factor)
+            return;
         for (std::size_t k = 0; k < N; ++k)
         {
             if (!buffers[k]) continue;

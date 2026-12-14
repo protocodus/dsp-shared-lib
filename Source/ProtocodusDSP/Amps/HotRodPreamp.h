@@ -63,8 +63,9 @@ namespace protocodus::dsp::amps {
 // (a^p - 1) / (a - 1), a = (1 / half - 1)^2.
 inline double AudioTaper(double position, double half) noexcept
 {
+    const double pos = math::IsFinite(position) ? math::Clamp(position, 0.0, 1.0) : 0.5;
     const double root = 1.0 / half - 1.0, a = root * root;
-    return (math::Exp2(math::Clamp(position, 0.0, 1.0) * math::Log2(a)) - 1.0) / (a - 1.0);
+    return (math::Exp2(pos * math::Log2(a)) - 1.0) / (a - 1.0);
 }
 
 class HotRodPreamp
@@ -107,13 +108,16 @@ public:
     // `supplyVolts`; as often as the rate changes.
     void Prepare(double sampleRate, double supplyVolts) noexcept
     {
-        rate = sampleRate;
+        rate = (math::IsFinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 48000.0;
         SetSupply(supplyVolts);
         first.SetInput(firstIn, 0.0);
         second.SetInput(secondIn, 0.0);
         third.SetInput(thirdIn, 0.0);
         third.SetInput(zenerHigh, kZener);
         third.SetInput(zenerLow, -kZener);
+        // Clear cross-stage cathode feedback so re-Prepare matches a fresh instance.
+        first.SetCathode(v1bLoad, 0.0);
+        second.SetCathode(v2aLoad, 0.0);
         ApplyControls();
         // V2A's gain with and without More Drive's bypass, then V1B's, each
         // with the stage after it settled.
@@ -139,9 +143,10 @@ public:
 
     void SetSupply(double volts) noexcept
     {
-        first.SetInput(firstSupply, volts);
-        second.SetInput(secondSupply, volts);
-        third.SetInput(thirdSupply, volts);
+        const double safe = math::IsFinite(volts) ? math::Clamp(volts, 0.0, 2000.0) : 0.0;
+        first.SetInput(firstSupply, safe);
+        second.SetInput(secondSupply, safe);
+        third.SetInput(thirdSupply, safe);
     }
 
     // Control rate. A change of channel switches the relays and JFETs as
@@ -151,6 +156,8 @@ public:
         if (c == channel)
             return;
         channel = c;
+        if (!triode)
+            return;
         ApplyChannel();
         second.Circuit().SetReactance(secondMillerCap, secondMiller[channel == Channel::MoreDrive]);
         first.Update();
@@ -163,6 +170,8 @@ public:
         if (controlsApplied && c == controls)
             return;
         controls = c;
+        if (!triode)
+            return;
         ApplyControls();
         first.Update();
         second.Update();
@@ -173,7 +182,8 @@ public:
     // the inverter's coupling capacitor.
     double Process(double guitar) noexcept
     {
-        first.SetInput(firstIn, guitar);
+        const double safeGuitar = math::IsFinite(guitar) ? math::Clamp(guitar, -kMaxGuitarVolts, kMaxGuitarVolts) : 0.0;
+        first.SetInput(firstIn, safeGuitar);
         first.Process();
         second.SetInput(secondIn, first.Output(v1bGrid));
         second.Process();
@@ -181,13 +191,20 @@ public:
         third.Process();
         first.SetCathode(v1bLoad, second.Output(v1bCathode));
         second.SetCathode(v2aLoad, third.Output(v2aCathode));
-        return third.Output(drive);
+        const double out = third.Output(drive);
+        if (!math::IsFinite(out))
+        {
+            Reset();
+            return 0.0;
+        }
+        return out;
     }
 
     // The current the preamp draws from node X this sample, amps.
     double SupplyCurrent() const noexcept
     {
-        return first.Output(firstDraw) + second.Output(secondDraw) + third.Output(thirdDraw);
+        const double total = first.Output(firstDraw) + second.Output(secondDraw) + third.Output(thirdDraw);
+        return math::IsFinite(total) ? math::Clamp(total, -2.0, 2.0) : 0.0;
     }
 
     // The operating point with the inputs as they are: each circuit with
@@ -255,6 +272,7 @@ public:
 
 private:
     static constexpr double kClosed = 1.0, kOpen = 1e10, kJfet = 30.0, kZener = 15.0;
+    static constexpr double kMaxGuitarVolts = 200.0;
 
     double Miller(double gain) const noexcept
     {
@@ -405,8 +423,8 @@ private:
         auto& b = second.Circuit();
         b.SetPot(treblePot, AudioTaper(controls.treble, 0.3));
         b.SetPot(bassPot, AudioTaper(controls.bass, 0.15));
-        b.SetPot(middlePot, controls.middle);
-        third.Circuit().SetPot(masterPot, controls.master);
+        b.SetPot(middlePot, math::IsFinite(controls.middle) ? math::Clamp(controls.middle, 0.0, 1.0) : 0.5);
+        third.Circuit().SetPot(masterPot, math::IsFinite(controls.master) ? math::Clamp(controls.master, 0.0, 1.0) : 0.5);
     }
 
     const tubes::TriodeModel* triode = nullptr;

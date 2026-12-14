@@ -167,8 +167,11 @@ public:
     // Bias the input for a force that was already resting on the element.
     void AddRestingVoltage(double openCircuitVolts) noexcept
     {
-        piezoFrontW_ -= piezoInputShare_ * openCircuitVolts;
-        piezoLastOpen_ += openCircuitVolts;
+        if (!math::IsFinite(openCircuitVolts))
+            return;
+        const double clamped = math::Clamp(openCircuitVolts, -kMaxOpenVolts, kMaxOpenVolts);
+        piezoFrontW_ -= piezoInputShare_ * clamped;
+        piezoLastOpen_ += clamped;
     }
 
     // Advance one finite open-circuit element voltage, return DI volts.
@@ -176,6 +179,7 @@ public:
     double Process(double open) noexcept
     {
         using D = Design;
+        open = math::IsFinite(open) ? math::Clamp(open, -kMaxOpenVolts, kMaxOpenVolts) : 0.0;
         // 3. The input section (trapezoidal; U1A's output stopping at its input
         // range enters a sample late, through C2's bootstrap, 0.13 s).
         const double drive = open + piezoLastOpen_;
@@ -339,11 +343,15 @@ private:
             const double slope = c1 + d * (2.0 * c2 + 3.0 * d * c3);
             if (slope != 0.0)
                 d -= value / slope;
-            d = d < 0.0 ? 0.0 : (d > 0.999999 ? 0.999999 : d);
+            d = math::IsFinite(d) ? (d < 0.0 ? 0.0 : (d > 0.999999 ? 0.999999 : d)) : 0.0;
         }
         const double slope = c1 + d * (2.0 * c2 + 3.0 * d * c3);
         const bool entering = rail > 0.0 ? after > 0.0 : after < 0.0;
-        const double change = entering ? -slope : slope;
+        const double rawChange = entering ? -slope : slope;
+        // Bound the BLAMP slope residual well above the <= 22 V overload
+        // regime (~76 V/sample) so physical overloads stay bit-identical while
+        // extreme spikes remain contained and IsQuiet() recovers promptly.
+        const double change = math::IsFinite(rawChange) ? math::Clamp(rawChange, -kMaxBlampSlope, kMaxBlampSlope) : 0.0;
         // The residual at samples n - 7 .. n + 4, between two of the table's
         // 129 fractional positions.
         const double position = d * detail::piezoBlampPhases;
@@ -356,6 +364,9 @@ private:
     }
 
 #undef PROTOCODUSDSP_PIEZO_NOINLINE
+
+    static constexpr double kMaxOpenVolts = 1000.0;
+    static constexpr double kMaxBlampSlope = 250.0;
 
     // The preamp's input section, trapezoidal, as deviations from its
     // operating point: w = V_IN - kin V_oc and C2's voltage.

@@ -3054,6 +3054,145 @@ void ParallelAmpOutputs()
     }
 }
 
+void AdversarialRigsAndTapsSafety()
+{
+    static_assert(alignof(rigs::AmpRig) <= 8, "AmpRig alignment > 8");
+    static_assert(alignof(rigs::AmpStage) <= 8, "AmpStage alignment > 8");
+
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double pinf = std::numeric_limits<double>::infinity();
+    const float fNan = std::numeric_limits<float>::quiet_NaN();
+    const float fInf = std::numeric_limits<float>::infinity();
+
+    // 1. AmpStage::RoomSend before Prepare must never dereference null.
+    {
+        rigs::AmpStage::RoomSend send;
+        double outL = 1.0, outR = -1.0;
+        send.Process(1.0, 1.0, outL, outR);
+        CHECK(outL == 1.0 && outR == -1.0);
+        CHECK(!send.Active());
+        send.Prepare(48000.0);
+        send.Process(qnan, pinf, outL, outR);
+        send.Process(1.0e20, -1.0e20, outL, outR);
+        CHECK(std::isfinite(outL) && std::isfinite(outR));
+        for (int n = 0; n < 256; ++n)
+        {
+            double l = 0.0, r = 0.0;
+            send.Process(n == 0 ? 0.5 : 0.0, n == 0 ? 0.5 : 0.0, l, r);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+        }
+    }
+
+    // 2. PickupRecorder::Push out-of-range factor/sub/index must never write OOB.
+    {
+        struct PassthroughDecimator
+        {
+            void Reset() noexcept {}
+            float Decimate(float a, float b) noexcept { return 0.5f * (a + b); }
+        };
+        rigs::PickupRecorder<2, PassthroughDecimator, PassthroughDecimator> rec;
+        rec.Prepare({}, {});
+        float buf0[4] {0.0f, 0.0f, 0.0f, 0.0f};
+        float buf1[4] {0.0f, 0.0f, 0.0f, 0.0f};
+        const std::array<float*, 2> bufs {buf0, buf1};
+        const float emf[2] {0.25f, -0.25f};
+        CHECK(rec.Begin(bufs));
+        rec.Push(bufs, 0, 0, 8, emf);
+        rec.Push(bufs, 0, 5, 8, emf);
+        rec.Push(bufs, 0, -1, 2, emf);
+        rec.Push(bufs, 0, 4, 4, emf);
+        rec.Push(bufs, 0, 0, 0, emf);
+        rec.Push(bufs, -1, 0, 1, emf);
+        for (int i = 0; i < 4; ++i)
+            CHECK(buf0[i] == 0.0f && buf1[i] == 0.0f);
+        // Valid 1x push still works.
+        rec.Push(bufs, 0, 0, 1, emf);
+        CHECK(buf0[0] == 0.25f && buf1[0] == -0.25f);
+    }
+
+    // 3. AmpRig: SetRoom(NaN) + NaN/Inf/1e20 injection on ProcessAmp & Process.
+    {
+        auto rig = std::make_unique<AmpRig>();
+        rigs::AmpControls preControls {};
+        preControls.presence = 0.9;
+        rig->SetAmp(rigs::Amp::HotRod, preControls);
+        rig->Prepare(48000.0, 48000.0);
+        rig->SetRoom(qnan);
+        for (double bad : {qnan, pinf, -pinf, 1.0e20, -1.0e20})
+        {
+            double vSpk = 0.0;
+            const double vel = rig->ProcessAmp(bad, &vSpk);
+            CHECK(std::isfinite(vel) && std::isfinite(vSpk));
+            double l = 0.0, r = 0.0;
+            rig->Process(bad, l, r);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+        }
+        double peak = 0.0;
+        for (int n = 0; n < 2048; ++n)
+        {
+            const double vel = rig->ProcessAmp(0.2 * std::sin(2.0 * kPi * 220.0 * n / 48000.0));
+            double l = 0.0, r = 0.0;
+            rig->Process(vel, l, r);
+            CHECK(std::isfinite(vel) && std::isfinite(l) && std::isfinite(r));
+            if (n >= 1024)
+                peak = std::fmax(peak, std::fmax(std::fabs(l), std::fabs(r)));
+        }
+        CHECK(peak > 1.0e-4 && peak < 1.0e4);
+    }
+
+    // 4. AmpStage: NaN / +-Inf / 1e20f injection + recovery on Process & ProcessDual.
+    {
+        auto stage = std::make_unique<rigs::AmpStage>();
+        rigs::AmpStageConfig cfg {};
+        cfg.fastPowerAmp = false;
+        cfg.useCaptureRoom = true;
+        cfg.useSpringReverb = true;
+        cfg.enableDualMono = true;
+        stage->Prepare(48000.0, cfg);
+        rigs::AmpStageSettings s {};
+        s.on = true;
+        s.cabinetOn = true;
+        s.oversampling = 1;
+        s.spring = 0.3;
+        s.room = 0.4;
+        for (auto ampType : {rigs::Amp::HotRod, rigs::Amp::BritishCrunch, rigs::Amp::CaliforniaLead,
+                             rigs::Amp::BassTubeStudio, rigs::Amp::BassRockStack, rigs::Amp::BassSolidPunch})
+        {
+            s.amp = ampType;
+            stage->SetSettings(s);
+            std::vector<float> in(2048, 0.0f), outL(2048, 0.0f), outR(2048, 0.0f);
+            in[0] = fNan;
+            in[1] = fInf;
+            in[2] = -fInf;
+            in[3] = 1.0e20f;
+            in[4] = -1.0e20f;
+            for (int n = 64; n < 2048; ++n)
+                in[static_cast<std::size_t>(n)] = 0.15f * std::sin(2.0f * static_cast<float>(kPi) * 220.0f * n / 48000.0f);
+            stage->Process(in.data(), outL.data(), outR.data(), 2048);
+            for (int n = 0; n < 2048; ++n)
+            {
+                CHECK(std::isfinite(outL[static_cast<std::size_t>(n)]));
+                CHECK(std::isfinite(outR[static_cast<std::size_t>(n)]));
+            }
+        }
+        s.amp = rigs::Amp::HotRod;
+        s.doubleMode = true;
+        stage->SetSettings(s);
+        std::vector<float> inL(512, 0.0f), inR(512, 0.0f), outL(512, 0.0f), outR(512, 0.0f);
+        inL[0] = fNan;
+        inR[0] = 1.0e20f;
+        inL[1] = 1.0e20f;
+        inR[1] = -fInf;
+        stage->ProcessDual(inL.data(), inR.data(), outL.data(), outR.data(), 512);
+        for (int n = 0; n < 512; ++n)
+        {
+            CHECK(std::isfinite(outL[static_cast<std::size_t>(n)]));
+            CHECK(std::isfinite(outR[static_cast<std::size_t>(n)]));
+        }
+    }
+    std::printf("Adversarial Rigs, RoomSend, and InstrumentTaps safety checks passed\n");
+}
+
 } // namespace
 
 int main()
@@ -3091,5 +3230,6 @@ int main()
         CabinetBypassPreservesAmpBlend(factor);
     AmpBypassReversesDryAlignment();
     LiveAmpReversal();
+    AdversarialRigsAndTapsSafety();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Rigs");
 }

@@ -83,8 +83,14 @@ struct AmpSends
     const float* amp = nullptr;
     const float* cab = nullptr;
 
-    double Amp(int i) const noexcept { return amp && math::IsFinite(amp[i]) ? amp[i] : 0.0; }
-    double Cab(int i) const noexcept { return cab && math::IsFinite(cab[i]) ? cab[i] : 0.0; }
+    double Amp(int i) const noexcept
+    {
+        return (amp && math::IsFinite(amp[i])) ? static_cast<double>(math::Clamp(amp[i], -1000.0f, 1000.0f)) : 0.0;
+    }
+    double Cab(int i) const noexcept
+    {
+        return (cab && math::IsFinite(cab[i])) ? static_cast<double>(math::Clamp(cab[i], -1000.0f, 1000.0f)) : 0.0;
+    }
 };
 
 // Host-owned, optional recording buffers. They must be distinct from the main
@@ -373,9 +379,12 @@ public:
         downDirect2.Design();
         delay2xVel = 0.0;
         delay2xDirect = 0.0;
-        mixStep = 1.0 / (math::Max(config.fadeSeconds, 1.0e-4) * rate);
-        warmSamples = static_cast<int>(math::Max(config.warmSeconds, 0.0) * rate);
-        const double tauSamples = math::Max(config.controlSmoothSeconds, 1.0e-4) * rate;
+        const double fadeSec = math::IsFinite(config.fadeSeconds) ? math::Clamp(config.fadeSeconds, 1.0e-4, 10.0) : 0.01;
+        const double warmSec = math::IsFinite(config.warmSeconds) ? math::Clamp(config.warmSeconds, 0.0, 10.0) : 0.08;
+        const double smoothSec = math::IsFinite(config.controlSmoothSeconds) ? math::Clamp(config.controlSmoothSeconds, 1.0e-4, 10.0) : 0.01;
+        mixStep = 1.0 / (fadeSec * rate);
+        warmSamples = static_cast<int>(warmSec * rate);
+        const double tauSamples = smoothSec * rate;
         controlCoeff1 = 1.0 - math::Exp(-1.0 / tauSamples);
         controlCoeff16 = 1.0 - math::Exp(-static_cast<double>(kControlStepSamples) / tauSamples);
         controlCountdown = 0;
@@ -538,7 +547,7 @@ public:
             const bool runCab = current.cabinetOn || cabMix > 0.0;
             StepControlsIfNeeded(runAmp);
 
-            const float dryF = math::IsFinite(input[i]) ? input[i] : 0.0f;
+            const float dryF = math::IsFinite(input[i]) ? math::Clamp(input[i], -kMaxStageInput, kMaxStageInput) : 0.0f;
             const double dry = static_cast<double>(dryF);
             taps.di.Write(i, dry, dry);
             const double aligned = dryAlign.Process(dry, mixStep);
@@ -655,8 +664,8 @@ public:
             const bool runCab = current.cabinetOn || cabMix > 0.0;
             StepControlsIfNeeded(runAmp);
 
-            const double dryL = static_cast<double>(math::IsFinite(inL[i]) ? inL[i] : 0.0f);
-            const double dryR = static_cast<double>(math::IsFinite(inR[i]) ? inR[i] : 0.0f);
+            const double dryL = static_cast<double>(math::IsFinite(inL[i]) ? math::Clamp(inL[i], -kMaxStageInput, kMaxStageInput) : 0.0f);
+            const double dryR = static_cast<double>(math::IsFinite(inR[i]) ? math::Clamp(inR[i], -kMaxStageInput, kMaxStageInput) : 0.0f);
             taps.di.Write(i, dryL, dryR);
             const double alignedL = dryAlign.Process(dryL, mixStep);
             const double alignedR = dual->dryAlign.Process(dryR, mixStep);
@@ -769,6 +778,8 @@ public:
     }
 
 private:
+    static constexpr float kMaxStageInput = 1000.0f;
+    static constexpr double kMaxAmpInputVolts = 200.0;
     static constexpr int kControlStepSamples = 16;
     static constexpr double kCaptureRoomTrim = 0.48;
     static constexpr double kCrossRoomBleed = 0.14;
@@ -874,6 +885,8 @@ private:
                 expanded->Reset();
         }
 
+        bool Prepared() const noexcept { return standard != nullptr || expanded != nullptr; }
+
         template <class... Args>
         auto Process(Args&&... args) noexcept
         {
@@ -892,10 +905,12 @@ public:
     public:
         void Prepare(double sampleRate)
         {
-            room.Prepare(sampleRate, StudioRoom());
-            hpfL.Set(160.0, sampleRate);
-            hpfR.Set(160.0, sampleRate);
-            tailLength = static_cast<int>(sampleRate * 1.5);
+            const double safeRate = (math::IsFinite(sampleRate) && sampleRate > 0.0)
+                ? math::Clamp(sampleRate, 8000.0, 384000.0) : 48000.0;
+            room.Prepare(safeRate, StudioRoom());
+            hpfL.Set(160.0, safeRate);
+            hpfR.Set(160.0, safeRate);
+            tailLength = static_cast<int>(safeRate * 1.5);
             Reset();
         }
 
@@ -911,16 +926,27 @@ public:
 
         void Process(double sendL, double sendR, double& outL, double& outR) noexcept
         {
-            if (sendL != 0.0 || sendR != 0.0)
+            if (!room.Prepared() || tailLength <= 0)
+                return;
+            const double sL = math::IsFinite(sendL) ? math::Clamp(sendL, -1000.0, 1000.0) : 0.0;
+            const double sR = math::IsFinite(sendR) ? math::Clamp(sendR, -1000.0, 1000.0) : 0.0;
+            if (sL != 0.0 || sR != 0.0)
                 tail = tailLength;
             else if (tail == 0)
                 return;
             else
                 --tail;
             double l = 0.0, r = 0.0;
-            room.Process(hpfL.High(sendL), hpfR.High(sendR), l, r);
-            outL += kCaptureRoomTrim * l;
-            outR += kCaptureRoomTrim * r;
+            room.Process(hpfL.High(sL), hpfR.High(sR), l, r);
+            if (math::IsFinite(l) && math::IsFinite(r))
+            {
+                outL += kCaptureRoomTrim * l;
+                outR += kCaptureRoomTrim * r;
+            }
+            else
+            {
+                Reset();
+            }
         }
 
     private:
@@ -995,7 +1021,8 @@ private:
                               bool skipDirect,
                               double& ampVelocity, double& ampDirect) noexcept
     {
-        const double ampIn = config.ampVoltsPerInput * dry;
+        const double rawAmpIn = config.ampVoltsPerInput * dry;
+        const double ampIn = math::IsFinite(rawAmpIn) ? math::Clamp(rawAmpIn, -kMaxAmpInputVolts, kMaxAmpInputVolts) : 0.0;
         const Amp activeAmp = targetRig.ActiveAmp();
         const int preampFactor = EffectivePreampFactor(activeAmp);
         if (&targetRig == &rig && preampFactor != lastPreampFactor)
@@ -1291,12 +1318,12 @@ private:
 
     double StepSpringVelocity(Spring& tank, double velocity) const noexcept
     {
-        return springAmount > 0.0 ? tank.Process(velocity / kSpringVelScale) : 0.0;
+        return (springAmount > 0.0 && tank.Prepared()) ? tank.Process(velocity / kSpringVelScale) : 0.0;
     }
 
     double ApplySpringToDirect(Spring& tank, double directSig) const noexcept
     {
-        if (springAmount <= 0.0)
+        if (springAmount <= 0.0 || !tank.Prepared())
             return directSig;
         const double rev = tank.Process(directSig / kSpringDirectScale);
         return directSig + springMixGain * kSpringDirectScale * rev;
@@ -1363,6 +1390,8 @@ private:
         StepRoomEnvelope();
         if (roomAmount <= 0.0 && roomReturnMix <= 0.0)
             return;
+        if (!captureRoom.Prepared())
+            return;
         // Average active capsules independently of the mixer's optional
         // centre compensation. Below one capsule keep the last mute fade.
         const auto a = rig.MicOutputGains(0);
@@ -1389,6 +1418,8 @@ private:
     {
         StepRoomEnvelope();
         if (roomAmount <= 0.0 && roomReturnMix <= 0.0)
+            return;
+        if (!captureRoom.Prepared())
             return;
 
         // Both cabinets feed the room before the mic mixer. Bleed is

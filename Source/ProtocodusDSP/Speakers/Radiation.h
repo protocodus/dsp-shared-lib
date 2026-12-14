@@ -171,7 +171,7 @@ public:
 
     static DelayTap MakeTap(double delay) noexcept
     {
-        delay = math::Clamp(delay, 1.0, static_cast<double>(kHistory - 3));
+        delay = math::IsFinite(delay) ? math::Clamp(delay, 1.0, static_cast<double>(kHistory - 3)) : 1.0;
         const int whole = static_cast<int>(delay);
         const double d = delay - whole;
         const double dm1 = d - 1.0, dm2 = d - 2.0, dp1 = d + 1.0;
@@ -182,12 +182,14 @@ public:
     void Prepare(const ConeParameters& cone, const DriverParameters& driver, double sampleRate) noexcept
     {
         parameters = cone;
-        rate = sampleRate;
-        radius = math::Sqrt(driver.sd / math::kPi);
-        accelScale = (kAirDensity * driver.sd / math::kTwoPi) * rate;
-        for (int n = 0; n < cone.sections; ++n)
-            breakup[n] = filters::Design(cone.breakup[n], sampleRate);
-        split = filters::Design(filters::Shape::LowPass, cone.breakupHz, 0.5, 0.0, sampleRate);
+        parameters.sections = math::Clamp(cone.sections, 0, kMaxSections);
+        rate = (math::IsFinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 48000.0;
+        const bool validSd = math::IsFinite(driver.sd) && driver.sd > 0.0;
+        radius = validSd ? math::Sqrt(driver.sd / math::kPi) : 0.13;
+        accelScale = validSd ? ((kAirDensity * driver.sd / math::kTwoPi) * rate) : 0.0;
+        for (int n = 0; n < parameters.sections; ++n)
+            breakup[n] = filters::Design(cone.breakup[n], rate);
+        split = filters::Design(filters::Shape::LowPass, cone.breakupHz, 0.5, 0.0, rate);
         Clear();
     }
 
@@ -206,13 +208,27 @@ public:
     // One sample of the cone's velocity, m/s.
     void Process(double velocity) noexcept
     {
-        double p = accelScale * (velocity - lastVelocity);
-        lastVelocity = velocity;
+        const double safeVelocity = math::IsFinite(velocity)
+            ? math::Clamp(velocity, -kMaxConeVelocity, kMaxConeVelocity)
+            : 0.0;
+        double p = accelScale * (safeVelocity - lastVelocity);
+        lastVelocity = safeVelocity;
         for (int n = 0; n < parameters.sections; ++n)
             p = breakup[n].Process(p);
         const double whole = split.Process(p);
+        double low = whole;
+        double high = p - whole;
+        if (!math::IsFinite(low) || !math::IsFinite(high))
+        {
+            for (int n = 0; n < parameters.sections; ++n)
+                breakup[n].Clear();
+            split.Clear();
+            lastVelocity = 0.0;
+            low = 0.0;
+            high = 0.0;
+        }
         head = (head + 1) & (kHistory - 1);
-        buffer[head] = math::Double2::Of(whole, p - whole);
+        buffer[head] = math::Double2::Of(low, high);
         if (samplesWritten < kHistory)
             ++samplesWritten;
     }
@@ -263,9 +279,12 @@ private:
         return sum;
     }
 
+    static constexpr int kMaxSections = 7;
+    static constexpr double kMaxConeVelocity = 1000.0;
+
     ConeParameters parameters {};
     double rate = 48000.0, radius = 0.13, accelScale = 0.0, lastVelocity = 0.0;
-    filters::Biquad breakup[7];
+    filters::Biquad breakup[kMaxSections];
     filters::Biquad split;
     math::Double2 buffer[kHistory] {};
     int head = 0;

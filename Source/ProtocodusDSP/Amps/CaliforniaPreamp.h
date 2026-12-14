@@ -39,10 +39,11 @@ public:
 
     void Prepare(double sampleRate, double supplyVolts) noexcept
     {
-        rate = sampleRate;
+        rate = (math::IsFinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 48000.0;
         SetSupply(supplyVolts);
         first.SetInput(firstIn, 0.0);
         second.SetInput(secondIn, 0.0);
+        first.SetCathode(v2aLoad, 0.0);
         ApplyChannel();
         ApplyControls();
 
@@ -65,8 +66,9 @@ public:
 
     void SetSupply(double volts) noexcept
     {
-        first.SetInput(firstSupply, volts);
-        second.SetInput(secondSupply, volts);
+        const double safe = math::IsFinite(volts) ? math::Clamp(volts, 0.0, 2000.0) : 0.0;
+        first.SetInput(firstSupply, safe);
+        second.SetInput(secondSupply, safe);
     }
 
     void SetChannel(Channel c) noexcept
@@ -74,6 +76,8 @@ public:
         if (c == channel)
             return;
         channel = c;
+        if (!triode)
+            return;
         ApplyChannel();
         first.Circuit().SetReactance(v1bMillerCap, v1bMiller[static_cast<int>(channel)]);
         first.Update();
@@ -85,6 +89,8 @@ public:
         if (controlsApplied && appliedChannel == channel && c == controls)
             return;
         controls = c;
+        if (!triode)
+            return;
         ApplyControls();
         first.Update();
         second.Update();
@@ -92,17 +98,25 @@ public:
 
     double Process(double guitar) noexcept
     {
-        first.SetInput(firstIn, guitar);
+        const double safeGuitar = math::IsFinite(guitar) ? math::Clamp(guitar, -kMaxGuitarVolts, kMaxGuitarVolts) : 0.0;
+        first.SetInput(firstIn, safeGuitar);
         first.Process();
         second.SetInput(secondIn, first.Output(v2aGrid));
         second.Process();
         first.SetCathode(v2aLoad, second.Output(v2aCathode));
-        return second.Output(drive);
+        const double out = second.Output(drive);
+        if (!math::IsFinite(out))
+        {
+            Reset();
+            return 0.0;
+        }
+        return out;
     }
 
     double SupplyCurrent() const noexcept
     {
-        return first.Output(firstDraw) + second.Output(secondDraw);
+        const double total = first.Output(firstDraw) + second.Output(secondDraw);
+        return math::IsFinite(total) ? math::Clamp(total, -2.0, 2.0) : 0.0;
     }
 
     void Settle() noexcept
@@ -136,6 +150,7 @@ public:
 
 private:
     static constexpr double kClosed = 1.0, kOpen = 1e10;
+    static constexpr double kMaxGuitarVolts = 200.0;
 
     double Miller(double gain) const noexcept
     {
@@ -267,7 +282,7 @@ private:
         auto& b = second.Circuit();
         b.SetPot(treblePot, AudioTaper(controls.treble, 0.28));
         b.SetPot(bassPot, AudioTaper(controls.bass, 0.16));
-        b.SetPot(middlePot, controls.middle);
+        b.SetPot(middlePot, math::IsFinite(controls.middle) ? math::Clamp(controls.middle, 0.0, 1.0) : 0.5);
         b.SetPot(masterPot, AudioTaper(controls.master, 0.18));
     }
 

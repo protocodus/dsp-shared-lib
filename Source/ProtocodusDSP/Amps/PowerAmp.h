@@ -163,13 +163,19 @@ public:
     // `preampIdle` amps; as often as the rate changes.
     void Prepare(double sampleRate, double preampIdle) noexcept
     {
-        rate = math::Clamp(sampleRate, 8000.0, 384000.0);
+        rate = math::IsFinite(sampleRate) ? math::Clamp(sampleRate, 8000.0, 384000.0) : 48000.0;
+        if (hasPresence)
+        {
+            const double ohms = math::Max(d.presenceOhms * (1.0 - lastPresence), 1.0);
+            amp.Circuit().SetResistance(presenceResistor, ohms);
+            loadCkt.SetResistance(fastPresenceRes, ohms);
+        }
         amp.Circuit().Prepare(rate);
         supply.Prepare(rate);
         loadCkt.Prepare(rate);
         fullCircuitDirty = false;
         fastLoadDirty = false;
-        preampCurrent = preampIdle;
+        preampCurrent = math::IsFinite(preampIdle) ? math::Clamp(preampIdle, -kMaxPreampAmps, kMaxPreampAmps) : 0.0;
         Settle();
     }
 
@@ -199,14 +205,20 @@ public:
     // 0 to 1; the rheostat's resistance falls as presence rises (linear).
     void SetPresence(double position) noexcept
     {
+        if (!math::IsFinite(position))
+            return;
         const double clamped = math::Clamp(position, 0.0, 1.0);
         if (hasPresence && clamped == lastPresence)
             return;
         lastPresence = clamped;
         hasPresence = true;
+        if (!invTube)
+            return;
         const double ohms = math::Max(d.presenceOhms * (1.0 - clamped), 1.0);
         amp.Circuit().SetResistance(presenceResistor, ohms);
         loadCkt.SetResistance(fastPresenceRes, ohms);
+        if (!hasIdle)
+            return;
         if (mode == PowerAmpMode::FullCircuit)
         {
             amp.Update();
@@ -225,14 +237,23 @@ public:
     // current the preamp draws from node X. Returns the speaker's voltage.
     double Process(double drive, double preampAmps) noexcept
     {
+        const double safeDrive = math::IsFinite(drive) ? math::Clamp(drive, -kMaxDriveVolts, kMaxDriveVolts) : 0.0;
+        const double safePreamp = math::IsFinite(preampAmps) ? math::Clamp(preampAmps, -kMaxPreampAmps, kMaxPreampAmps) : 0.0;
         if (mode == PowerAmpMode::FastImplicit)
-            return ProcessFast(drive, preampAmps);
-        preampCurrent = preampAmps;
+            return ProcessFast(safeDrive, safePreamp);
+        preampCurrent = safePreamp;
         RunSupply();
-        amp.SetInput(inDrive, drive);
+        amp.SetInput(inDrive, safeDrive);
         SupplyAmp();
         amp.Process();
-        return amp.Output(speakerOutput);
+        const double out = amp.Output(speakerOutput);
+        const double mot = amp.Output(motionalOutput);
+        if (!math::IsFinite(out) || !math::IsFinite(mot))
+        {
+            Reset();
+            return 0.0;
+        }
+        return out;
     }
 
     // Each cone's velocity this sample, m/s.
@@ -399,7 +420,8 @@ private:
         c.AddResistor(nFeedback, 0, d.feedbackShunt);
         c.AddResistor(nSpeaker, nFeedback, d.feedbackResistor);
         c.AddCapacitor(nFeedback, nPresence, d.presenceCap);
-        presenceResistor = c.AddResistor(nPresence, 0, d.presenceOhms);
+        const double presOhms = hasPresence ? math::Max(d.presenceOhms * (1.0 - lastPresence), 1.0) : d.presenceOhms;
+        presenceResistor = c.AddResistor(nPresence, 0, presOhms);
         c.AddResistor(nY, nPlateA, d.plateFirst);
         c.AddResistor(nY, nPlateB, d.plateSecond);
         if (d.plateCap > 0.0)
@@ -1047,21 +1069,33 @@ private:
 
     void RunSupplyFast() noexcept
     {
+        const double pLoad = (ipLastA - iFlyLastA) + (ipLastB - iFlyLastB);
+        const double sLoad = ig2LastA + ig2LastB;
         supplyInputs[rectifierInput] = rectifierTop + d.windingResistance * RectifierCurrent(rectifierTop);
-        supplyInputs[plateLoad] = (ipLastA - iFlyLastA) + (ipLastB - iFlyLastB);
-        supplyInputs[screenLoad] = ig2LastA + ig2LastB;
+        supplyInputs[plateLoad] = math::IsFinite(pLoad) ? math::Clamp(pLoad, -20.0, 20.0) : 0.0;
+        supplyInputs[screenLoad] = math::IsFinite(sLoad) ? math::Clamp(sLoad, -20.0, 20.0) : 0.0;
         supplyInputs[inverterLoad] = idleInvCurrent;
         supplyInputs[preampLoad] = preampCurrent;
         double y[5];
         supply.Process(supplyInputs, y);
-        bool ok = true;
-        for (int k = 0; k < 5; ++k)
-            ok = ok && math::IsFinite(y[k]);
+        const double supplyCap = 4.0 * d.rectifierPeak;
+        bool ok = math::IsFinite(y[0] + y[1] + y[2] + y[3] + y[4]);
+        for (int k = 0; k < 5 && ok; ++k)
+            ok = math::Abs(y[k]) <= supplyCap;
         if (!ok)
         {
-            supply.RestoreState(idle.supply);
-            supplyVolts = idle.supplyVolts;
-            rectifierTop = idle.rectifierTop;
+            if (hasIdle)
+            {
+                supply.RestoreState(idle.supply);
+                supplyVolts = idle.supplyVolts;
+                rectifierTop = idle.rectifierTop;
+            }
+            else
+            {
+                supply.Reset();
+                supplyVolts = {};
+                rectifierTop = 0.0;
+            }
             return;
         }
         for (int k = 0; k < 4; ++k)
@@ -1101,7 +1135,7 @@ private:
     // What the bridge delivers with the reservoir's top at `top` volts.
     double RectifierCurrent(double top) const noexcept
     {
-        const double x = math::Clamp(top * invRectifierPeak, 0.0, 1.0);
+        const double x = math::IsFinite(top) ? math::Clamp(top * invRectifierPeak, 0.0, 1.0) : 0.0;
         const double s = math::Sqrt(1.0 - x * x);
         const double angle = x > 0.0 ? math::Atan(s / x) : math::kHalfPi;
         return rectifierScale * (s - x * angle);
@@ -1133,10 +1167,13 @@ private:
 
     void SupplyInputs(double source) noexcept
     {
-        supplyInputs[rectifierInput] = source;
-        supplyInputs[plateLoad] = PlateCurrent(0) + PlateCurrent(1);
-        supplyInputs[screenLoad] = ScreenCurrent(0) + ScreenCurrent(1);
-        supplyInputs[inverterLoad] = InverterCurrent();
+        const double p = PlateCurrent(0) + PlateCurrent(1);
+        const double s = ScreenCurrent(0) + ScreenCurrent(1);
+        const double inv = InverterCurrent();
+        supplyInputs[rectifierInput] = math::IsFinite(source) ? source : 0.0;
+        supplyInputs[plateLoad] = math::IsFinite(p) ? math::Clamp(p, -20.0, 20.0) : 0.0;
+        supplyInputs[screenLoad] = math::IsFinite(s) ? math::Clamp(s, -20.0, 20.0) : 0.0;
+        supplyInputs[inverterLoad] = math::IsFinite(inv) ? math::Clamp(inv, -5.0, 5.0) : 0.0;
         supplyInputs[preampLoad] = preampCurrent;
     }
 
@@ -1148,10 +1185,33 @@ private:
         SupplyInputs(rectifierTop + d.windingResistance * RectifierCurrent(rectifierTop));
         double y[5];
         supply.Process(supplyInputs, y);
+        const double supplyCap = 4.0 * d.rectifierPeak;
+        bool ok = math::IsFinite(y[0] + y[1] + y[2] + y[3] + y[4]);
+        for (int k = 0; k < 5 && ok; ++k)
+            ok = math::Abs(y[k]) <= supplyCap;
+        if (!ok)
+        {
+            if (hasIdle)
+            {
+                supply.RestoreState(idle.supply);
+                supplyVolts = idle.supplyVolts;
+                rectifierTop = idle.rectifierTop;
+            }
+            else
+            {
+                supply.Reset();
+                supplyVolts = {};
+                rectifierTop = 0.0;
+            }
+            return;
+        }
         for (int k = 0; k < 4; ++k)
             supplyVolts[k] = y[k];
         rectifierTop = y[kTop];
     }
+
+    static constexpr double kMaxDriveVolts = 500.0;
+    static constexpr double kMaxPreampAmps = 2.0;
 
     const tubes::TriodeModel* invTube = nullptr;
     const tubes::PentodeModel* pwrTubes = nullptr;

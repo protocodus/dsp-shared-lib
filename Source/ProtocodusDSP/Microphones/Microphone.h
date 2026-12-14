@@ -262,30 +262,37 @@ public:
     void Prepare(const MicrophoneParameters& p, double sampleRate) noexcept
     {
         parameters = p;
-        rate = sampleRate;
-        for (int n = 0; n < p.sections; ++n)
-            curve[n] = filters::Design(p.curve[n], sampleRate);
-        sections = p.sections;
+        sections = math::Clamp(p.sections, 0, kMaxSections);
+        parameters.sections = sections;
+        if (!math::IsFinite(parameters.gradient))
+            parameters.gradient = 0.0;
+        rate = (math::IsFinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 48000.0;
+        for (int n = 0; n < sections; ++n)
+            curve[n] = filters::Design(p.curve[n], rate);
         // At 0 dB the section passes its input unchanged, so it runs on
         // axis too, and turning back to the axis keeps its state.
-        tilted = p.offAxis.decibels != 0.0;
+        tilted = math::IsFinite(p.offAxis.decibels) && p.offAxis.decibels != 0.0;
         // A sine of amplitude A gives curvature * A / 2 of the second
         // harmonic: `distortion` of it at `atDecibels`.
-        curvature = 2.0 * p.distortion / (20e-6 * math::DecibelsToGain(p.atDecibels) * math::kSqrt2);
-        overloadRefPa = p.overloadSpl > 0.0 ? (20e-6 * math::DecibelsToGain(p.overloadSpl) * math::kSqrt2) : 0.0;
+        curvature = (math::IsFinite(p.distortion) && p.distortion != 0.0 && math::IsFinite(p.atDecibels))
+            ? (2.0 * p.distortion / (20e-6 * math::DecibelsToGain(p.atDecibels) * math::kSqrt2))
+            : 0.0;
+        overloadRefPa = (math::IsFinite(p.overloadSpl) && p.overloadSpl > 0.0)
+            ? (20e-6 * math::DecibelsToGain(p.overloadSpl) * math::kSqrt2)
+            : 0.0;
         inputScale = 1.0;
         UpdateScale();
-        leakRad = kLeak * (p.proximityScale > 0.0 ? p.proximityScale : 1.0);
-        const double twice = 2.0 * sampleRate;
+        leakRad = kLeak * ((math::IsFinite(p.proximityScale) && p.proximityScale > 0.0) ? p.proximityScale : 1.0);
+        const double twice = 2.0 * rate;
         leakPole = (twice - leakRad) / (twice + leakRad);
         leakGain = leakRad / (twice + leakRad);
         nearLift = 0.0;
-        aroundLift = p.gradient / leakRad;
+        aroundLift = parameters.gradient / leakRad;
         // Sub-bass transformer low-frequency state (~160 Hz).
         const double lfRad = math::kTwoPi * 160.0;
-        lfPole = math::Exp(-lfRad / sampleRate);
+        lfPole = math::Exp(-lfRad / rate);
         // Nothing under 10 Hz is sound, and the curvature leaves a little DC.
-        lowCut = math::Exp(-2.0 * math::kPi * 10.0 / sampleRate);
+        lowCut = math::Exp(-2.0 * math::kPi * 10.0 / rate);
         Clear();
         SetAngle(1.0);
     }
@@ -294,7 +301,14 @@ public:
     // `soundSpeed`: the gradient's near-field lift.
     void SetNearField(double distance, double soundSpeed) noexcept
     {
-        nearLift = parameters.gradient * soundSpeed / distance / leakRad;
+        if (!math::IsFinite(distance) || !math::IsFinite(soundSpeed) || distance <= 0.0 || soundSpeed <= 0.0)
+        {
+            nearLift = 0.0;
+            lift = 0.0;
+            return;
+        }
+        const double candidate = parameters.gradient * soundSpeed / distance / leakRad;
+        nearLift = math::IsFinite(candidate) ? candidate : 0.0;
         lift = nearLift * cosine;
     }
 
@@ -302,7 +316,9 @@ public:
     // change keeps the filters' state, so it can follow a control.
     void SetAngle(double angleCosine) noexcept
     {
-        cosine = angleCosine;
+        if (!math::IsFinite(angleCosine))
+            return;
+        cosine = math::Clamp(angleCosine, -1.0, 1.0);
         axis = Pattern(parameters.gradient, cosine);
         lift = nearLift * cosine;
         filters::Section s = parameters.offAxis;
@@ -319,7 +335,7 @@ public:
     // the capsule stands in.
     void SetInputScale(double unitsPerPascal) noexcept
     {
-        inputScale = unitsPerPascal > 0.0 ? unitsPerPascal : 1.0;
+        inputScale = (math::IsFinite(unitsPerPascal) && unitsPerPascal > 0.0) ? unitsPerPascal : 1.0;
         UpdateScale();
     }
 
@@ -334,8 +350,7 @@ public:
     void FlushTiny(double threshold) noexcept
     {
         const auto zeroIfTiny = [threshold](double& x) noexcept {
-            if (math::Abs(x) < threshold)
-                x = 0.0;
+            x = math::FlushTiny(x, threshold);
         };
         for (int n = 0; n < sections; ++n)
         {
@@ -361,6 +376,12 @@ public:
     // reflections are weaker than the source and spread round the capsule).
     double Process(double x, double around = 0.0, double aroundNear = 0.0) noexcept
     {
+        if (!math::IsFinite(x))
+            x = 0.0;
+        if (!math::IsFinite(around))
+            around = 0.0;
+        if (!math::IsFinite(aroundNear))
+            aroundNear = 0.0;
         leaked = math::FlushDenormal(leakPole * leaked + leakGain * (x + lastIn));
         lastIn = x;
         x = axis * x + lift * leaked;
@@ -375,7 +396,9 @@ public:
         {
             // Monotonic bounded 2nd-harmonic curvature (df/dx >= 0.54 for all x).
             const double u = bend * x;
-            x += (u * x) / (1.0 + 2.0 * u * u);
+            const double denom = 1.0 + 2.0 * u * u;
+            if (math::IsFinite(denom))
+                x += (u * x) / denom;
         }
         if (overloadKnee > 0.0)
         {
@@ -387,17 +410,27 @@ public:
                 // C^2 smooth odd-symmetric soft saturation above 10 Pa (~114 dB SPL),
                 // strictly linear (error == 0.0) for ordinary pressures <= 10 Pa.
                 const double d = ax - overloadKnee;
-                const double sat = d / math::Sqrt(1.0 + overloadInvSq * d * d);
+                const double rad = 1.0 + overloadInvSq * d * d;
+                const double sat = math::IsFinite(rad) ? (d / math::Sqrt(rad)) : (1.0 / overloadInv);
                 x = (x >= 0.0) ? (overloadKnee + sat) : -(overloadKnee + sat);
             }
             if (lfWarpAmt > 0.0 && math::Abs(lfState) > overloadKnee)
             {
                 const double dl = lfState - (lfState >= 0.0 ? overloadKnee : -overloadKnee);
                 const double ul = dl * overloadInv;
-                x -= lfWarpAmt * (dl * ul * ul) / (1.0 + ul * ul);
+                const double ul2 = ul * ul;
+                if (math::IsFinite(ul2))
+                    x -= lfWarpAmt * (dl * ul2) / (1.0 + ul2);
+                else
+                    x -= lfWarpAmt * dl;
             }
         }
         const double y = math::FlushDenormal(lowCut * (lowCutOut + x - lowCutIn));
+        if (!math::IsFinite(y) || !math::IsFinite(leaked) || !math::IsFinite(leakedAround))
+        {
+            Clear();
+            return 0.0;
+        }
         lowCutIn = x;
         lowCutOut = y;
         return y;
@@ -406,6 +439,7 @@ public:
     const MicrophoneParameters& Parameters() const noexcept { return parameters; }
 
 private:
+    static constexpr int kMaxSections = 7;
     static constexpr double kLeak = 2.0 * math::kPi * 20.0;
 
     void UpdateScale() noexcept
@@ -428,7 +462,7 @@ private:
 
     MicrophoneParameters parameters {};
     double rate = 48000.0;
-    filters::Biquad curve[7], tilt;
+    filters::Biquad curve[kMaxSections], tilt;
     int sections = 0;
     bool tilted = false;
     double curvature = 0.0, bend = 0.0, inputScale = 1.0;

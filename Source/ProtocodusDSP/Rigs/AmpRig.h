@@ -259,6 +259,13 @@ public:
     // back in over it, as a change of cabinet does.
     void SetAmp(Amp a, const AmpControls& c) noexcept
     {
+        if (!built)
+        {
+            amp = nextAmp = a;
+            activeChannel = math::Clamp(c.channel, 0, 2);
+            controls = c;
+            return;
+        }
         const bool switched = switching ? (a != nextAmp || c.channel != controls.channel)
                                         : (a != amp || c.channel != activeChannel);
         const bool changedMaster = c.master != controls.master;
@@ -274,6 +281,11 @@ public:
 
     void SetCabinet(Cabinet c) noexcept
     {
+        if (!built)
+        {
+            ampCabinet = nextCabinet = roomCabinet = c;
+            return;
+        }
         if (c == nextCabinet)
             return;
         nextCabinet = c;
@@ -283,6 +295,14 @@ public:
     // Immediate configuration when the rig is muted/bypassed (zero fade/hold).
     void SnapState(Amp a, const AmpControls& c, Cabinet cab) noexcept
     {
+        if (!built)
+        {
+            amp = nextAmp = a;
+            controls = c;
+            activeChannel = math::Clamp(c.channel, 0, 2);
+            ampCabinet = nextCabinet = roomCabinet = cab;
+            return;
+        }
         const bool cabChanged = cab != ampCabinet || cab != roomCabinet;
         const bool ampChanged = a != amp;
         amp = nextAmp = a;
@@ -370,7 +390,11 @@ public:
     }
 
     // Control rate: the room's share, 0 to 1, reached over kFadeSeconds.
-    void SetRoom(double share) noexcept { room = math::Clamp(share, 0.0, 1.0); }
+    void SetRoom(double share) noexcept
+    {
+        if (math::IsFinite(share))
+            room = math::Clamp(share, 0.0, 1.0);
+    }
 
     // Snaps the microphone paths and mixer smoothing to their targets.
     void SnapMicrophones() noexcept
@@ -440,11 +464,12 @@ public:
     // preamp supply current draw (amps). For bass amps, passes `input` through.
     double ProcessPreamp(double input, double* supplyCurrent = nullptr) noexcept
     {
-        double drive = input;
+        const double safeIn = math::IsFinite(input) ? math::Clamp(input, -kMaxInputVolts, kMaxInputVolts) : 0.0;
+        double drive = safeIn;
         double current = 0.0;
         const int ch = activeChannel;
         const double gainGate = controls.gain < 0.02 ? math::Max(0.0, controls.gain * 50.0) : 1.0;
-        const double signal = ch == 2 && IsGuitar() ? RecoverDrive(input) : input;
+        const double signal = ch == 2 && IsGuitar() ? RecoverDrive(safeIn) : safeIn;
         const double gatedInput = gainGate * signal * driveTrim;
         const double cleanBreakupU = math::Max(0.0, (controls.gain - 0.72) / 0.28);
         const double cleanBreakupDrive = 1.0 + 5.2 * cleanBreakupU * cleanBreakupU;
@@ -481,6 +506,13 @@ public:
                 drive *= 1.10 * cleanBreakupDrive;
             current = heads->californiaPreamp.SupplyCurrent();
         }
+        if (!math::IsFinite(drive) || !math::IsFinite(current))
+        {
+            ResetAmp();
+            if (supplyCurrent)
+                *supplyCurrent = 0.0;
+            return 0.0;
+        }
         if (supplyCurrent)
             *supplyCurrent = current;
         return drive;
@@ -491,47 +523,59 @@ public:
     // `preampAmps` draw from node X. Returns cone velocity, m/s.
     double ProcessPowerAmp(double drive, double preampAmps, double* speakerVoltage = nullptr) noexcept
     {
+        const double safeDrive = math::IsFinite(drive) ? math::Clamp(drive, -kMaxDriveVolts, kMaxDriveVolts) : 0.0;
+        const double safeAmps = math::IsFinite(preampAmps) ? math::Clamp(preampAmps, -kMaxPreampAmps, kMaxPreampAmps) : 0.0;
         double velocity = 0.0;
         double vSpk = 0.0;
         double cleanVelMakeup = 1.0;
         if (amp == Amp::HotRod)
         {
-            vSpk = heads->hotRodPower.Process(drive, preampAmps);
+            vSpk = heads->hotRodPower.Process(safeDrive, safeAmps);
             velocity = heads->hotRodPower.ConeVelocity();
             if (activeChannel == 0)
                 cleanVelMakeup = 2.0;
         }
         else if (amp == Amp::BritishCrunch)
         {
-            vSpk = heads->britishPower.Process(drive, preampAmps);
+            vSpk = heads->britishPower.Process(safeDrive, safeAmps);
             velocity = heads->britishPower.ConeVelocity();
             if (activeChannel == 0)
                 cleanVelMakeup = 2.2;
         }
         else if (amp == Amp::CaliforniaLead)
         {
-            vSpk = heads->californiaPower.Process(drive, preampAmps);
+            vSpk = heads->californiaPower.Process(safeDrive, safeAmps);
             velocity = heads->californiaPower.ConeVelocity();
             if (activeChannel == 0)
                 cleanVelMakeup = 2.2;
         }
         else if (heads->bassAmp)
         {
-            velocity = heads->bassAmp->Process(drive, &vSpk);
+            velocity = heads->bassAmp->Process(safeDrive, &vSpk);
         }
         Fade(heads->options.powerAmpAtRoomRate);
         const double scale = SpeakerFade() * cleanVelMakeup;
+        const double outVel = scale * velocity;
+        const double outSpk = scale * vSpk;
+        if (!math::IsFinite(outVel) || !math::IsFinite(outSpk))
+        {
+            ResetAmp();
+            if (speakerVoltage)
+                *speakerVoltage = 0.0;
+            return 0.0;
+        }
         if (speakerVoltage)
-            *speakerVoltage = scale * vSpk;
-        return scale * velocity;
+            *speakerVoltage = outSpk;
+        return outVel;
     }
 
     // One sample at the amp's rate: the instrument's volts at the amp's input.
     // Returns the cone's velocity, m/s, and optionally the speaker's voltage.
     double ProcessAmp(double input, double* speakerVoltage = nullptr) noexcept
     {
+        const double safeIn = math::IsFinite(input) ? math::Clamp(input, -kMaxInputVolts, kMaxInputVolts) : 0.0;
         double preampAmps = 0.0;
-        const double drive = ProcessPreamp(input, &preampAmps);
+        const double drive = ProcessPreamp(safeIn, &preampAmps);
         return ProcessPowerAmp(drive, preampAmps, speakerVoltage);
     }
 
@@ -539,9 +583,17 @@ public:
     // driven directly from an ideal low-impedance voltage source: returns cone velocity (m/s).
     double ProcessDirectCabinet(double inputVolts, bool advanceFade = true) noexcept
     {
+        const double safeVolts = math::IsFinite(inputVolts) ? math::Clamp(inputVolts, -kMaxDriveVolts, kMaxDriveVolts) : 0.0;
         directLoad.Ready();
-        const double vMotional = directLoad.Output(directParts.motional, &inputVolts);
-        directLoad.Advance(&inputVolts);
+        const double vMotional = directLoad.Output(directParts.motional, &safeVolts);
+        if (!math::IsFinite(vMotional))
+        {
+            directLoad.Reset();
+            if (advanceFade)
+                Fade(true);
+            return 0.0;
+        }
+        directLoad.Advance(&safeVolts);
         if (advanceFade)
             Fade(true);
         return SpeakerFade() * vMotional * directVelocityPerVolt;
@@ -551,7 +603,8 @@ public:
     // stay separate from the bypass feed during amp switching.
     double ProcessCabinetSend(double inputVolts) noexcept
     {
-        if (inputVolts != 0.0)
+        const double safeVolts = math::IsFinite(inputVolts) ? math::Clamp(inputVolts, -kMaxDriveVolts, kMaxDriveVolts) : 0.0;
+        if (safeVolts != 0.0)
             sendTail = static_cast<int>(roomRateHz * 0.25);
         else if (sendTail == 0)
             return 0.0;
@@ -561,8 +614,14 @@ public:
             return 0.0;
         }
         sendLoad.Ready();
-        const double vMotional = sendLoad.Output(directParts.motional, &inputVolts);
-        sendLoad.Advance(&inputVolts);
+        const double vMotional = sendLoad.Output(directParts.motional, &safeVolts);
+        if (!math::IsFinite(vMotional))
+        {
+            sendLoad.Reset();
+            sendTail = 0;
+            return 0.0;
+        }
+        sendLoad.Advance(&safeVolts);
         return SpeakerFade() * vMotional * directVelocityPerVolt;
     }
 
@@ -583,10 +642,19 @@ public:
             roomCabinet = ampCabinet;
             PrepareRoom();
         }
+        velocity = math::IsFinite(velocity) ? math::Clamp(velocity, -kMaxConeVelocity, kMaxConeVelocity) : 0.0;
         // This is the radiated sound only. Leave the amplifier's electrical
         // load, line out and the cone used in the driver tests unchanged.
         if (ClosedGuitarCabinet())
+        {
             velocity = boxBody.Process(baffle.Process(velocity));
+            if (!math::IsFinite(velocity))
+            {
+                baffle.Clear();
+                boxBody.Clear();
+                velocity = 0.0;
+            }
+        }
         cone.Process(velocity);
         hasHistory = hasHistory || velocity != 0.0;
         double diffuse[2] {0.0, 0.0};
@@ -646,6 +714,13 @@ public:
                 left += panL[side] * signal;
                 right += panR[side] * signal;
             }
+        }
+        if (!math::IsFinite(left) || !math::IsFinite(right) || !math::IsFinite(roomSend))
+        {
+            ClearRoom();
+            left = 0.0;
+            right = 0.0;
+            return 0.0;
         }
         return roomSend;
     }
@@ -805,6 +880,11 @@ private:
             return 12.5 * cleanMaster;
         return 12.5 * cleanMaster;
     }
+
+    static constexpr double kMaxInputVolts = 200.0;
+    static constexpr double kMaxDriveVolts = 500.0;
+    static constexpr double kMaxPreampAmps = 2.0;
+    static constexpr double kMaxConeVelocity = 1000.0;
 
     static constexpr double kFadeSeconds = 0.01;
     // After a switch, the amp runs this long muted before it fades back:
@@ -1028,7 +1108,7 @@ private:
             // Move in dB, saving the largest changes in grid voltage for
             // the compressed end. ApplyControls sees the slewed control,
             // so this does no curve evaluation per audio sample.
-            const double g = math::Clamp(controls.gain, 0.0, 1.0);
+            const double g = math::IsFinite(controls.gain) ? math::Clamp(controls.gain, 0.0, 1.0) : 0.5;
             h.drive = g;
             driveTrim = 1.0;
             if (channel == 1)

@@ -109,7 +109,7 @@ public:
 
     void Prepare(double sampleRate) noexcept
     {
-        rate = math::Clamp(sampleRate, 8000.0, 384000.0);
+        rate = math::IsFinite(sampleRate) ? math::Clamp(sampleRate, 8000.0, 384000.0) : 48000.0;
         // SolidPunch B+ sag & optical/VCA compressor envelopes.
         sagAttack = 1.0 - math::Exp(-1.0 / (0.008 * rate));
         sagRelease = 1.0 - math::Exp(-1.0 / (0.140 * rate));
@@ -204,12 +204,12 @@ public:
 
     void SetControls(const Controls& c) noexcept
     {
-        const double gain = math::Clamp(c.gain, 0.0, 1.0);
-        const double bass = math::Clamp(c.bass, 0.0, 1.0);
-        const double middle = math::Clamp(c.middle, 0.0, 1.0);
-        const double treble = math::Clamp(c.treble, 0.0, 1.0);
-        const double contour = math::Clamp(c.contour, 0.0, 1.0);
-        const double master = math::Clamp(c.master, 0.0, 1.0);
+        const double gain = math::IsFinite(c.gain) ? math::Clamp(c.gain, 0.0, 1.0) : controls.gain;
+        const double bass = math::IsFinite(c.bass) ? math::Clamp(c.bass, 0.0, 1.0) : controls.bass;
+        const double middle = math::IsFinite(c.middle) ? math::Clamp(c.middle, 0.0, 1.0) : controls.middle;
+        const double treble = math::IsFinite(c.treble) ? math::Clamp(c.treble, 0.0, 1.0) : controls.treble;
+        const double contour = math::IsFinite(c.contour) ? math::Clamp(c.contour, 0.0, 1.0) : controls.contour;
+        const double master = math::IsFinite(c.master) ? math::Clamp(c.master, 0.0, 1.0) : controls.master;
         const bool eqChanged = bass != controls.bass || middle != controls.middle
                             || treble != controls.treble || contour != controls.contour;
         controls.gain = gain;
@@ -257,7 +257,8 @@ public:
     // One sample at `rate`: input volts into amp, returns radiating velocity (m/s).
     double Process(double inputVolts, double* speakerVoltage = nullptr) noexcept
     {
-        const double clean = inputHpf.Process(inputVolts);
+        const double safeIn = math::IsFinite(inputVolts) ? math::Clamp(inputVolts, -kMaxInputVolts, kMaxInputVolts) : 0.0;
+        const double clean = inputHpf.Process(safeIn);
         const double emphasized = preEmphasis.Process(clean);
         const double subLow = subSplitLp.Process(clean);
 
@@ -267,7 +268,7 @@ public:
             const double sq = clean * clean;
             const double cc = sq > compEnv ? compAttack : compRelease;
             compEnv = math::FlushDenormal(compEnv + cc * (sq - compEnv));
-            const double compRms = math::Sqrt(compEnv);
+            const double compRms = math::Sqrt(math::Max(compEnv, 0.0));
             const double compGain = 1.0 / (1.0 + 0.45 * math::Max(compRms - 0.35, 0.0));
 
             // Two-stage ADAA1 algebraic JFET clippers.
@@ -300,10 +301,19 @@ public:
             const double vMotional = speakerLoad.Output(loadParts.motional, &eq);
             // Read the same loaded speaker terminals as the tube heads.
             // The source voltage precedes the 0.25 ohm damping resistor.
+            const double vTerm = speakerVoltage ? speakerLoad.Output(terminalOutput, &eq) : 0.0;
+            const double vel = vMotional * loadVelocityPerVolt;
+            if (!math::IsFinite(vel) || !math::IsFinite(vTerm))
+            {
+                Reset();
+                if (speakerVoltage)
+                    *speakerVoltage = 0.0;
+                return 0.0;
+            }
             if (speakerVoltage)
-                *speakerVoltage = speakerLoad.Output(terminalOutput, &eq);
+                *speakerVoltage = vTerm;
             speakerLoad.Advance(&eq);
-            return vMotional * loadVelocityPerVolt;
+            return vel;
         }
 
         double pre = 0.0;
@@ -349,10 +359,19 @@ public:
         }
 
         const double eq = ApplyToneStack(pre);
-        const double vSpk = powerPtr->Process(eq * tubeMasterDrive, preampAmps);
+        const double safeAmps = math::IsFinite(preampAmps) ? math::Clamp(preampAmps, -2.0, 2.0) : 0.0;
+        const double vSpk = powerPtr->Process(eq * tubeMasterDrive, safeAmps);
+        const double vel = powerPtr->ConeVelocity();
+        if (!math::IsFinite(vSpk) || !math::IsFinite(vel))
+        {
+            Reset();
+            if (speakerVoltage)
+                *speakerVoltage = 0.0;
+            return 0.0;
+        }
         if (speakerVoltage)
             *speakerVoltage = vSpk;
-        return powerPtr->ConeVelocity();
+        return vel;
     }
 
     const PushPullAmp& ActivePowerAmp() const noexcept
@@ -364,6 +383,7 @@ public:
 
 private:
     static constexpr double kPreampIdleAmps = 2.4e-3;
+    static constexpr double kMaxInputVolts = 200.0;
     using PreampStage = TubeCircuit<6, 5, 2, 2, 2>;
 
     static void BuildPreampStage(PreampStage& stage, int& inSig, int& inSupply, int& outSig, int& outDraw,
