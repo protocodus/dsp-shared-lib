@@ -13,17 +13,18 @@
 // Features:
 //   - 4 quality presets (base kernel taps for ratio >= 1; stretched by 1/ratio
 //     when downsampling, capped at MaxTaps). The listed stopband figures apply
-//     when untruncated, i.e. MaxTaps >= ceil_even(baseTaps / ratio):
+//     when untruncated, i.e. MaxTaps >= ceil_even(baseTaps / min(1.0, ratio)):
 //       * Draft     (16 base taps,  beta=5.0,  ~54 dB untruncated Kaiser stopband)
 //       * Normal    (32 base taps,  beta=8.0,  ~81 dB untruncated Kaiser stopband)
 //       * High      (64 base taps,  beta=10.5, ~104 dB untruncated Kaiser stopband)
 //       * Mastering (128 base taps, beta=12.5, ~122 dB untruncated Kaiser stopband)
 //     For high-ratio downsampling (e.g. MaxTaps = 560 for Mastering at
-//     192k -> 44.1k) without capping, size MaxTaps >= ceil_even(baseTaps / ratio).
+//     192k -> 44.1k) without capping, size MaxTaps >= ceil_even(baseTaps / min(1.0, ratio)).
 //     When desired taps exceed MaxTaps, Kaiser beta saturates monotonically
 //     along the tier curve for the achievable output-rate tap budget
 //     (MaxTaps * min(1, ratio)), preserving monotone passband and worst-case
-//     stopband across Draft..Mastering, and IsKernelTruncated() reports true.
+//     stopband across Draft..Mastering on standard audio rate pairs, and
+//     IsKernelTruncated() reports true.
 //   - Exact integer rational phase stepping when L = outRate / gcd(in, out) <= Phases
 //     (44.1k <-> 48k, 44.1k <-> 88.2k, 44.1k <-> 96k, 192k -> 44.1k, 48k <-> 96k/192k),
 //     plus linear sub-phase interpolation across uniform polyphase branches for
@@ -48,10 +49,10 @@ namespace protocodus::dsp::oversampling {
 
 enum class ResamplerQuality
 {
-    Draft,     // 16 base taps,  beta = 5.0  (~54 dB untruncated Kaiser stopband; requires MaxTaps >= ceil_even(16/ratio))
-    Normal,    // 32 base taps,  beta = 8.0  (~81 dB untruncated Kaiser stopband; requires MaxTaps >= ceil_even(32/ratio))
-    High,      // 64 base taps,  beta = 10.5 (~104 dB untruncated Kaiser stopband; requires MaxTaps >= ceil_even(64/ratio))
-    Mastering, // 128 base taps, beta = 12.5 (~122 dB untruncated Kaiser stopband; requires MaxTaps >= ceil_even(128/ratio))
+    Draft,     // 16 base taps,  beta = 5.0  (~54 dB untruncated Kaiser stopband; requires MaxTaps >= ceil_even(16 / min(1.0, ratio)))
+    Normal,    // 32 base taps,  beta = 8.0  (~81 dB untruncated Kaiser stopband; requires MaxTaps >= ceil_even(32 / min(1.0, ratio)))
+    High,      // 64 base taps,  beta = 10.5 (~104 dB untruncated Kaiser stopband; requires MaxTaps >= ceil_even(64 / min(1.0, ratio)))
+    Mastering, // 128 base taps, beta = 12.5 (~122 dB untruncated Kaiser stopband; requires MaxTaps >= ceil_even(128 / min(1.0, ratio)))
 };
 
 struct ResamplerQualitySpec
@@ -119,9 +120,9 @@ namespace detail {
 // Monotone piecewise-linear mapping from achievable output-rate tap budget
 // (4 -> 0.0, 16 -> 5.0, 32 -> 8.0, 64 -> 10.5, 128 -> 12.5) to Kaiser beta,
 // matching QualitySpec() exactly at every tier knot.
-[[nodiscard]] constexpr double ResamplerBetaForBaseTaps(double baseTaps) noexcept
+[[nodiscard]] inline double ResamplerBetaForBaseTaps(double baseTaps) noexcept
 {
-    if (baseTaps <= 4.0)
+    if (!math::IsFinite(baseTaps) || baseTaps <= 4.0)
         return 0.0;
     if (baseTaps <= 16.0)
         return 5.0 * (baseTaps - 4.0) / 12.0;
@@ -134,7 +135,8 @@ namespace detail {
     return 12.5;
 }
 
-// Exact inverse of Kaiser (1974) beta(A) formula returning stopband attenuation A (dB) >= 21.
+// Inverse of Kaiser (1974) beta(A) formula returning stopband attenuation A (dB) >= 21
+// (clamps to 50 dB across the tiny 4.5335..4.55126 discontinuity between Kaiser's branches).
 [[nodiscard]] inline double ResamplerKaiserAttenFromBeta(double beta) noexcept
 {
     if (!math::IsFinite(beta) || beta <= 0.0)
@@ -525,9 +527,9 @@ private:
         // tap budget (MaxTaps * safeNyq) monotonically along the Kaiser tier curve
         // so higher tiers saturate smoothly at the best-possible MaxTaps filter
         // (preserving BOTH passband and worst-case stopband monotonicity across
-        // Draft..Mastering). Under extreme downsampling ratios on a small MaxTaps
-        // where even rectangular beta = 0 cannot fit inside nyqRatio,
-        // ComputeCutoffNyq clamps at 0.01 * nyqRatio and stopband widens past Nyquist.
+        // Draft..Mastering across standard audio rate pairs). Under extreme downsampling
+        // ratios on a small MaxTaps where even rectangular beta = 0 cannot fit inside
+        // nyqRatio, ComputeCutoffNyq clamps at 0.01 * nyqRatio and stopband widens past Nyquist.
         const double stretched = (safeNyq < 1.0)
             ? (static_cast<double>(spec.taps) / safeNyq)
             : static_cast<double>(spec.taps);

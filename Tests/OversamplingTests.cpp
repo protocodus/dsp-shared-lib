@@ -1859,11 +1859,22 @@ int main()
                     std::size_t firstTruncatedTier;
                     double minMasteringStopDb;
                     double maxStopSweepHz;
+                    double minPass15kDb;
+                    double minPass18kDb;
+                    double minPass20kDb;
                 };
+                // Capped MaxTaps = 128 trades extreme-top-end passband width to preserve
+                // monotone stopband rejection (callers needing full 19.5 kHz Mastering
+                // passband at 192k -> 44.1k instantiate MaxTaps >= 560, verified in 3b).
+                // Passband floors below are derived directly from the saturated Kaiser
+                // transition width at each rate:
+                //   48k  (b=12.18): 15k ~0.00, 18k ~0.00, 20k ~-0.70 dB
+                //   96k  (b=10.09): 15k ~0.00, 18k ~-0.10, 20k ~-10.17 dB
+                //   192k (b=7.51):  15k ~-0.01, 18k ~-4.08, 20k ~-18.98 dB
                 const CappedRateCase cappedCases[3] = {
-                    {  48000.0, 3u, 110.0, 23700.0 },
-                    {  96000.0, 2u,  90.0, 25500.0 },
-                    { 192000.0, 1u,  70.0, 25500.0 },
+                    {  48000.0, 3u, 110.0, 23700.0, -0.05, -0.10,  -2.50 },
+                    {  96000.0, 2u,  90.0, 25500.0, -0.05, -0.30, -12.00 },
+                    { 192000.0, 1u,  70.0, 25500.0, -0.20, -5.00, -21.00 },
                 };
                 for (const auto rc : cappedCases)
                 {
@@ -1873,6 +1884,8 @@ int main()
                     const double passFreqs[3] = { 15000.0, 18000.0, 20000.0 };
                     double tierPassDb[4][3] {};
                     double tierWorstStopDb[4] {};
+                    double tierBeta[4] {};
+                    std::vector<double> tier18kOut[4];
 
                     for (std::size_t ti = 0u; ti < 4u; ++ti)
                     {
@@ -1881,6 +1894,7 @@ int main()
                         const auto spec = oversampling::QualitySpec(q);
                         const bool expectTruncated = (ti >= rc.firstTruncatedTier);
                         CHECK(defSrc->IsKernelTruncated() == expectTruncated);
+                        tierBeta[ti] = defSrc->EffectiveBeta();
                         if (expectTruncated)
                         {
                             CHECK(defSrc->ActiveTaps() == defSrc->kMaxTaps);
@@ -1908,6 +1922,8 @@ int main()
                             double mag = 0.0, resid = 0.0;
                             fitSine(outBuf, margin, c.produced - margin, passFreqs[fi] / outRate, mag, resid);
                             tierPassDb[ti][fi] = 20.0 * std::log10(std::max(mag, 1.0e-15));
+                            if (fi == 1u)
+                                tier18kOut[ti].assign(outBuf.begin(), outBuf.begin() + static_cast<std::ptrdiff_t>(c.produced));
                         }
 
                         // Sweep stopband across [22.1 kHz, maxStopSweepHz] in 200 Hz steps so we
@@ -1939,9 +1955,18 @@ int main()
                             CHECK(tierPassDb[ti][fi] >= tierPassDb[ti - 1u][fi] - 0.05);
                         CHECK(tierWorstStopDb[ti] >= tierWorstStopDb[ti - 1u] - 0.5);
                     }
-                    // Mastering achieves strong stopband rejection even on default MaxTaps = 128.
+                    // Saturated tiers at the same capped MaxTaps budget must match bit-for-bit
+                    // (96k: High == Mastering; 192k: Normal == High == Mastering).
+                    for (std::size_t ti = rc.firstTruncatedTier + 1u; ti < 4u; ++ti)
+                    {
+                        CHECK(tierBeta[ti] == tierBeta[rc.firstTruncatedTier]);
+                        CHECK(tier18kOut[ti] == tier18kOut[rc.firstTruncatedTier]);
+                    }
+                    // Explicit absolute passband & stopband floors for Mastering on default MaxTaps = 128.
                     CHECK(tierWorstStopDb[3] >= rc.minMasteringStopDb);
-                    CHECK(std::fabs(tierPassDb[3][0]) < 0.05);
+                    CHECK(tierPassDb[3][0] >= rc.minPass15kDb && tierPassDb[3][0] <= 0.05);
+                    CHECK(tierPassDb[3][1] >= rc.minPass18kDb && tierPassDb[3][1] <= 0.05);
+                    CHECK(tierPassDb[3][2] >= rc.minPass20kDb && tierPassDb[3][2] <= 0.05);
                 }
             }
 
