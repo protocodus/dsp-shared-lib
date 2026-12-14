@@ -66,22 +66,23 @@ enum class IirResponse
 enum class BesselNorm
 {
     Magnitude, // Scaled so |H(cutoffHz)| = -3.0103 dB (matches Butterworth / SciPy norm='mag')
-    Delay,     // Asymptotic DC group delay 1 / (2*pi*cutoffHz) (classic reverse-Bessel / SciPy norm='phase')
+    Delay,     // Asymptotic DC group delay 1 / (2*pi*cutoffHz) (classic reverse-Bessel / SciPy norm='delay')
 };
 
 struct IirSpec
 {
     IirFamily family = IirFamily::Butterworth;
     IirResponse response = IirResponse::LowPass;
-    int order = 4;                  // Analog prototype order, clamped to [1, kIirMaxOrder]
+    int order = 4;                  // Analog prototype order in [1, kIirMaxOrder]; out-of-range returns valid=false
     double sampleRate = 48000.0;    // Sampling frequency in Hz (> 0)
-    double cutoffHz = 1000.0;       // Corner Hz (LP/HP/LowShelf/HighShelf) or center Hz (BP/BS/BandShelf)
+    double cutoffHz = 1000.0;       // Corner Hz (-3 dB for Butterworth/Legendre/Bessel-Magnitude; passband edge for ChebI/Elliptic; stopband edge at -stopbandDb for ChebII) or center Hz (BP/BS/BandShelf)
     double widthHz = 500.0;         // Bandwidth Hz for BandPass / BandStop / BandShelf
-    double rippleDb = 1.0;          // Passband ripple (ChebyshevI / Elliptic / ChebI Shelf) or stopband ripple (ChebII Shelf)
-    double stopbandDb = 40.0;       // Stopband attenuation in dB (ChebyshevII / Elliptic LP/HP/BP/BS; optional stopband ripple for Elliptic Shelf)
-    double gainDb = 0.0;            // Shelf gain in dB (LowShelf / HighShelf / BandShelf)
-    double selectivity = 0.0;       // Optional Elliptic transition ratio ws/wp > 1; when > 1, overrides stopbandDb
+    double rippleDb = 1.0;          // Passband ripple dB (ChebI/Elliptic LP..BS & Shelf; default stopband ripple for ChebII Shelf)
+    double stopbandDb = 40.0;       // Stopband attenuation dB (ChebII/Elliptic LP/HP/BP/BS)
+    double gainDb = 0.0;            // Shelf gain in dB (LowShelf / HighShelf / BandShelf; supported by Butterworth/ChebI/ChebII/Elliptic)
+    double selectivity = 0.0;       // Optional Elliptic transition ratio ws/wp > 1; when > 1, overrides stopbandDb (LP/HP/BP/BS)
     BesselNorm besselNorm = BesselNorm::Magnitude;
+    double stopbandRippleDb = 0.0;  // Optional explicit stopband ripple dB from 0 dB for ChebII/Elliptic shelves (0 = use rippleDb)
 };
 
 // Compact state-free biquad coefficient pack (a0 normalized to 1).
@@ -712,22 +713,37 @@ struct GroupedRoots
 
 struct LandenChain
 {
-    static constexpr int kMaxDepth = 16;
+    static constexpr int kMaxDepth = 24;
     std::array<double, kMaxDepth> k {};
     int depth = 0;
 
-    // Build descending Landen sequence k[0] = k0, k[m+1] = (k[m] / (1 + sqrt(1 - k[m]^2)))^2.
-    void Build(double k0) noexcept
+    // Build descending Landen sequence carrying the complementary modulus k' explicitly
+    // so k' stays accurate even when k -> 1 (kp0 << 1e-8, where 1 - k^2 cancels in float64):
+    //   k[m+1]  = (1 - kp[m]) / (1 + kp[m]) = (k[m] / (1 + kp[m]))^2
+    //   kp[m+1] = 2 * sqrt(kp[m]) / (1 + kp[m]).
+    void Build(double k0, double kp0) noexcept
     {
         depth = 0;
-        double cur = math::Clamp(k0, 0.0, 1.0 - 1.0e-15);
-        k[0] = cur;
-        while (cur > 1.0e-15 && depth + 1 < kMaxDepth)
+        double curK = math::Clamp(k0, 0.0, 1.0);
+        double curKp = math::Clamp(kp0, 0.0, 1.0);
+        k[0] = curK;
+        while (curK > 1.0e-15 && depth + 1 < kMaxDepth)
         {
-            const double kp = math::Sqrt(math::Max(0.0, (1.0 - cur) * (1.0 + cur)));
-            cur = cur / (1.0 + kp);
-            cur = cur * cur;
-            k[static_cast<std::size_t>(++depth)] = cur;
+            const double denom = 1.0 + curKp;
+            double nextK = 0.0;
+            if (curKp < 0.5)
+            {
+                nextK = (1.0 - curKp) / denom;
+            }
+            else
+            {
+                const double t = curK / denom;
+                nextK = t * t;
+            }
+            const double nextKp = (2.0 * math::Sqrt(curKp)) / denom;
+            curK = nextK;
+            curKp = nextKp;
+            k[static_cast<std::size_t>(++depth)] = curK;
         }
     }
 
@@ -822,38 +838,45 @@ inline double ModulusFromSmallNome(double q) noexcept
 
 // Exact elliptic degree equation:
 //   K'(k) / K(k) = (1 / N) * K'(k1) / K(k1).
-// Splits at r/N == 1 so the nome is always <= exp(-pi) and converges to 15+ digits without cancellation.
-inline double EllipticModulusFromDiscrimination(int order, double k1) noexcept
+// Splits at r/N == 1 so the nome is always <= exp(-pi) and outputs BOTH k and k'
+// without 1 - k^2 cancellation even when k' << 1e-8.
+inline void EllipticModulusFromDiscrimination(int order, double k1, double k1p,
+                                              double& kOut, double& kpOut) noexcept
 {
-    const double k1c = math::Clamp(k1, 1.0e-150, 1.0 - 1.0e-15);
-    const double k1p = math::Sqrt(math::Max(0.0, (1.0 - k1c) * (1.0 + k1c)));
-    const double ratioK1 = Agm(1.0, k1p) / Agm(1.0, k1c); // K'(k1) / K(k1)
+    const double k1c = math::Clamp(k1, 1.0e-150, 1.0);
+    const double k1pc = math::Clamp(k1p, 1.0e-150, 1.0);
+    const double ratioK1 = Agm(1.0, k1pc) / Agm(1.0, k1c); // K'(k1) / K(k1)
     const double targetRatio = ratioK1 / static_cast<double>(order);
     if (targetRatio >= 1.0)
     {
         const double q = math::Exp(-math::kPi * targetRatio);
-        return math::Clamp(ModulusFromSmallNome(q), 1.0e-15, 1.0 - 1.0e-15);
+        kOut = math::Clamp(ModulusFromSmallNome(q), 1.0e-150, 1.0);
+        kpOut = math::Sqrt(math::Max(0.0, (1.0 - kOut) * (1.0 + kOut)));
+        return;
     }
     const double qPrime = math::Exp(-math::kPi / targetRatio);
-    const double kp = ModulusFromSmallNome(qPrime);
-    return math::Clamp(math::Sqrt(math::Max(0.0, (1.0 - kp) * (1.0 + kp))), 1.0e-15, 1.0 - 1.0e-15);
+    kpOut = math::Clamp(ModulusFromSmallNome(qPrime), 0.0, 1.0);
+    kOut = math::Sqrt(math::Max(0.0, (1.0 - kpOut) * (1.0 + kpOut)));
 }
 
-// Inverse elliptic degree equation: given selectivity modulus k = 1 / selectivity, find k1.
-inline double EllipticDiscriminationFromModulus(int order, double k) noexcept
+// Inverse elliptic degree equation: given selectivity modulus (k, k'), find (k1, k1').
+inline void EllipticDiscriminationFromModulus(int order, double k, double kp,
+                                              double& k1Out, double& k1pOut) noexcept
 {
-    const double kc = math::Clamp(k, 1.0e-15, 1.0 - 1.0e-15);
-    const double kp = math::Sqrt(math::Max(0.0, (1.0 - kc) * (1.0 + kc)));
-    const double ratioK = Agm(1.0, kp) / Agm(1.0, kc); // K'(k) / K(k)
+    const double kc = math::Clamp(k, 1.0e-150, 1.0);
+    const double kpc = math::Clamp(kp, 1.0e-150, 1.0);
+    const double ratioK = Agm(1.0, kpc) / Agm(1.0, kc); // K'(k) / K(k)
     const double targetRatio = ratioK * static_cast<double>(order);
     if (targetRatio >= 1.0)
     {
         const double q = math::Exp(-math::kPi * targetRatio);
-        return math::Clamp(ModulusFromSmallNome(q), 1.0e-150, 1.0 - 1.0e-15);
+        k1Out = math::Clamp(ModulusFromSmallNome(q), 1.0e-150, 1.0);
+        k1pOut = math::Sqrt(math::Max(0.0, (1.0 - k1Out) * (1.0 + k1Out)));
+        return;
     }
     const double qPrime = math::Exp(-math::kPi / targetRatio);
-    const double k1p = ModulusFromSmallNome(qPrime);
-    return math::Clamp(math::Sqrt(math::Max(0.0, (1.0 - k1p) * (1.0 + k1p))), 1.0e-150, 1.0 - 1.0e-15);
+    k1pOut = math::Clamp(ModulusFromSmallNome(qPrime), 0.0, 1.0);
+    k1Out = math::Sqrt(math::Max(0.0, (1.0 - k1pOut) * (1.0 + k1pOut)));
 }
 
 // --- Analog Prototype Synthesizers ---
@@ -935,13 +958,14 @@ inline bool DesignChebyshevILowShelf(int order, double gainDb, double rippleDb,
 {
     out.Reset();
     const double absGain = math::Abs(gainDb);
-    const double r = math::Clamp(rippleDb, 1.0e-4, 0.999 * absGain);
+    if (!math::IsFinite(rippleDb) || !(rippleDb > 0.0) || !(rippleDb < absGain))
+        return false;
     const double G = math::DecibelsToGain(gainDb);
-    const double Gp = math::DecibelsToGain(gainDb > 0.0 ? (gainDb - r) : (gainDb + r));
+    const double Gp = math::DecibelsToGain(gainDb > 0.0 ? (gainDb - rippleDb) : (gainDb + rippleDb));
     const double denom = Gp * Gp - 1.0;
     const double numer = G * G - Gp * Gp;
     if (!(denom != 0.0 && numer / denom > 0.0))
-        return DesignButterworthLowShelf(order, gainDb, out);
+        return false;
     const double eps = math::Sqrt(numer / denom);
     const double vp = math::Asinh(1.0 / eps) / static_cast<double>(order);
     const double vz = math::Asinh(G / eps) / static_cast<double>(order);
@@ -1006,13 +1030,14 @@ inline bool DesignChebyshevIILowShelf(int order, double gainDb, double stopbandR
 {
     out.Reset();
     const double absGain = math::Abs(gainDb);
-    const double r = math::Clamp(stopbandRippleDb, 1.0e-4, 0.999 * absGain);
+    if (!math::IsFinite(stopbandRippleDb) || !(stopbandRippleDb > 0.0) || !(stopbandRippleDb < absGain))
+        return false;
     const double G = math::DecibelsToGain(gainDb);
-    const double Gs = math::DecibelsToGain(gainDb > 0.0 ? r : -r);
+    const double Gs = math::DecibelsToGain(gainDb > 0.0 ? stopbandRippleDb : -stopbandRippleDb);
     const double denom = G * G - Gs * Gs;
     const double numer = Gs * Gs - 1.0;
     if (!(denom != 0.0 && numer / denom > 0.0))
-        return DesignButterworthLowShelf(order, gainDb, out);
+        return false;
     const double eps2 = math::Sqrt(numer / denom);
     const double vp = math::Asinh(1.0 / eps2) / static_cast<double>(order);
     const double vz = math::Asinh(1.0 / (eps2 * G)) / static_cast<double>(order);
@@ -1046,8 +1071,12 @@ inline bool DesignEllipticLowPass(int order, double rippleDb, double stopbandDb,
                                   PoleZeroLayout<kIirMaxOrder>& out) noexcept
 {
     out.Reset();
-    const double rDb = math::Clamp(rippleDb, 1.0e-4, 40.0);
-    const double epsP = math::Sqrt(math::Max(1.0e-16, math::DecibelsToPower(rDb) - 1.0));
+    if (!math::IsFinite(rippleDb) || !(rippleDb > 0.0) || rippleDb > 40.0)
+        return false;
+    const double epsP2 = math::DecibelsToPower(rippleDb) - 1.0;
+    if (!(epsP2 > 0.0 && math::IsFinite(epsP2)))
+        return false;
+    const double epsP = math::Sqrt(epsP2);
 
     if (order == 1)
     {
@@ -1058,38 +1087,55 @@ inline bool DesignEllipticLowPass(int order, double rippleDb, double stopbandDb,
     }
 
     double k = 0.5;
+    double kp = 0.5;
     double k1 = 0.01;
-    if (selectivity > 1.0001)
+    double k1p = 0.99;
+    if (selectivity > 0.0)
     {
-        const double xi = math::Clamp(selectivity, 1.0005, 1.0e4);
-        k = 1.0 / xi;
-        k1 = EllipticDiscriminationFromModulus(order, k);
+        if (!math::IsFinite(selectivity) || !(selectivity > 1.0001) || selectivity > 1.0e4)
+            return false;
+        k = 1.0 / selectivity;
+        kp = math::Sqrt((selectivity - 1.0) * (selectivity + 1.0)) / selectivity;
+        EllipticDiscriminationFromModulus(order, k, kp, k1, k1p);
     }
     else
     {
-        const double sDb = math::Clamp(stopbandDb, rDb + 0.5, 160.0);
-        const double epsS = math::Sqrt(math::Max(1.0e-16, math::DecibelsToPower(sDb) - 1.0));
-        k1 = math::Clamp(epsP / epsS, 1.0e-150, 1.0 - 1.0e-12);
-        k = EllipticModulusFromDiscrimination(order, k1);
+        if (!math::IsFinite(stopbandDb) || !(stopbandDb > rippleDb) || stopbandDb > 160.0)
+            return false;
+        const double epsS2 = math::DecibelsToPower(stopbandDb) - 1.0;
+        if (!(epsS2 > epsP2 && math::IsFinite(epsS2)))
+            return false;
+        k1 = math::Sqrt(epsP2 / epsS2);
+        k1p = math::Sqrt(math::Max(0.0, (epsS2 - epsP2) / epsS2));
+        if (!(k1p > 1.0e-14))
+            return false;
+        EllipticModulusFromDiscrimination(order, k1, k1p, k, kp);
     }
 
+    if (!(k > 1.0e-15 && kp > 1.0e-14 && k1 > 0.0 && k1p > 1.0e-14))
+        return false;
+
     LandenChain chainK;
-    chainK.Build(k);
+    chainK.Build(k, kp);
     LandenChain chainK1;
-    chainK1.Build(k1);
+    chainK1.Build(k1, k1p);
 
     const double v0 = chainK1.InverseSnImag(1.0 / epsP) / static_cast<double>(order);
+    if (!math::IsFinite(v0) || !(v0 > 0.0))
+        return false;
     const int pairs = order / 2;
     for (int i = 1; i <= pairs; ++i)
     {
         const double ui = static_cast<double>(2 * i - 1) / static_cast<double>(order);
         const double zeta = chainK.CdReal(ui);
-        const double zeroIm = (zeta > 1.0e-15) ? (1.0 / (k * zeta)) : 1.0e15;
+        if (!(zeta > 1.0e-15))
+            return false;
+        const double zeroIm = 1.0 / (k * zeta);
         const math::Complex cdVal = chainK.Cd(math::Complex(ui, -v0));
-        // p = j * cd((u_i - j v0) * K, k); ensure strictly in LHP.
-        math::Complex pole(-cdVal.im, cdVal.re);
-        if (pole.re > 0.0)
-            pole.re = -pole.re;
+        // p = j * cd((u_i - j v0) * K, k); strictly in LHP for valid elliptic specs.
+        const math::Complex pole(-cdVal.im, cdVal.re);
+        if (!math::IsFinite(pole) || !(pole.re < 0.0))
+            return false;
         out.AddConjugatePair(
             SPlanePoint::Finite(pole),
             SPlanePoint::Finite(math::Complex(0.0, zeroIm)));
@@ -1098,6 +1144,8 @@ inline bool DesignEllipticLowPass(int order, double rippleDb, double stopbandDb,
     {
         const math::Complex snVal = chainK.Sn(math::Complex(0.0, v0));
         const double p0 = -math::Abs(snVal.im);
+        if (!math::IsFinite(p0) || !(p0 < 0.0))
+            return false;
         out.AddSingle(SPlanePoint::Real(p0), SPlanePoint::Inf());
         out.normalW = 0.0;
         out.normalGain = 1.0;
@@ -1105,21 +1153,28 @@ inline bool DesignEllipticLowPass(int order, double rippleDb, double stopbandDb,
     else
     {
         out.normalW = 0.0;
-        out.normalGain = math::DecibelsToGain(-rDb);
+        out.normalGain = math::DecibelsToGain(-rippleDb);
     }
     return true;
 }
 
 // Orfanidis (2005) Elliptic low-shelf: equiripple in both passband and stopband.
-inline bool DesignEllipticLowShelf(int order, double gainDb, double rippleDb, double stopbandDb,
+// Passband ripple `rippleDb` is measured from `gainDb` toward 0 dB; stopband ripple
+// `stopbandRippleDb` is measured from 0 dB toward `gainDb` (0 = symmetric `rippleDb`).
+// Requires `rippleDb > 0`, `stopbandRippleDb > 0`, and `rippleDb + stopbandRippleDb < |gainDb|`.
+inline bool DesignEllipticLowShelf(int order, double gainDb, double rippleDb, double stopbandRippleDb,
                                    PoleZeroLayout<kIirMaxOrder>& out) noexcept
 {
     out.Reset();
     const double absGain = math::Abs(gainDb);
-    const double rp = math::Clamp(rippleDb, 1.0e-4, 0.48 * absGain);
-    const double rs = (stopbandDb > 1.0e-4 && stopbandDb < absGain - rp)
-        ? stopbandDb
-        : math::Min(rp, 0.48 * absGain);
+    if (!math::IsFinite(rippleDb) || !(rippleDb > 0.0))
+        return false;
+    if (!math::IsFinite(stopbandRippleDb) || stopbandRippleDb < 0.0)
+        return false;
+    const double rp = rippleDb;
+    const double rs = (stopbandRippleDb > 0.0) ? stopbandRippleDb : rp;
+    if (!(rp + rs < absGain))
+        return false;
 
     const double G = math::DecibelsToGain(gainDb);
     const double Gp = math::DecibelsToGain(gainDb > 0.0 ? (gainDb - rp) : (gainDb + rp));
@@ -1127,39 +1182,48 @@ inline bool DesignEllipticLowShelf(int order, double gainDb, double rippleDb, do
 
     const double epsP2 = (G * G - Gp * Gp) / (Gp * Gp - 1.0);
     const double epsS2 = (G * G - Gs * Gs) / (Gs * Gs - 1.0);
-    if (!(epsP2 > 0.0 && epsS2 > epsP2))
-        return DesignButterworthLowShelf(order, gainDb, out);
+    if (!(epsP2 > 0.0 && epsS2 > epsP2 && math::IsFinite(epsP2) && math::IsFinite(epsS2)))
+        return false;
 
     const double epsP = math::Sqrt(epsP2);
-    const double epsS = math::Sqrt(epsS2);
-    const double k1 = math::Clamp(epsP / epsS, 1.0e-150, 1.0 - 1.0e-12);
-    const double k = EllipticModulusFromDiscrimination(order, k1);
+    const double k1 = math::Sqrt(epsP2 / epsS2);
+    const double k1p = math::Sqrt(math::Max(0.0, (epsS2 - epsP2) / epsS2));
+    if (!(k1 > 1.0e-150 && k1p > 1.0e-14))
+        return false;
+
+    double k = 0.5;
+    double kp = 0.5;
+    EllipticModulusFromDiscrimination(order, k1, k1p, k, kp);
+    if (!(k > 1.0e-15 && kp > 1.0e-14))
+        return false;
 
     LandenChain chainK;
-    chainK.Build(k);
+    chainK.Build(k, kp);
     LandenChain chainK1;
-    chainK1.Build(k1);
+    chainK1.Build(k1, k1p);
 
     const double vp = chainK1.InverseSnImag(1.0 / epsP) / static_cast<double>(order);
     const double vz = chainK1.InverseSnImag(G / epsP) / static_cast<double>(order);
+    if (!math::IsFinite(vp) || !math::IsFinite(vz) || !(vp > 0.0 && vz > 0.0))
+        return false;
     const int pairs = order / 2;
     for (int i = 1; i <= pairs; ++i)
     {
         const double ui = static_cast<double>(2 * i - 1) / static_cast<double>(order);
         const math::Complex cdP = chainK.Cd(math::Complex(ui, -vp));
         const math::Complex cdZ = chainK.Cd(math::Complex(ui, -vz));
-        math::Complex pole(-cdP.im, cdP.re);
-        math::Complex zero(-cdZ.im, cdZ.re);
-        if (pole.re > 0.0)
-            pole.re = -pole.re;
-        if (zero.re > 0.0)
-            zero.re = -zero.re;
+        const math::Complex pole(-cdP.im, cdP.re);
+        const math::Complex zero(-cdZ.im, cdZ.re);
+        if (!math::IsFinite(pole) || !math::IsFinite(zero) || !(pole.re < 0.0) || !(zero.re < 0.0))
+            return false;
         out.AddConjugatePair(SPlanePoint::Finite(pole), SPlanePoint::Finite(zero));
     }
     if ((order & 1) != 0)
     {
         const double p0 = -math::Abs(chainK.Sn(math::Complex(0.0, vp)).im);
         const double z0 = -math::Abs(chainK.Sn(math::Complex(0.0, vz)).im);
+        if (!math::IsFinite(p0) || !math::IsFinite(z0) || !(p0 < 0.0 && z0 < 0.0))
+            return false;
         out.AddSingle(SPlanePoint::Real(p0), SPlanePoint::Real(z0));
         out.normalW = 0.0;
         out.normalGain = G;
@@ -1259,52 +1323,9 @@ inline bool DesignBesselLowPass(int order, BesselNorm norm, PoleZeroLayout<kIirM
     return true;
 }
 
-inline bool DesignBesselLowShelf(int order, double gainDb, BesselNorm norm,
-                                 PoleZeroLayout<kIirMaxOrder>& out) noexcept
-{
-    out.Reset();
-    const double G = math::DecibelsToGain(gainDb);
-    LaguerreRootFinder<kIirMaxOrder> poleSolver;
-    LaguerreRootFinder<kIirMaxOrder> zeroSolver;
-    for (int k = 0; k <= order; ++k)
-    {
-        const double ck = ReverseBesselCoeff(k, order);
-        poleSolver.coef[static_cast<std::size_t>(k)] = math::Complex(ck, 0.0);
-        zeroSolver.coef[static_cast<std::size_t>(k)] = math::Complex(ck, 0.0);
-    }
-    zeroSolver.coef[0].re *= G;
-
-    if (!poleSolver.Solve(order, true) || !zeroSolver.Solve(order, true))
-        return false;
-
-    const double scale = (norm == BesselNorm::Magnitude) ? (1.0 / BesselHalfPowerOmega(order)) : 1.0;
-    for (int i = 0; i < order; ++i)
-    {
-        poleSolver.roots[static_cast<std::size_t>(i)] *= scale;
-        zeroSolver.roots[static_cast<std::size_t>(i)] *= scale;
-    }
-
-    GroupedRoots<kIirMaxOrder> groupedP;
-    GroupedRoots<kIirMaxOrder> groupedZ;
-    if (!groupedP.FromRoots(poleSolver.roots.data(), order)
-        || !groupedZ.FromRoots(zeroSolver.roots.data(), order))
-        return false;
-    if (groupedP.numPairs != groupedZ.numPairs || groupedP.hasSingle != groupedZ.hasSingle)
-        return false;
-
-    for (int i = 0; i < groupedP.numPairs; ++i)
-    {
-        out.AddPair(groupedP.pairs[static_cast<std::size_t>(i)][0],
-                    groupedP.pairs[static_cast<std::size_t>(i)][1],
-                    groupedZ.pairs[static_cast<std::size_t>(i)][0],
-                    groupedZ.pairs[static_cast<std::size_t>(i)][1]);
-    }
-    if (groupedP.hasSingle)
-        out.AddSingle(groupedP.single, groupedZ.single);
-    out.normalW = math::kPi;
-    out.normalGain = 1.0;
-    return true;
-}
+// Bessel has no monotone shelving prototype (adding a constant to a high-order
+// reverse-Bessel polynomial causes phase-wrap dips outside [0, gainDb]); callers
+// should use Butterworth, ChebyshevI, ChebyshevII, or Elliptic for shelves.
 
 // Papoulis Optimum 'L' (Legendre) polynomial coefficients w[0..n] of L_n(w^2)
 // (adapted from C. Bond / Vinnie Falco's DSPFilters Legendre.cpp, with bounds fixed).
@@ -1732,57 +1753,61 @@ inline void TransformBandStop(double fcNorm, double fwNorm,
     digital.normalGain = analog.normalGain;
 }
 
-// Pull any pole radially inside the strict open unit disk |p| < 1 - 1e-11.
-inline math::Complex ClampPoleInsideUnitDisk(math::Complex p) noexcept
+// Realize a single digital pole/zero pair into a strictly stable Biquad.
+// Rejects any non-finite root, pole with |p| >= 1 - 1e-11, or Jury-unstable
+// denominator rather than silently clamping poles and distorting the response.
+inline bool SectionFromDigitalPair(const SPlanePair& pair, Biquad& bOut, double& poleRadiusOut) noexcept
 {
-    constexpr double kMaxRadius = 1.0 - 1.0e-11;
-    const double r = math::Abs(p);
-    if (r >= kMaxRadius && r > 0.0)
-        return p * (kMaxRadius / r);
-    return p;
-}
-
-inline Biquad SectionFromDigitalPair(const SPlanePair& pair, double& poleRadiusOut) noexcept
-{
+    constexpr double kMaxPoleRadius = 1.0 - 1.0e-11;
     Biquad b {};
     if (pair.isSingle)
     {
-        const double p = math::Clamp(pair.p1.value.re, -(1.0 - 1.0e-11), 1.0 - 1.0e-11);
+        if (!math::IsFinite(pair.p1.value) || !math::IsFinite(pair.z1.value))
+            return false;
+        const double p = pair.p1.value.re;
         const double z = pair.z1.value.re;
+        if (!(math::Abs(p) < kMaxPoleRadius))
+            return false;
         // H(z) = (1 - z * z^-1) / (1 - p * z^-1).
         b.b0 = 1.0;
         b.b1 = -z;
         b.b2 = 0.0;
         b.a1 = -p;
         b.a2 = 0.0;
+        if (!IsJuryStable(b.a1, b.a2))
+            return false;
         poleRadiusOut = math::Abs(p);
-        return b;
+        bOut = b;
+        return true;
     }
 
-    const math::Complex p1 = ClampPoleInsideUnitDisk(pair.p1.value);
-    const math::Complex p2 = ClampPoleInsideUnitDisk(pair.p2.value);
+    const math::Complex p1 = pair.p1.value;
+    const math::Complex p2 = pair.p2.value;
+    const math::Complex z1 = pair.z1.value;
+    const math::Complex z2 = pair.z2.value;
+    if (!math::IsFinite(p1) || !math::IsFinite(p2) || !math::IsFinite(z1) || !math::IsFinite(z2))
+        return false;
+    const double r1 = math::Abs(p1);
+    const double r2 = math::Abs(p2);
+    if (!(r1 < kMaxPoleRadius && r2 < kMaxPoleRadius))
+        return false;
+
     if (math::Abs(p1.im) > 1.0e-12 * math::Max(1.0, math::Abs(p1.re)))
     {
         b.a1 = -2.0 * p1.re;
         b.a2 = math::Norm(p1);
-        poleRadiusOut = math::Abs(p1);
+        poleRadiusOut = r1;
     }
     else
     {
         b.a1 = -(p1.re + p2.re);
         b.a2 = p1.re * p2.re;
-        poleRadiusOut = math::Max(math::Abs(p1.re), math::Abs(p2.re));
+        poleRadiusOut = math::Max(r1, r2);
     }
 
     if (!IsJuryStable(b.a1, b.a2))
-    {
-        constexpr double kShrink = 1.0 - 1.0e-10;
-        b.a1 *= kShrink;
-        b.a2 *= kShrink * kShrink;
-    }
+        return false;
 
-    const math::Complex z1 = pair.z1.value;
-    const math::Complex z2 = pair.z2.value;
     b.b0 = 1.0;
     if (math::Abs(z1.im) > 1.0e-12 * math::Max(1.0, math::Abs(z1.re)))
     {
@@ -1794,7 +1819,8 @@ inline Biquad SectionFromDigitalPair(const SPlanePair& pair, double& poleRadiusO
         b.b1 = -(z1.re + z2.re);
         b.b2 = z1.re * z2.re;
     }
-    return b;
+    bOut = b;
+    return true;
 }
 
 inline bool RealizeDigitalLayout(const PoleZeroLayout<2 * kIirMaxOrder>& digital,
@@ -1808,8 +1834,13 @@ inline bool RealizeDigitalLayout(const PoleZeroLayout<2 * kIirMaxOrder>& digital
     std::array<double, kIirMaxSections> radii {};
     for (int i = 0; i < nSec; ++i)
     {
-        out.sections[static_cast<std::size_t>(i)] = SectionFromDigitalPair(
-            digital.pairs[static_cast<std::size_t>(i)], radii[static_cast<std::size_t>(i)]);
+        if (!SectionFromDigitalPair(digital.pairs[static_cast<std::size_t>(i)],
+                                    out.sections[static_cast<std::size_t>(i)],
+                                    radii[static_cast<std::size_t>(i)]))
+        {
+            out = {};
+            return false;
+        }
     }
 
     // Order sections by ascending pole radius (lowest Q first, highest Q last)
@@ -1893,17 +1924,24 @@ inline IirSosLayout<kIirMaxSections> MakeUnityLayout(int order) noexcept
 } // namespace detail
 
 // Unified classical IIR filter designer. Returns an IirSosLayout with valid == true
-// on success; invalid inputs or unsupported family/response combinations (e.g.,
-// Legendre Shelf) return valid == false with unity bypass sections.
+// on success; invalid parameters (order outside [1, kIirMaxOrder], fc <= 0 or >= fs/2,
+// band edges outside (0, fs/2), NaN/non-positive ripple/stopband, or unsupported
+// family/response combinations such as Bessel/Legendre shelves) return valid == false
+// with unity bypass sections.
 inline IirSosLayout<kIirMaxSections> DesignIir(const IirSpec& spec) noexcept
 {
     IirSosLayout<kIirMaxSections> result {};
+    if (spec.order < 1 || spec.order > kIirMaxOrder)
+        return result;
     if (!math::IsFinite(spec.sampleRate) || !(spec.sampleRate > 0.0)
         || !math::IsFinite(spec.cutoffHz) || !(spec.cutoffHz > 0.0))
         return result;
 
-    const int order = math::Clamp(spec.order, 1, kIirMaxOrder);
-    const double fcNorm = math::Clamp(spec.cutoffHz / spec.sampleRate, 1.0e-5, 0.495);
+    const int order = spec.order;
+    const double fcNorm = spec.cutoffHz / spec.sampleRate;
+    if (!math::IsFinite(fcNorm) || !(fcNorm >= 1.0e-6 && fcNorm < 0.499))
+        return result;
+
     const bool isBand = (spec.response == IirResponse::BandPass
                          || spec.response == IirResponse::BandStop
                          || spec.response == IirResponse::BandShelf);
@@ -1916,18 +1954,34 @@ inline IirSosLayout<kIirMaxSections> DesignIir(const IirSpec& spec) noexcept
     {
         if (!math::IsFinite(spec.widthHz) || !(spec.widthHz > 0.0))
             return result;
-        const double maxHalfWidth = math::Min(fcNorm - 1.0e-5, 0.495 - fcNorm);
-        if (!(maxHalfWidth > 1.0e-6))
+        fwNorm = spec.widthHz / spec.sampleRate;
+        if (!math::IsFinite(fwNorm) || !(fwNorm >= 1.0e-6))
             return result;
-        fwNorm = math::Clamp(spec.widthHz / spec.sampleRate, 2.0e-5, 1.999 * maxHalfWidth);
+        const double fLow = fcNorm - 0.5 * fwNorm;
+        const double fHigh = fcNorm + 0.5 * fwNorm;
+        if (!(fLow >= 1.0e-6 && fHigh <= 0.499))
+            return result;
     }
 
     if (isShelf)
     {
         if (!math::IsFinite(spec.gainDb))
             return result;
-        if (spec.family == IirFamily::Legendre)
+        if (spec.family == IirFamily::Legendre || spec.family == IirFamily::Bessel)
             return result;
+        if (spec.family == IirFamily::ChebyshevI || spec.family == IirFamily::Elliptic)
+        {
+            if (!math::IsFinite(spec.rippleDb) || !(spec.rippleDb > 0.0))
+                return result;
+        }
+        if (spec.family == IirFamily::ChebyshevII || spec.family == IirFamily::Elliptic)
+        {
+            if (!math::IsFinite(spec.stopbandRippleDb) || spec.stopbandRippleDb < 0.0)
+                return result;
+            if (spec.family == IirFamily::ChebyshevII && spec.stopbandRippleDb == 0.0
+                && (!math::IsFinite(spec.rippleDb) || !(spec.rippleDb > 0.0)))
+                return result;
+        }
         const double gainClamped = math::Clamp(spec.gainDb, -80.0, 80.0);
         if (math::Abs(gainClamped) < 1.0e-7)
             return detail::MakeUnityLayout(isBand ? 2 * order : order);
@@ -1947,15 +2001,17 @@ inline IirSosLayout<kIirMaxSections> DesignIir(const IirSpec& spec) noexcept
             ok = detail::DesignChebyshevILowShelf(order, gainDb, spec.rippleDb, analog);
             break;
         case IirFamily::ChebyshevII:
-            ok = detail::DesignChebyshevIILowShelf(order, gainDb, spec.rippleDb, analog);
+        {
+            const double stopRipple = (spec.stopbandRippleDb > 0.0) ? spec.stopbandRippleDb : spec.rippleDb;
+            ok = detail::DesignChebyshevIILowShelf(order, gainDb, stopRipple, analog);
             break;
+        }
         case IirFamily::Elliptic:
-            ok = detail::DesignEllipticLowShelf(order, gainDb, spec.rippleDb, spec.stopbandDb, analog);
+            ok = detail::DesignEllipticLowShelf(order, gainDb, spec.rippleDb, spec.stopbandRippleDb, analog);
             break;
         case IirFamily::Bessel:
-            ok = detail::DesignBesselLowShelf(order, gainDb, spec.besselNorm, analog);
-            break;
         case IirFamily::Legendre:
+        default:
             ok = false;
             break;
         }
@@ -1968,19 +2024,30 @@ inline IirSosLayout<kIirMaxSections> DesignIir(const IirSpec& spec) noexcept
             ok = detail::DesignButterworthLowPass(order, analog);
             break;
         case IirFamily::ChebyshevI:
+            if (!math::IsFinite(spec.rippleDb) || !(spec.rippleDb > 0.0) || spec.rippleDb > 40.0)
+                return result;
             ok = detail::DesignChebyshevILowPass(order, spec.rippleDb, analog);
             break;
         case IirFamily::ChebyshevII:
+            if (!math::IsFinite(spec.stopbandDb) || !(spec.stopbandDb > 0.0) || spec.stopbandDb > 160.0)
+                return result;
             ok = detail::DesignChebyshevIILowPass(order, spec.stopbandDb, analog);
             break;
         case IirFamily::Elliptic:
+            if (!math::IsFinite(spec.selectivity) || spec.selectivity < 0.0)
+                return result;
             ok = detail::DesignEllipticLowPass(order, spec.rippleDb, spec.stopbandDb, spec.selectivity, analog);
             break;
         case IirFamily::Bessel:
+            if (spec.besselNorm != BesselNorm::Magnitude && spec.besselNorm != BesselNorm::Delay)
+                return result;
             ok = detail::DesignBesselLowPass(order, spec.besselNorm, analog);
             break;
         case IirFamily::Legendre:
             ok = detail::DesignLegendreLowPass(order, analog);
+            break;
+        default:
+            ok = false;
             break;
         }
     }
@@ -2008,6 +2075,8 @@ inline IirSosLayout<kIirMaxSections> DesignIir(const IirSpec& spec) noexcept
     case IirResponse::BandStop:
         detail::TransformBandStop(fcNorm, fwNorm, analog, digital);
         break;
+    default:
+        return result;
     }
 
     if (!detail::RealizeDigitalLayout(digital, result))
@@ -2058,14 +2127,19 @@ inline IirSosLayout<kIirMaxSections> DesignChebyshevII(IirResponse response, int
     spec.sampleRate = sampleRate;
     spec.cutoffHz = cutoffHz;
     spec.widthHz = widthHz;
-    spec.stopbandDb = stopbandOrRippleDb;
-    spec.rippleDb = stopbandOrRippleDb;
+    const bool isShelf = (response == IirResponse::LowShelf
+                          || response == IirResponse::HighShelf
+                          || response == IirResponse::BandShelf);
+    if (isShelf)
+        spec.stopbandRippleDb = stopbandOrRippleDb;
+    else
+        spec.stopbandDb = stopbandOrRippleDb;
     spec.gainDb = gainDb;
     return DesignIir(spec);
 }
 
 inline IirSosLayout<kIirMaxSections> DesignElliptic(IirResponse response, int order, double sampleRate,
-                                                    double cutoffHz, double rippleDb, double stopbandDb,
+                                                    double cutoffHz, double rippleDb, double stopbandOrRippleDb,
                                                     double widthHz = 0.0, double gainDb = 0.0,
                                                     double selectivity = 0.0) noexcept
 {
@@ -2077,7 +2151,13 @@ inline IirSosLayout<kIirMaxSections> DesignElliptic(IirResponse response, int or
     spec.cutoffHz = cutoffHz;
     spec.widthHz = widthHz;
     spec.rippleDb = rippleDb;
-    spec.stopbandDb = stopbandDb;
+    const bool isShelf = (response == IirResponse::LowShelf
+                          || response == IirResponse::HighShelf
+                          || response == IirResponse::BandShelf);
+    if (isShelf)
+        spec.stopbandRippleDb = stopbandOrRippleDb;
+    else
+        spec.stopbandDb = stopbandOrRippleDb;
     spec.gainDb = gainDb;
     spec.selectivity = selectivity;
     return DesignIir(spec);

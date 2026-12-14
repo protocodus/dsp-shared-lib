@@ -1,8 +1,11 @@
 # Third-party notices
 
-Protocodus DSP's own source code is covered by `LICENSE`. It bundles no
-third-party source code. The published work below supplies numbers or
-equations that the code uses, and is credited beside the code that uses it.
+Protocodus DSP's own source code is covered by `LICENSE`. Apart from the
+MIT-licensed DSPFilters prototype synthesis adapted in
+`Source/ProtocodusDSP/Filters/IirDesign.h` (reproduced with its copyright and
+permission notice below), the library bundles no third-party source code; the
+other published works below supply numbers or equations that the code uses, and
+are credited beside the code that uses them.
 
 - Cephes Mathematical Library, Stephen L. Moshier: the polynomial and
   rational coefficients of `Tanh`, `Tan` and `Atan` in
@@ -31,7 +34,7 @@ equations that the code uses, and is credited beside the code that uses it.
   `Circuits/PiezoPreamp.h`. Manfred Zollner, *Physics of the Electric Guitar*,
   chapter 6, supplies the measured Ovation piezo element characteristics.
 - DSPFilters ("A Collection of Useful C++ Classes for Digital Signal
-  Processing"), Copyright (c) 2009 Vinnie Falco
+  Processing"), Copyright (c) 2009 by Vinnie Falco
   (`https://github.com/vinniefalco/DSPFilters`), MIT License: analog prototype
   pole/zero layouts, Laguerre complex polynomial root finder, Constantinides
   s-to-z frequency transforms, and Papoulis Optimum 'L' Legendre polynomial
@@ -40,3 +43,23 @@ equations that the code uses, and is credited beside the code that uses it.
   Jacobi elliptic synthesis and Type I/II/Elliptic shelving equations follow
   S. J. Orfanidis (*Lecture Notes on Elliptic Filter Design*, 2005; *High-Order
   Digital Parametric Equalizer Design*, 2005).
+
+  > MIT License — Copyright (c) 2009 by Vinnie Falco
+  >
+  > Permission is hereby granted, free of charge, to any person obtaining a copy
+  > of this software and associated documentation files (the "Software"), to deal
+  > in the Software without restriction, including without limitation the rights
+  > to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  > copies of the Software, and to permit persons to whom the Software is
+  > furnished to do so, subject to the following conditions:
+  >
+  > The above copyright notice and this permission notice shall be included in
+  > all copies or substantial portions of the Software.
+  >
+  > THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  > IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  > FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  > AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+  > THE SOFTWARE.

@@ -47,6 +47,16 @@ class Lr4ThreeBandSplitter
 public:
     static constexpr double kButterworthQ = 0.5 * math::kSqrt2;      // [spec] 1 / sqrt(2), maximally flat 2nd-order LP/HP
     static constexpr double kButterworthDamping = math::kSqrt2;      // [spec] 1 / Q = sqrt(2)
+    // Crossover range clamps matching Remix 2.0 MixingAlgorithms.h (prevents sub-audio
+    // integrator stalling and Nyquist prewarp crowding while keeping low/high well separated).
+    static constexpr double kMinLowHz = 40.0;                        // [estimate] Remix 2.0 MixingAlgorithms.h L78
+    static constexpr double kMaxLowSampleRateRatio = 0.15;           // [estimate] Remix 2.0 MixingAlgorithms.h L78
+    static constexpr double kMinHighToLowRatio = 2.0;                // [estimate] Remix 2.0 MixingAlgorithms.h L79
+    static constexpr double kMaxHighSampleRateRatio = 0.40;          // [estimate] Remix 2.0 MixingAlgorithms.h L79
+    // Remix 2.0 normalized character macro mapping (0..1 -> 80..400 Hz low, 12x high).
+    static constexpr double kRemixCharacterMinLowHz = 80.0;          // [estimate] Remix 2.0 MixingAlgorithms.h L114
+    static constexpr double kRemixCharacterLowSpan = 5.0;            // [estimate] Remix 2.0 MixingAlgorithms.h L114
+    static constexpr double kRemixCharacterHighToLowRatio = 12.0;    // [estimate] Remix 2.0 MixingAlgorithms.h L115
 
     struct Bands
     {
@@ -63,7 +73,7 @@ public:
         Clear();
     }
 
-    // Convenience preparation using a normalized character control in [0, 1]:
+    // Convenience preparation using Remix 2.0's normalized character macro in [0, 1]:
     // low split sweeps 80..400 Hz (character 0.5 -> ~178.9 Hz), high split = 12 * fLow.
     void PrepareCharacter(double sampleRate, double character) noexcept
     {
@@ -112,8 +122,12 @@ public:
         if (c == lastCharacter_)
             return;
         lastCharacter_ = c;
-        const double fLow = math::Clamp(80.0 * math::Pow(5.0, c), 40.0, 0.15 * sampleRate_);
-        const double fHigh = math::Clamp(fLow * 12.0, fLow * 2.0, 0.40 * sampleRate_);
+        const double fLow = math::Clamp(
+            kRemixCharacterMinLowHz * math::Pow(kRemixCharacterLowSpan, c),
+            kMinLowHz, kMaxLowSampleRateRatio * sampleRate_);
+        const double fHigh = math::Clamp(
+            fLow * kRemixCharacterHighToLowRatio,
+            fLow * kMinHighToLowRatio, kMaxHighSampleRateRatio * sampleRate_);
         SetCrossoverFrequencies(fLow, fHigh);
     }
 
@@ -121,8 +135,8 @@ public:
     {
         const double rawLow = math::IsFinite(fLowHz) ? fLowHz : 180.0;
         const double rawHigh = math::IsFinite(fHighHz) ? fHighHz : 2200.0;
-        fLowHz_ = math::Clamp(rawLow, 10.0, 0.20 * sampleRate_);
-        fHighHz_ = math::Clamp(rawHigh, math::Max(fLowHz_ * 1.5, 20.0), 0.45 * sampleRate_);
+        fLowHz_ = math::Clamp(rawLow, kMinLowHz, kMaxLowSampleRateRatio * sampleRate_);
+        fHighHz_ = math::Clamp(rawHigh, fLowHz_ * kMinHighToLowRatio, kMaxHighSampleRateRatio * sampleRate_);
 
         const double gLow = math::Tan(math::kPi * fLowHz_ / sampleRate_);
         const double gHigh = math::Tan(math::kPi * fHighHz_ / sampleRate_);
@@ -194,7 +208,16 @@ static_assert(alignof(Lr4ThreeBandSplitter) <= 8,
 class DynamicThreeBandEq
 {
 public:
-    static constexpr double kShelfQ = 0.5 * math::kSqrt2; // [spec] Butterworth shelf Q = 1 / sqrt(2)
+    static constexpr double kShelfQ = 0.5 * math::kSqrt2;        // [spec] Butterworth shelf Q = 1 / sqrt(2)
+    static constexpr double kMinLowHz = 40.0;                    // [estimate] Remix 2.0 MixingAlgorithms.h L186
+    static constexpr double kMaxLowSampleRateRatio = 0.15;       // [estimate] Remix 2.0 MixingAlgorithms.h L186
+    static constexpr double kMinHighToLowRatio = 2.0;            // [estimate] Remix 2.0 MixingAlgorithms.h L187
+    static constexpr double kMaxHighSampleRateRatio = 0.40;      // [estimate] Remix 2.0 MixingAlgorithms.h L187
+    // Relative shelf ratio bounds (-20 dB .. +20 dB) around the mid base gain,
+    // matching Remix 2.0 MixingAlgorithms.h L224-226 to avoid extreme Q/pole crowding.
+    static constexpr double kMinBaseToMaxRatio = 0.1;            // [estimate] Remix 2.0 MixingAlgorithms.h L224
+    static constexpr double kMinShelfRatio = 0.1;                // [estimate] Remix 2.0 MixingAlgorithms.h L225 (-20 dB)
+    static constexpr double kMaxShelfRatio = 10.0;               // [estimate] Remix 2.0 MixingAlgorithms.h L225 (+20 dB)
 
     void Prepare(double sampleRate, double fLowHz, double fHighHz) noexcept
     {
@@ -207,8 +230,8 @@ public:
     {
         const double rawLow = math::IsFinite(fLowHz) ? fLowHz : 180.0;
         const double rawHigh = math::IsFinite(fHighHz) ? fHighHz : 2200.0;
-        fLowHz_ = math::Clamp(rawLow, 10.0, 0.20 * sampleRate_);
-        fHighHz_ = math::Clamp(rawHigh, math::Max(fLowHz_ * 1.5, 20.0), 0.45 * sampleRate_);
+        fLowHz_ = math::Clamp(rawLow, kMinLowHz, kMaxLowSampleRateRatio * sampleRate_);
+        fHighHz_ = math::Clamp(rawHigh, fLowHz_ * kMinHighToLowRatio, kMaxHighSampleRateRatio * sampleRate_);
         gLow_ = math::Tan(math::kPi * fLowHz_ / sampleRate_);
         gHigh_ = math::Tan(math::kPi * fHighHz_ / sampleRate_);
         unityLow_ = BroadcastSection(
@@ -249,7 +272,8 @@ public:
     }
 
     // Apply linear band gains (gLow, gMid, gHigh >= 0). Relative shelf ratios
-    // are bounded to [0.1, 10.0] (-20 dB .. +20 dB) around the mid base gain.
+    // are bounded to [kMinShelfRatio, kMaxShelfRatio] (-20 dB .. +20 dB) around
+    // the mid base gain.
     math::Double2 Process(math::Double2 x, double gLow, double gMid, double gHigh) noexcept
     {
         const double lGain = (math::IsFinite(gLow) && gLow > 0.0) ? gLow : 0.0;
@@ -265,9 +289,9 @@ public:
             return math::Double2::Splat(0.0);
         }
 
-        const double base = math::Max(mGain, 0.1 * maxG);
-        const double ratioLow = math::Clamp(lGain / base, 0.1, 10.0);
-        const double ratioHigh = math::Clamp(hGain / base, 0.1, 10.0);
+        const double base = math::Max(mGain, kMinBaseToMaxRatio * maxG);
+        const double ratioLow = math::Clamp(lGain / base, kMinShelfRatio, kMaxShelfRatio);
+        const double ratioHigh = math::Clamp(hGain / base, kMinShelfRatio, kMaxShelfRatio);
 
         const TptSvfSection<math::Double2>& activeLow = (ratioLow == 1.0)
             ? unityLow_
