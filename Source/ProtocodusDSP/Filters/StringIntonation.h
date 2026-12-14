@@ -146,8 +146,10 @@ struct IntonationSolution
                                                  double fret) noexcept
 {
     if (!math::IsFinite(fret) || fret <= 0.0)
-        return sol.openMetres;
-    return scaleMetres * math::Pow(2.0, -fret / 12.0) + sol.setbackMetres;
+        return (math::IsFinite(sol.openMetres) && sol.openMetres > 0.0) ? sol.openMetres : 0.0;
+    if (!math::IsFinite(scaleMetres) || !(scaleMetres > 0.0) || !math::IsFinite(sol.setbackMetres))
+        return 0.0;
+    return math::Max(0.0, scaleMetres * math::Pow(2.0, -fret / 12.0) + sol.setbackMetres);
 }
 
 // Pitch error in cents of `fret` relative to its 12-TET target above the open
@@ -231,9 +233,11 @@ template <typename TensionRatioFn>
     const PreparedActionGeometry& action, double restTensionN, double axialStiffnessNPerM,
     double fretPressMetres, int fretCount) noexcept
 {
-    if (!math::IsFinite(restTensionN) || !(restTensionN > 0.0)
+    const double safeScale = (math::IsFinite(action.scaleMetres) && action.scaleMetres > 0.0)
+        ? action.scaleMetres : 0.0;
+    if (!(safeScale > 0.0) || !math::IsFinite(restTensionN) || !(restTensionN > 0.0)
         || !math::IsFinite(axialStiffnessNPerM) || !(axialStiffnessNPerM >= 0.0))
-        return { action.scaleMetres, 0.0, 0.0, 0.0 };
+        return { safeScale, 0.0, 0.0, 0.0 };
 
     const double press = (math::IsFinite(fretPressMetres) && fretPressMetres > 0.0) ? fretPressMetres : 0.0;
     const double stiffnessOverTension = axialStiffnessNPerM / restTensionN;

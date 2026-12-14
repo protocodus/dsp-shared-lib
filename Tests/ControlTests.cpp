@@ -784,6 +784,30 @@ void CheckTemperaments()
     // Beyond measured range, exact octave repetition holds.
     CHECK(control::MalletOffsetCents(control::MalletScale::Valimba, 48 - 12)
           == control::MalletOffsetCents(control::MalletScale::Valimba, 48));
+
+    // Godsey (1980) averaged Birifor kogyil 14-key Hz verification (with scatter subtracted).
+    const double gyilHz[14] = {
+        102.75, 116.88, 134.26, 154.67, 179.42, 204.79, 231.61,
+        267.74, 305.96, 352.47, 404.65, 463.03, 537.03, 611.92
+    };
+    int gyilIdx = 0;
+    for (int n = 48; n <= 79; ++n)
+    {
+        if (control::IsMalletDegreeKey(control::MalletScale::Gyil, n))
+        {
+            const double expected = 1200.0 * std::log2(gyilHz[gyilIdx] / 102.75) - 100.0 * (n - 48);
+            const double scatter = control::MalletKeyScatterCents(control::MalletScale::Gyil)
+                * control::KeyScatter(static_cast<int>(control::MalletScale::Gyil), n);
+            const double actual = control::MalletOffsetCents(control::MalletScale::Gyil, n) - scatter;
+            CHECK(std::fabs(actual - expected) < 0.15);
+            ++gyilIdx;
+        }
+    }
+    CHECK(gyilIdx == 14);
+
+    // Regression S12: KeyScatter with INT_MAX scaleIndex must not trigger signed overflow UB.
+    const double maxScatter = control::KeyScatter(std::numeric_limits<int>::max(), 60);
+    CHECK(std::isfinite(maxScatter) && maxScatter >= -3.0 && maxScatter < 3.0);
     CHECK(control::MalletOffsetCents(control::MalletScale::Valimba, 83 + 24)
           == control::MalletOffsetCents(control::MalletScale::Valimba, 83));
 
@@ -1170,6 +1194,34 @@ void CheckStereoRouter()
         outOfPlace.Process(zeros, zeros, rL, rR, 16, MockDelayParams { 1.0f, 1.0f, 8 }, control::StereoRoutingMode::DualMS);
         for (int i = 0; i < 16; ++i)
             CHECK(rL[i] == 0.0f && rR[i] == 0.0f);
+
+        // Warmup cancel (switch away from Linked, then immediately back during warmup),
+        // external sidechain key passthrough, and preserveDryDelta = false M/S reconstruction.
+        {
+            control::StereoRouter<MockStereoProcessor<8>, 8, 16> ext;
+            ext.Prepare(48000.0, 8, 0.005);
+            float inL[16], inR[16], kL[16], kR[16], extOL[16], extOR[16];
+            for (int i = 0; i < 16; ++i)
+            {
+                inL[i] = 0.5f;
+                inR[i] = -0.25f;
+                kL[i] = 0.25f;
+                kR[i] = 0.75f;
+            }
+            ext.Process(inL, inR, kL, kR, extOL, extOR, 16, MockDelayParams { 1.0f, 1.0f, 8 }, control::StereoRoutingMode::Linked);
+            ext.Process(inL, inR, kL, kR, extOL, extOR, 4, MockDelayParams { 1.0f, 1.0f, 8 }, control::StereoRoutingMode::DualMS);
+            CHECK(ext.IsWarming());
+            ext.Process(inL, inR, kL, kR, extOL, extOR, 4, MockDelayParams { 1.0f, 1.0f, 8 }, control::StereoRoutingMode::Linked);
+            CHECK(!ext.IsWarming() && !ext.IsFading() && ext.ActiveMode() == control::StereoRoutingMode::Linked);
+
+            // preserveDryDelta = false in DualMS with 0.5 gain on M and 0.5 gain on S -> 0.5 * dry.
+            control::StereoRouter<MockStereoProcessor<8>, 8, 16> rawMs;
+            rawMs.Prepare(48000.0, 8, 0.005);
+            for (int b = 0; b < 3; ++b)
+                rawMs.Process(inL, inR, kL, kR, extOL, extOR, 16, MockDelayParams { 0.5f, 0.5f, 8 },
+                              control::StereoRoutingMode::DualMS, false);
+            CHECK(std::fabs(extOL[15] - 0.25f) < 1.0e-6f && std::fabs(extOR[15] - (-0.125f)) < 1.0e-6f);
+        }
     }
 }
 

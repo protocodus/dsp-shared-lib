@@ -1179,8 +1179,12 @@ void DacQuantizerChecks()
             CHECK(std::fabs(mean - target) < 0.015 * kInv);
         }
 
-        // Endpoint safety: at hi with u near 1, never exceeds hi.
+        // Endpoint safety: at hi with u near 1, never exceeds hi (including scale >= 2^29, S11).
         CHECK(cir::StoreStochasticZeroDeadzone(1.0 - kInv, kScale, kInv, -1.0, 1.0 - kInv, 0.999999) <= 1.0 - kInv);
+        const double bigScale = static_cast<double>(1u << 30);
+        const double bigInv = 1.0 / bigScale;
+        const double bigHi = 1.0 - bigInv;
+        CHECK(cir::StoreStochasticZeroDeadzone(bigHi, bigScale, bigInv, -1.0, bigHi, 1.0) <= bigHi);
         CHECK(cir::StoreStochasticZeroDeadzone(nan, kScale, rng) == 0.0);
 
         // Paired Double2 stochastic rounding matches scalar contract.

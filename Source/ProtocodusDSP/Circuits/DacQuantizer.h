@@ -87,7 +87,7 @@ namespace protocodus::dsp::circuits {
     const double s = clamped * scale;
     const double uu = math::IsFinite(u) ? math::Clamp(u, 0.0, 1.0 - 1.0 / 16777216.0) : 0.0;
     const double off = (math::Abs(s) < 0.5) ? 0.0 : (s >= 0.0 ? uu : -uu);
-    return math::Trunc(s + off) * invScale;
+    return math::Clamp(math::Trunc(s + off) * invScale, lo, hi);
 }
 
 [[nodiscard]] inline double StoreStochasticZeroDeadzone(double x, double scale, double invScale,

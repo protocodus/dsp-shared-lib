@@ -6184,7 +6184,18 @@ int main()
         for (int i = 0; i < 8; ++i)
             CHECK(taps8[i] == (i == 3 ? 1.0f : 0.0f));
 
-        // Half-sample symmetry & DC unity.
+        // Half-sample symmetry & DC unity across TapCounts 2, 4, 8, 32, 64.
+        {
+            double t2[2] {}, t4[4] {}, t32[32] {}, t64[64] {};
+            CHECK(filters::DesignHannSincTaps<2>(3.5, t2) == 3 && std::fabs(t2[0] + t2[1] - 1.0) < 1.0e-14);
+            CHECK(filters::DesignHannSincTaps<4>(3.5, t4) == 3 && std::fabs(t4[0] - t4[3]) < 1.0e-14);
+            CHECK(filters::DesignHannSincTaps<32>(3.25, t32) == 3);
+            CHECK(filters::DesignHannSincTaps<64>(3.75, t64) == 3);
+            double s32 = 0.0, s64 = 0.0;
+            for (double v : t32) s32 += v;
+            for (double v : t64) s64 += v;
+            CHECK(std::fabs(s32 - 1.0) < 1.0e-14 && std::fabs(s64 - 1.0) < 1.0e-14);
+        }
         CHECK(filters::DesignHannSincTaps<8>(4.5, taps8) == 4);
         double sum8 = 0.0;
         for (int i = 0; i < 8; ++i)
@@ -6344,13 +6355,18 @@ int main()
         CHECK(bassSol.setbackMetres > 0.0 && bassSol.nutForwardMetres > 0.0);
         CHECK(bassSol.maxResidualCents < 0.5);
 
-        // 6. NaN / degenerate input guards.
+        // 6. NaN / degenerate input guards (including S12 SpeakingLengthMetres & rigid-bridge NaN scale).
         CHECK(filters::ActionMetres(stratAction, nan) == stratAction.nutHeightMetres);
         CHECK(filters::ActionStretchMetres(stratAction, nan) == 0.0);
         CHECK(filters::RestTension(nan, 100.0, 0.01) == 0.0);
         CHECK(filters::AxialStiffness(-1.0, 1.0) == 0.0);
         CHECK(filters::SolveCompensatedIntonation(nan, 21, [](int) noexcept { return 1.0; }).openMetres == 0.0);
         CHECK(filters::SolveCompensatedIntonation(kStratScale, 1, [](int) noexcept { return 1.0; }).setbackMetres == 0.0);
+        CHECK(filters::SpeakingLengthMetres(sol, nan, 5.0) == 0.0);
+        CHECK(filters::SpeakingLengthMetres(sol, -1.0, 5.0) == 0.0);
+        filters::PreparedActionGeometry badAction = stratAction;
+        badAction.scaleMetres = nan;
+        CHECK(filters::SolveCompensatedIntonation(badAction, -1.0, kAxial, kPress, 21).openMetres == 0.0);
     }
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");

@@ -45,8 +45,8 @@ struct ContactGestureProfile
     bool slide = false;                   // True for continuous wound-string sliding ridge mode
     int extraContacts = 0;                // Staggered extra contacts (0..3)
     float spreadSeconds = 0.0f;           // Inter-contact stagger interval (s)
-    float roughness = 0.18f;              // Friction noise modulation depth on contact force
-    float referenceSlideSeconds = 0.098f; // Reference slide duration for travelSpeed = ref / duration
+    float roughness = 0.18f;              // Friction noise modulation depth on contact force [estimate]
+    float referenceSlideSeconds = 0.098f; // Reference slide duration for travelSpeed = ref / duration [estimate]
 };
 
 struct ContactGestureDrive
@@ -197,6 +197,7 @@ public:
 
         if (math::IsFinite(profile.rebound) && profile.rebound > 0.0f)
         {
+            // [estimate] Stochastic secondary rebound gap (3-7 ms) and half-duration bounce.
             const float gap = 0.003f + 0.002f * (1.0f + Draw(voice.random));
             voice.secondStart = voice.contact + static_cast<int>(static_cast<double>(gap) * sampleRate);
             voice.secondContact = math::Max(3, voice.contact / 2);
@@ -237,6 +238,7 @@ public:
 
         // Difference of two first-order lowpasses, normalized by Sqrt(3 / energy)
         // (variance of Uniform[-1, 1] is 1/3) for exact rate-invariant force RMS.
+        // Band edges 0.48*centre and 2.0*centre span ~2 octaves around colourHz [estimate].
         voice.slow = Pole(0.48f * centre, sampleRate);
         voice.fast = Pole(2.0f * centre, sampleRate);
         const double energy = BandpassNoiseEnergy(static_cast<double>(voice.slow), static_cast<double>(voice.fast));
@@ -286,14 +288,15 @@ public:
 
             if (voice.slide)
             {
-                // Pad traversing wound-string ridges with acceleration contour and per-stroke sweep.
+                // Pad traversing wound-string ridges with acceleration contour [estimate] and per-stroke sweep.
+                // Clamp age to [0, voice.contact] so rebound/extraContacts past primary contact never
+                // push ridgeSweep outside [-1, 1] (preserving the Nyquist fade bound and positive phase rate).
                 const float speed = 0.62f + 0.38f * first;
+                const int clampedAge = math::Clamp(age, 0, voice.contact);
                 const float sweep = 1.0f + voice.ridgeSweep
-                    * (2.0f * static_cast<float>(age) / static_cast<float>(voice.contact) - 1.0f);
+                    * (2.0f * static_cast<float>(clampedAge) / static_cast<float>(voice.contact) - 1.0f);
                 voice.phase += voice.ridgeRate * speed * sweep;
-                if (voice.phase >= 1.0f)
-                    voice.phase -= math::Floor(static_cast<double>(voice.phase)) >= 1.0
-                        ? static_cast<float>(math::Floor(static_cast<double>(voice.phase))) : 1.0f;
+                voice.phase -= static_cast<float>(math::Floor(static_cast<double>(voice.phase)));
                 // Finite 3-harmonic Fourier approximation to a rounded winding ridge
                 // (Pakarinen, Penttinen & Bank 2007 [reported]), bandlimited via ridgeWeights.
                 const float cosine = static_cast<float>(math::CosTurns(static_cast<double>(voice.phase)));

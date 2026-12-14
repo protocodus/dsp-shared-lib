@@ -659,6 +659,24 @@ void ContactGesturesChecks()
         }
         CHECK(!g.Active() && slideEnergy > 0.0);
 
+        // Regression S10: Slide profile combined with rebound & extraContacts (voice.end > voice.contact)
+        // must clamp sweep age to [0, contact] and wrap phase cleanly without negative drift or NaN.
+        constexpr ContactGestureProfile kSlideRebound {
+            0.020f, 3200.0f, 0.002f, 0.002f, 0.003f, 0.02f, 0.35f, true, 2, 0.015f, 0.20f
+        };
+        CHECK(g.Trigger(kSlideRebound, 0.9f, 0, 48000.0));
+        double reboundEnergy = 0.0;
+        int reboundSteps = 0;
+        while (g.Active() && reboundSteps < 48000)
+        {
+            const ContactGestureDrive d = g.Render();
+            CHECK(std::isfinite(d.force) && std::isfinite(d.moment)
+                  && std::isfinite(d.pickup) && std::isfinite(d.air) && std::isfinite(d.airSide));
+            reboundEnergy += static_cast<double>(d.air) * static_cast<double>(d.air);
+            ++reboundSteps;
+        }
+        CHECK(!g.Active() && reboundSteps > 960 && reboundEnergy > 0.0);
+
         const float nanF = std::numeric_limits<float>::quiet_NaN();
         const double nanD = std::numeric_limits<double>::quiet_NaN();
         CHECK(!g.Trigger(kKnock, nanF, 0, 48000.0));

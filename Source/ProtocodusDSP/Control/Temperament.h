@@ -345,7 +345,7 @@ inline constexpr double MeasuredMalletOffsetCents(int scale, const MeasuredMalle
 [[nodiscard]] constexpr double KeyScatter(int scaleIndex, int midiNote) noexcept
 {
     std::uint32_t state = static_cast<std::uint32_t>(midiNote & 127) * 0x9E3779B1u
-        ^ static_cast<std::uint32_t>(scaleIndex + 11) * 0xC2B2AE35u;
+        ^ (static_cast<std::uint32_t>(scaleIndex) + 11u) * 0xC2B2AE35u;
     double sum = 0.0;
     for (int k = 0; k < 3; ++k)
     {
