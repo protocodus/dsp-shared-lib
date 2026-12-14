@@ -122,6 +122,8 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Dynamics/VuMeter.h`: `VuMeterT<T>`, `VuMeter`, `VuMeterPair`, `kDefaultZeroVuDbfs` (ANSI C16.5 / IEC 60268-17 2.15 Hz Q=0.615 VU ballistics).
 - **`Circuits/`** (`protocodus::dsp::circuits`; BLAMP table in `detail`)
   - `Circuits/LinearCircuit.h`: `Taper` (`Linear`, `Audio`, `ReverseAudio`), `TaperFraction`, `PairedRows<Rows, Columns>`, `LinearCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs>`.
+  - `Circuits/PickupNetwork.h`: `CoilSpec`, `PickupNetworkLoad`, `CoverEddyFilter`, `FeedFromX`, `SwitchBusPickupNetwork<MaxCoils, MaxTones>` (with disconnected-coil tank tracking), `DualVolumePickupNetwork`, reference specs (`kVintageSingleCoilSpec`, `kSplitCoilBassSpec`, `kDualCoilBass*`).
+  - `Circuits/PiezoChargeAmp.h`: `ReferencePVDFPatch`, `ReferenceChargeAmp` (exact 2x2 matrix-exponential PVDF + OPA1642 charge amp with rail/slew KCL recovery).
   - `Circuits/PiezoPreamp.h`: `PiezoPreamp`, `GatedPiezoPreamp` (bootstrapped piezo DI + rail clipping + quiet gate).
   - `Circuits/PiezoSaddle.h`: `PiezoSaddle` fits direct or seven-sample delayed mechanical responses at setup. Interpolate the resulting coefficients when string loads change.
   - `Circuits/PiezoBlampTable.h` (`detail`): 129-position 12-sample integrated-sinc BLAMP table for `PiezoPreamp`.
@@ -141,6 +143,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Amps/BassAmp.h`: `BassModel` (`TubeStudio`, `RockStack`, `SolidPunch`), `BassChannel`, `BassAmplifier` (6SL7/12AU7 preamps, passive James tone circuit, ADAA1 SolidPunch, ported speaker load).
 - **`Speakers/`** (`protocodus::dsp::speakers`)
   - `Speakers/Loudspeaker.h`: `DriverParameters`, `Cabinet` (with `portHz`/`portQ` Helmholtz tuning), `LoadElements`, `LoudspeakerParts`, `Load`, `AddLoudspeaker` (`portNode`), `SetLoudspeaker`, `kCelestionAType`, `kCelestionG12T75`, `kCelestionVintage30`, `kCelestionF12X200`, `kBass15Driver`, `kBass10SealedDriver`, `kBass10StudioDriver`, `kAirDensity`, `kSoundSpeed`.
+  - `Speakers/NonlinearSpeaker.h`: `KlippelDriverConfig`, `KlippelDriverPair` (`Le(x)`, `Bl(x)`, energy-conserving midpoint Newton `K(x)`), `ConeDopplerCascade`, `HornThroatShock`, `NonlinearSpeakerPair`.
   - `Speakers/Radiation.h`: `ConeParameters`, `Cone` (O(1) `Clear()`), `ConePath`, `ConePower`, `PistonLevel`, `kATypeCone`, `kG12T75Cone`, `kVintage30Cone`, `kBass115Cone`, `kBass810Cone`, `kBass410Cone`, `kBreakupHz`, `kInnerRadius`.
 - **`Pickups/`** (`protocodus::dsp::pickups`)
   - `Pickups/MagneticPickup.h` shares a prepared flux table across sensing points. Keep separate displacement histories per string and coil.

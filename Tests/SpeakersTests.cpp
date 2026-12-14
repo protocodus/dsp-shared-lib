@@ -8,11 +8,13 @@
 
 #include "ProtocodusDSP/Circuits/LinearCircuit.h"
 #include "ProtocodusDSP/Speakers/Loudspeaker.h"
+#include "ProtocodusDSP/Speakers/NonlinearSpeaker.h"
 #include "ProtocodusDSP/Speakers/Radiation.h"
 
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <limits>
 #include <memory>
 
 using namespace protocodus::dsp;
@@ -456,6 +458,176 @@ void VentedBoxModelsSmallImpedanceAndHorizonClear()
     CHECK(cone->Low(8.0) == 0.0 && cone->High(8.0) == 0.0);
 }
 
+void NonlinearSpeakerPhysicsChecks()
+{
+    CHECK(alignof(speakers::KlippelDriverPair) <= 8);
+    CHECK(alignof(speakers::ConeDopplerCascade) <= 8);
+    CHECK(alignof(speakers::HornThroatShock) <= 8);
+    CHECK(alignof(speakers::NonlinearSpeakerPair) <= 8);
+
+    // 1. Small-signal linear transfer function: unity above resonance, 12 dB/oct rolloff below.
+    {
+        speakers::KlippelDriverConfig cfg {};
+        cfg.resonanceHz = 100.0;
+        cfg.qe = 1.2;
+        cfg.qm = 6.0;
+        cfg.coilHz = 20000.0; // push coil rolloff far above test frequencies
+        cfg.pairSpread = 0.0;
+        speakers::KlippelDriverPair drv;
+        drv.Prepare(96000.0, cfg);
+
+        auto measureGain = [&](double f) {
+            drv.Reset();
+            const int n = 19200;
+            double re = 0.0, im = 0.0;
+            const double amp = 1.0e-4;
+            for (int i = 0; i < n; ++i)
+            {
+                const double ph = 2.0 * kPi * f * i / 96000.0;
+                const auto y = drv.ProcessSample(math::Double2::Splat(amp * std::sin(ph)));
+                if (i >= n / 2)
+                {
+                    re += y[0] * std::cos(ph);
+                    im += y[0] * std::sin(ph);
+                }
+            }
+            return std::hypot(re, im) / (n / 4.0) / amp;
+        };
+        const double gLow = measureGain(25.0);   // 2 octaves below -> ~1/16 = 0.0625
+        const double gHigh = measureGain(500.0); // > 2 octaves above -> ~1.0
+        CHECK(std::fabs(gHigh - 1.0) < 0.06);
+        CHECK(std::fabs(gLow - 0.066) < 0.015);
+    }
+
+    // 2. Large-signal Klippel harmonics (2nd from forceOffset, 3rd from Bl/K) & energy passivity.
+    {
+        auto measureHarmonics = [](double offset, double relCoeff, double coilMod) {
+            speakers::KlippelDriverConfig cfg {};
+            cfg.resonanceHz = 100.0;
+            cfg.qe = 1.1;
+            cfg.qm = 6.0;
+            cfg.forceOffset = offset;
+            cfg.reluctanceCoeff = relCoeff;
+            cfg.coilExcursionMod = coilMod;
+            cfg.pairSpread = 0.0;
+            speakers::KlippelDriverPair drv;
+            drv.Prepare(96000.0, cfg);
+            const int n = 19200;
+            double h1Re = 0, h1Im = 0, h2Re = 0, h2Im = 0, h3Re = 0, h3Im = 0;
+            for (int i = 0; i < n; ++i)
+            {
+                const double ph = 2.0 * kPi * 100.0 * i / 96000.0;
+                const auto y = drv.ProcessSample(math::Double2::Splat(10.0 * std::sin(ph)));
+                if (i >= n / 2)
+                {
+                    h1Re += y[0] * std::cos(ph);
+                    h1Im += y[0] * std::sin(ph);
+                    h2Re += y[0] * std::cos(2.0 * ph);
+                    h2Im += y[0] * std::sin(2.0 * ph);
+                    h3Re += y[0] * std::cos(3.0 * ph);
+                    h3Im += y[0] * std::sin(3.0 * ph);
+                }
+            }
+            const double h1 = std::hypot(h1Re, h1Im);
+            return std::array<double, 2> { std::hypot(h2Re, h2Im) / h1, std::hypot(h3Re, h3Im) / h1 };
+        };
+        const auto asym = measureHarmonics(0.2, 0.015, 0.28);
+        const auto sym = measureHarmonics(0.0, 0.0, 0.0);
+        CHECK(asym[0] > 0.02);    // Asymmetric rest offset creates 2nd harmonic
+        CHECK(asym[1] > 0.02);    // Bl(x) & K(x) create 3rd harmonic
+        CHECK(sym[0] < 1.0e-4);   // Symmetric driver cancels even harmonics
+        CHECK(sym[1] > 0.02);     // Symmetric driver retains 3rd harmonic
+
+        // Extreme rail drive remains finite and strictly passive (decays to 0 after release).
+        speakers::KlippelDriverPair drv;
+        drv.Prepare(48000.0);
+        for (int i = 0; i < 2000; ++i)
+        {
+            const auto y = drv.ProcessSample(math::Double2::Splat(100.0 * std::sin(2.0 * kPi * 95.0 * i / 48000.0)));
+            CHECK(std::isfinite(y[0]) && std::isfinite(y[1]));
+        }
+        double tail = 0.0;
+        for (int i = 0; i < 24000; ++i)
+            tail = std::fabs(drv.ProcessSample(math::Double2::Splat(0.0))[0]);
+        CHECK(tail < 1.0e-6);
+    }
+
+    // 3. ConeDopplerCascade: unit allpass magnitude & rate-invariant stage scaling.
+    {
+        for (double fs : { 48000.0, 96000.0, 192000.0 })
+        {
+            speakers::ConeDopplerCascade dop;
+            dop.Prepare(fs, 0.0025, 1.6);
+            CHECK(dop.Stages() == static_cast<int>(fs / 48000.0 + 0.5));
+            const int n = static_cast<int>(0.02 * fs);
+            double re = 0.0, im = 0.0;
+            for (int i = 0; i < n; ++i)
+            {
+                const double ph = 2.0 * kPi * 3000.0 * i / fs;
+                const auto y = dop.ProcessSample(math::Double2::Splat(std::sin(ph)), math::Double2::Splat(0.8));
+                if (i >= n / 2)
+                {
+                    re += y[0] * std::cos(ph);
+                    im += y[0] * std::sin(ph);
+                }
+            }
+            const double mag = std::hypot(re, im) / (n / 4.0);
+            CHECK(std::fabs(mag - 1.0) < 1.0e-3);
+        }
+    }
+
+    // 4. HornThroatShock: zero DC, Beranek 2nd harmonic scaling across 48/96/192 kHz, shock cap.
+    {
+        double h2Ratios[3] {};
+        const double rates[3] = { 48000.0, 96000.0, 192000.0 };
+        const double f = 1500.0;
+        const double fc = 450.0;
+        const double amp = 2.0;
+        // Analytical Beranek 2nd harmonic ratio: 0.5 * kLean * amp * (f / fc).
+        const double expectedH2 = 0.5 * speakers::HornThroatShock::kDefaultLean * amp * (f / fc);
+        for (int r = 0; r < 3; ++r)
+        {
+            speakers::HornThroatShock horn;
+            horn.Prepare(rates[r], fc);
+            const int periods = 30;
+            const int n = static_cast<int>(std::llround(periods * rates[r] / f));
+            double dc = 0.0, h1Re = 0.0, h1Im = 0.0, h2Re = 0.0, h2Im = 0.0;
+            for (int i = 0; i < n; ++i)
+            {
+                const double ph = 2.0 * kPi * f * i / rates[r];
+                const auto y = horn.ProcessSample(math::Double2::Splat(amp * std::sin(ph)));
+                if (i >= n / 3)
+                {
+                    dc += y[0];
+                    h1Re += y[0] * std::cos(ph);
+                    h1Im += y[0] * std::sin(ph);
+                    h2Re += y[0] * std::cos(2.0 * ph);
+                    h2Im += y[0] * std::sin(2.0 * ph);
+                }
+            }
+            CHECK(std::fabs(dc / (2.0 * n / 3.0)) < 1.0e-3); // Zero-DC chain rule
+            h2Ratios[r] = std::hypot(h2Re, h2Im) / std::hypot(h1Re, h1Im);
+            CHECK(std::fabs(h2Ratios[r] - expectedH2) < 0.12 * expectedH2);
+        }
+        // Rate-invariant across 48 / 96 / 192 kHz.
+        CHECK(std::fabs(h2Ratios[0] - h2Ratios[2]) < 0.05 * h2Ratios[2]);
+    }
+
+    // 5. NonlinearSpeakerPair: NaN sanitization and O(1) Reset.
+    {
+        speakers::NonlinearSpeakerPair spk;
+        speakers::NonlinearSpeakerPair::Config cfg {};
+        cfg.hornFlareHz = 450.0;
+        spk.Prepare(48000.0, cfg);
+        const auto bad = spk.ProcessSample(math::Double2::Of(
+            std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()));
+        CHECK(std::isfinite(bad[0]) && std::isfinite(bad[1]));
+        spk.Reset();
+        const auto z = spk.ProcessSample(math::Double2::Splat(0.0));
+        CHECK(z[0] == 0.0 && z[1] == 0.0);
+    }
+}
+
 } // namespace
 
 int main()
@@ -471,5 +643,6 @@ int main()
     CloseMicrophoneLosesTheInnerConeFirst();
     PowerFollowsThePiston();
     VentedBoxModelsSmallImpedanceAndHorizonClear();
+    NonlinearSpeakerPhysicsChecks();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Speakers");
 }

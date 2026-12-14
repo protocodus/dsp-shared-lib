@@ -107,6 +107,8 @@ Reference guide for choosing, placing, and integrating the 114 headers across 21
 | When to choose | Header | Key symbols |
 |---|---|---|
 | Exact bilinear (trapezoidal) state-space solver for any RLC + transformer + pot network with charge preservation and O(1) DC steady state | `Circuits/LinearCircuit.h` | `Taper` (`Linear`, `Audio`, `ReverseAudio`), `TaperFraction`, `PairedRows<Rows, Columns>`, `LinearCircuit<MaxNodes, MaxReactive, MaxInputs, MaxOutputs>` |
+| Impedance-scaled (`Z0 = sqrt(L/C)`) passive 1–3 coil guitar/bass pickup + pot + cable state-space network with disconnected-coil tank tracking & cover eddy filter | `Circuits/PickupNetwork.h` | `CoilSpec`, `PickupNetworkLoad`, `CoverEddyFilter`, `FeedFromX`, `SwitchBusPickupNetwork`, `DualVolumePickupNetwork` |
+| Exact 2x2 matrix-exponential PVDF piezo film + dominant-pole op-amp charge amplifier with rail/slew KCL overload recovery | `Circuits/PiezoChargeAmp.h` | `ReferencePVDFPatch`, `ReferenceChargeAmp` |
 | Ramp-invariant continuous-to-discrete solver (`expm` Padé-13) for stiff pickup/switch/cable networks with zero Nyquist ringing | `Circuits/StateSpaceCircuit.h` | `MatrixExpPade13<MaxN>`, `StateSpaceCircuit<MaxStates, MaxInputs, MaxOutputs>` |
 | Jiles-Atherton magnetic core hysteresis (`Rk2`/`Rk4`/`Nr4`/`Nr8` solvers) and 2x sub-stepped coupling transformer magnetising branch | `Circuits/Transformer.h` | `HysteresisSolver`, `HysteresisCoreSpec`, `IronSpec`, `Langevin`, `HysteresisPair`, `IronPair` |
 | Open-circuit piezo transducer + cable + bootstrapped OPA2134 DI preamp with 7-sample BLAMP rail clipping (`GatedPiezoPreamp` quiet gate) | `Circuits/PiezoPreamp.h` | `PiezoPreamp`, `GatedPiezoPreamp` (`latencySamples = 7`) |
@@ -137,6 +139,7 @@ Reference guide for choosing, placing, and integrating the 114 headers across 21
 | When to choose | Header | Key symbols |
 |---|---|---|
 | Loudspeaker electromechanical voice-coil + open/closed/vented enclosure impedance load | `Speakers/Loudspeaker.h` | `DriverParameters`, `Cabinet`, `LoadElements`, `LoudspeakerParts`, `Load`, `AddLoudspeaker`, `SetLoudspeaker`, `kCelestionAType`, `kCelestionG12T75`, `kCelestionVintage30`, `kCelestionF12X200`, `kBass15Driver`, `kBass10SealedDriver`, `kBass10StudioDriver` |
+| Klippel nonlinear moving-coil loudspeaker (`Le(x)`, `Bl(x)`, midpoint Newton `K(x)`), rate-consistent cone Doppler allpass cascade, and Beranek horn throat shock | `Speakers/NonlinearSpeaker.h` | `KlippelDriverConfig`, `KlippelDriverPair`, `ConeDopplerCascade`, `HornThroatShock`, `NonlinearSpeakerPair` |
 | Off-axis cone diffraction, breakup radiation, O(1) `Clear()`, and distance attenuation (`ConePath`) | `Speakers/Radiation.h` | `ConeParameters`, `Cone`, `ConePath`, `ConePower`, `PistonLevel`, `kATypeCone`, `kG12T75Cone`, `kVintage30Cone`, `kBass115Cone`, `kBass810Cone`, `kBass410Cone` |
 | Magnetic pickup voltage from two planes of string motion | `Pickups/MagneticPickup.h` | `MagneticPickup`, with motion state supplied per sensing point |
 | Regenerate the common 641-point aperture table | `Pickups/GaussianApertureData.h` | `detail::kGaussianCorner`, `Tools/generate_gaussian_aperture.py` |

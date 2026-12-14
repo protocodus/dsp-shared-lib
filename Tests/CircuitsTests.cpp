@@ -5,6 +5,8 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Circuits/LinearCircuit.h"
+#include "ProtocodusDSP/Circuits/PickupNetwork.h"
+#include "ProtocodusDSP/Circuits/PiezoChargeAmp.h"
 #include "ProtocodusDSP/Circuits/PiezoSaddle.h"
 #include "ProtocodusDSP/Circuits/StateSpaceCircuit.h"
 #include "ProtocodusDSP/Circuits/Transformer.h"
@@ -858,6 +860,206 @@ void TransformerCoreAndHysteresisChecks()
     CHECK(peakFlux > 0.1);
 }
 
+void PickupNetworkResponseAndBackgroundTracking()
+{
+    using namespace protocodus::dsp::circuits;
+    CHECK(alignof(SwitchBusPickupNetwork<>) <= 8);
+    CHECK(alignof(DualVolumePickupNetwork) <= 8);
+    CHECK(alignof(CoverEddyFilter) <= 8);
+
+    // 1. SwitchBusPickupNetwork: DC Ohm's law, parallel coils, tone roll-off, volume mute.
+    SwitchBusPickupNetwork<3, 2> net;
+    SwitchBusPickupNetwork<3, 2>::Configuration cfg {};
+    cfg.coilConnected = { true, false, false };
+    cfg.toneConnected = { true, false };
+    cfg.volumeRotation = 1.0;
+    cfg.toneRotation = { 1.0, 1.0 };
+    CHECK(net.Prepare(48000.0, cfg));
+
+    // Exact DC voltage divider: coil R (5950) in series with contact (1) into
+    // (eddy 1M || volPot 250k+1 || amp 1M). Tone cap is open at DC.
+    const double rLoad = 1.0 / (1.0 / cfg.coils[0].eddyOhms
+                                + 1.0 / (cfg.load.potOhms + cfg.load.potEndOhms)
+                                + 1.0 / cfg.load.ampInputOhms);
+    const double expectedDc1 = rLoad / (cfg.coils[0].ohms + rLoad);
+    double dcOut = 0.0;
+    const double emf1[3] = { 1.0, 0.0, 0.0 };
+    for (int i = 0; i < 16000; ++i)
+        dcOut = net.Process(emf1);
+    CHECK(std::fabs(dcOut - expectedDc1) < 5.0e-5);
+
+    // Volume = 0 gives ~ -108 dB isolation.
+    cfg.volumeRotation = 0.0;
+    CHECK(net.Configure(cfg));
+    for (int i = 0; i < 2000; ++i)
+        dcOut = net.Process(emf1);
+    CHECK(std::fabs(dcOut) < 1.0e-5);
+
+    // Loaded single-coil resonance and tone roll-off at 3 kHz.
+    cfg.volumeRotation = 1.0;
+    auto measureGain = [&](double toneRot, double freqHz) {
+        cfg.toneRotation[0] = toneRot;
+        CHECK(net.Prepare(96000.0, cfg));
+        const int n = 4800;
+        double re = 0.0, im = 0.0;
+        for (int i = 0; i < n; ++i)
+        {
+            const double ph = 2.0 * 3.14159265358979323846 * freqHz * i / 96000.0;
+            const double in[3] = { std::sin(ph), 0.0, 0.0 };
+            const double y = net.Process(in);
+            if (i >= n / 2)
+            {
+                re += y * std::cos(ph);
+                im += y * std::sin(ph);
+            }
+        }
+        return std::hypot(re, im) / (n / 4.0);
+    };
+    const double bright3k = measureGain(1.0, 3000.0);
+    const double dark3k = measureGain(0.0, 3000.0);
+    const double bright100 = measureGain(1.0, 100.0);
+    // Loaded Strat neck peaks above 100 Hz level near 3-4 kHz; tone 0 cuts >12 dB at 3 kHz.
+    CHECK(bright3k > bright100 * 1.15);
+    CHECK(dark3k < bright3k * 0.25);
+
+    // Disconnected-coil background tank tracking: drive coil 1 while only coil 0 is connected.
+    cfg.coilConnected = { true, false, false };
+    cfg.toneRotation[0] = 1.0;
+    CHECK(net.Prepare(48000.0, cfg));
+    for (int i = 0; i < 200; ++i)
+    {
+        const double s = std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / 48000.0);
+        const double in[3] = { 0.0, s, 0.0 };
+        const double y = net.Process(in);
+        CHECK(std::fabs(y) < 1.0e-12); // Disconnected coil must not leak to jack
+    }
+    // Disconnected coil 1's internal voltage state must have tracked the drive!
+    CHECK(std::fabs(net.State(4)) > 0.2);
+
+    // 2. DualVolumePickupNetwork (Jazz Bass interaction).
+    DualVolumePickupNetwork jazz;
+    DualVolumePickupNetwork::Configuration jcfg {};
+    jcfg.neckVolume = 0.0;
+    jcfg.bridgeVolume = 1.0;
+    CHECK(jazz.Prepare(48000.0, jcfg));
+    double neckBleed = 0.0;
+    for (int i = 0; i < 2000; ++i)
+        neckBleed = jazz.Process(1.0, 0.0);
+    CHECK(std::fabs(neckBleed) < 1.0e-4); // Neck muted at vol 0
+
+    jazz.Reset();
+    double bridgeSolo = 0.0;
+    for (int i = 0; i < 4000; ++i)
+        bridgeSolo = jazz.Process(0.0, 1.0);
+    CHECK(bridgeSolo > 0.90 && bridgeSolo < 0.99); // Bridge still sounds cleanly
+
+    // 3. CoverEddyFilter: exact FOH transfer magnitude at 13 kHz across 48/96/192 kHz + NaN guard.
+    for (double fs : { 48000.0, 96000.0, 192000.0 })
+    {
+        CoverEddyFilter cover;
+        cover.Prepare(fs, CoverEddyFilter::kDefaultCornerHz);
+        const double step = 2.0 * 3.14159265358979323846 * CoverEddyFilter::kDefaultCornerHz / fs;
+        const double pole = std::exp(-step);
+        const double a = -std::expm1(-step) / step;
+        const double b0 = 1.0 - a;
+        const double b1 = a - pole;
+        const std::complex<double> zInv = std::polar(1.0, -step);
+        const double expectedMag = std::abs((b0 + b1 * zInv) / (1.0 - pole * zInv));
+        const int n = static_cast<int>(0.05 * fs);
+        double re = 0.0, im = 0.0;
+        for (int i = 0; i < n; ++i)
+        {
+            const double ph = step * i;
+            const double y = cover.Process(std::sin(ph));
+            if (i >= n / 2)
+            {
+                re += y * std::cos(ph);
+                im += y * std::sin(ph);
+            }
+        }
+        const double mag = std::hypot(re, im) / (n / 4.0);
+        CHECK(std::fabs(mag - expectedMag) < 2.0e-3);
+        if (fs >= 192000.0)
+            CHECK(std::fabs(mag - 0.70710678) < 0.02);
+        CHECK(std::isfinite(cover.Process(std::numeric_limits<double>::quiet_NaN())));
+    }
+}
+
+void PiezoChargeAmpExactResponseAndOverload()
+{
+    using namespace protocodus::dsp::circuits;
+    CHECK(alignof(ReferenceChargeAmp) <= 8);
+
+    // 1. PVDF film physical constants: 28 um film -> 380 pF / cm^2.
+    ReferencePVDFPatch patch { 0.01, 0.01 }; // 1 cm^2
+    CHECK(std::fabs(patch.Capacitance() - 380.0e-12) < 1.0e-12);
+    CHECK(patch.FilmMass() > 0.0 && patch.LeakageResistance() > 1.0e11);
+
+    // 2. Midband gain V_out = -Q / Cf across 44.1 / 48 / 96 / 192 kHz.
+    ReferenceChargeAmp::Components parts {};
+    const double expectedGain = 1.0 / parts.feedbackCapacitance;
+    for (double fs : { 44100.0, 48000.0, 96000.0, 192000.0 })
+    {
+        ReferenceChargeAmp amp;
+        CHECK(amp.Configure(fs, patch, parts));
+        const double f = 500.0;
+        const double qPeak = 100.0e-9; // 100 nC
+        const int n = static_cast<int>(0.04 * fs);
+        double re = 0.0, im = 0.0;
+        for (int i = 0; i < n; ++i)
+        {
+            const double ph = 2.0 * 3.14159265358979323846 * f * i / fs;
+            const double y = amp.ProcessCharge(qPeak * std::sin(ph));
+            if (i >= n / 2)
+            {
+                re += y * std::cos(ph);
+                im += y * std::sin(ph);
+            }
+        }
+        const double measuredGain = std::hypot(re, im) / (n / 4.0) / qPeak;
+        CHECK(std::fabs(measuredGain - expectedGain) < 5.0e-3 * expectedGain);
+    }
+
+    // 3. Step-charge exponential recovery time constant tau = Rf * Cf = 31.96 ms.
+    {
+        ReferenceChargeAmp amp;
+        const double fs = 48000.0;
+        CHECK(amp.Configure(fs, patch, parts));
+        const double qStep = 100.0e-9;
+        const double tau = parts.feedbackResistance * parts.feedbackCapacitance;
+        const int steps = static_cast<int>(std::llround(tau * fs));
+        double y0 = amp.ProcessCharge(qStep);
+        CHECK(std::fabs(y0 + qStep / parts.feedbackCapacitance) < 5.0e-3 * std::fabs(y0));
+        double yTau = y0;
+        for (int i = 1; i <= steps; ++i)
+            yTau = amp.ProcessCharge(qStep);
+        const double expectedAtTau = -(qStep / parts.feedbackCapacitance) * std::exp(-1.0);
+        CHECK(std::fabs(yTau - expectedAtTau) < 5.0e-3 * std::fabs(expectedAtTau));
+    }
+
+    // 4. Rail/slew overload KCL recovery + invalid Configure rejections + FlushTiny.
+    {
+        ReferenceChargeAmp amp;
+        CHECK(!amp.Configure(1000.0, patch, parts)); // below 8 kHz
+        CHECK(!amp.Configure(48000.0, ReferencePVDFPatch { -1.0, 0.01 }, parts));
+        CHECK(amp.Configure(48000.0, patch, parts));
+
+        // Drive huge charge to saturate +/-14 V rail.
+        double y = amp.ProcessCharge(50.0e-6);
+        CHECK(std::fabs(y) <= parts.outputRailVolts + 1.0e-12);
+        CHECK(std::fabs(y) >= parts.outputRailVolts - 1.0e-6);
+        // Remove charge and let it recover smoothly without NaN or sticking at rail.
+        for (int i = 0; i < 20000; ++i)
+            y = amp.ProcessCharge(0.0);
+        CHECK(std::isfinite(y));
+        CHECK(std::fabs(y) < 1.0e-3);
+        CHECK(std::isfinite(amp.ProcessCharge(std::numeric_limits<double>::quiet_NaN())));
+        amp.Reset();
+        amp.FlushTiny();
+        CHECK(amp.HasNoSubnormalState());
+    }
+}
+
 } // namespace
 
 int main()
@@ -881,5 +1083,7 @@ int main()
     DirtyGuardSkipsRedundantDiscretise();
     PartialReadyKeepsLazyDiagnosticOutputExact();
     TransformerCoreAndHysteresisChecks();
+    PickupNetworkResponseAndBackgroundTracking();
+    PiezoChargeAmpExactResponseAndOverload();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Circuits");
 }
