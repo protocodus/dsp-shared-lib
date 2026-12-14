@@ -5,10 +5,13 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Spectral/ArbitraryFft.h"
 #include "ProtocodusDSP/Spectral/Dct.h"
+#include "ProtocodusDSP/Spectral/Descriptors.h"
 #include "ProtocodusDSP/Spectral/Fft.h"
 #include "ProtocodusDSP/Spectral/Goertzel.h"
 #include "ProtocodusDSP/Spectral/MinPhaseCepstrum.h"
+#include "ProtocodusDSP/Spectral/NonUniformConvolver.h"
 #include "ProtocodusDSP/Spectral/PartitionedConvolver.h"
 #include "ProtocodusDSP/Spectral/PrefixAverage.h"
 #include "ProtocodusDSP/Spectral/RealFft4.h"
@@ -1419,6 +1422,330 @@ void MdctMatchesDirectMatrixAndTdacPerfectReconstruction(double tolerance)
     }
 }
 
+template <typename T, std::size_t MaxSize>
+void ArbitraryFftMatchesDirectDftAndRoundTrips(std::size_t size, double tolerance, bool fullDirectDft)
+{
+    auto fft = std::make_unique<spectral::ArbitraryFft<T, MaxSize>>();
+    CHECK(!fft->Prepare(0));
+    CHECK(!fft->Prepare(MaxSize + 1));
+    CHECK(fft->Prepare(size));
+    CHECK(fft->Size() == size);
+
+    std::vector<T> inRe(size);
+    std::vector<T> inIm(size);
+    for (std::size_t n = 0; n < size; ++n)
+    {
+        const double t = static_cast<double>(n);
+        inRe[n] = static_cast<T>(0.65 * std::sin(0.27 * t) + 0.35 * std::cos(1.09 * t));
+        inIm[n] = static_cast<T>(-0.4 * std::cos(0.51 * t) + 0.25 * std::sin(0.83 * t));
+    }
+
+    std::vector<T> specRe = inRe;
+    std::vector<T> specIm = inIm;
+    fft->Forward(specRe.data(), specIm.data());
+
+    // Verify Parseval energy & direct O(N^2) DFT (all bins for <= 512, strided spot bins for 3072).
+    double timeEnergy = 0.0;
+    double freqEnergy = 0.0;
+    const std::size_t kStride = fullDirectDft ? 1 : std::max<std::size_t>(1, size / 24);
+    for (std::size_t k = 0; k < size; ++k)
+    {
+        timeEnergy += static_cast<double>(inRe[k]) * inRe[k] + static_cast<double>(inIm[k]) * inIm[k];
+        freqEnergy += static_cast<double>(specRe[k]) * specRe[k] + static_cast<double>(specIm[k]) * specIm[k];
+        if (k % kStride == 0 || k + 1 == size)
+        {
+            std::complex<double> ref(0.0, 0.0);
+            for (std::size_t n = 0; n < size; ++n)
+            {
+                const double angle = -kTwoPi * static_cast<double>(k * n) / static_cast<double>(size);
+                ref += std::complex<double>(inRe[n], inIm[n]) * std::polar(1.0, angle);
+            }
+            CHECK(std::fabs(static_cast<double>(specRe[k]) - ref.real()) < tolerance * static_cast<double>(size));
+            CHECK(std::fabs(static_cast<double>(specIm[k]) - ref.imag()) < tolerance * static_cast<double>(size));
+        }
+    }
+    CHECK(std::fabs(freqEnergy / static_cast<double>(size) - timeEnergy) < tolerance * static_cast<double>(size) * 2.0);
+
+    // Exact inverse roundtrip.
+    fft->Inverse(specRe.data(), specIm.data());
+    for (std::size_t n = 0; n < size; ++n)
+    {
+        CHECK(std::fabs(static_cast<double>(specRe[n]) - static_cast<double>(inRe[n])) < tolerance * 4.0);
+        CHECK(std::fabs(static_cast<double>(specIm[n]) - static_cast<double>(inIm[n])) < tolerance * 4.0);
+    }
+
+    // Convenience real-input roundtrip + NaN sanitization.
+    std::vector<T> realSpecRe(size), realSpecIm(size), realBack(size);
+    fft->ForwardReal(inRe.data(), realSpecRe.data(), realSpecIm.data());
+    fft->InverseReal(realSpecRe.data(), realSpecIm.data(), realBack.data());
+    for (std::size_t n = 0; n < size; ++n)
+        CHECK(std::fabs(static_cast<double>(realBack[n]) - static_cast<double>(inRe[n])) < tolerance * 4.0);
+
+    std::vector<T> nanRe(size, std::numeric_limits<T>::quiet_NaN());
+    std::vector<T> nanIm(size, std::numeric_limits<T>::infinity());
+    fft->Forward(nanRe.data(), nanIm.data());
+    for (std::size_t n = 0; n < size; ++n)
+        CHECK(std::isfinite(static_cast<double>(nanRe[n])) && std::isfinite(static_cast<double>(nanIm[n])));
+}
+
+template <typename T>
+void NonUniformConvolverMatchesDirectConvolution(double tolerance)
+{
+    // BaseBlock = 16 -> Head [0,16), Tier 0 [16,64), Tier 1 [64,256), Tier 2 [256, 1024).
+    constexpr std::size_t kBase = 16;
+    constexpr std::size_t kMaxIr = 1024;
+    constexpr std::size_t kIrLen = 777; // Non-power-of-two spanning all 4 tiers!
+    constexpr std::size_t kSignalLen = 1900;
+
+    auto conv = std::make_unique<spectral::NonUniformConvolver<T, kBase, kMaxIr>>();
+    static_assert(alignof(spectral::NonUniformConvolver<T, kBase, kMaxIr>) <= 8,
+                  "NonUniformConvolver alignment exceeds Rack heap");
+    CHECK(conv->LatencySamples() == 0);
+    CHECK(conv->IsSilent());
+
+    std::vector<T> ir(kIrLen);
+    for (std::size_t i = 0; i < kIrLen; ++i)
+    {
+        const double t = static_cast<double>(i);
+        ir[i] = static_cast<T>(std::exp(-0.004 * t) * (0.65 * std::cos(0.19 * t) - 0.35 * std::sin(0.53 * t)));
+    }
+
+    // Verify SetImpulseResponse before explicit Prepare() is preserved.
+    CHECK(conv->SetImpulseResponse(ir.data(), ir.size()));
+    conv->Prepare();
+    CHECK(conv->ImpulseLength() == kIrLen);
+    CHECK(conv->Tier0Partitions() == 3);
+    CHECK(conv->Tier1Partitions() == 3);
+    CHECK(conv->Tier2Partitions() == 3); // ceil((777 - 256) / 256) = 3
+
+    std::vector<T> input(kSignalLen);
+    for (std::size_t n = 0; n < kSignalLen; ++n)
+    {
+        const double t = static_cast<double>(n);
+        input[n] = static_cast<T>(0.55 * std::sin(0.11 * t) + 0.35 * std::cos(0.37 * t) - 0.2 * std::sin(0.91 * t));
+    }
+
+    // Exact time-domain direct convolution reference (zero latency).
+    std::vector<double> ref(kSignalLen, 0.0);
+    for (std::size_t n = 0; n < kSignalLen; ++n)
+    {
+        const std::size_t maxK = std::min(n + 1, kIrLen);
+        double acc = 0.0;
+        for (std::size_t k = 0; k < maxK; ++k)
+            acc += static_cast<double>(ir[k]) * static_cast<double>(input[n - k]);
+        ref[n] = acc;
+    }
+
+    // 1. Variable DAW block sizes (1, 7, 64, 513) with in-place aliasing input == output.
+    std::vector<T> out = input;
+    const std::size_t chunks[] = {1, 7, 64, 513, 19, 128, 10000};
+    std::size_t pos = 0;
+    std::size_t cIdx = 0;
+    while (pos < kSignalLen)
+    {
+        const std::size_t step = std::min(chunks[cIdx % 7], kSignalLen - pos);
+        conv->ProcessBlock(out.data() + pos, out.data() + pos, step);
+        pos += step;
+        ++cIdx;
+    }
+
+    for (std::size_t n = 0; n < kSignalLen; ++n)
+        CHECK(std::fabs(static_cast<double>(out[n]) - ref[n]) < tolerance);
+
+    // 2. Adversarial NaN / Inf / +36 dBFS injection + finite recovery + O(1) Reset() bit-exactness.
+    CHECK(std::isfinite(static_cast<double>(conv->ProcessSample(std::numeric_limits<T>::quiet_NaN()))));
+    CHECK(std::isfinite(static_cast<double>(conv->ProcessSample(std::numeric_limits<T>::infinity()))));
+    CHECK(std::isfinite(static_cast<double>(conv->ProcessSample(-std::numeric_limits<T>::infinity()))));
+    CHECK(std::isfinite(static_cast<double>(conv->ProcessSample(static_cast<T>(64.0))))); // +36 dBFS
+    for (std::size_t n = 0; n < kIrLen + 64; ++n)
+        CHECK(std::isfinite(static_cast<double>(conv->ProcessSample(T(0)))));
+    CHECK(conv->IsSilent()); // Post-pulse silence re-entry!
+
+    // Reset() must be bit-identical to a freshly prepared instance.
+    conv->Reset();
+    CHECK(conv->IsSilent());
+    std::vector<T> afterReset(kSignalLen, T(0));
+    conv->ProcessBlock(input.data(), afterReset.data(), kSignalLen);
+
+    auto fresh = std::make_unique<spectral::NonUniformConvolver<T, kBase, kMaxIr>>();
+    fresh->SetImpulseResponse(ir.data(), ir.size());
+    std::vector<T> fromFresh(kSignalLen, T(0));
+    fresh->ProcessBlock(input.data(), fromFresh.data(), kSignalLen);
+    for (std::size_t n = 0; n < kSignalLen; ++n)
+        CHECK(afterReset[n] == fromFresh[n]);
+
+    // 3. Short IR (< BaseBlock) uses direct head only and matches exact convolution.
+    std::vector<T> shortIr(10);
+    for (std::size_t i = 0; i < shortIr.size(); ++i)
+        shortIr[i] = static_cast<T>(1.0 / static_cast<double>(i + 1));
+    conv->SetImpulseResponse(shortIr.data(), shortIr.size());
+    CHECK(conv->Tier0Partitions() == 0 && conv->Tier1Partitions() == 0 && conv->Tier2Partitions() == 0);
+    for (std::size_t n = 0; n < 64; ++n)
+    {
+        const T y = conv->ProcessSample(input[n]);
+        double expected = 0.0;
+        for (std::size_t k = 0; k <= n && k < shortIr.size(); ++k)
+            expected += static_cast<double>(shortIr[k]) * static_cast<double>(input[n - k]);
+        CHECK(std::fabs(static_cast<double>(y) - expected) < tolerance);
+    }
+}
+
+void PsychophysicalScalesAndSpectralDescriptorsMatchClosedForms()
+{
+    // 1. Bark (Traunmuller 1990): roundtrip across all 3 piecewise regions + published anchors.
+    const double testFreqs[] = {20.0, 50.0, 100.0, 440.0, 1000.0, 3500.0, 8000.0, 15500.0, 20000.0};
+    double prevBark = -1.0;
+    for (double f : testFreqs)
+    {
+        const double b = spectral::HzToBark(f);
+        CHECK(std::isfinite(b) && b > prevBark);
+        prevBark = b;
+        const double fBack = spectral::BarkToHz(b);
+        CHECK(std::fabs(fBack - f) < 1.0e-10 * f);
+    }
+    CHECK(std::fabs(spectral::HzToBark(100.0) - 0.9557) < 1.0e-3);
+    CHECK(std::fabs(spectral::HzToBark(1000.0) - 8.5274) < 1.0e-3);
+    CHECK(std::fabs(spectral::HzToBark(15500.0) - 23.968) < 1.0e-2);
+
+    // 2. ERB-rate (Glasberg & Moore 1990): exact formula + small-argument roundtrip.
+    const double erbFreqs[] = {0.001, 1.0, 20.0, 100.0, 1000.0, 10000.0, 96000.0};
+    for (double f : erbFreqs)
+    {
+        const double e = spectral::HzToErbRate(f);
+        const double refE = 21.4 * std::log10(0.00437 * f + 1.0);
+        CHECK(std::fabs(e - refE) < 1.0e-12 * std::max(1.0, refE));
+        const double fBack = spectral::ErbRateToHz(e);
+        CHECK(std::fabs(fBack - f) < 1.0e-11 * std::max(1.0, f));
+    }
+
+    // 3. Mel (HTK & Slaney): exact roundtrips + 1 kHz anchor + Slaney continuity.
+    for (double f : erbFreqs)
+    {
+        const double mHtk = spectral::HzToMel(f, spectral::MelScale::Htk);
+        const double refHtk = 2595.0 * std::log10(1.0 + f / 700.0);
+        CHECK(std::fabs(mHtk - refHtk) < 1.0e-11 * std::max(1.0, refHtk));
+        CHECK(std::fabs(spectral::MelToHz(mHtk, spectral::MelScale::Htk) - f) < 1.0e-11 * std::max(1.0, f));
+
+        const double mSlaney = spectral::HzToMel(f, spectral::MelScale::Slaney);
+        CHECK(std::fabs(spectral::MelToHz(mSlaney, spectral::MelScale::Slaney) - f) < 1.0e-11 * std::max(1.0, f));
+    }
+    CHECK(std::fabs(spectral::HzToMel(1000.0, spectral::MelScale::Htk) - 999.985) < 0.05);
+    CHECK(std::fabs(spectral::HzToMel(1000.0, spectral::MelScale::Slaney) - 15.0) < 1.0e-13);
+    CHECK(std::fabs(spectral::MelToHz(15.0, spectral::MelScale::Slaney) - 1000.0) < 1.0e-12);
+
+    // Non-finite / negative / extreme scale guards.
+    const double badVals[] = {
+        -100.0, 0.0, std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
+    for (double v : badVals)
+    {
+        CHECK(spectral::HzToBark(v) == 0.0);
+        CHECK(spectral::BarkToHz(v) == 0.0);
+        CHECK(spectral::HzToErbRate(v) == 0.0);
+        CHECK(spectral::ErbRateToHz(v) == 0.0);
+        CHECK(spectral::HzToMel(v, spectral::MelScale::Htk) == 0.0);
+        CHECK(spectral::MelToHz(v, spectral::MelScale::Htk) == 0.0);
+        CHECK(spectral::HzToMel(v, spectral::MelScale::Slaney) == 0.0);
+        CHECK(spectral::MelToHz(v, spectral::MelScale::Slaney) == 0.0);
+    }
+    CHECK(std::isfinite(spectral::BarkToHz(1000.0)) && spectral::BarkToHz(1000.0) > 0.0);
+    CHECK(std::isfinite(spectral::ErbRateToHz(1000.0)) && spectral::ErbRateToHz(1000.0) > 0.0);
+    CHECK(std::isfinite(spectral::MelToHz(100000.0, spectral::MelScale::Htk)));
+    CHECK(std::isfinite(spectral::MelToHz(100000.0, spectral::MelScale::Slaney)));
+
+    // 4. Spectral descriptors: pure tone, white spectrum, linear tilt, Gaussian, flux, silence, NaN.
+    constexpr std::size_t kBins = 513;
+    constexpr double kFs = 48000.0;
+    const double binHz = (0.5 * kFs) / static_cast<double>(kBins - 1);
+
+    // 4a. Pure tone at bin 50.
+    std::array<double, kBins> tone {};
+    tone[50] = 3.5;
+    const auto toneM = spectral::ComputeSpectralMoments(tone.data(), kBins, kFs);
+    CHECK(std::fabs(toneM.centroidHz - 50.0 * binHz) < 1.0e-11);
+    CHECK(toneM.spreadHz == 0.0);
+    CHECK(toneM.skewness == 0.0);
+    CHECK(toneM.kurtosis == 0.0);
+    CHECK(std::fabs(spectral::SpectralRolloff(tone.data(), kBins, kFs, 0.85) - 50.0 * binHz) < 1.0e-11);
+    CHECK(std::fabs(spectral::SpectralCrest(tone.data(), kBins) - static_cast<double>(kBins)) < 1.0e-11);
+    CHECK(spectral::SpectralFlatness(tone.data(), kBins) < 1.0e-10);
+
+    // 4b. Flat white spectrum.
+    std::array<double, kBins> white {};
+    white.fill(2.0);
+    const auto whiteM = spectral::ComputeSpectralMoments(white.data(), kBins, kFs);
+    const double expectedSpread = (0.5 * kFs) / std::sqrt(12.0);
+    CHECK(std::fabs(whiteM.centroidHz - 0.25 * kFs) < 1.0e-10);
+    CHECK(std::fabs(whiteM.spreadHz - expectedSpread) < 15.0); // discrete uniform grid correction O(1/K)
+    CHECK(std::fabs(whiteM.skewness) < 1.0e-12);
+    CHECK(std::fabs(whiteM.kurtosis - 1.8) < 1.0e-2);
+    CHECK(std::fabs(spectral::SpectralRolloff(white.data(), kBins, kFs, 0.85) - 0.85 * 0.5 * kFs) <= binHz);
+    CHECK(std::fabs(spectral::SpectralSlope(white.data(), kBins, kFs)) < 1.0e-15);
+    CHECK(std::fabs(spectral::SpectralCrest(white.data(), kBins) - 1.0) < 1.0e-13);
+    CHECK(std::fabs(spectral::SpectralFlatness(white.data(), kBins) - 1.0) < 1.0e-13);
+
+    // 4c. Linearly rising & falling spectra (level-invariant slope).
+    std::array<double, kBins> rising {}, rising2x {}, falling {};
+    for (std::size_t k = 0; k < kBins; ++k)
+    {
+        rising[k] = static_cast<double>(k + 1);
+        rising2x[k] = 2.0 * rising[k];
+        falling[k] = static_cast<double>(kBins - k);
+    }
+    const double sRise = spectral::SpectralSlope(rising.data(), kBins, kFs);
+    const double sRise2x = spectral::SpectralSlope(rising2x.data(), kBins, kFs);
+    const double sFall = spectral::SpectralSlope(falling.data(), kBins, kFs);
+    CHECK(sRise > 0.0);
+    CHECK(sFall < 0.0);
+    CHECK(std::fabs(sRise - sRise2x) < 1.0e-15);
+    CHECK(std::fabs(sRise + sFall) < 1.0e-15);
+
+    // 4d. Gaussian-shaped spectrum -> kurtosis ~ 3.0, skewness ~ 0.0.
+    std::array<double, kBins> gauss {};
+    for (std::size_t k = 0; k < kBins; ++k)
+    {
+        const double z = (static_cast<double>(k) - 256.0) / 32.0;
+        gauss[k] = std::exp(-0.5 * z * z);
+    }
+    const auto gaussM = spectral::ComputeSpectralMoments(gauss.data(), kBins, kFs);
+    CHECK(std::fabs(gaussM.skewness) < 1.0e-11);
+    CHECK(std::fabs(gaussM.kurtosis - 3.0) < 1.0e-3);
+
+    // 4e. SpectralFlux L2 / L1 / half-wave rectification.
+    const double frameA[4] = {1.0, 2.0, 5.0, 1.0};
+    const double frameB[4] = {4.0, 2.0, 1.0, 5.0}; // diffs: +3, 0, -4, +4
+    CHECK(spectral::SpectralFlux(frameA, frameA, 4) == 0.0);
+    CHECK(std::fabs(spectral::SpectralFlux(frameB, frameA, 4, false, spectral::FluxNorm::L2) - std::sqrt(41.0)) < 1.0e-13);
+    CHECK(std::fabs(spectral::SpectralFlux(frameB, frameA, 4, true, spectral::FluxNorm::L2) - 5.0) < 1.0e-13);
+    CHECK(std::fabs(spectral::SpectralFlux(frameB, frameA, 4, true, spectral::FluxNorm::L1) - 7.0) < 1.0e-13);
+    CHECK(spectral::SpectralFlux(frameA, frameB, 4, true) > 0.0);
+    const double quietFrame[4] = {0.5, 1.0, 0.5, 0.5};
+    CHECK(spectral::SpectralFlux(quietFrame, frameB, 4, true) == 0.0);
+
+    // 4f. Silence and NaN / Inf safety (flatness on silence MUST be 0.0, not 1.0).
+    std::array<double, kBins> silent {};
+    const auto silM = spectral::ComputeSpectralMoments(silent.data(), kBins, kFs);
+    CHECK(silM.centroidHz == 0.0 && silM.spreadHz == 0.0 && silM.skewness == 0.0 && silM.kurtosis == 0.0);
+    CHECK(spectral::SpectralRolloff(silent.data(), kBins, kFs) == 0.0);
+    CHECK(spectral::SpectralSlope(silent.data(), kBins, kFs) == 0.0);
+    CHECK(spectral::SpectralCrest(silent.data(), kBins) == 0.0);
+    CHECK(spectral::SpectralFlatness(silent.data(), kBins) == 0.0);
+
+    std::array<double, 8> poisoned {};
+    poisoned.fill(std::numeric_limits<double>::quiet_NaN());
+    poisoned[0] = std::numeric_limits<double>::infinity();
+    poisoned[1] = -5.0;
+    const auto pM = spectral::ComputeSpectralMoments(poisoned.data(), 8, kFs);
+    CHECK(pM.centroidHz == 0.0 && pM.spreadHz == 0.0 && pM.skewness == 0.0 && pM.kurtosis == 0.0);
+    CHECK(spectral::SpectralRolloff(poisoned.data(), 8, kFs) == 0.0);
+    CHECK(spectral::SpectralSlope(poisoned.data(), 8, kFs) == 0.0);
+    CHECK(spectral::SpectralCrest(poisoned.data(), 8) == 0.0);
+    CHECK(spectral::SpectralFlatness(poisoned.data(), 8) == 0.0);
+    CHECK(spectral::SpectralFlux(poisoned.data(), poisoned.data(), 8) == 0.0);
+
+    std::printf("Spectral: Descriptors (Bark/ERB/Mel + MPEG-7) verified\n");
+}
+
 } // namespace
 
 int main()
@@ -1453,6 +1780,26 @@ int main()
     MdctMatchesDirectMatrixAndTdacPerfectReconstruction<double, 64>(1.0e-12);
     MdctMatchesDirectMatrixAndTdacPerfectReconstruction<double, 256>(1.0e-12);
     std::printf("Spectral: Dct & Mdct (TDAC Sine/KBD) verified\n");
+
+    ArbitraryFftMatchesDirectDftAndRoundTrips<double, 512>(1, 1.0e-12, true);
+    ArbitraryFftMatchesDirectDftAndRoundTrips<double, 512>(7, 1.0e-11, true);
+    ArbitraryFftMatchesDirectDftAndRoundTrips<double, 512>(13, 1.0e-11, true);
+    ArbitraryFftMatchesDirectDftAndRoundTrips<double, 512>(64, 1.0e-11, true);
+    ArbitraryFftMatchesDirectDftAndRoundTrips<double, 512>(127, 1.0e-11, true);
+    ArbitraryFftMatchesDirectDftAndRoundTrips<double, 512>(257, 1.0e-11, true);
+    ArbitraryFftMatchesDirectDftAndRoundTrips<double, 512>(480, 1.0e-11, true);
+    ArbitraryFftMatchesDirectDftAndRoundTrips<float, 512>(127, 5.0e-4, true);
+    ArbitraryFftMatchesDirectDftAndRoundTrips<float, 512>(480, 5.0e-4, true);
+    ArbitraryFftMatchesDirectDftAndRoundTrips<double, 1536>(960, 1.0e-10, false);
+    ArbitraryFftMatchesDirectDftAndRoundTrips<double, 1536>(1536, 1.0e-10, false);
+    ArbitraryFftMatchesDirectDftAndRoundTrips<double, 3072>(3072, 1.0e-10, false);
+    std::printf("Spectral: ArbitraryFft (Bluestein primes & 480/960/1536/3072) verified\n");
+
+    NonUniformConvolverMatchesDirectConvolution<float>(1.0e-4);
+    NonUniformConvolverMatchesDirectConvolution<double>(1.0e-11);
+    std::printf("Spectral: NonUniformConvolver (Gardner multi-tier zero-latency) verified\n");
+
+    PsychophysicalScalesAndSpectralDescriptorsMatchClosedForms();
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Spectral");
 }

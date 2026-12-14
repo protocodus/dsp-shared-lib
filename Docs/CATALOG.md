@@ -193,10 +193,13 @@ Reference guide for choosing, placing, and integrating the 146 headers across 24
 
 | When to choose | Header | Key symbols |
 |---|---|---|
+| Bluestein chirp-Z arbitrary-size DFT/IDFT (`1..MaxSize`: primes, 480, 960, 1536, 3072) with zero RT allocs (heap-allocate large instances) | `Spectral/ArbitraryFft.h` | `ArbitraryFft<T, MaxSize>` (`Prepare`, `Forward`, `Inverse`, `ForwardReal`, `InverseReal`) |
 | Fast O(N log N) DCT-II/III (ortho & unscaled) and Princen-Bradley TDAC MDCT/IMDCT (Sine & KBD windows, O(1) `Reset()`) | `Spectral/Dct.h` | `DctNorm`, `Dct<T, Size>`, `MdctWindow`, `Mdct<T, BlockSize>` |
+| Psychophysical frequency scales (Bark, ERB-rate, HTK/Slaney Mel) & MPEG-7/Peeters spectral descriptors (moments, rolloff, slope, crest, flux, flatness) | `Spectral/Descriptors.h` | `HzToBark`, `BarkToHz`, `HzToErbRate`, `ErbRateToHz`, `HzToMel`, `MelToHz`, `SpectralMoments`, `ComputeSpectralMoments`, `SpectralRolloff`, `SpectralSlope`, `SpectralCrest`, `SpectralFlux`, `SpectralFlatness` |
 | Fixed-size/runtime zero-alloc complex & real FFTs, `Double2` `RealPairFft`, WOLA windows, and DIF/DIT unordered convolution | `Spectral/Fft.h` | `ComplexFft<T, Size>`, `RealFft<T, Size>`, `RealPairFft<MaxSize>`, `BuildHannWindow`, `BuildSqrtHannWindow`, `BuildSkewedHannWindow` |
-| Generalized integer & non-integer-bin Goertzel single-frequency complex DTFT, magnitude, and power detector (scalar & `Double2`) | `Spectral/Goertzel.h` | `GoertzelDetector`, `GoertzelDetectorPair` |
+| Generalized Reinsch-conditioned integer & non-integer-bin Goertzel single-frequency complex DTFT, magnitude, and power detector (scalar & `Double2`) | `Spectral/Goertzel.h` | `GoertzelDetector`, `GoertzelDetectorPair` |
 | Packed-stereo real-cepstrum minimum-phase causal FIR synthesizer with truncation tapers | `Spectral/MinPhaseCepstrum.h` | `MinPhaseCepstrum<MaxFftSize>` (`SynthesizeStereo`, `SynthesizeMono`) |
+| Gardner (1995) zero-added-latency multi-tier (`B`/`4B`/`16B`) non-uniform partitioned overlap-save convolver with O(1) lazy `Reset()` (heap-allocate large instances) | `Spectral/NonUniformConvolver.h` | `NonUniformConvolver<T, BaseBlock, MaxIrLength>` |
 | Fixed-capacity uniform partitioned overlap-save convolver | `Spectral/PartitionedConvolver.h` | `PartitionedConvolver<T, MaxBlockSize, MaxPartitions>` |
 | O(1)/bin prefix-sum variable-width ERB/log-frequency running mean & arithmetic/geometric spectral flatness (scalar + `Double2`) | `Spectral/PrefixAverage.h` | `ErbBandwidthHz`, `UniformBoxAverage`, `LogFrequencyAveragePlan<MaxBins>`, `BuildFlatnessPrefixes`, `EvaluateSpectralFlatness` |
 | Four-wide `Float4` SoA 128-point real FFT for batched 64-sample partitioned convolution | `Spectral/RealFft4.h` | `RealFft4`, `RealFft4::Spectrum` (`Forward`, `Inverse`, `MultiplyAccumulate`) |
