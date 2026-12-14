@@ -4,6 +4,7 @@
 
 #include "Check.h"
 
+#include "ProtocodusDSP/Circuits/Compander.h"
 #include "ProtocodusDSP/Circuits/DacQuantizer.h"
 #include "ProtocodusDSP/Circuits/LinearCircuit.h"
 #include "ProtocodusDSP/Circuits/PickupNetwork.h"
@@ -1302,6 +1303,140 @@ void DacQuantizerChecks()
     }
 }
 
+void CompanderG711Checks()
+{
+    namespace cir = protocodus::dsp::circuits;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const float fNan = std::numeric_limits<float>::quiet_NaN();
+    const float fInf = std::numeric_limits<float>::infinity();
+
+    // 1. Exact ITU-T G.711 Table 2a/2b mu-law reference codepoints (14-bit linear)
+    CHECK(cir::MuLawEncode(0) == 0xFFu);
+    CHECK(cir::MuLawDecode(0xFFu) == 0);
+    CHECK(cir::MuLawDecode(0x7Fu) == 0);
+    CHECK(cir::MuLawEncode(1) == 0xFEu && cir::MuLawDecode(0xFEu) == 2);
+    CHECK(cir::MuLawEncode(-1) == 0x7Eu && cir::MuLawDecode(0x7Eu) == -2);
+    CHECK(cir::MuLawEncode(30) == 0xF0u && cir::MuLawDecode(0xF0u) == 30);
+    CHECK(cir::MuLawEncode(31) == 0xEFu && cir::MuLawDecode(0xEFu) == 33);
+    CHECK(cir::MuLawEncode(95) == 0xDFu && cir::MuLawDecode(0xDFu) == 99);
+    CHECK(cir::MuLawEncode(8158) == 0x80u && cir::MuLawDecode(0x80u) == 8031);
+    CHECK(cir::MuLawEncode(-8158) == 0x00u && cir::MuLawDecode(0x00u) == -8031);
+    CHECK(cir::MuLawEncode(std::numeric_limits<std::int16_t>::max()) == 0x80u);
+    CHECK(cir::MuLawEncode(std::numeric_limits<std::int16_t>::min()) == 0x00u);
+
+    // Exhaustive 256-codepoint mu-law roundtrip & monotonicity
+    for (int c = 0; c < 256; ++c)
+    {
+        const std::uint8_t code = static_cast<std::uint8_t>(c);
+        const std::int16_t lin = cir::MuLawDecode(code);
+        if (code != 0x7Fu) // -0 decodes to 0, re-encodes to +0 (0xFF)
+            CHECK(cir::MuLawEncode(lin) == code);
+    }
+    // Positive codes 0xFF down to 0x80 strictly increase 0..8031
+    for (int c = 0xFF; c > 0x80; --c)
+        CHECK(cir::MuLawDecode(static_cast<std::uint8_t>(c - 1)) > cir::MuLawDecode(static_cast<std::uint8_t>(c)));
+    // Negative codes 0x7F down to 0x00 strictly decrease 0..-8031
+    for (int c = 0x7F; c > 0x00; --c)
+        CHECK(cir::MuLawDecode(static_cast<std::uint8_t>(c - 1)) < cir::MuLawDecode(static_cast<std::uint8_t>(c)));
+
+    // 2. Exact ITU-T G.711 Table 1a/1b A-law reference codepoints (13-bit linear)
+    CHECK(cir::ALawEncode(0) == 0xD5u && cir::ALawDecode(0xD5u) == 1);
+    CHECK(cir::ALawEncode(-1) == 0x55u && cir::ALawDecode(0x55u) == -1);
+    CHECK(cir::ALawEncode(31) == 0xDAu && cir::ALawDecode(0xDAu) == 31);
+    CHECK(cir::ALawEncode(32) == 0xC5u && cir::ALawDecode(0xC5u) == 33);
+    CHECK(cir::ALawEncode(64) == 0xF5u && cir::ALawDecode(0xF5u) == 66);
+    CHECK(cir::ALawEncode(4095) == 0xAAu && cir::ALawDecode(0xAAu) == 4032);
+    CHECK(cir::ALawEncode(-4095) == 0x2Au && cir::ALawDecode(0x2Au) == -4032);
+    CHECK(cir::ALawEncode(-4096) == 0x2Au);
+    CHECK(cir::ALawEncode(std::numeric_limits<std::int16_t>::max()) == 0xAAu);
+    CHECK(cir::ALawEncode(std::numeric_limits<std::int16_t>::min()) == 0x2Au);
+
+    // Exhaustive 256-codepoint A-law bijection & odd symmetry
+    for (int c = 0; c < 256; ++c)
+    {
+        const std::uint8_t code = static_cast<std::uint8_t>(c);
+        const std::int16_t lin = cir::ALawDecode(code);
+        CHECK(cir::ALawEncode(lin) == code);
+        CHECK(cir::ALawDecode(static_cast<std::uint8_t>(code ^ 0x80u)) == -lin);
+    }
+
+    // 3. Roundtrip SNR on 1 kHz sine at -6 dBFS and -30 dBFS (G.711 spec ~38 dB)
+    for (double amp : {0.5, 0.0316227766})
+    {
+        double sigMu = 0.0, errMu = 0.0, sigA = 0.0, errA = 0.0;
+        for (int n = 0; n < 4096; ++n)
+        {
+            const double s = amp * std::sin(2.0 * 3.14159265358979323846 * 1000.0 * static_cast<double>(n) / 48000.0);
+            const std::int16_t in14 = static_cast<std::int16_t>(std::lround(s * 8158.0));
+            const std::int16_t out14 = cir::MuLawDecode(cir::MuLawEncode(in14));
+            sigMu += static_cast<double>(in14) * static_cast<double>(in14);
+            const double dMu = static_cast<double>(out14 - in14);
+            errMu += dMu * dMu;
+
+            const std::int16_t in13 = static_cast<std::int16_t>(std::lround(s * 4095.0));
+            const std::int16_t out13 = cir::ALawDecode(cir::ALawEncode(in13));
+            sigA += static_cast<double>(in13) * static_cast<double>(in13);
+            const double dA = static_cast<double>(out13 - in13);
+            errA += dA * dA;
+        }
+        const double snrMu = 10.0 * std::log10(sigMu / errMu);
+        const double snrA = 10.0 * std::log10(sigA / errA);
+        std::printf("G.711 SNR (amp=%.3f): mu-law %.2f dB, A-law %.2f dB\n", amp, snrMu, snrA);
+        // ITU-T G.711/G.712 piecewise-linear SNR: ~37-38 dB on the logarithmic
+        // plateau (-6 dBFS) and ~33-34 dB near the chord-0 knee (-30 dBFS).
+        const double minSnr = amp > 0.1 ? 36.5 : 32.5;
+        CHECK(snrMu > minSnr && snrA > minSnr);
+    }
+
+    // 4. Continuous MuLawCompress/Expand (mu=255) & ALawCompress/Expand (A=87.6) vs <cmath>
+    const double testVals[] = {
+        -1.0, -0.75, -0.25, -0.05, -1.0 / 87.6, -0.005, -1.0e-6, -1.0e-12,
+        0.0, 1.0e-12, 1.0e-6, 0.005, 1.0 / 87.6, 0.05, 0.25, 0.75, 1.0
+    };
+    const double mu = 255.0;
+    const double A = 87.6;
+    const double lnA1 = 1.0 + std::log(A);
+    for (double x : testVals)
+    {
+        const double ax = std::fabs(x);
+        const double refMuC = std::copysign(std::log1p(mu * ax) / std::log1p(mu), x);
+        const double gotMuC = cir::MuLawCompress(x);
+        CHECK(std::fabs(gotMuC - refMuC) < 1.0e-14);
+        const double gotMuE = cir::MuLawExpand(gotMuC);
+        CHECK(std::fabs(gotMuE - x) < 1.0e-13 * (1.0 + ax));
+
+        const double refAC = std::copysign(ax < 1.0 / A ? (A * ax / lnA1) : ((1.0 + std::log(A * ax)) / lnA1), x);
+        const double gotAC = cir::ALawCompress(x);
+        CHECK(std::fabs(gotAC - refAC) < 1.0e-14);
+        const double gotAE = cir::ALawExpand(gotAC);
+        CHECK(std::fabs(gotAE - x) < 1.0e-13 * (1.0 + ax));
+
+        // Float overloads
+        const float xf = static_cast<float>(x);
+        const float gotMuCf = cir::MuLawCompress(xf);
+        const float gotMuEf = cir::MuLawExpand(gotMuCf);
+        CHECK(std::fabs(gotMuEf - xf) < 2.0e-6f * (1.0f + std::fabs(xf)));
+        const float gotACf = cir::ALawCompress(xf);
+        const float gotAEf = cir::ALawExpand(gotACf);
+        CHECK(std::fabs(gotAEf - xf) < 2.0e-6f * (1.0f + std::fabs(xf)));
+    }
+
+    // NaN / +-Inf / out-of-range clamping safety
+    CHECK(cir::MuLawCompress(nan) == 0.0 && cir::MuLawExpand(nan) == 0.0);
+    CHECK(cir::ALawCompress(nan) == 0.0 && cir::ALawExpand(nan) == 0.0);
+    CHECK(cir::MuLawCompress(fNan) == 0.0f && cir::MuLawExpand(fNan) == 0.0f);
+    CHECK(cir::ALawCompress(fNan) == 0.0f && cir::ALawExpand(fNan) == 0.0f);
+    CHECK(cir::MuLawCompress(inf) == 1.0 && cir::MuLawCompress(-inf) == -1.0);
+    CHECK(cir::MuLawExpand(inf) == 1.0 && cir::MuLawExpand(-inf) == -1.0);
+    CHECK(cir::ALawCompress(inf) == 1.0 && cir::ALawCompress(-inf) == -1.0);
+    CHECK(cir::ALawExpand(inf) == 1.0 && cir::ALawExpand(-inf) == -1.0);
+    CHECK(cir::MuLawCompress(fInf) == 1.0f && cir::MuLawCompress(-fInf) == -1.0f);
+    CHECK(cir::ALawCompress(10.0) == 1.0 && cir::ALawExpand(-10.0) == -1.0);
+    CHECK(cir::MuLawCompress(0.5, 0.0) == 0.5 && cir::ALawCompress(0.5, 0.5) == 0.5);
+    CHECK(cir::MuLawExpand(0.5, nan) == 0.5 && cir::ALawExpand(0.5, nan) == 0.5);
+}
+
 } // namespace
 
 int main()
@@ -1328,5 +1463,6 @@ int main()
     PickupNetworkResponseAndBackgroundTracking();
     PiezoChargeAmpExactResponseAndOverload();
     DacQuantizerChecks();
+    CompanderG711Checks();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Circuits");
 }

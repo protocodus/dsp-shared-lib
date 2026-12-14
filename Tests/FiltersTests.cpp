@@ -16,6 +16,7 @@
 #include "ProtocodusDSP/Filters/HannSincDesign.h"
 #include "ProtocodusDSP/Filters/Hilbert.h"
 #include "ProtocodusDSP/Filters/IirDesign.h"
+#include "ProtocodusDSP/Filters/MovingMedian.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Filters/OrificeFlow.h"
 #include "ProtocodusDSP/Filters/OtaLadder.h"
@@ -6532,6 +6533,116 @@ int main()
                 for (int k = 0; k < 4; ++k)
                     CHECK(std::isfinite(qOut[k]));
             }
+        }
+    }
+
+    // MovingMedian<T, MaxWindow> against std::nth_element across odd/even windows,
+    // spikes, NaN/Inf streams, overflow-safe midpoints, Reset(), and block sizes.
+    {
+        auto refMedian = [](std::vector<double> w) -> double {
+            const std::size_t n = w.size();
+            if (n == 0)
+                return 0.0;
+            const std::size_t mid = n / 2;
+            std::nth_element(w.begin(), w.begin() + static_cast<std::ptrdiff_t>(mid), w.end());
+            if ((n & 1u) != 0u)
+                return w[mid];
+            const double hi = w[mid];
+            std::nth_element(w.begin(), w.begin() + static_cast<std::ptrdiff_t>(mid - 1), w.begin() + static_cast<std::ptrdiff_t>(mid));
+            return 0.5 * w[mid - 1] + 0.5 * hi;
+        };
+
+        // 1. Exact parity vs std::nth_element for odd & even windows (1..63)
+        protocodus::dsp::math::Random rng(202601u);
+        std::vector<double> stream(512);
+        for (std::size_t i = 0; i < stream.size(); ++i)
+            stream[i] = rng.Bipolar() * 10.0;
+        // Inject repeated values to stress duplicate eviction
+        for (std::size_t i = 40; i < 60; ++i)
+            stream[i] = 1.25;
+        stream[100] = 1.0e20;
+        stream[101] = -1.0e20;
+
+        for (std::size_t win : {std::size_t(1), std::size_t(2), std::size_t(3), std::size_t(4),
+                                std::size_t(5), std::size_t(7), std::size_t(16), std::size_t(62), std::size_t(63)})
+        {
+            filters::MovingMedian<double, 63> mm;
+            mm.SetWindowSize(win); // safe before Prepare
+            mm.Prepare(win);
+            CHECK(mm.WindowSize() == win && mm.Count() == 0 && !mm.IsFull());
+            std::vector<double> hist;
+            for (std::size_t i = 0; i < stream.size(); ++i)
+            {
+                const double got = mm.Process(stream[i]);
+                hist.push_back(stream[i]);
+                if (hist.size() > win)
+                    hist.erase(hist.begin());
+                const double want = refMedian(hist);
+                CHECK(std::fabs(got - want) <= 1.0e-12 * (1.0 + std::fabs(want)));
+            }
+            CHECK(mm.IsFull() && mm.Count() == win);
+
+            // Reset() bit-exact equivalence to fresh instance
+            mm.Reset();
+            CHECK(mm.Count() == 0 && mm.CurrentMedian() == 0.0);
+            filters::MovingMedian<double, 63> fresh(win);
+            for (std::size_t i = 0; i < 128; ++i)
+                CHECK(mm.Process(stream[i]) == fresh.Process(stream[i]));
+        }
+
+        // 2. Impulse/spike rejection on a clean sine wave
+        {
+            filters::MovingMedian<float, 15> med(5);
+            for (int n = 0; n < 200; ++n)
+            {
+                float x = std::sin(2.0f * 3.14159265f * 2.0f * static_cast<float>(n) / 200.0f);
+                if (n == 50) x = 1.0e20f;
+                if (n == 100) x = -63.1f; // +36 dBFS spike
+                const float y = med.Process(x);
+                CHECK(std::isfinite(y) && std::fabs(y) <= 1.05f);
+            }
+        }
+
+        // 3. NaN and +-Inf immunity (must not poison window) + immediate recovery
+        {
+            const double nan = std::numeric_limits<double>::quiet_NaN();
+            const double inf = std::numeric_limits<double>::infinity();
+            filters::MovingMedian<double, 15> mm(5);
+            // Non-finite when empty -> 0
+            CHECK(mm.Process(nan) == 0.0 && mm.Count() == 0);
+            CHECK(mm.Process(inf) == 0.0 && mm.Count() == 0);
+            CHECK(mm.Process(-inf) == 0.0 && mm.Count() == 0);
+
+            const double clean[] = {1.0, 2.0, 3.0, 4.0, 5.0};
+            for (double v : clean)
+                (void)mm.Process(v);
+            CHECK(mm.CurrentMedian() == 3.0);
+            // Inject burst of NaN / +-Inf: window must remain unpoisoned at median 3.0
+            CHECK(mm.Process(nan) == 3.0);
+            CHECK(mm.Process(inf) == 3.0);
+            CHECK(mm.Process(-inf) == 3.0);
+            CHECK(mm.Process(nan) == 3.0);
+            // Next clean samples evict 1.0, 2.0 -> window {3,4,5,6,7} -> median 5.0
+            CHECK(mm.Process(6.0) == 4.0);
+            CHECK(mm.Process(7.0) == 5.0);
+        }
+
+        // 4. Overflow-safe even-window midpoint & in-place ProcessBlock (sizes 1, 64, 4096)
+        {
+            filters::MovingMedian<double, 4> mm(2);
+            const double big = std::numeric_limits<double>::max();
+            CHECK(mm.Process(big) == big);
+            const double mid = mm.Process(big);
+            CHECK(std::isfinite(mid) && mid == big);
+
+            mm.Prepare(3);
+            std::vector<double> b1(1, 0.5), b64(64), b4096(4096);
+            for (std::size_t i = 0; i < 64; ++i) b64[i] = static_cast<double>(i);
+            for (std::size_t i = 0; i < 4096; ++i) b4096[i] = std::sin(0.05 * static_cast<double>(i));
+            mm.ProcessBlock(b1.data(), b1.data(), b1.size());
+            mm.ProcessBlock(b64.data(), b64.data(), b64.size());
+            mm.ProcessBlock(b4096.data(), b4096.data(), b4096.size());
+            CHECK(std::isfinite(b1[0]) && std::isfinite(b64[63]) && std::isfinite(b4096[4095]));
         }
     }
 

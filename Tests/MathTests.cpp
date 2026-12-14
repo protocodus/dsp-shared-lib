@@ -4,6 +4,7 @@
 #include "Check.h"
 
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/ColoredNoise.h"
 #include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Math/ConstexprMath.h"
 #include "ProtocodusDSP/Math/CpuFeatures.h"
@@ -27,6 +28,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <vector>
 
 namespace m = protocodus::dsp::math;
 
@@ -3414,5 +3416,248 @@ int main()
     LfsrJumpChecks();
     PowAndBuiltinsAdversarial();
     SimdTranscendentals();
+    // Colored noise checks (PinkNoise, BrownNoise, VelvetNoise)
+    {
+        const auto fftRadix2 = [](std::vector<double>& re, std::vector<double>& im) {
+            const std::size_t n = re.size();
+            for (std::size_t i = 1, j = 0; i < n; ++i)
+            {
+                std::size_t bit = n >> 1;
+                for (; j & bit; bit >>= 1)
+                    j ^= bit;
+                j ^= bit;
+                if (i < j)
+                {
+                    std::swap(re[i], re[j]);
+                    std::swap(im[i], im[j]);
+                }
+            }
+            for (std::size_t len = 2; len <= n; len <<= 1)
+            {
+                const double ang = -2.0 * 3.14159265358979323846 / static_cast<double>(len);
+                const double wRe = std::cos(ang), wIm = std::sin(ang);
+                for (std::size_t i = 0; i < n; i += len)
+                {
+                    double curRe = 1.0, curIm = 0.0;
+                    for (std::size_t j = 0; j < len / 2; ++j)
+                    {
+                        const double ur = re[i + j], ui = im[i + j];
+                        const double vr = re[i + j + len / 2] * curRe - im[i + j + len / 2] * curIm;
+                        const double vi = re[i + j + len / 2] * curIm + im[i + j + len / 2] * curRe;
+                        re[i + j] = ur + vr;
+                        im[i + j] = ui + vi;
+                        re[i + j + len / 2] = ur - vr;
+                        im[i + j + len / 2] = ui - vi;
+                        const double nextRe = curRe * wRe - curIm * wIm;
+                        curIm = curRe * wIm + curIm * wRe;
+                        curRe = nextRe;
+                    }
+                }
+            }
+        };
+
+        const auto measureSlopeDbPerOct = [&](const std::vector<double>& x, double fs, double fLo, double fHi) {
+            constexpr std::size_t kN = 4096;
+            constexpr std::size_t kHop = 2048;
+            std::vector<double> psd(kN / 2 + 1, 0.0);
+            std::vector<double> win(kN);
+            for (std::size_t i = 0; i < kN; ++i)
+                win[i] = 0.5 * (1.0 - std::cos(2.0 * 3.14159265358979323846 * static_cast<double>(i) / static_cast<double>(kN - 1)));
+            std::vector<double> re(kN), im(kN);
+            int frames = 0;
+            for (std::size_t off = 0; off + kN <= x.size(); off += kHop)
+            {
+                for (std::size_t i = 0; i < kN; ++i)
+                {
+                    re[i] = x[off + i] * win[i];
+                    im[i] = 0.0;
+                }
+                fftRadix2(re, im);
+                for (std::size_t k = 1; k <= kN / 2; ++k)
+                    psd[k] += re[k] * re[k] + im[k] * im[k];
+                ++frames;
+            }
+            // Linear regression of 10*log10(psd) vs log2(f) over log-spaced bins
+            double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, sw = 0.0;
+            const std::size_t kMin = static_cast<std::size_t>(std::ceil(fLo * kN / fs));
+            const std::size_t kMax = static_cast<std::size_t>(std::floor(fHi * kN / fs));
+            for (std::size_t k = kMin; k <= kMax; ++k)
+            {
+                const double f = static_cast<double>(k) * fs / static_cast<double>(kN);
+                const double lx = std::log2(f);
+                const double ly = 10.0 * std::log10(psd[k] / static_cast<double>(frames) + 1.0e-30);
+                // Weight by 1/k so every octave carries equal regression weight
+                const double w = 1.0 / static_cast<double>(k);
+                sx += w * lx;
+                sy += w * ly;
+                sxx += w * lx * lx;
+                sxy += w * lx * ly;
+                sw += w;
+            }
+            return (sw * sxy - sx * sy) / (sw * sxx - sx * sx);
+        };
+
+        const double fs = 48000.0;
+        constexpr std::size_t kLen = 131072;
+        std::vector<double> buf(kLen);
+
+        // PinkNoise Accurate & Economy: -3 dB/oct slope and unit RMS
+        for (m::PinkMode mode : {m::PinkMode::Accurate, m::PinkMode::Economy})
+        {
+            m::PinkNoise pink(12345u, mode, m::NoisePrng::SplitMix64);
+            pink.SetMode(mode); // safe before Prepare
+            pink.Prepare(fs);
+            pink.ProcessBlock(buf.data(), kLen);
+            double sumSq = 0.0;
+            for (double v : buf)
+                sumSq += v * v;
+            const double rms = std::sqrt(sumSq / static_cast<double>(kLen));
+            const double slope = measureSlopeDbPerOct(buf, fs, 200.0, 10000.0);
+            std::printf("PinkNoise (%s): RMS %.3f, PSD slope %.2f dB/oct\n",
+                        mode == m::PinkMode::Accurate ? "Accurate" : "Economy", rms, slope);
+            CHECK(rms > 0.90 && rms < 1.10);
+            if (mode == m::PinkMode::Accurate)
+                CHECK(slope > -3.4 && slope < -2.6);
+            else
+                CHECK(slope > -3.8 && slope < -2.2);
+
+            // Reset bit-exactness
+            pink.Reset();
+            m::PinkNoise fresh(12345u, mode, m::NoisePrng::SplitMix64);
+            fresh.Prepare(fs);
+            for (int i = 0; i < 64; ++i)
+                CHECK(SameBits(pink.Next(), fresh.Next()));
+
+            // XorShift32 PRNG mode & NaN/Inf/1e20 recovery
+            pink.SeedXorShift32(0x13579bdfu);
+            double xsSq = 0.0;
+            for (int i = 0; i < 32768; ++i)
+            {
+                const double s = pink.Next();
+                CHECK(std::isfinite(s));
+                xsSq += s * s;
+            }
+            const double xsRms = std::sqrt(xsSq / 32768.0);
+            CHECK(xsRms > 0.88 && xsRms < 1.12);
+
+            const double nan = std::numeric_limits<double>::quiet_NaN();
+            const double inf = std::numeric_limits<double>::infinity();
+            CHECK(std::isfinite(pink.Process(nan)));
+            CHECK(std::isfinite(pink.Process(inf)));
+            CHECK(std::isfinite(pink.Process(-inf)));
+            CHECK(std::isfinite(pink.Process(1.0e20)));
+            for (int i = 0; i < 64; ++i)
+                CHECK(std::isfinite(pink.Next()));
+        }
+
+        // BrownNoise: -6 dB/oct slope, rate-invariant unit RMS across 8k..192k, low bleed Hz
+        {
+            m::BrownNoise brown(42u, 10.0);
+            brown.SetDcBleedHz(10.0); // before Prepare
+            brown.Prepare(fs);
+            brown.ProcessBlock(buf.data(), kLen);
+            const double slope = measureSlopeDbPerOct(buf, fs, 200.0, 8000.0);
+            double sumSq = 0.0;
+            for (double v : buf)
+                sumSq += v * v;
+            const double rms48 = std::sqrt(sumSq / static_cast<double>(kLen));
+            std::printf("BrownNoise (48k): RMS %.3f, PSD slope %.2f dB/oct\n", rms48, slope);
+            CHECK(slope > -6.5 && slope < -5.5);
+            CHECK(rms48 > 0.80 && rms48 < 1.25);
+
+            // Rate invariance at 8 kHz and 192 kHz + sub-5Hz bleed (0.5 Hz, no arbitrary 5 Hz clamp)
+            for (double rate : {8000.0, 192000.0})
+            {
+                m::BrownNoise br(99u, 20.0);
+                br.Prepare(rate);
+                // Warm up 5 time constants before measuring RMS
+                for (int i = 0; i < static_cast<int>(rate * 0.25); ++i)
+                    (void)br.Next();
+                const int nSamples = static_cast<int>(rate * 2.0);
+                double sq = 0.0;
+                for (int i = 0; i < nSamples; ++i)
+                {
+                    const double s = br.Next();
+                    CHECK(std::isfinite(s));
+                    sq += s * s;
+                }
+                const double rms = std::sqrt(sq / static_cast<double>(nSamples));
+                CHECK(rms > 0.80 && rms < 1.25);
+            }
+            m::BrownNoise lowBleed(7u, 0.5);
+            lowBleed.Prepare(48000.0);
+            CHECK(lowBleed.DcBleedHz() == 0.5 && lowBleed.Pole() > 0.9999 && lowBleed.Pole() < 1.0);
+            CHECK(std::isfinite(lowBleed.Gain()) && lowBleed.Gain() > 0.0);
+
+            // Reset parity + NaN/Inf/1e20 recovery + block sizes 1, 64, 4096
+            brown.Reset();
+            m::BrownNoise fresh(42u, 10.0);
+            fresh.Prepare(fs);
+            for (int i = 0; i < 64; ++i)
+                CHECK(SameBits(brown.Next(), fresh.Next()));
+            const double nan = std::numeric_limits<double>::quiet_NaN();
+            const double inf = std::numeric_limits<double>::infinity();
+            CHECK(std::isfinite(brown.Process(nan)));
+            CHECK(std::isfinite(brown.Process(inf)));
+            CHECK(std::isfinite(brown.Process(-inf)));
+            CHECK(std::isfinite(brown.Process(1.0e20)));
+            double b1[1] {}, b64[64] {}, b4096[4096] {};
+            brown.ProcessBlock(b1, 1);
+            brown.ProcessBlock(b64, 64);
+            brown.ProcessBlock(b4096, 4096);
+            CHECK(std::isfinite(b1[0]) && std::isfinite(b64[63]) && std::isfinite(b4096[4095]));
+        }
+
+        // VelvetNoise: exact impulse density (integer & fractional grid) & flat whiteness
+        {
+            for (double density : {2000.0, 2205.0})
+            {
+                m::VelvetNoise velvet(777u, density);
+                velvet.SetDensity(density); // before Prepare
+                velvet.Prepare(fs);
+                const std::size_t n2s = 96000;
+                std::vector<double> vbuf(n2s);
+                velvet.ProcessBlock(vbuf.data(), n2s);
+                int posCount = 0, negCount = 0;
+                for (double s : vbuf)
+                {
+                    CHECK(s == 0.0 || s == 1.0 || s == -1.0);
+                    if (s > 0.0) ++posCount;
+                    if (s < 0.0) ++negCount;
+                }
+                const int totalImpulses = posCount + negCount;
+                const int expectedImpulses = static_cast<int>(std::round(density * 2.0));
+                std::printf("VelvetNoise (%.0f imp/s): %d impulses (+%d/-%d, expected %d)\n",
+                            density, totalImpulses, posCount, negCount, expectedImpulses);
+                CHECK(std::abs(totalImpulses - expectedImpulses) <= 2);
+                CHECK(std::abs(posCount - negCount) < expectedImpulses / 10);
+
+                // Whiteness: PSD slope should be ~0 dB/oct
+                const double vSlope = measureSlopeDbPerOct(vbuf, fs, 200.0, 10000.0);
+                std::printf("VelvetNoise (%.0f imp/s): PSD slope %.2f dB/oct\n", density, vSlope);
+                CHECK(std::fabs(vSlope) < 0.6);
+
+                // Reset bit-exact parity
+                velvet.Reset();
+                m::VelvetNoise fresh(777u, density);
+                fresh.Prepare(fs);
+                for (int i = 0; i < 256; ++i)
+                    CHECK(SameBits(velvet.Next(), fresh.Next()));
+            }
+            // Edge densities (0, -5, NaN, > fs) and XorShift32 mode must stay UB-free
+            m::VelvetNoise edge(5u, 1000.0);
+            edge.Prepare(8000.0);
+            edge.SetDensity(0.0);
+            edge.SetDensity(-5.0);
+            edge.SetDensity(std::numeric_limits<double>::quiet_NaN());
+            edge.SetDensity(1.0e9);
+            edge.SeedXorShift32(0u);
+            for (int i = 0; i < 128; ++i)
+            {
+                const double s = edge.Next();
+                CHECK(s == 0.0 || s == 1.0 || s == -1.0);
+            }
+        }
+    }
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }
