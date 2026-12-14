@@ -1,6 +1,6 @@
 # Protocodus DSP Catalog (`v0.95.0`)
 
-Reference guide for choosing, placing, and integrating the 110 headers across 20 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 112 headers across 21 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -70,13 +70,15 @@ Reference guide for choosing, placing, and integrating the 110 headers across 20
 | Difference-form 1st/2nd-order Thiran maximally-flat fractional-delay allpass (`H(1) = 1`) | `Filters/Thiran.h` | `Thiran1<T>`, `Thiran2<T>`, `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, `Thiran2PhaseLag` |
 | Zero-delay topology-preserving SVF with core bands and multi-mode trapezoidal EQ sections (`float`, `double`, `Double2`, folded `TptSvfFoldedQuad`) safe for audio-rate sweeps | `Filters/TptStateVariable.h` | `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>`, `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>`, `TptSvfFoldedSection<T>`, `TptSvfFoldedQuad` |
 
-### Control, Envelopes & Oversampling (`protocodus::dsp::control`, `protocodus::dsp::envelopes`, `protocodus::dsp::oversampling`)
+### Control, Effects, Envelopes & Oversampling (`control`, `effects`, `envelopes`, `oversampling`)
 
 | When to choose | Header | Key symbols |
 |---|---|---|
 | Normalized `0..1` <-> physical unit mapping (`Linear`, `Log`, `Stepped`, `Sigmoid`) | `Control/ControlCurve.h` | `ControlCurve`, `ControlRange`, `Sigmoid`, `InverseSigmoid`, `FromNormalized`, `ToNormalized` |
 | Smooth stochastic drift, Ornstein-Uhlenbeck / leaky-integral modulators, unit-RMS 2-pole drift, physiological tremor, `Double2` wander, and $C^2$ cubic B-spline modulators | `Control/Drift.h` | `OuProcess`, `LeakyIntegral`, `UnitDrift2`, `PhysiologicalTremor`, `Wander`, `WanderPair`, `CubicSplineDriftT<Streams>`, `CubicSplineDrift` |
 | Exact RC capacitor ADSR (continuous retrigger, configurable headroom, finite silence floor, optional current-limited `tanh` attack) & analytical RC sample-and-hold trajectories | `Envelopes/AnalogAdsr.h` | `AnalogAdsr`, `AnalogAdsrCoefficients`, `LogSinh`, `AsinhExp`, `RcHoldTrajectory`, `RcHoldConfig`, `RcSampleHold` |
+| Generic N-stage two-phase clocked BBD shift register with `PolyBlep4` reconstruction, clock-tracking CTI pole, MOSFET transfer curve, & Thornber (1974) bucket noise | `Effects/BbdLine.h` | `BbdLine<Stages>`, `BbdBucketNoise`, `BbdAsymmetricTransfer`, `BbdLinearTransfer` |
+| Click-free stereo modulated delay (chorus/flanger), ping-pong dual-tap delay with slew-limited glide, & 16-bit companded delay RAM codec | `Effects/ModDelay.h` | `StereoModDelay`, `PingPongDelay`, `CompandedDelayRing`, `PackDelay16`, `UnpackDelay16` |
 | Limit the gain change per sample, including immediate reversals | `Control/Smoother.h` | `Slew(value, target, step)` advances a scalar. `ApplySlewedGain(channels, frames, gain, target, step)` updates gain before multiplying the planar channels. |
 | Parameter ramps, settling glides, 3-pole S-curves, triangular FIR smoothers, quintic eases, and pending crossfaders | `Control/Smoother.h` | `LinearRamp`, `LinearRampT<Sample>`, `OnePoleSmoother`, `SettlingGlide`, `BatchGlide`, `TriangularSmoother<MaxHalfLength>`, `QuinticStep`, `QuinticDerivative`, `QuinticGlide`, `PendingCrossfader<T>` |
 | 20 kHz bandwidth from 44.1 kHz with 31 host samples of delay at 2× and 4× | `Oversampling/LinearPhaseHalfband.h` | `Kaiser31::Decimator<4, math::Double2> filter` and `Kaiser31::Prepare(filter, factor)`. At 1× the caller handles alignment. |

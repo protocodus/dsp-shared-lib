@@ -1,0 +1,379 @@
+// ProtocodusDSP.Effects: independent mathematical verification for
+// Effects/BbdLine.h (BbdBucketNoise Thornber 1974 variance & autocorrelation,
+// BbdAsymmetricTransfer, BbdLine<N> exact delay, clock-tracking CTI bandwidth,
+// PolyBlep4 alias suppression, Retime) and Effects/ModDelay.h (PackDelay16/
+// UnpackDelay16 dynamic range & monotonicity, StereoModDelay, PingPongDelay).
+
+#include "Check.h"
+
+#include "ProtocodusDSP/Effects/BbdLine.h"
+#include "ProtocodusDSP/Effects/ModDelay.h"
+#include "ProtocodusDSP/Math/Random.h"
+
+#include <cmath>
+#include <cstdint>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <vector>
+
+using namespace protocodus::dsp;
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+void CheckAlignment()
+{
+    static_assert(alignof(effects::BbdBucketNoise::Coefficients) <= 8, "BbdBucketNoise alignment > 8");
+    static_assert(alignof(effects::BbdAsymmetricTransfer) <= 8, "BbdAsymmetricTransfer alignment > 8");
+    static_assert(alignof(effects::BbdLine<256>) <= 8, "BbdLine alignment > 8");
+    static_assert(alignof(effects::CompandedDelayRing<64, std::uint16_t>) <= 8, "CompandedDelayRing alignment > 8");
+    static_assert(alignof(effects::StereoModDelay<1024>) <= 8, "StereoModDelay alignment > 8");
+    static_assert(alignof(effects::PingPongDelay<1024, std::uint16_t>) <= 8, "PingPongDelay alignment > 8");
+}
+
+void CheckBbdBucketNoise()
+{
+    // Exact Thornber (1974) variance = 1 and lag-1 autocorrelation = -eta / 2.
+    for (double r : { 0.0, 0.4, 1.0 })
+    {
+        for (double c : { 0.5, 1.0 })
+        {
+            const auto coeffs = effects::BbdBucketNoise::Design(r, c);
+            const double expectedEta = (2.0 * r * c) / (1.0 + c * c);
+            CHECK(std::fabs(coeffs.eta - expectedEta) < 1.0e-14);
+
+            math::Random rngS(0x1111222233334444ull);
+            math::Random rngT(0x5555666677778888ull);
+            constexpr int kN = 60000;
+            double prevT = 0.0;
+            double prevX = 0.0;
+            double sumSq = 0.0;
+            double sumLag1 = 0.0;
+            for (int i = 0; i < kN; ++i)
+            {
+                const double s = rngS.Gaussian();
+                const double t = rngT.Gaussian();
+                const double x = effects::BbdBucketNoise::Step(s, t, prevT, coeffs);
+                prevT = t;
+                if (i >= 10)
+                {
+                    sumSq += x * x;
+                    sumLag1 += x * prevX;
+                }
+                prevX = x;
+            }
+            const double var = sumSq / (kN - 10);
+            const double lag1 = sumLag1 / (kN - 10);
+            CHECK(std::fabs(var - 1.0) < 0.04);
+            CHECK(std::fabs(lag1 - (-0.5 * expectedEta)) < 0.03);
+
+            // Normalize scales variance by 1 / (1 - eta * m).
+            auto normC = coeffs;
+            effects::BbdBucketNoise::Normalize(normC, 0.4);
+            const double expectedScale = 1.0 / std::sqrt(1.0 - expectedEta * 0.4);
+            CHECK(std::fabs(normC.aWeightedScale - expectedScale) < 1.0e-14);
+        }
+    }
+}
+
+void CheckBbdTransferAndLine()
+{
+    // 1. Pluggable static MOSFET transfer curve.
+    {
+        effects::BbdAsymmetricTransfer sym {};
+        effects::BbdAsymmetricTransfer asym { 1.1246614, 0.240, 0.300, 10.3 };
+        CHECK(sym(0.0) == 0.0 && asym(0.0) == 0.0);
+        // Unit tangent at origin.
+        CHECK(std::fabs(sym(1.0e-5) / 1.0e-5 - 1.0) < 1.0e-6);
+        CHECK(std::fabs(asym(1.0e-5) / 1.0e-5 - 1.0) < 1.0e-4);
+        // Strict monotonicity and +/-level rail asymptote.
+        double prevS = -10.0, prevA = -10.0;
+        for (int i = -100; i <= 100; ++i)
+        {
+            const double x = 0.05 * i;
+            const double ys = sym(x);
+            const double ya = asym(x);
+            CHECK(ys > prevS && ya > prevA);
+            prevS = ys;
+            prevA = ya;
+        }
+        CHECK(std::fabs(sym(1.0e6) - sym.level) < 1.0e-9);
+        CHECK(std::fabs(sym(-1.0e6) + sym.level) < 1.0e-9);
+        CHECK(std::fabs(asym(1.0e6) - asym.level) < 1.0e-9);
+        CHECK(std::fabs(asym(-1.0e6) + asym.level) < 1.0e-9);
+        // Odd symmetry vs asymmetric H2 breaking.
+        CHECK(std::fabs(sym(0.7) + sym(-0.7)) < 1.0e-14);
+        CHECK(std::fabs(asym(0.7) + asym(-0.7)) > 1.0e-3);
+    }
+
+    // 2. Exact centre delay of 256-stage BBD (128 pairs): delay = 128 / f_CP.
+    {
+        effects::BbdLine<256> bbd;
+        bbd.Reset();
+        const double fs = 48000.0;
+        const double fcp = 32000.0; // exact delay = 128 / 32000 = 4.0 ms = 192.0 samples
+        const double fTone = 250.0; // period = 192 samples -> exact 1.0 cycle delay!
+        const int settle = 600;
+        const int meas = 768; // 4 full cycles
+        double inRe = 0.0, inIm = 0.0, outRe = 0.0, outIm = 0.0;
+        for (int n = 0; n < settle + meas; ++n)
+        {
+            const double ph = 2.0 * kPi * fTone * n / fs;
+            const double x = std::sin(ph);
+            const double y = bbd.Process(x, fcp, fs, 0.0, true);
+            if (n >= settle)
+            {
+                inRe += x * std::cos(ph);
+                inIm += x * std::sin(ph);
+                outRe += y * std::cos(ph);
+                outIm += y * std::sin(ph);
+            }
+        }
+        const double inMag = std::hypot(inRe, inIm);
+        const double outMag = std::hypot(outRe, outIm);
+        // sinc(250/32000) ~= 0.9999 -> unity magnitude and exact 2*pi phase alignment!
+        CHECK(std::fabs(outMag / inMag - 1.0) < 0.01);
+        const double phaseDiff = std::atan2(outIm, outRe) - std::atan2(inIm, inRe);
+        CHECK(std::fabs(std::sin(phaseDiff)) < 0.02);
+    }
+
+    // 3. Clock-tracking aggregate CTI pole (MN3009 anchor: -3.00 dB at 0.3 * f_CP).
+    {
+        effects::BbdLine<256> bbd;
+        bbd.transferSmear = effects::BbdLine<256>::kMn3009TransferSmear;
+        const double fs = 160000.0;
+        const double fcp = 40000.0;
+        auto measureDb = [&](double freqHz) {
+            bbd.Reset();
+            const int settle = 2400;
+            const int meas = 3200; // exact integer cycles for 1 kHz & 12 kHz at 160 kHz
+            double re = 0.0, im = 0.0;
+            for (int n = 0; n < settle + meas; ++n)
+            {
+                const double ph = 2.0 * kPi * freqHz * n / fs;
+                const double y = bbd.Process(std::sin(ph), fcp, fs, 0.0, true);
+                if (n >= settle)
+                {
+                    re += y * std::cos(ph);
+                    im += y * std::sin(ph);
+                }
+            }
+            return 20.0 * std::log10(std::fmax(1.0e-12, std::hypot(re, im) / (0.5 * meas)));
+        };
+        const double db1k = measureDb(1000.0);
+        const double db12k = measureDb(12000.0);
+        CHECK(std::fabs((db12k - db1k) - (-2.972)) < 0.15);
+    }
+
+    // 4. PolyBlep4 suppresses out-of-band staircase clock aliasing vs raw ZOH held output.
+    {
+        effects::BbdLine<256> bbdRaw, bbdBlep;
+        bbdRaw.Reset();
+        bbdBlep.Reset();
+        const double fs = 48000.0;
+        const double fcp = 31337.0; // incommensurate clock
+        const double fTone = 3000.0;
+        constexpr int kSettle = 1024;
+        constexpr int kN = 1024;
+        double errRawSq = 0.0, errBlepSq = 0.0;
+        // Measure energy at the folded host-rate alias of the staircase image (fcp - fTone = 28337 -> folds to 19663 Hz).
+        const double fAlias = fs - (fcp - fTone);
+        double rawRe = 0.0, rawIm = 0.0, blepRe = 0.0, blepIm = 0.0;
+        for (int n = 0; n < kSettle + kN; ++n)
+        {
+            const double x = std::sin(2.0 * kPi * fTone * n / fs);
+            const double yRaw = bbdRaw.Process(x, fcp, fs, 0.0, false);
+            const double yBlep = bbdBlep.Process(x, fcp, fs, 0.0, true);
+            if (n >= kSettle)
+            {
+                const double w = 2.0 * kPi * fAlias * n / fs;
+                rawRe += yRaw * std::cos(w);
+                rawIm += yRaw * std::sin(w);
+                blepRe += yBlep * std::cos(w);
+                blepIm += yBlep * std::sin(w);
+                errRawSq += yRaw * yRaw;
+                errBlepSq += yBlep * yBlep;
+            }
+        }
+        const double aliasRaw = std::hypot(rawRe, rawIm);
+        const double aliasBlep = std::hypot(blepRe, blepIm);
+        CHECK(errRawSq > 100.0 && errBlepSq > 100.0);
+        CHECK(aliasBlep < 0.25 * aliasRaw);
+    }
+
+    // 5. Bucket noise repeatability after Reset(seed) + Retime preserves charge.
+    {
+        effects::BbdLine<64> a, b;
+        a.bucketNoise = effects::BbdBucketNoise::Design(0.7, 0.85);
+        b.bucketNoise = a.bucketNoise;
+        a.Reset(0xCAFEBABEu);
+        b.Reset(0xCAFEBABEu);
+        effects::BbdAsymmetricTransfer xfer { 1.1246614, 0.24, 0.30, 10.3 };
+        double maxDiff = 0.0;
+        for (int n = 0; n < 256; ++n)
+        {
+            const double x = 0.3 * std::sin(0.17 * n);
+            const double ya = a.Process(x, 30000.0, 48000.0, 1.0e-3, true, xfer);
+            const double yb = b.Process(x, 30000.0, 48000.0, 1.0e-3, true, xfer);
+            maxDiff = std::fmax(maxDiff, std::fabs(ya - yb));
+        }
+        CHECK(maxDiff == 0.0);
+        a.Retime();
+        CHECK(std::isfinite(a.Process(0.1, 30000.0, 96000.0, 1.0e-3, true, xfer)));
+    }
+}
+
+void CheckPackDelay16AndModDelay()
+{
+    // 1. PackDelay16 / UnpackDelay16: exact zero, monotonicity, small-signal & full-scale SNR.
+    CHECK(effects::PackDelay16(0) == 0u);
+    CHECK(effects::UnpackDelay16(0u) == 0);
+    std::int32_t prevUnpacked = std::numeric_limits<std::int32_t>::min();
+    double maxSmallErr = 0.0;
+    double maxFullErr = 0.0;
+    for (std::int32_t v = effects::kDelayQ23Min; v <= effects::kDelayQ23Max; v += 1023)
+    {
+        const std::uint16_t packed = effects::PackDelay16(v);
+        const std::int32_t unpacked = effects::UnpackDelay16(packed);
+        CHECK(unpacked >= prevUnpacked);
+        prevUnpacked = unpacked;
+        const double err = std::fabs(static_cast<double>(unpacked - v)) / static_cast<double>(effects::kDelayQ23One);
+        if (std::abs(v) < 131072)
+            maxSmallErr = std::fmax(maxSmallErr, err);
+        maxFullErr = std::fmax(maxFullErr, err);
+    }
+    CHECK(maxSmallErr <= 16.0 / static_cast<double>(effects::kDelayQ23One));  // <= 2^-19
+    CHECK(maxFullErr <= 1024.0 / static_cast<double>(effects::kDelayQ23One)); // <= 2^-13
+
+    // 2. StereoModDelay (both float and 16-bit companded storage): anti-phase stereo decorrelation,
+    //    click-free fade reset, and AdvanceIdlePhase equivalence.
+    {
+        auto modF = std::make_unique<effects::StereoModDelay<4096, float>>();
+        auto mod16 = std::make_unique<effects::StereoModDelay<4096, std::uint16_t>>();
+        modF->Prepare(48000.0);
+        mod16->Prepare(48000.0);
+        effects::StereoModDelay<4096, float>::Settings sF {};
+        sF.baseDelayMs = 8.0;
+        sF.modDepthMs = 4.0;
+        sF.rateHz = 1.2;
+        sF.feedback = 0.35;
+        sF.level = 0.8;
+        modF->Configure(sF);
+        modF->Snap();
+
+        effects::StereoModDelay<4096, std::uint16_t>::Settings s16 {};
+        s16.baseDelayMs = 8.0;
+        s16.modDepthMs = 4.0;
+        s16.rateHz = 1.2;
+        s16.feedback = 0.35;
+        s16.level = 0.8;
+        mod16->Configure(s16);
+        mod16->Snap();
+
+        double stereoDiffSq = 0.0;
+        double codecDiffSq = 0.0;
+        double sigSq = 0.0;
+        for (int n = 0; n < 4096; ++n)
+        {
+            const double x = 0.5 * std::sin(2.0 * kPi * 440.0 * n / 48000.0);
+            const math::Double2 yF = modF->ProcessWet(math::Double2::Splat(x));
+            const math::Double2 y16 = mod16->ProcessWet(math::Double2::Splat(x));
+            CHECK(std::isfinite(yF[0]) && std::isfinite(yF[1]));
+            CHECK(std::isfinite(y16[0]) && std::isfinite(y16[1]));
+            if (n >= 1024)
+            {
+                const double dLR = yF[0] - yF[1];
+                stereoDiffSq += dLR * dLR;
+                const double dc0 = yF[0] - y16[0];
+                const double dc1 = yF[1] - y16[1];
+                codecDiffSq += dc0 * dc0 + dc1 * dc1;
+                sigSq += yF[0] * yF[0] + yF[1] * yF[1];
+            }
+        }
+        CHECK(stereoDiffSq > 1.0);                  // genuine stereo width from anti-phase LFO
+        CHECK(codecDiffSq / sigSq < 1.0e-5);        // > 50 dB fidelity on 16-bit companded RAM
+
+        // Click-free mode-switch fade reset on a steady 300 Hz tone (natural slope ~0.025/sample;
+        // an un-faded buffer clear would jump by >0.35).
+        double prevL = 0.0;
+        for (int n = 0; n < 1024; ++n)
+        {
+            const double x = 0.3 * std::sin(2.0 * kPi * 300.0 * n / 48000.0);
+            prevL = modF->ProcessWet(math::Double2::Splat(x))[0];
+        }
+        sF.baseDelayMs = 15.0;
+        modF->Configure(sF, true);
+        double maxJump = 0.0;
+        for (int n = 1024; n < 2048; ++n)
+        {
+            const double x = 0.3 * std::sin(2.0 * kPi * 300.0 * n / 48000.0);
+            const math::Double2 y = modF->ProcessWet(math::Double2::Splat(x));
+            maxJump = std::fmax(maxJump, std::fabs(y[0] - prevL));
+            prevL = y[0];
+        }
+        CHECK(maxJump < 0.06);
+    }
+
+    // 3. PingPongDelay: exact half-tap / full-tap echo timing, routing modes, and slew-limited glide.
+    {
+        auto pp = std::make_unique<effects::PingPongDelay<8192, std::uint16_t>>();
+        pp->Prepare(48000.0);
+        // Delay = 1000 samples (half tap = 500 samples).
+        pp->Configure(effects::PingPongDelay<8192, std::uint16_t>::Routing::PingPongLR,
+                      1000.0 / 48000.0, 0.5, 1.0, 18000.0);
+        pp->Snap();
+
+        int peakL = -1, peakR = -1;
+        double maxL = 0.0, maxR = 0.0;
+        for (int n = 0; n < 1500; ++n)
+        {
+            const math::Double2 in = (n == 0) ? math::Double2::Splat(0.8) : math::Double2::Splat(0.0);
+            const math::Double2 y = pp->ProcessWet(in);
+            if (y[0] > maxL) { maxL = y[0]; peakL = n; }
+            if (y[1] > maxR) { maxR = y[1]; peakR = n; }
+        }
+        // PingPongLR: Left receives half-tap (~500 samples), Right receives full-tap (~1000 samples).
+        CHECK(peakL >= 499 && peakL <= 503);
+        CHECK(peakR >= 999 && peakR <= 1003);
+
+        // Mono routing yields identical L == R at full tap.
+        pp->Reset();
+        pp->Configure(effects::PingPongDelay<8192, std::uint16_t>::Routing::Mono,
+                      600.0 / 48000.0, 0.0, 1.0, 18000.0);
+        pp->Snap();
+        double maxMonoDiff = 0.0;
+        for (int n = 0; n < 800; ++n)
+        {
+            const math::Double2 in = (n == 0) ? math::Double2::Splat(0.7) : math::Double2::Splat(0.0);
+            const math::Double2 y = pp->ProcessWet(in);
+            maxMonoDiff = std::fmax(maxMonoDiff, std::fabs(y[0] - y[1]));
+        }
+        CHECK(maxMonoDiff == 0.0);
+
+        // Slew-limited delay glide never steps more than 0.5 samples/sample.
+        pp->Configure(effects::PingPongDelay<8192, std::uint16_t>::Routing::Mono,
+                      3000.0 / 48000.0, 0.0, 1.0, 18000.0);
+        double prevDelay = pp->CurrentDelaySamples();
+        for (int n = 0; n < 200; ++n)
+        {
+            (void)pp->ProcessWet(math::Double2::Splat(0.0));
+            const double curDelay = pp->CurrentDelaySamples();
+            CHECK(std::fabs(curDelay - prevDelay) <= 0.5 + 1.0e-12);
+            prevDelay = curDelay;
+        }
+        CHECK(prevDelay > 650.0);
+    }
+}
+
+} // namespace
+
+int main()
+{
+    CheckAlignment();
+    CheckBbdBucketNoise();
+    CheckBbdTransferAndLine();
+    CheckPackDelay16AndModDelay();
+    return protocodus::dsp::testing::Finish("ProtocodusDSP.Effects");
+}
