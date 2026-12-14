@@ -6,12 +6,18 @@
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Spectral/Fft.h"
+#include "ProtocodusDSP/Spectral/MinPhaseCepstrum.h"
 #include "ProtocodusDSP/Spectral/PartitionedConvolver.h"
+#include "ProtocodusDSP/Spectral/PrefixAverage.h"
+#include "ProtocodusDSP/Spectral/RealFft4.h"
+#include "ProtocodusDSP/Spectral/StereoWola.h"
 
 #include <array>
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <cstdio>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -430,6 +436,459 @@ void PartitionedConvolverMatchesDirectConvolution(double tolerance)
     }
 }
 
+void RealFft4MatchesScalarRealFft128()
+{
+    static_assert(alignof(spectral::RealFft4) <= 8);
+    static_assert(alignof(spectral::RealFft4::Spectrum) <= 8);
+
+    spectral::RealFft4 fft4;
+    auto scalarFft = std::make_unique<RealFft<float, 128>>();
+
+    std::array<math::Float4, 128> x{};
+    std::array<std::array<float, 128>, 4> scalarIn{};
+    for (std::size_t n = 0; n < 128; ++n)
+    {
+        const double t = static_cast<double>(n);
+        const float v0 = static_cast<float>(0.6 * std::sin(0.21 * t) + 0.3 * std::cos(0.73 * t));
+        const float v1 = static_cast<float>(-0.4 * std::cos(0.37 * t) + 0.5 * std::sin(1.11 * t));
+        const float v2 = static_cast<float>((n < 32 ? 0.8 : -0.2) * std::sin(0.55 * t));
+        const float v3 = static_cast<float>(0.25 * std::cos(0.13 * t) - 0.65 * std::sin(0.91 * t));
+        x[n] = math::Float4::Of(v0, v1, v2, v3);
+        scalarIn[0][n] = v0;
+        scalarIn[1][n] = v1;
+        scalarIn[2][n] = v2;
+        scalarIn[3][n] = v3;
+    }
+
+    std::array<spectral::RealFft4::Spectrum, 4> spec4{};
+    fft4.Forward(x.data(), spec4.data());
+
+    for (std::size_t l = 0; l < 4; ++l)
+    {
+        std::array<float, 65> sRe{};
+        std::array<float, 65> sIm{};
+        scalarFft->Forward(scalarIn[l].data(), sRe.data(), sIm.data());
+        for (std::size_t k = 0; k < 65; ++k)
+        {
+            const float gotRe = spec4[l].re[k >> 2][static_cast<int>(k & 3u)];
+            const float gotIm = spec4[l].im[k >> 2][static_cast<int>(k & 3u)];
+            CHECK(std::fabs(gotRe - sRe[k]) < 5.0e-5f);
+            CHECK(std::fabs(gotIm - sIm[k]) < 5.0e-5f);
+        }
+        // Trailing 3 unused lanes past Nyquist bin 64 stay identically zero.
+        for (int lane = 1; lane < 4; ++lane)
+        {
+            CHECK(spec4[l].re[spectral::RealFft4::kVectors - 1][lane] == 0.0f);
+            CHECK(spec4[l].im[spectral::RealFft4::kVectors - 1][lane] == 0.0f);
+        }
+    }
+
+    // Round-trip inverse recovers input within float tolerance.
+    std::array<math::Float4, 128> roundTrip{};
+    fft4.Inverse(spec4.data(), roundTrip.data());
+    for (std::size_t n = 0; n < 128; ++n)
+    {
+        for (int l = 0; l < 4; ++l)
+            CHECK(std::fabs(roundTrip[n][l] - x[n][l]) < 5.0e-5f);
+    }
+
+    // 64-sample linear convolution via MultiplyAccumulate matches direct convolution.
+    std::array<math::Float4, 128> sig{};
+    std::array<math::Float4, 128> ir{};
+    for (std::size_t n = 0; n < 64; ++n)
+    {
+        const double t = static_cast<double>(n);
+        sig[n] = math::Float4::Of(
+            static_cast<float>(0.5 * std::sin(0.19 * t)),
+            static_cast<float>(0.4 * std::cos(0.31 * t)),
+            static_cast<float>(0.6 * std::sin(0.47 * t)),
+            static_cast<float>(-0.3 * std::cos(0.23 * t)));
+        ir[n] = math::Float4::Of(
+            static_cast<float>(std::exp(-0.08 * t)),
+            static_cast<float>(std::exp(-0.10 * t) * std::cos(0.2 * t)),
+            static_cast<float>(n == 5 ? 1.0 : 0.0),
+            static_cast<float>(std::exp(-0.06 * t) * std::sin(0.3 * t)));
+    }
+    std::array<spectral::RealFft4::Spectrum, 4> sSig{}, sIr{}, sAcc{};
+    fft4.Forward(sig.data(), sSig.data());
+    fft4.Forward(ir.data(), sIr.data());
+    for (std::size_t l = 0; l < 4; ++l)
+        spectral::RealFft4::MultiplyAccumulate(sSig[l], sIr[l], sAcc[l]);
+    std::array<math::Float4, 128> convOut{};
+    fft4.Inverse(sAcc.data(), convOut.data());
+
+    for (std::size_t n = 0; n < 128; ++n)
+    {
+        for (int l = 0; l < 4; ++l)
+        {
+            double direct = 0.0;
+            for (std::size_t m = 0; m < 64 && m <= n; ++m)
+                if (n - m < 64)
+                    direct += static_cast<double>(sig[n - m][l]) * static_cast<double>(ir[m][l]);
+            CHECK(std::fabs(static_cast<double>(convOut[n][l]) - direct) < 1.0e-4);
+        }
+    }
+}
+
+void PrefixAverageAndFlatnessMatchDirectReference()
+{
+    static_assert(alignof(spectral::LogFrequencyAveragePlan<257>) <= 8);
+
+    // Glasberg & Moore (1990) ERB reference values.
+    CHECK(std::fabs(spectral::ErbBandwidthHz(0.0) - 24.7) < 1.0e-12);
+    CHECK(std::fabs(spectral::ErbBandwidthHz(1000.0) - 132.639) < 1.0e-9);
+    CHECK(std::fabs(spectral::ErbBandwidthHz(4000.0) - 456.456) < 1.0e-9);
+
+    // Variable-width uniform box mean vs O(N^2) direct summation.
+    constexpr std::size_t kN = 129;
+    std::array<double, kN> src{};
+    std::array<int, kN> lo{}, hi{};
+    for (std::size_t k = 0; k < kN; ++k)
+    {
+        src[k] = 1.5 + std::sin(0.17 * static_cast<double>(k)) + 0.02 * static_cast<double>(k);
+        const int hw = 1 + static_cast<int>(k / 12);
+        lo[k] = static_cast<int>(k) > hw ? static_cast<int>(k) - hw : 0;
+        hi[k] = (static_cast<int>(k) + hw + 1 < static_cast<int>(kN))
+                    ? (static_cast<int>(k) + hw + 1)
+                    : static_cast<int>(kN);
+    }
+    std::array<double, kN> boxOut{};
+    std::array<double, kN + 1> prefix{};
+    spectral::UniformBoxAverage(src.data(), boxOut.data(), prefix.data(), kN, lo.data(), hi.data());
+    for (std::size_t k = 0; k < kN; ++k)
+    {
+        double direct = 0.0;
+        for (int j = lo[k]; j < hi[k]; ++j)
+            direct += src[static_cast<std::size_t>(j)];
+        direct /= static_cast<double>(hi[k] - lo[k]);
+        CHECK(std::fabs(boxOut[k] - direct) < 1.0e-12);
+    }
+
+    // LogFrequencyAveragePlan: constant-input invariance + stereo Double2 parity + direct check.
+    auto plan = std::make_unique<spectral::LogFrequencyAveragePlan<257>>();
+    plan->Prepare(kN, 48000.0, 256, 0.5, 1.5, 32.0, 0.2);
+    CHECK(!plan->IsIdentity());
+
+    std::array<double, kN> constIn{};
+    constIn.fill(3.25);
+    std::array<double, kN> constOut{};
+    std::array<double, kN + 1> cum{};
+    plan->Evaluate(constIn.data(), constOut.data(), cum.data(), false);
+    for (std::size_t k = 0; k < kN; ++k)
+        CHECK(std::fabs(constOut[k] - 3.25) < 1.0e-11);
+
+    // Stereo Double2 path matches two independent scalar evaluations bit-for-bit/within 1e-13.
+    std::array<double, kN> srcR{};
+    std::array<math::Double2, kN> pairIn{}, pairOut{};
+    std::array<math::Double2, kN + 1> pairCum{};
+    for (std::size_t k = 0; k < kN; ++k)
+    {
+        srcR[k] = 2.0 + std::cos(0.29 * static_cast<double>(k));
+        pairIn[k] = math::Double2::Of(src[k], srcR[k]);
+    }
+    std::array<double, kN> scalarOutL{}, scalarOutR{};
+    plan->Evaluate(src.data(), scalarOutL.data(), cum.data(), false);
+    plan->Evaluate(srcR.data(), scalarOutR.data(), cum.data(), false);
+    plan->BuildWeightedPrefixPair(pairIn.data(), pairCum.data());
+    plan->EvaluateFromPrefixPair(pairCum.data(), pairIn.data(), pairOut.data(), false);
+    for (std::size_t k = 0; k < kN; ++k)
+    {
+        CHECK(std::fabs(pairOut[k][0] - scalarOutL[k]) < 1.0e-12);
+        CHECK(std::fabs(pairOut[k][1] - scalarOutR[k]) < 1.0e-12);
+    }
+
+    // Spectral flatness: white spectrum == 1.0, tonal spike << 0.05, arbitrary matches direct O(N^2).
+    std::array<double, kN> flatPow{}, tonalPow{}, mixedPow{};
+    flatPow.fill(2.5);
+    tonalPow.fill(1.0e-6);
+    tonalPow[40] = 100.0;
+    for (std::size_t k = 0; k < kN; ++k)
+        mixedPow[k] = 0.01 + std::pow(1.0 + std::sin(0.23 * static_cast<double>(k)), 4.0);
+
+    std::array<double, kN + 1> aPre{}, lPre{};
+    spectral::BuildFlatnessPrefixes(flatPow.data(), aPre.data(), lPre.data(), kN);
+    CHECK(std::fabs(spectral::EvaluateSpectralFlatness(aPre.data(), lPre.data(), 10, 60) - 1.0) < 1.0e-12);
+
+    spectral::BuildFlatnessPrefixes(tonalPow.data(), aPre.data(), lPre.data(), kN);
+    CHECK(spectral::EvaluateSpectralFlatness(aPre.data(), lPre.data(), 20, 60) < 0.01);
+
+    spectral::BuildFlatnessPrefixes(mixedPow.data(), aPre.data(), lPre.data(), kN);
+    for (std::size_t a : { std::size_t(1), std::size_t(15), std::size_t(50) })
+    {
+        const std::size_t b = a + 35;
+        const double got = spectral::EvaluateSpectralFlatness(aPre.data(), lPre.data(), a, b);
+        double sumA = 0.0, sumLn = 0.0;
+        for (std::size_t j = a; j < b; ++j)
+        {
+            const double v = mixedPow[j] + 1.0e-24;
+            sumA += v;
+            sumLn += std::log(v);
+        }
+        const double span = static_cast<double>(b - a);
+        const double want = std::exp(sumLn / span) / (sumA / span + 1.0e-24);
+        CHECK(std::fabs(got - want) < 1.0e-10);
+    }
+
+    // Stereo flatness matches scalar channels.
+    std::array<math::Double2, kN> powPair{};
+    for (std::size_t k = 0; k < kN; ++k)
+        powPair[k] = math::Double2::Of(flatPow[k], tonalPow[k]);
+    std::array<math::Double2, kN + 1> aPair{}, lPair{};
+    spectral::BuildFlatnessPrefixesPair(powPair.data(), aPair.data(), lPair.data(), kN);
+    const math::Double2 fl2 = spectral::EvaluateSpectralFlatnessPair(aPair.data(), lPair.data(), 20, 60);
+    CHECK(std::fabs(fl2[0] - 1.0) < 1.0e-12);
+    CHECK(fl2[1] < 0.01);
+}
+
+void MinPhaseCepstrumMatchesMagnitudeAndBeatsLinearPhaseGroupDelay()
+{
+    constexpr std::size_t kN = 512;
+    constexpr std::size_t kBins = kN / 2 + 1;
+    static_assert(alignof(spectral::MinPhaseCepstrum<kN>) <= 8);
+
+    auto fft = std::make_unique<RealPairFft<kN>>();
+    fft->Prepare(kN);
+    auto cep = std::make_unique<spectral::MinPhaseCepstrum<kN>>();
+    cep->Prepare(kN, 384, 32);
+
+    // Channel 0: smooth resonant notch (-12 dB around bin 64).
+    // Channel 1: smooth high-frequency rolloff shelf (-10 dB above bin 128).
+    std::array<double, kBins> mag0{}, mag1{};
+    for (std::size_t k = 0; k < kBins; ++k)
+    {
+        const double d = (static_cast<double>(k) - 64.0) / 14.0;
+        const double notchDb = -12.0 * std::exp(-0.5 * d * d);
+        mag0[k] = std::pow(10.0, notchDb / 20.0);
+
+        const double x = static_cast<double>(k) / static_cast<double>(kBins - 1);
+        const double shelfDb = -10.0 / (1.0 + std::exp(-10.0 * (x - 0.5)));
+        mag1[k] = std::pow(10.0, shelfDb / 20.0);
+    }
+
+    // 1. Untruncated minimum-phase matches exact target magnitude to < 1e-12.
+    std::array<double, kBins> h0Re{}, h0Im{}, h1Re{}, h1Im{};
+    std::array<double, kN> ir0{}, ir1{};
+    cep->SynthesizeStereo(*fft, mag0.data(), mag1.data(),
+                          h0Re.data(), h0Im.data(), h1Re.data(), h1Im.data(),
+                          false, ir0.data(), ir1.data());
+    for (std::size_t k = 0; k < kBins; ++k)
+    {
+        const double got0 = std::hypot(h0Re[k], h0Im[k]);
+        const double got1 = std::hypot(h1Re[k], h1Im[k]);
+        CHECK(std::fabs(got0 - mag0[k]) < 1.0e-12);
+        CHECK(std::fabs(got1 - mag1[k]) < 1.0e-12);
+    }
+
+    // 2. Truncated causal FIR: strictly zero for m >= 384, magnitude closely matches target.
+    cep->SynthesizeStereo(*fft, mag0.data(), mag1.data(),
+                          h0Re.data(), h0Im.data(), h1Re.data(), h1Im.data(),
+                          true, ir0.data(), ir1.data());
+    for (std::size_t m = 384; m < kN; ++m)
+    {
+        CHECK(ir0[m] == 0.0);
+        CHECK(ir1[m] == 0.0);
+    }
+    double maxErrDb0 = 0.0;
+    double maxErrDb1 = 0.0;
+    for (std::size_t k = 0; k < kBins; ++k)
+    {
+        const double got0 = std::hypot(h0Re[k], h0Im[k]);
+        const double got1 = std::hypot(h1Re[k], h1Im[k]);
+        maxErrDb0 = std::fmax(maxErrDb0, std::fabs(20.0 * std::log10(got0 / mag0[k])));
+        maxErrDb1 = std::fmax(maxErrDb1, std::fabs(20.0 * std::log10(got1 / mag1[k])));
+    }
+    CHECK(maxErrDb0 < 0.25);
+    CHECK(maxErrDb1 < 0.25);
+
+    // 3. Minimum-phase energy centroid is dramatically earlier than linear phase (centered at N/2 = 256).
+    auto energyCentroid = [](const std::array<double, kN>& ir) {
+        double num = 0.0, den = 0.0;
+        for (std::size_t n = 0; n < kN; ++n)
+        {
+            const double e = ir[n] * ir[n];
+            num += static_cast<double>(n) * e;
+            den += e;
+        }
+        return num / den;
+    };
+    const double minCentroid0 = energyCentroid(ir0);
+    const double minCentroid1 = energyCentroid(ir1);
+    CHECK(minCentroid0 < 15.0);
+    CHECK(minCentroid1 < 10.0);
+
+    // Compare against linear-phase FIR of exact same magnitude (shifted to N/2 = 256).
+    std::array<double, kBins> lpRe{}, lpIm{}, dummyRe{}, dummyIm{};
+    for (std::size_t k = 0; k < kBins; ++k)
+    {
+        const double sign = (k & 1u) ? -1.0 : 1.0; // exp(-j * pi * k) = N/2 sample delay
+        lpRe[k] = mag0[k] * sign;
+        lpIm[k] = 0.0;
+        dummyRe[k] = 1.0;
+        dummyIm[k] = 0.0;
+    }
+    std::array<double, kN> lpIr{}, dummyIr{};
+    fft->InversePair(lpRe.data(), lpIm.data(), dummyRe.data(), dummyIm.data(), lpIr.data(), dummyIr.data());
+    const double linCentroid = energyCentroid(lpIr);
+    CHECK(linCentroid > 240.0);
+    CHECK(minCentroid0 * 15.0 < linCentroid);
+
+    // 4. NaN / zero target magnitude sanitization remains finite.
+    std::array<double, kBins> hostile{};
+    hostile.fill(0.0);
+    hostile[10] = std::numeric_limits<double>::quiet_NaN();
+    cep->SynthesizeMono(*fft, hostile.data(), h0Re.data(), h0Im.data(), true, ir0.data());
+    for (std::size_t k = 0; k < kBins; ++k)
+        CHECK(std::isfinite(h0Re[k]) && std::isfinite(h0Im[k]));
+}
+
+void StereoWolaColaUnityPreEchoAndO1Reset()
+{
+    constexpr std::size_t kMaxN = 512;
+    static_assert(alignof(spectral::StereoWola<kMaxN>) <= 8);
+    auto wola = std::make_unique<spectral::StereoWola<kMaxN>>();
+
+    // 1. Exact COLA unity reconstruction across 2x, 4x, and 8x overlap (both unity fast path and full FFT/IFFT).
+    for (std::size_t overlap : { std::size_t(2), std::size_t(4), std::size_t(8) })
+    {
+        constexpr std::size_t kN = 256;
+        wola->Prepare(kN, overlap);
+        CHECK(wola->FftSize() == kN);
+        CHECK(wola->OverlapFactor() == overlap);
+        CHECK(wola->HopSize() == kN / overlap);
+        CHECK(wola->LatencySamples() == kN);
+
+        constexpr std::size_t kLen = 1600;
+        std::vector<math::Double2> in(kLen);
+        for (std::size_t n = 0; n < kLen; ++n)
+        {
+            const double t = static_cast<double>(n);
+            in[n] = math::Double2::Of(
+                0.5 * std::sin(0.11 * t) + 0.3 * std::cos(0.43 * t),
+                -0.4 * std::cos(0.19 * t) + 0.35 * std::sin(0.67 * t));
+        }
+
+        // Full FFT -> IFFT identity across irregular chunks.
+        std::vector<math::Double2> outFft(kLen + kN);
+        const std::array<std::size_t, 5> chunks{ 1, 7, 31, 64, 137 };
+        std::size_t cursor = 0;
+        std::size_t cIdx = 0;
+        while (cursor < kLen + kN)
+        {
+            const std::size_t take = std::min(chunks[cIdx % chunks.size()], (kLen + kN) - cursor);
+            std::vector<math::Double2> blkIn(take, math::Double2::Splat(0.0));
+            for (std::size_t i = 0; i < take; ++i)
+                if (cursor + i < kLen)
+                    blkIn[i] = in[cursor + i];
+            wola->ProcessBlock(blkIn.data(), outFft.data() + cursor, take,
+                               [](spectral::StereoWola<kMaxN>::HopFrame&) noexcept {});
+            cursor += take;
+            ++cIdx;
+        }
+        double maxErrFft = 0.0;
+        for (std::size_t n = 0; n < kLen; ++n)
+        {
+            maxErrFft = std::fmax(maxErrFft, std::fabs(outFft[n + kN][0] - in[n][0]));
+            maxErrFft = std::fmax(maxErrFft, std::fabs(outFft[n + kN][1] - in[n][1]));
+        }
+        CHECK(maxErrFft < 1.0e-12);
+
+        // Unity fast path (zero IFFT).
+        wola->Reset();
+        std::vector<math::Double2> outUnity(kLen + kN);
+        std::vector<math::Double2> padded(kLen + kN, math::Double2::Splat(0.0));
+        for (std::size_t n = 0; n < kLen; ++n)
+            padded[n] = in[n];
+        wola->ProcessBlockUnity(padded.data(), outUnity.data(), padded.size());
+        double maxErrUnity = 0.0;
+        for (std::size_t n = 0; n < kLen; ++n)
+        {
+            maxErrUnity = std::fmax(maxErrUnity, std::fabs(outUnity[n + kN][0] - in[n][0]));
+            maxErrUnity = std::fmax(maxErrUnity, std::fabs(outUnity[n + kN][1] - in[n][1]));
+        }
+        CHECK(maxErrUnity < 1.0e-12);
+    }
+
+    // 2. O(1) Reset() leaves zero stale leakage on immediate silence.
+    wola->Prepare(256, 8);
+    std::vector<math::Double2> loud(600, math::Double2::Of(0.9, -0.7));
+    std::vector<math::Double2> tmp(600);
+    wola->ProcessBlockUnity(loud.data(), tmp.data(), loud.size());
+    wola->Reset();
+    std::vector<math::Double2> zeros(600, math::Double2::Splat(0.0));
+    std::vector<math::Double2> afterReset(600);
+    wola->ProcessBlockUnity(zeros.data(), afterReset.data(), zeros.size());
+    for (std::size_t n = 0; n < afterReset.size(); ++n)
+        CHECK(afterReset[n][0] == 0.0 && afterReset[n][1] == 0.0);
+
+    // 3. Silent fast path skips hops once drained and wakes cleanly on pulse.
+    wola->Prepare(256, 8);
+    wola->SetSkipSilentHops(true);
+    int hopCalls = 0;
+    wola->ProcessBlock(zeros.data(), tmp.data(), zeros.size(),
+                       [&](spectral::StereoWola<kMaxN>::HopFrame&) noexcept { ++hopCalls; });
+    CHECK(hopCalls == 0);
+    CHECK(wola->IsSilent());
+    std::vector<math::Double2> pulse(512, math::Double2::Splat(0.0));
+    pulse[10] = math::Double2::Of(1.0, -0.5);
+    std::vector<math::Double2> pulseOut(512);
+    wola->ProcessBlock(pulse.data(), pulseOut.data(), pulse.size(),
+                       [&](spectral::StereoWola<kMaxN>::HopFrame& f) noexcept {
+                           ++hopCalls;
+                           f.isUnity = true;
+                       });
+    CHECK(hopCalls > 0);
+    CHECK(std::fabs(pulseOut[10 + 256][0] - 1.0) < 1.0e-12);
+    CHECK(std::fabs(pulseOut[10 + 256][1] + 0.5) < 1.0e-12);
+
+    // 4. Sub-frame transient pre-echo guard strongly suppresses pre-hit ringing
+    // caused by a deep narrow spectral notch on a sharp impulse.
+    constexpr std::size_t kPreN = 512;
+    constexpr std::size_t kHitPos = 600;
+    constexpr std::size_t kTotal = 1600;
+    std::vector<math::Double2> transient(kTotal, math::Double2::Splat(0.0));
+    transient[kHitPos] = math::Double2::Of(1.0, 1.0);
+    for (std::size_t k = 1; k < 24; ++k)
+        transient[kHitPos + k] = math::Double2::Splat(std::exp(-0.25 * static_cast<double>(k)) *
+                                                      std::cos(0.7 * static_cast<double>(k)));
+
+    auto runNotch = [&](bool enableGuard) {
+        wola->Prepare(kPreN, 8);
+        wola->SetSkipSilentHops(false);
+        std::vector<math::Double2> out(kTotal);
+        wola->ProcessBlock(transient.data(), out.data(), kTotal,
+                           [&](spectral::StereoWola<kMaxN>::HopFrame& f) noexcept {
+                               // Deep spectral notch spanning bins 40..90 creates strong linear-phase pre-ringing.
+                               for (std::size_t k = 40; k <= 90 && k < f.halfBins; ++k)
+                               {
+                                   f.x0Re[k] *= 0.05;
+                                   f.x0Im[k] *= 0.05;
+                                   f.x1Re[k] *= 0.05;
+                                   f.x1Im[k] *= 0.05;
+                               }
+                               f.enablePreEchoGuard = enableGuard;
+                               f.heldPreKeep = 0.0;
+                           });
+        double preEnergy = 0.0;
+        for (std::size_t n = kHitPos + kPreN - 128; n < kHitPos + kPreN - 2; ++n)
+            preEnergy += out[n][0] * out[n][0];
+        return preEnergy;
+    };
+    const double preUnguarded = runNotch(false);
+    const double preGuarded = runNotch(true);
+    CHECK(preUnguarded > 1.0e-3);
+    CHECK(preGuarded < 0.05 * preUnguarded);
+
+    // 5. NaN input sanitization stays finite.
+    wola->Prepare(256, 4);
+    std::vector<math::Double2> nanIn(512, math::Double2::Splat(std::numeric_limits<double>::quiet_NaN()));
+    std::vector<math::Double2> nanOut(512);
+    wola->ProcessBlockUnity(nanIn.data(), nanOut.data(), nanIn.size());
+    for (const auto& s : nanOut)
+        CHECK(std::isfinite(s[0]) && std::isfinite(s[1]));
+
+    std::printf("Spectral: StereoWola, PrefixAverage, MinPhaseCepstrum & RealFft4 verified\n");
+}
+
 } // namespace
 
 int main()
@@ -449,6 +908,11 @@ int main()
     WolaWindowsSatisfyColaAndPeakProperties();
     PartitionedConvolverMatchesDirectConvolution<float>(5.0e-5);
     PartitionedConvolverMatchesDirectConvolution<double>(1.0e-11);
+
+    RealFft4MatchesScalarRealFft128();
+    PrefixAverageAndFlatnessMatchDirectReference();
+    MinPhaseCepstrumMatchesMagnitudeAndBeatsLinearPhaseGroupDelay();
+    StereoWolaColaUnityPreEchoAndO1Reset();
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Spectral");
 }
