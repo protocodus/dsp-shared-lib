@@ -331,6 +331,12 @@ private:
 //   F_j(x_j) = max(0, instant_j * felt(x_j) - memory_j * hist_j)
 //   hist_j'  = alpha * hist_j + (1 - alpha) * felt(x_j)
 //
+// Hammer integration uses Keyra's passive implicit-position / trapezoidal-velocity
+// update:
+//   v_{n+1} = v_n + 0.5 * dt * (a_n + a_{n+1})
+//   x_{n+1} = x_n + dt * v_{n+1}
+// which is unconditionally passive and converges at O(dt) as dt -> 0.
+//
 // Ported from Keyra's PianoModel.cpp (L1895-1917, L3486-3781).
 
 struct StulovFeltShape
