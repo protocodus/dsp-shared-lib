@@ -2929,6 +2929,460 @@ void PowAndBuiltinsAdversarial()
     }
 }
 
+void SimdTranscendentals()
+{
+    const auto DoubleUlps = [](double got, double want) -> double {
+        if (got == want)
+            return 0.0;
+        if (std::isnan(got) || std::isnan(want) || std::isinf(got) || std::isinf(want))
+            return 1.0e9;
+        const double unit = std::fabs(std::nextafter(want, std::numeric_limits<double>::infinity()) - want);
+        return unit > 0.0 ? std::fabs(got - want) / unit : std::fabs(got - want);
+    };
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const float fNan = std::numeric_limits<float>::quiet_NaN();
+    const float fInf = std::numeric_limits<float>::infinity();
+    const float fDenorm = std::numeric_limits<float>::denorm_min();
+    const double dDenorm = std::numeric_limits<double>::denorm_min();
+
+    // 1. Scalar Cosh(double) accuracy & edges vs std::cosh
+    {
+        double worstCoshUlp = 0.0;
+        const double pts[] = {
+            -710.4, -709.5, -700.0, -50.0, -22.0, -21.999, -5.0, -1.0, -1.0e-3, -5.0e-5, -1.0e-12,
+            0.0, 1.0e-12, 5.0e-5, 1.0e-3, 0.5, 1.0, 5.0, 21.999, 22.0, 50.0, 700.0, 709.5, 710.4
+        };
+        for (double x : pts)
+            worstCoshUlp = std::max(worstCoshUlp, DoubleUlps(m::Cosh(x), std::cosh(x)));
+        for (int i = -4000; i <= 4000; ++i)
+        {
+            const double x = static_cast<double>(i) * 0.01;
+            worstCoshUlp = std::max(worstCoshUlp, DoubleUlps(m::Cosh(x), std::cosh(x)));
+        }
+        std::printf("double Cosh worst %.3f ulp (bound 3.0)\n", worstCoshUlp);
+        CHECK(worstCoshUlp <= 3.0);
+        CHECK(m::Cosh(0.0) == 1.0 && m::Cosh(-0.0) == 1.0);
+        CHECK(std::isinf(m::Cosh(inf)) && m::Cosh(inf) > 0.0);
+        CHECK(std::isinf(m::Cosh(-inf)) && m::Cosh(-inf) > 0.0);
+        CHECK(std::isinf(m::Cosh(800.0)) && std::isinf(m::Cosh(-800.0)));
+        CHECK(std::isnan(m::Cosh(nan)));
+    }
+
+    // 2. Double2 full transcendental parity & independent <cmath> error bounds
+    {
+        double worstExpm1 = 0.0, worstLog1p = 0.0, worstSinh = 0.0, worstCosh = 0.0;
+        double worstSin = 0.0, worstCos = 0.0, worstSinT = 0.0, worstCosT = 0.0;
+        double worstTan = 0.0, worstAtan2 = 0.0;
+        double worstSinAbs = 0.0, worstCosAbs = 0.0;
+
+        for (int i = 0; i < 2000; ++i)
+        {
+            const double t = -1.0 + 2.0 * static_cast<double>(i) / 1999.0;
+            const m::Double2 xSmall = m::Double2::Of(t * 0.009, -t * 0.0045);
+            const m::Double2 xMid = m::Double2::Of(t * 0.65, -t * 0.35);
+            const m::Double2 xWide = m::Double2::Of(t * 25.0, -t * 12.5);
+            const m::Double2 xTrig = m::Double2::Of(t * 100.0, -t * 50.0 + 0.1234567);
+
+            for (const m::Double2& x : {xSmall, xMid, xWide})
+            {
+                const m::Double2 em1 = m::Expm1(x);
+                const m::Double2 sh = m::Sinh(x);
+                const m::Double2 ch = m::Cosh(x);
+                for (int k = 0; k < 2; ++k)
+                {
+                    worstExpm1 = std::max(worstExpm1, DoubleUlps(em1[k], std::expm1(x[k])));
+                    worstSinh = std::max(worstSinh, DoubleUlps(sh[k], std::sinh(x[k])));
+                    worstCosh = std::max(worstCosh, DoubleUlps(ch[k], std::cosh(x[k])));
+                    CHECK(DoubleUlps(em1[k], m::Expm1(x[k])) <= 1.0);
+                    CHECK(DoubleUlps(sh[k], m::Sinh(x[k])) <= 1.0);
+                    CHECK(DoubleUlps(ch[k], m::Cosh(x[k])) <= 1.0);
+                }
+            }
+
+            const m::Double2 uLog = m::Double2::Of(t * 0.24, t * 0.95);
+            const m::Double2 lp = m::Log1p(uLog);
+            for (int k = 0; k < 2; ++k)
+            {
+                worstLog1p = std::max(worstLog1p, DoubleUlps(lp[k], std::log1p(uLog[k])));
+                CHECK(DoubleUlps(lp[k], m::Log1p(uLog[k])) <= 1.0);
+            }
+
+            m::Double2 sv = m::Double2::Splat(0.0), cv = m::Double2::Splat(0.0);
+            m::SinCos(xTrig, sv, cv);
+            const m::Double2 sv1 = m::Sin(xTrig);
+            const m::Double2 cv1 = m::Cos(xTrig);
+            CHECK(SameBits(sv[0], sv1[0]) && SameBits(sv[1], sv1[1]));
+            CHECK(SameBits(cv[0], cv1[0]) && SameBits(cv[1], cv1[1]));
+            for (int k = 0; k < 2; ++k)
+            {
+                const double rs = std::sin(xTrig[k]), rc = std::cos(xTrig[k]);
+                if (std::fabs(rs) >= 1.0e-12)
+                    worstSin = std::max(worstSin, DoubleUlps(sv[k], rs));
+                else
+                    worstSinAbs = std::max(worstSinAbs, std::fabs(sv[k] - rs));
+                if (std::fabs(rc) >= 1.0e-12)
+                    worstCos = std::max(worstCos, DoubleUlps(cv[k], rc));
+                else
+                    worstCosAbs = std::max(worstCosAbs, std::fabs(cv[k] - rc));
+                CHECK(DoubleUlps(sv[k], m::Sin(xTrig[k])) <= 1.0);
+                CHECK(DoubleUlps(cv[k], m::Cos(xTrig[k])) <= 1.0);
+            }
+
+            const m::Double2 turns = m::Double2::Of(t * 17.3, -t * 4.125 + 0.1);
+            m::Double2 st = m::Double2::Splat(0.0), ct = m::Double2::Splat(0.0);
+            m::SinCosTurns(turns, st, ct);
+            const m::Double2 st1 = m::SinTurns(turns);
+            const m::Double2 ct1 = m::CosTurns(turns);
+            CHECK(SameBits(st[0], st1[0]) && SameBits(st[1], st1[1]));
+            CHECK(SameBits(ct[0], ct1[0]) && SameBits(ct[1], ct1[1]));
+            for (int k = 0; k < 2; ++k)
+            {
+                const double refS = m::SinTurns(turns[k]);
+                const double refC = m::CosTurns(turns[k]);
+                CHECK(DoubleUlps(st[k], refS) <= 1.0);
+                CHECK(DoubleUlps(ct[k], refC) <= 1.0);
+                if (std::fabs(std::sin(m::kTwoPi * turns[k])) >= 1.0e-6)
+                    worstSinT = std::max(worstSinT, DoubleUlps(st[k], std::sin(m::kTwoPi * turns[k])));
+                if (std::fabs(std::cos(m::kTwoPi * turns[k])) >= 1.0e-6)
+                    worstCosT = std::max(worstCosT, DoubleUlps(ct[k], std::cos(m::kTwoPi * turns[k])));
+            }
+
+            const m::Double2 tanIn = m::Double2::Of(t * 0.75, t * 12.0 + 0.2);
+            const m::Double2 tv = m::Tan(tanIn);
+            for (int k = 0; k < 2; ++k)
+            {
+                const double refT = std::tan(tanIn[k]);
+                if (std::fabs(refT) < 1.0e6)
+                    worstTan = std::max(worstTan, DoubleUlps(tv[k], refT));
+                CHECK(DoubleUlps(tv[k], m::Tan(tanIn[k])) <= 2.0);
+            }
+
+            const m::Double2 ay = m::Double2::Of(std::sin(t * 3.1), std::cos(t * 5.7));
+            const m::Double2 ax = m::Double2::Of(std::cos(t * 3.1), -std::sin(t * 5.7));
+            const m::Double2 a2 = m::Atan2(ay, ax);
+            for (int k = 0; k < 2; ++k)
+            {
+                worstAtan2 = std::max(worstAtan2, DoubleUlps(a2[k], std::atan2(ay[k], ax[k])));
+                CHECK(DoubleUlps(a2[k], m::Atan2(ay[k], ax[k])) <= 1.0);
+            }
+        }
+        std::printf("Double2 ulps: Expm1 %.2f, Log1p %.2f, Sinh %.2f, Cosh %.2f, Sin %.2f, Cos %.2f, Tan %.2f, Atan2 %.2f\n",
+                    worstExpm1, worstLog1p, worstSinh, worstCosh, worstSin, worstCos, worstTan, worstAtan2);
+        CHECK(worstExpm1 <= 2.5 && worstLog1p <= 3.0 && worstSinh <= 3.0 && worstCosh <= 3.0);
+        CHECK(worstSin <= 2.0 && worstCos <= 2.0 && worstSinAbs < 1.0e-15 && worstCosAbs < 1.0e-15);
+        CHECK(worstTan <= 4.0 && worstAtan2 <= 3.5);
+
+        // Exact quarter-turns for Double2 SinCosTurns
+        {
+            m::Double2 s = m::Double2::Splat(0.0), c = m::Double2::Splat(0.0);
+            m::SinCosTurns(m::Double2::Of(0.0, 0.25), s, c);
+            CHECK(s[0] == 0.0 && c[0] == 1.0 && s[1] == 1.0 && c[1] == 0.0);
+            m::SinCosTurns(m::Double2::Of(0.5, 0.75), s, c);
+            CHECK(s[0] == 0.0 && c[0] == -1.0 && s[1] == -1.0 && c[1] == 0.0);
+            m::SinCosTurns(m::Double2::Of(-0.25, 1000.25), s, c);
+            CHECK(s[0] == -1.0 && c[0] == 0.0 && s[1] == 1.0 && c[1] == 0.0);
+        }
+
+        // Edge-case matrix (NaN, +-Inf, +-0, subnormal, large) for Double2
+        const double edges[] = {
+            -1.0e20, -710.0, -45.0, -1.0, -0.5, -1.0e-5, -dDenorm, -0.0, 0.0, dDenorm,
+            1.0e-5, 0.5, 1.0, 45.0, 710.0, 1.0e20, inf, -inf, nan
+        };
+        for (double a : edges)
+        {
+            for (double b : edges)
+            {
+                const m::Double2 v = m::Double2::Of(a, b);
+                const auto checkCloseOrSame = [&](double got, double want) {
+                    if (std::isnan(want))
+                        CHECK(std::isnan(got));
+                    else if (std::isinf(want) || want == 0.0)
+                        CHECK(SameBits(got, want));
+                    else
+                        CHECK(DoubleUlps(got, want) <= 2.0);
+                };
+                const m::Double2 em1 = m::Expm1(v);
+                const m::Double2 lp = m::Log1p(v);
+                const m::Double2 sh = m::Sinh(v);
+                const m::Double2 ch = m::Cosh(v);
+                const m::Double2 tn = m::Tan(v);
+                const m::Double2 th = m::Tanh(v);
+                const m::Double2 thf = m::TanhFast(v);
+                m::Double2 s = m::Double2::Splat(0.0), c = m::Double2::Splat(0.0);
+                m::SinCos(v, s, c);
+                m::Double2 st = m::Double2::Splat(0.0), ct = m::Double2::Splat(0.0);
+                m::SinCosTurns(v, st, ct);
+                const m::Double2 a2 = m::Atan2(v, m::Double2::Of(b, a));
+                for (int k = 0; k < 2; ++k)
+                {
+                    const double xk = v[k];
+                    const double yk = k == 0 ? b : a;
+                    checkCloseOrSame(em1[k], m::Expm1(xk));
+                    checkCloseOrSame(lp[k], m::Log1p(xk));
+                    checkCloseOrSame(sh[k], m::Sinh(xk));
+                    checkCloseOrSame(ch[k], m::Cosh(xk));
+                    checkCloseOrSame(tn[k], m::Tan(xk));
+                    checkCloseOrSame(th[k], m::Tanh(xk));
+                    checkCloseOrSame(thf[k], m::TanhFast(xk));
+                    double rs = 0.0, rc = 0.0, rst = 0.0, rct = 0.0;
+                    m::SinCos(xk, rs, rc);
+                    m::SinCosTurns(xk, rst, rct);
+                    checkCloseOrSame(s[k], rs);
+                    checkCloseOrSame(c[k], rc);
+                    checkCloseOrSame(st[k], rst);
+                    checkCloseOrSame(ct[k], rct);
+                    checkCloseOrSame(a2[k], m::Atan2(xk, yk));
+                }
+            }
+        }
+    }
+
+    // 3. Float4 full transcendental accuracy vs <cmath> & IEEE edge cases
+    {
+        double worstExp2 = 0.0, worstExp = 0.0, worstLog = 0.0, worstLog2 = 0.0;
+        double worstPowRel = 0.0, worstTanh = 0.0, worstTanhFastAbs = 0.0;
+        double worstSinUlp = 0.0, worstCosUlp = 0.0, worstSinAbs = 0.0, worstCosAbs = 0.0;
+        double worstSinTUlp = 0.0, worstCosTUlp = 0.0, worstSinTAbs = 0.0, worstCosTAbs = 0.0;
+        double worstTanRel = 0.0, worstAtan = 0.0, worstAtan2 = 0.0;
+        double worstDb2G = 0.0, worstG2Db = 0.0;
+
+        for (int i = 0; i < 1024; ++i)
+        {
+            const float u0 = -1.0f + 2.0f * static_cast<float>(4 * i + 0) / 4095.0f;
+            const float u1 = -1.0f + 2.0f * static_cast<float>(4 * i + 1) / 4095.0f;
+            const float u2 = -1.0f + 2.0f * static_cast<float>(4 * i + 2) / 4095.0f;
+            const float u3 = -1.0f + 2.0f * static_cast<float>(4 * i + 3) / 4095.0f;
+
+            // Exp2 & Exp
+            const m::Float4 ex2In = m::Float4::Of(u0 * 120.0f, u1 * 120.0f, u2 * 120.0f, u3 * 120.0f);
+            const m::Float4 ex2Out = m::Exp2(ex2In);
+            const m::Float4 exIn = m::Float4::Of(u0 * 80.0f, u1 * 80.0f, u2 * 80.0f, u3 * 80.0f);
+            const m::Float4 exOut = m::Exp(exIn);
+            for (int k = 0; k < 4; ++k)
+            {
+                worstExp2 = std::max(worstExp2, FloatUlps(ex2Out[k], std::exp2(static_cast<double>(ex2In[k]))));
+                worstExp = std::max(worstExp, FloatUlps(exOut[k], std::exp(static_cast<double>(exIn[k]))));
+            }
+
+            // Log & Log2
+            const m::Float4 lgIn = m::Float4::Of(std::exp2(u0 * 40.0f), std::exp2(u1 * 40.0f),
+                                                 std::exp2(u2 * 40.0f), std::exp2(u3 * 40.0f));
+            const m::Float4 lgOut = m::Log(lgIn);
+            const m::Float4 lg2Out = m::Log2(lgIn);
+            for (int k = 0; k < 4; ++k)
+            {
+                worstLog = std::max(worstLog, FloatUlps(lgOut[k], std::log(static_cast<double>(lgIn[k]))));
+                worstLog2 = std::max(worstLog2, FloatUlps(lg2Out[k], std::log2(static_cast<double>(lgIn[k]))));
+            }
+
+            // Pow (vector & scalar exponent)
+            const m::Float4 px = m::Float4::Of(0.01f + (u0 + 1.0f) * 5.0f, 0.01f + (u1 + 1.0f) * 5.0f,
+                                               0.01f + (u2 + 1.0f) * 5.0f, 0.01f + (u3 + 1.0f) * 5.0f);
+            const m::Float4 py = m::Float4::Of(u0 * 2.5f, u1 * 2.5f, u2 * 2.5f, u3 * 2.5f);
+            const m::Float4 pv = m::Pow(px, py);
+            const m::Float4 ps = m::Pow(px, 1.35f);
+            for (int k = 0; k < 4; ++k)
+            {
+                const double refV = std::pow(static_cast<double>(px[k]), static_cast<double>(py[k]));
+                const double refS = std::pow(static_cast<double>(px[k]), 1.35);
+                worstPowRel = std::max(worstPowRel, std::fabs(static_cast<double>(pv[k]) - refV) / refV);
+                worstPowRel = std::max(worstPowRel, std::fabs(static_cast<double>(ps[k]) - refS) / refS);
+            }
+
+            // Tanh & TanhFast (both small and wide regimes)
+            const m::Float4 thIn = m::Float4::Of(u0 * 10.0f, u1 * 0.6f, u2 * 4.5f, u3 * 18.0f);
+            const m::Float4 thOut = m::Tanh(thIn);
+            const m::Float4 thfOut = m::TanhFast(thIn);
+            for (int k = 0; k < 4; ++k)
+            {
+                const double ref = std::tanh(static_cast<double>(thIn[k]));
+                worstTanh = std::max(worstTanh, FloatUlps(thOut[k], ref));
+                worstTanhFastAbs = std::max(worstTanhFastAbs, std::fabs(static_cast<double>(thfOut[k]) - ref));
+            }
+
+            // Sin, Cos, SinCos
+            const m::Float4 scIn = m::Float4::Of(u0 * 500.0f, u1 * 500.0f, u2 * 500.0f, u3 * 500.0f);
+            m::Float4 s4 = m::Float4::Splat(0.0f), c4 = m::Float4::Splat(0.0f);
+            m::SinCos(scIn, s4, c4);
+            const m::Float4 sOnly = m::Sin(scIn);
+            const m::Float4 cOnly = m::Cos(scIn);
+            for (int k = 0; k < 4; ++k)
+            {
+                CHECK(SameBits(s4[k], sOnly[k]) && SameBits(c4[k], cOnly[k]));
+                const double rs = std::sin(static_cast<double>(scIn[k]));
+                const double rc = std::cos(static_cast<double>(scIn[k]));
+                if (std::fabs(rs) >= 1.0 / 1024.0)
+                    worstSinUlp = std::max(worstSinUlp, FloatUlps(s4[k], rs));
+                worstSinAbs = std::max(worstSinAbs, std::fabs(static_cast<double>(s4[k]) - rs));
+                if (std::fabs(rc) >= 1.0 / 1024.0)
+                    worstCosUlp = std::max(worstCosUlp, FloatUlps(c4[k], rc));
+                worstCosAbs = std::max(worstCosAbs, std::fabs(static_cast<double>(c4[k]) - rc));
+            }
+
+            // SinTurns, CosTurns, SinCosTurns
+            const m::Float4 tIn = m::Float4::Of(u0 * 250.0f, u1 * 250.0f, u2 * 250.0f, u3 * 250.0f);
+            m::Float4 st4 = m::Float4::Splat(0.0f), ct4 = m::Float4::Splat(0.0f);
+            m::SinCosTurns(tIn, st4, ct4);
+            const m::Float4 stOnly = m::SinTurns(tIn);
+            const m::Float4 ctOnly = m::CosTurns(tIn);
+            for (int k = 0; k < 4; ++k)
+            {
+                CHECK(SameBits(st4[k], stOnly[k]) && SameBits(ct4[k], ctOnly[k]));
+                const double rs = std::sin(m::kTwoPi * static_cast<double>(tIn[k]));
+                const double rc = std::cos(m::kTwoPi * static_cast<double>(tIn[k]));
+                if (std::fabs(rs) >= 1.0 / 1024.0)
+                    worstSinTUlp = std::max(worstSinTUlp, FloatUlps(st4[k], rs));
+                worstSinTAbs = std::max(worstSinTAbs, std::fabs(static_cast<double>(st4[k]) - rs));
+                if (std::fabs(rc) >= 1.0 / 1024.0)
+                    worstCosTUlp = std::max(worstCosTUlp, FloatUlps(ct4[k], rc));
+                worstCosTAbs = std::max(worstCosTAbs, std::fabs(static_cast<double>(ct4[k]) - rc));
+            }
+
+            // Tan (both prewarp |x| < pi/4 and wider)
+            const m::Float4 tanPre = m::Float4::Of(u0 * 0.78f, u1 * 0.78f, u2 * 0.78f, u3 * 0.78f);
+            const m::Float4 tanWide = m::Float4::Of(u0 * 20.0f + 0.05f, u1 * 20.0f - 0.05f,
+                                                    u2 * 20.0f + 0.1f, u3 * 20.0f - 0.1f);
+            const m::Float4 tpOut = m::Tan(tanPre);
+            const m::Float4 twOut = m::Tan(tanWide);
+            for (int k = 0; k < 4; ++k)
+            {
+                const double rp = std::tan(static_cast<double>(tanPre[k]));
+                if (std::fabs(rp) > 1.0e-5)
+                    worstTanRel = std::max(worstTanRel, std::fabs(static_cast<double>(tpOut[k]) - rp) / std::fabs(rp));
+                const double rw = std::tan(static_cast<double>(tanWide[k]));
+                if (std::fabs(rw) > 1.0e-3 && std::fabs(rw) < 100.0)
+                    worstTanRel = std::max(worstTanRel, std::fabs(static_cast<double>(twOut[k]) - rw) / std::fabs(rw));
+            }
+
+            // Atan & Atan2
+            const m::Float4 atIn = m::Float4::Of(u0 * 10.0f, u1 * 0.5f, u2 * 2.0f, u3 * 50.0f);
+            const m::Float4 atOut = m::Atan(atIn);
+            for (int k = 0; k < 4; ++k)
+                worstAtan = std::max(worstAtan, FloatUlps(atOut[k], std::atan(static_cast<double>(atIn[k]))));
+
+            const m::Float4 ay4 = m::Float4::Of(std::sin(u0 * 3.1f), std::cos(u1 * 3.1f), -u2, u3 * 0.1f);
+            const m::Float4 ax4 = m::Float4::Of(std::cos(u0 * 3.1f), -std::sin(u1 * 3.1f), u2 * 0.3f, -u3);
+            const m::Float4 a2Out = m::Atan2(ay4, ax4);
+            for (int k = 0; k < 4; ++k)
+                worstAtan2 = std::max(worstAtan2, FloatUlps(a2Out[k], std::atan2(static_cast<double>(ay4[k]), static_cast<double>(ax4[k]))));
+
+            // DecibelsToGain & GainToDecibels
+            const m::Float4 dbIn = m::Float4::Of(u0 * 60.0f, u1 * 60.0f, u2 * 60.0f, u3 * 60.0f);
+            const m::Float4 gOut = m::DecibelsToGain(dbIn);
+            const m::Float4 dbBack = m::GainToDecibels(gOut);
+            for (int k = 0; k < 4; ++k)
+            {
+                const double refG = std::pow(10.0, static_cast<double>(dbIn[k]) / 20.0);
+                worstDb2G = std::max(worstDb2G, std::fabs(static_cast<double>(gOut[k]) - refG) / refG);
+                worstG2Db = std::max(worstG2Db, std::fabs(static_cast<double>(dbBack[k]) - static_cast<double>(dbIn[k])));
+            }
+        }
+
+        std::printf("Float4 ulps: Exp2 %.2f, Exp %.2f, Log %.2f, Log2 %.2f, Tanh %.2f, Sin %.2f, Cos %.2f, Atan %.2f, Atan2 %.2f; PowRel %.2g, TanRel %.2g\n",
+                    worstExp2, worstExp, worstLog, worstLog2, worstTanh, worstSinUlp, worstCosUlp, worstAtan, worstAtan2, worstPowRel, worstTanRel);
+        CHECK(worstExp2 <= 2.0 && worstExp <= 2.0 && worstLog <= 3.5 && worstLog2 <= 4.5);
+        CHECK(worstPowRel < 5.0e-6 && worstTanh <= 3.5 && worstTanhFastAbs < 6.0e-7);
+        CHECK(worstSinUlp <= 2.5 && worstCosUlp <= 2.5 && worstSinAbs < 1.5e-7 && worstCosAbs < 1.5e-7);
+        CHECK(worstSinTUlp <= 3.0 && worstCosTUlp <= 3.0 && worstSinTAbs < 2.0e-7 && worstCosTAbs < 2.0e-7);
+        CHECK(worstTanRel < 2.0e-5 && worstAtan <= 3.5 && worstAtan2 <= 4.0);
+        CHECK(worstDb2G < 2.0e-6 && worstG2Db < 2.0e-4);
+
+        // Exact quarter-turns for Float4 SinCosTurns
+        {
+            m::Float4 s = m::Float4::Splat(0.0f), c = m::Float4::Splat(0.0f);
+            m::SinCosTurns(m::Float4::Of(0.0f, 0.25f, 0.5f, 0.75f), s, c);
+            CHECK(s[0] == 0.0f && c[0] == 1.0f);
+            CHECK(s[1] == 1.0f && c[1] == 0.0f);
+            CHECK(s[2] == 0.0f && c[2] == -1.0f);
+            CHECK(s[3] == -1.0f && c[3] == 0.0f);
+        }
+
+        // Float4 IEEE edge cases: +-0, subnormals, NaN, +-Inf, large inputs, Pow contracts
+        {
+            const m::Float4 pEdgeX = m::Float4::Of(0.0f, 1.0f, 1.0f, fNan);
+            const m::Float4 pEdgeY = m::Float4::Of(fNan, fInf, -fInf, 0.0f);
+            const m::Float4 pRes = m::Pow(pEdgeX, pEdgeY);
+            CHECK(std::isnan(pRes[0]) && pRes[1] == 1.0f && pRes[2] == 1.0f && pRes[3] == 1.0f);
+
+            const m::Float4 pEdge2 = m::Pow(m::Float4::Of(0.0f, 0.0f, 0.0f, -2.0f),
+                                            m::Float4::Of(0.0f, 2.0f, -2.0f, 1.5f));
+            CHECK(pEdge2[0] == 1.0f && pEdge2[1] == 0.0f && pEdge2[2] == fInf && std::isnan(pEdge2[3]));
+
+            const m::Float4 pEdge3 = m::Pow(m::Float4::Of(1.0f, 2.0f, 0.5f, fInf),
+                                            m::Float4::Of(fNan, fInf, fInf, 0.0f));
+            CHECK(pEdge3[0] == 1.0f && pEdge3[1] == fInf && pEdge3[2] == 0.0f && pEdge3[3] == 1.0f);
+
+            // Exp2 / Exp / Log / Log2 edges & subnormals
+            const m::Float4 exEdge = m::Exp2(m::Float4::Of(-200.0f, 200.0f, -fInf, fNan));
+            CHECK(exEdge[0] == 0.0f && exEdge[1] == fInf && exEdge[2] == 0.0f && std::isnan(exEdge[3]));
+            const m::Float4 eEdge = m::Exp(m::Float4::Of(-150.0f, 100.0f, fInf, fNan));
+            CHECK(eEdge[0] == 0.0f && eEdge[1] == fInf && eEdge[2] == fInf && std::isnan(eEdge[3]));
+
+            const m::Float4 lgEdge = m::Log(m::Float4::Of(0.0f, -1.0f, fInf, fNan));
+            CHECK(lgEdge[0] == -fInf && std::isnan(lgEdge[1]) && lgEdge[2] == fInf && std::isnan(lgEdge[3]));
+            const m::Float4 lgSub = m::Log2(m::Float4::Of(fDenorm, 1.0e-42f, 1.0f, 2.0f));
+            CHECK(FloatUlps(lgSub[0], std::log2(static_cast<double>(fDenorm))) <= 4.5);
+            CHECK(FloatUlps(lgSub[1], std::log2(static_cast<double>(1.0e-42f))) <= 4.5);
+            CHECK(lgSub[2] == 0.0f && lgSub[3] == 1.0f);
+
+            // Tanh / TanhFast edges (mixed small, large, +-Inf, NaN, -0.0f)
+            const m::Float4 thMix = m::Tanh(m::Float4::Of(-0.0f, 0.25f, fInf, fNan));
+            CHECK(SameBits(thMix[0], -0.0f) && FloatUlps(thMix[1], std::tanh(0.25)) <= 3.0);
+            CHECK(thMix[2] == 1.0f && std::isnan(thMix[3]));
+            const m::Float4 thNeg = m::Tanh(m::Float4::Of(-fInf, -12.0f, 12.0f, 0.0f));
+            CHECK(thNeg[0] == -1.0f && thNeg[1] == -1.0f && thNeg[2] == 1.0f && SameBits(thNeg[3], 0.0f));
+            const m::Float4 thfMix = m::TanhFast(m::Float4::Of(-fInf, fInf, fNan, -0.0f));
+            CHECK(thfMix[0] == -1.0f && thfMix[1] == 1.0f && std::isnan(thfMix[2]) && thfMix[3] == 0.0f);
+            const m::Float4 thfMed = m::TanhFast(m::Float4::Of(1.5f, -2.5f, 3.5f, -4.5f));
+            const m::Float4 thfMedIn = m::Float4::Of(1.5f, -2.5f, 3.5f, -4.5f);
+            for (int k = 0; k < 4; ++k)
+                CHECK(std::fabs(static_cast<double>(thfMed[k]) - std::tanh(static_cast<double>(thfMedIn[k]))) < 1.0e-6);
+
+            // SinCos / SinCosTurns / Tan large & non-finite edges
+            m::Float4 sE = m::Float4::Splat(0.0f), cE = m::Float4::Splat(0.0f);
+            m::SinCos(m::Float4::Of(-0.0f, 0.0f, 5000.0f, fInf), sE, cE);
+            CHECK(SameBits(sE[0], -0.0f) && cE[0] == 1.0f);
+            CHECK(SameBits(sE[1], 0.0f) && cE[1] == 1.0f);
+            CHECK(std::fabs(static_cast<double>(sE[2]) - std::sin(5000.0)) < 1.0e-6);
+            CHECK(std::fabs(static_cast<double>(cE[2]) - std::cos(5000.0)) < 1.0e-6);
+            CHECK(std::isnan(sE[3]) && std::isnan(cE[3]));
+
+            m::SinCosTurns(m::Float4::Of(-0.0f, 2.0e6f, -fInf, fNan), sE, cE);
+            CHECK(SameBits(sE[0], -0.0f) && cE[0] == 1.0f);
+            CHECK(sE[1] == 0.0f && cE[1] == 1.0f);
+            CHECK(std::isnan(sE[2]) && std::isnan(cE[2]) && std::isnan(sE[3]) && std::isnan(cE[3]));
+
+            const m::Float4 tanE = m::Tan(m::Float4::Of(-0.0f, 0.0f, 5000.0f, fNan));
+            CHECK(SameBits(tanE[0], -0.0f) && SameBits(tanE[1], 0.0f));
+            CHECK(std::fabs(static_cast<double>(tanE[2]) - std::tan(5000.0)) / std::fabs(std::tan(5000.0)) < 1.0e-5);
+            CHECK(std::isnan(tanE[3]));
+            const m::Float4 tanInf = m::Tan(m::Float4::Of(fInf, -fInf, 0.5f, -0.5f));
+            CHECK(std::isnan(tanInf[0]) && std::isnan(tanInf[1]));
+
+            // Atan & Atan2 edges
+            const m::Float4 atE = m::Atan(m::Float4::Of(-0.0f, fInf, -fInf, fNan));
+            CHECK(SameBits(atE[0], -0.0f) && std::fabs(atE[1] - m::detail::kHalfPiF) < 1.0e-6f);
+            CHECK(std::fabs(atE[2] + m::detail::kHalfPiF) < 1.0e-6f && std::isnan(atE[3]));
+
+            const m::Float4 a2E = m::Atan2(m::Float4::Of(0.0f, -0.0f, fInf, fNan),
+                                           m::Float4::Of(-0.0f, -0.0f, fInf, 1.0f));
+            CHECK(std::fabs(a2E[0] - m::detail::kPiF) < 1.0e-6f);
+            CHECK(std::fabs(a2E[1] + m::detail::kPiF) < 1.0e-6f);
+            CHECK(std::fabs(a2E[2] - 0.25f * m::detail::kPiF) < 1.0e-6f);
+            CHECK(std::isnan(a2E[3]));
+
+            // Decibels / Power helpers
+            const m::Float4 dbP = m::DecibelsToPower(m::Float4::Of(0.0f, 10.0f, -10.0f, 20.0f));
+            CHECK(std::fabs(dbP[0] - 1.0f) < 1.0e-6f && std::fabs(dbP[1] - 10.0f) < 1.0e-5f);
+            CHECK(std::fabs(dbP[2] - 0.1f) < 1.0e-6f && std::fabs(dbP[3] - 100.0f) < 1.0e-4f);
+            const m::Float4 pDb = m::PowerToDecibels(dbP);
+            CHECK(std::fabs(pDb[0]) < 1.0e-4f && std::fabs(pDb[1] - 10.0f) < 1.0e-4f);
+            CHECK(std::fabs(pDb[2] + 10.0f) < 1.0e-4f && std::fabs(pDb[3] - 20.0f) < 1.0e-4f);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -2959,5 +3413,6 @@ int main()
     VectorPowAndDecibelHelpers();
     LfsrJumpChecks();
     PowAndBuiltinsAdversarial();
+    SimdTranscendentals();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }

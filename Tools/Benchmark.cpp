@@ -462,6 +462,89 @@ int main()
         std::printf("%-13s %7.2f ns   Adaa1Tbl %6.2f ns   %5.2fx\n", "Adaa1Alg", algNs, tabNs, tabNs / algNs);
     }
 
+    // SIMD (Float4 & Double2) vs scalar FastMath throughput (ns per scalar lane).
+    {
+        constexpr std::size_t kLanes = 1 << 20;
+        std::vector<float> fx(kLanes), fy(kLanes);
+        std::vector<double> dx(kLanes), dy(kLanes);
+        for (std::size_t i = 0; i < kLanes; ++i)
+        {
+            const double u = static_cast<double>((i * 2654435761u) % kLanes) / static_cast<double>(kLanes);
+            dx[i] = -3.0 + 6.0 * u;
+            dy[i] = 0.25 + 4.0 * u;
+            fx[i] = static_cast<float>(dx[i]);
+            fy[i] = static_cast<float>(dy[i]);
+        }
+
+        auto benchPerLane = [](auto fn) {
+            double best = 1.0e30;
+            for (int round = 0; round < 7; ++round)
+            {
+                const auto start = std::chrono::steady_clock::now();
+                const double acc = fn();
+                const auto stop = std::chrono::steady_clock::now();
+                sink = sink + acc;
+                const double ns = std::chrono::duration<double, std::nano>(stop - start).count() / static_cast<double>(kLanes);
+                best = ns < best ? ns : best;
+            }
+            return best;
+        };
+
+        std::printf("\nSIMD vs scalar FastMath (ns per lane)\n");
+        auto rowF4 = [&](const char* name, auto simdFn, auto scalarFn) {
+            const double sNs = benchPerLane([&] {
+                m::Float4 acc = m::Float4::Splat(0.0f);
+                for (std::size_t i = 0; i < kLanes; i += 4)
+                    acc += simdFn(m::Float4::Load(fx.data() + i), m::Float4::Load(fy.data() + i));
+                return static_cast<double>(m::Sum(acc));
+            });
+            const double cNs = benchPerLane([&] {
+                float acc = 0.0f;
+                for (std::size_t i = 0; i < kLanes; ++i)
+                    acc += scalarFn(fx[i], fy[i]);
+                return static_cast<double>(acc);
+            });
+            std::printf("%-13s %7.2f ns   scalar  %7.2f ns   %5.2fx\n", name, sNs, cNs, cNs / sNs);
+        };
+        auto rowD2 = [&](const char* name, auto simdFn, auto scalarFn) {
+            const double sNs = benchPerLane([&] {
+                m::Double2 acc = m::Double2::Splat(0.0);
+                for (std::size_t i = 0; i < kLanes; i += 2)
+                    acc += simdFn(m::Double2::Load(dx.data() + i), m::Double2::Load(dy.data() + i));
+                return m::Sum(acc);
+            });
+            const double cNs = benchPerLane([&] {
+                double acc = 0.0;
+                for (std::size_t i = 0; i < kLanes; ++i)
+                    acc += scalarFn(dx[i], dy[i]);
+                return acc;
+            });
+            std::printf("%-13s %7.2f ns   scalar  %7.2f ns   %5.2fx\n", name, sNs, cNs, cNs / sNs);
+        };
+
+        rowF4("F4 Exp", [](m::Float4 x, m::Float4) { return m::Exp(x); }, [](float x, float) { return m::Exp(x); });
+        rowF4("F4 Log", [](m::Float4, m::Float4 y) { return m::Log(y); }, [](float, float y) { return m::Log(y); });
+        rowF4("F4 Pow", [](m::Float4, m::Float4 y) { return m::Pow(y, 1.4f); }, [](float, float y) { return m::Exp2(1.4f * m::Log2(y)); });
+        rowF4("F4 Tanh", [](m::Float4 x, m::Float4) { return m::Tanh(x * 0.2f); }, [](float x, float) { return static_cast<float>(m::Tanh(static_cast<double>(x * 0.2f))); });
+        rowF4("F4 SinCos", [](m::Float4 x, m::Float4) { m::Float4 s, c; m::SinCos(x, s, c); return s + c; },
+              [](float x, float) { float s, c; m::SinCos(x, s, c); return s + c; });
+        rowF4("F4 SinCosTrn", [](m::Float4 x, m::Float4) { m::Float4 s, c; m::SinCosTurns(x, s, c); return s + c; },
+              [](float x, float) { double s, c; m::SinCosTurns(static_cast<double>(x), s, c); return static_cast<float>(s + c); });
+        rowF4("F4 Tan", [](m::Float4 x, m::Float4) { return m::Tan(x * 0.25f); }, [](float x, float) { return static_cast<float>(m::Tan(static_cast<double>(x * 0.25f))); });
+        rowF4("F4 Atan2", [](m::Float4 x, m::Float4 y) { return m::Atan2(x, y); }, [](float x, float y) { return m::Atan2(x, y); });
+
+        rowD2("D2 Expm1", [](m::Double2 x, m::Double2) { return m::Expm1(x * 0.2); }, [](double x, double) { return m::Expm1(x * 0.2); });
+        rowD2("D2 Log1p", [](m::Double2 x, m::Double2) { return m::Log1p(x * 0.08); }, [](double x, double) { return m::Log1p(x * 0.08); });
+        rowD2("D2 Sinh", [](m::Double2 x, m::Double2) { return m::Sinh(x); }, [](double x, double) { return m::Sinh(x); });
+        rowD2("D2 Cosh", [](m::Double2 x, m::Double2) { return m::Cosh(x); }, [](double x, double) { return m::Cosh(x); });
+        rowD2("D2 SinCos", [](m::Double2 x, m::Double2) { m::Double2 s, c; m::SinCos(x, s, c); return s + c; },
+              [](double x, double) { double s, c; m::SinCos(x, s, c); return s + c; });
+        rowD2("D2 SinCosTrn", [](m::Double2 x, m::Double2) { m::Double2 s, c; m::SinCosTurns(x, s, c); return s + c; },
+              [](double x, double) { double s, c; m::SinCosTurns(x, s, c); return s + c; });
+        rowD2("D2 Tan", [](m::Double2 x, m::Double2) { return m::Tan(x * 0.25); }, [](double x, double) { return m::Tan(x * 0.25); });
+        rowD2("D2 Atan2", [](m::Double2 x, m::Double2 y) { return m::Atan2(x, y); }, [](double x, double y) { return m::Atan2(x, y); });
+    }
+
     TapeSection();
 
     return 0;

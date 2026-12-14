@@ -768,6 +768,28 @@ inline double Sinh(double x) noexcept
     return Copysign((0.5 * half) * half, x);
 }
 
+// Hyperbolic cosine, within 2 ulp across the finite range.
+inline double Cosh(double x) noexcept
+{
+    if (x != x)
+        return x;
+    const double a = Abs(x);
+    if (a < 1.0e-4)
+    {
+        const double z = x * x;
+        return 1.0 + z * (0.5 + z * ((1.0 / 24.0) + z * (1.0 / 720.0)));
+    }
+    if (a < 22.0)
+    {
+        const double e = Exp(a);
+        return 0.5 * (e + 1.0 / e);
+    }
+    if (a <= 709.0)
+        return 0.5 * Exp(a);
+    const double half = Exp(0.5 * a);
+    return (0.5 * half) * half;
+}
+
 // Inverse hyperbolic sine, within 5 ulp: Log1p's error, largest where
 // its argument nears 0.25 (|x| near 0.22).
 inline double Asinh(double x) noexcept
