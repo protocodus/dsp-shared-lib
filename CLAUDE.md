@@ -56,9 +56,32 @@ Protocodus portfolio standard kept in the project, not in this repository.
   aligned as a double at most: the Rack's heap gives 8 bytes, and a member
   that asks for 16 faults on x86 there.
 - Setup vs. audio thread: `Prepare(...)` and `Settle(...)` run at setup time
-  only. `Reset()` must stay O(1) audio-thread safe (nonlinear tube/amp models
-  save settled idle state during `Prepare()` via `SaveIdle()` and restore it in
-  `Reset()` via `RestoreIdle()`).
+  only. `Reset()` must stay O(1) audio-thread safe via horizon/epoch tracking
+  (keep O(N) physical clearing in `Clear()` for setup time; nonlinear tube/amp
+  models save settled idle state during `Prepare()` via `SaveIdle()` and
+  restore it in `Reset()` via `RestoreIdle()`). Every stateful class must be
+  safe if `Set*()` is called before `Prepare()` and must re-enter
+  `IsSilent() == true` after a pulse drains to silence.
+- **Freestanding symbol gate (`-fno-builtin`)**: Never rely on `IncludeAll.cpp`
+  alone (which instantiates zero templates). Verify compiled instantiated test
+  objects on `arm64` and `x86_64` with `objdump -dr -C` and `nm -u` to assert
+  zero libm (`_sin`, `_pow`, `_log10`, `_lround`, `_fabs`, etc.), zero
+  compiler-rt 128-bit/complex helpers (`___divti3`, `___udivti3`, `___divdc3`,
+  `___muldc3`), and zero `__cxa_guard_acquire` inside `protocodus::dsp::*`.
+- **Compiler-guard & MSVC rule**: Every `__builtin_*` (including
+  `__builtin_isgreater*`) must live inside `#if defined(__GNUC__) || defined(__clang__)`
+  with a portable `#else` fallback; avoid untagged inner lambdas inside
+  `target("avx2")` functions; grep new headers for misspelled `PROTOCODUSDSP_*`
+  macros (`SCALAR_LANES`, `VECTOR_LANES`).
+- **NaN / Inf / Clamp discipline**: `math::Clamp(NaN, lo, hi)` returns `NaN`,
+  and `math::Max(acc, x)` propagates `NaN` when `x` is the *second* argument.
+  Always sanitize/check `math::IsFinite(...)` before `Clamp`, `Max`
+  accumulation, `Sqrt(a - b)` radicands, and `static_cast<int/size_t>(...)`
+  index casts.
+- **No silent spec-violating clamps**: Never hard-code arbitrary lower
+  frequency clamps (e.g. `5.0 Hz`) in general filters; clamp only to
+  physical/numerical stability bounds (`> 0` / `< 0.495 * fs`) or document
+  caller-configured bounds.
 - Tag every physical constant beside the code that uses it: **spec** (a
   maker's document or schematic), **reported** (a published measurement or
   fit, cited), **sibling** (a closely related part's documented value, with
@@ -77,6 +100,19 @@ Release builds. A test is never loosened to get green: diagnose against the
 baseline, and when a bound was wrong, fix it and say why beside it.
 `ProtocodusDSP.Index` holds the README's "In the library" table to the
 headers on disk: add a row with every new header.
+
+Every `Tests/<Folder>Tests.cpp` suite must cover the **Mandatory Adversarial
+Test Matrix** (see the shared `dsp-verification-checklist` skill for the full
+8-point pre-commit gate):
+
+- `NaN` / `±Inf` / hot float bus (`+36 dBFS` / `1e20f`) injection followed by
+  recovery to clean finite audio;
+- Sample rates `8000` Hz and `192000` Hz, DAW block sizes `1`, `64`, `4096`,
+  and `Set*()` called before `Prepare()`;
+- `Reset()`-vs-fresh-instance bit-exact equivalence and post-pulse silence
+  re-entry (`IsSilent() == true` after a pulse drains);
+- Build and run under `-DPROTOCODUSDSP_ENABLE_SANITIZERS=ON` (ASan + UBSan +
+  `float-cast-overflow`) AND `-DPROTOCODUSDSP_SCALAR_LANES`.
 
 ## Build and verify
 
