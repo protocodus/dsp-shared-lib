@@ -146,12 +146,15 @@ inline void BuildFlatnessPrefixesPair(const math::Double2* power, math::Double2*
         return;
 
     const double eps = (math::IsFinite(floorVal) && floorVal > 0.0) ? floorVal : 1.0e-24;
-    const math::Double2 eps2 = math::Double2::Splat(eps);
     math::Double2 aAcc = zero;
     math::Double2 lAcc = zero;
     for (std::size_t k = 0; k < bins; ++k)
     {
-        const math::Double2 v = math::Max(power[k], zero) + eps2;
+        const double r0 = power[k][0];
+        const double r1 = power[k][1];
+        const math::Double2 v = math::Double2::Of(
+            (math::IsFinite(r0) && r0 > 0.0 ? r0 : 0.0) + eps,
+            (math::IsFinite(r1) && r1 > 0.0 ? r1 : 0.0) + eps);
         aAcc += v;
         lAcc += math::Log2(v);
         cumArith[k + 1] = aAcc;
@@ -372,7 +375,9 @@ public:
         math::Double2 acc = math::Double2::Splat(0.0);
         for (std::size_t k = 1; k < bins_; ++k)
         {
-            acc += math::Double2::Splat(invK_[k]) * src[k];
+            const double s0 = math::IsFinite(src[k][0]) ? src[k][0] : 0.0;
+            const double s1 = math::IsFinite(src[k][1]) ? src[k][1] : 0.0;
+            acc += math::Double2::Splat(invK_[k]) * math::Double2::Of(s0, s1);
             cumOut[k] = acc;
         }
         cumOut[bins_] = acc;

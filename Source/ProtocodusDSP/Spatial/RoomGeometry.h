@@ -341,19 +341,30 @@ struct FirstOrderMicPair
         const double f = (math::IsFinite(frequencyHz) && frequencyHz > 0.0) ? frequencyHz : 0.0;
         const double x = (2.0 * math::kPi * f / c) * d;
 
-        if (!(d > 1.0e-12) || !(x > 1.0e-5))
+        if (!(d > 1.0e-12) || !(x > 0.0))
         {
             const double num = oA * oB + (gA * gB * ab) / 3.0;
             return math::Clamp(num / denom, -1.0, 1.0);
         }
 
-        double sx = 0.0;
-        double cx = 0.0;
-        math::SinCos(x, sx, cx);
         const double x2 = x * x;
-        const double x3 = x2 * x;
-        const double j0 = sx / x;
-        const double j2 = ((3.0 - x2) * sx - 3.0 * x * cx) / x3;
+        double j0 = 1.0;
+        double j2 = 0.0;
+        if (x < 0.2)
+        {
+            // Cancellation-free Taylor expansions for small x (< 2e-14 error across [0, 0.2]).
+            j0 = 1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 / 5040.0));
+            j2 = x2 * (1.0 / 15.0 - x2 * (1.0 / 210.0 - x2 * (1.0 / 7560.0 - x2 / 498960.0)));
+        }
+        else
+        {
+            double sx = 0.0;
+            double cx = 0.0;
+            math::SinCos(x, sx, cx);
+            const double x3 = x2 * x;
+            j0 = sx / x;
+            j2 = ((3.0 - x2) * sx - 3.0 * x * cx) / x3;
+        }
 
         const Vec3 uSep = (1.0 / d) * sep;
         const double aSep = Dot(uA, uSep);

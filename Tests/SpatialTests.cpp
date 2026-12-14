@@ -283,6 +283,32 @@ void RoomGeometryImagesEyringAndMicPair()
     pair.aimB = {0.0, -1.0, 0.0};
     CHECK(std::fabs(pair.DiffuseCoherence(1000.0) - 0.5) < 1e-12);
 
+    // 6. S5 regression: spaced directional figure-8 pairs (parallel along separation & 45 deg
+    // orthogonal) across small-x Taylor transition [1e-5 .. 0.5] and moderate x.
+    {
+        spatial::FirstOrderMicPair axial;
+        axial.gradientA = 1.0;
+        axial.gradientB = 1.0;
+        axial.aimA = {1.0, 0.0, 0.0};
+        axial.aimB = {1.0, 0.0, 0.0};
+        for (double x : {1.0e-5, 1.0e-3, 0.05, 0.19, 0.21, 1.5, 4.0})
+        {
+            const double d = x * spatial::kSpeedOfSound / (2.0 * kPi * 1000.0);
+            axial.posB = {d, 0.0, 0.0};
+            // Exact axial figure-8 diffuse coherence: 3 * (j0(x) - 2 * j2(x)) / 3 = j0(x) - 2*j2(x)
+            // = 1 - 3*x^2/10 + ...; compute directly via high-precision Gauss/midpoint quadrature.
+            double integral = 0.0;
+            constexpr int kQuad = 4000;
+            for (int i = 0; i < kQuad; ++i)
+            {
+                const double u = -1.0 + 2.0 * (static_cast<double>(i) + 0.5) / kQuad;
+                integral += u * u * std::cos(x * u) * (2.0 / kQuad);
+            }
+            const double expected = 1.5 * integral; // normalized by 1/3 -> 3/2 * int_{-1}^1 u^2 cos(x u) du
+            CHECK(std::fabs(axial.DiffuseCoherence(1000.0) - expected) < 1.0e-7);
+        }
+    }
+
     std::printf("Spatial: HeadModel, NearField, RoomGeometry, Plane & FirstOrderMicPair verified\n");
 }
 

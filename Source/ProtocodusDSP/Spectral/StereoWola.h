@@ -106,6 +106,7 @@ public:
         inFilled_ = 0;
         outValid_ = 0;
         silenceRun_ = fftSize_ * 2;
+        silentOutputHops_ = overlap_;
     }
 
     // Optional setup-time zero-fill of all internal sample rings.
@@ -200,7 +201,67 @@ public:
     // Zero-FFT unity COLA pass-through (exact latency = FftSize()).
     void ProcessBlockUnity(const math::Double2* in, math::Double2* out, std::size_t count) noexcept
     {
-        ProcessBlock(in, out, count, [](HopFrame& frame) noexcept { frame.isUnity = true; });
+        if (count == 0 || fftSize_ == 0 || in == nullptr || out == nullptr)
+            return;
+
+        const std::size_t n = fftSize_;
+        const std::size_t silMax = n * 4;
+        std::size_t pos = 0;
+
+        while (pos < count)
+        {
+            const std::size_t rem = count - pos;
+            const std::size_t hopLeft = hopSize_ - hopCounter_;
+            const std::size_t step = rem < hopLeft ? rem : hopLeft;
+
+            for (std::size_t i = 0; i < step; ++i)
+            {
+                const math::Double2 raw = in[pos + i];
+                const double s0 = math::IsFinite(raw[0]) ? raw[0] : 0.0;
+                const double s1 = math::IsFinite(raw[1]) ? raw[1] : 0.0;
+
+                double o0 = 0.0;
+                double o1 = 0.0;
+                if (outValid_ > 0)
+                {
+                    o0 = outRing0_[outRd_];
+                    o1 = outRing1_[outRd_];
+                    --outValid_;
+                }
+                outRing0_[outRd_] = 0.0;
+                outRing1_[outRd_] = 0.0;
+                outRd_ = (outRd_ + 1) & mask_;
+
+                inRing0_[inWr_] = s0;
+                inRing1_[inWr_] = s1;
+                inWr_ = (inWr_ + 1) & mask_;
+                if (inFilled_ < n)
+                    ++inFilled_;
+
+                const double mag = math::Abs(s0) + math::Abs(s1);
+                if (mag > kSilenceThreshold)
+                    silenceRun_ = 0;
+                else if (silenceRun_ < silMax)
+                    ++silenceRun_;
+
+                out[pos + i] = math::Double2::Of(o0, o1);
+            }
+
+            hopCounter_ += step;
+            if (hopCounter_ >= hopSize_)
+            {
+                hopCounter_ = 0;
+                if (skipSilentHops_ && IsSilent())
+                {
+                    outValid_ = 0;
+                }
+                else
+                {
+                    AccumulateUnity();
+                }
+            }
+            pos += step;
+        }
     }
 
     std::size_t FftSize() const noexcept { return fftSize_; }
@@ -208,7 +269,10 @@ public:
     std::size_t HopSize() const noexcept { return hopSize_; }
     std::size_t OverlapFactor() const noexcept { return overlap_; }
     std::size_t LatencySamples() const noexcept { return fftSize_; }
-    bool IsSilent() const noexcept { return silenceRun_ >= fftSize_ * 2 && outValid_ == 0; }
+    bool IsSilent() const noexcept
+    {
+        return silenceRun_ >= fftSize_ * 2 && (outValid_ == 0 || silentOutputHops_ >= overlap_);
+    }
     const RealPairFft<MaxFftSize>& Fft() const noexcept { return fft_; }
 
 private:
@@ -272,11 +336,15 @@ private:
     {
         const std::size_t n = fftSize_;
         const std::size_t oldValid = outValid_;
+        double maxAbs = 0.0;
         for (std::size_t i = 0; i < n; ++i)
         {
             const double w2 = win_[i] * win_[i];
             const double v0 = ReadIn0(i) * w2;
             const double v1 = ReadIn1(i) * w2;
+            const double mag = math::Abs(v0) + math::Abs(v1);
+            if (mag > maxAbs)
+                maxAbs = mag;
             const std::size_t oIdx = (outRd_ + i) & mask_;
             if (i < oldValid)
             {
@@ -290,14 +358,21 @@ private:
             }
         }
         outValid_ = n;
+        if (maxAbs > kSilenceThreshold)
+            silentOutputHops_ = 0;
+        else if (silentOutputHops_ < overlap_)
+            ++silentOutputHops_;
     }
 
     template <typename HopFn>
     void RunHop(HopFn&& onHop) noexcept
     {
         const std::size_t n = fftSize_;
-        if (skipSilentHops_ && silenceRun_ >= n * 2 && outValid_ == 0)
+        if (skipSilentHops_ && IsSilent())
+        {
+            outValid_ = 0;
             return;
+        }
 
         double sub32[kSubBlocks]{};
         const double earlyLead = PackWindowAndSub32(sub32);
@@ -400,6 +475,7 @@ private:
         }
 
         const std::size_t oldValid = outValid_;
+        double maxAbs = 0.0;
         if (iHit >= 0)
         {
             const double preEnergyGate =
@@ -429,6 +505,9 @@ private:
                 const double dryW1 = ReadIn1(i) * w;
                 const double syn0 = (dryW0 + blend * (workRe_[i] - dryW0)) * w;
                 const double syn1 = (dryW1 + blend * (workIm_[i] - dryW1)) * w;
+                const double mag = math::Abs(syn0) + math::Abs(syn1);
+                if (mag > maxAbs)
+                    maxAbs = mag;
                 const std::size_t oIdx = (outRd_ + i) & mask_;
                 if (i < oldValid)
                 {
@@ -449,6 +528,9 @@ private:
                 const double w = win_[i];
                 const double syn0 = workRe_[i] * w;
                 const double syn1 = workIm_[i] * w;
+                const double mag = math::Abs(syn0) + math::Abs(syn1);
+                if (mag > maxAbs)
+                    maxAbs = mag;
                 const std::size_t oIdx = (outRd_ + i) & mask_;
                 if (i < oldValid)
                 {
@@ -463,6 +545,10 @@ private:
             }
         }
         outValid_ = n;
+        if (maxAbs > kSilenceThreshold)
+            silentOutputHops_ = 0;
+        else if (silentOutputHops_ < overlap_)
+            ++silentOutputHops_;
     }
 
     std::size_t fftSize_ = 0;
@@ -477,6 +563,7 @@ private:
     std::size_t inFilled_ = 0;
     std::size_t outValid_ = 0;
     std::size_t silenceRun_ = 0;
+    std::size_t silentOutputHops_ = 0;
     bool skipSilentHops_ = false;
 
     RealPairFft<MaxFftSize> fft_{};

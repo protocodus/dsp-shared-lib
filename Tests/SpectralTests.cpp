@@ -597,6 +597,35 @@ void PrefixAverageAndFlatnessMatchDirectReference()
         CHECK(std::fabs(pairOut[k][1] - scalarOutR[k]) < 1.0e-12);
     }
 
+    // Sparse=true mode matches dense within tight interpolation tolerance on smooth input.
+    std::array<double, kN> sparseOut{};
+    std::array<math::Double2, kN> sparsePairOut{};
+    plan->Evaluate(src.data(), sparseOut.data(), cum.data(), true);
+    plan->EvaluateFromPrefixPair(pairCum.data(), pairIn.data(), sparsePairOut.data(), true);
+    for (std::size_t k = 0; k < kN; ++k)
+    {
+        CHECK(std::isfinite(sparseOut[k]));
+        CHECK(std::fabs(sparsePairOut[k][0] - sparseOut[k]) < 1.0e-12);
+    }
+
+    // S4 regression: NaN / +Inf in Double2 prefix builders must not poison downstream bins.
+    {
+        std::array<math::Double2, kN> dirtyPair = pairIn;
+        dirtyPair[3] = math::Double2::Of(std::numeric_limits<double>::quiet_NaN(),
+                                         std::numeric_limits<double>::infinity());
+        plan->BuildWeightedPrefixPair(dirtyPair.data(), pairCum.data());
+        plan->EvaluateFromPrefixPair(pairCum.data(), dirtyPair.data(), pairOut.data(), false);
+        for (std::size_t k = 0; k < kN; ++k)
+            CHECK(std::isfinite(pairOut[k][0]) && std::isfinite(pairOut[k][1]));
+        CHECK(pairOut[50][0] > 0.5 && pairOut[50][1] > 0.5);
+
+        std::array<math::Double2, kN + 1> pArith{}, pLog2{};
+        spectral::BuildFlatnessPrefixesPair(dirtyPair.data(), pArith.data(), pLog2.data(), kN);
+        const math::Double2 fl = spectral::EvaluateSpectralFlatnessPair(pArith.data(), pLog2.data(), 1, 80);
+        CHECK(std::isfinite(fl[0]) && std::isfinite(fl[1]));
+        CHECK(fl[0] >= 0.0 && fl[0] <= 1.0 && fl[1] >= 0.0 && fl[1] <= 1.0);
+    }
+
     // Spectral flatness: white spectrum == 1.0, tonal spike << 0.05, arbitrary matches direct O(N^2).
     std::array<double, kN> flatPow{}, tonalPow{}, mixedPow{};
     flatPow.fill(2.5);
@@ -820,7 +849,8 @@ void StereoWolaColaUnityPreEchoAndO1Reset()
     for (std::size_t n = 0; n < afterReset.size(); ++n)
         CHECK(afterReset[n][0] == 0.0 && afterReset[n][1] == 0.0);
 
-    // 3. Silent fast path skips hops once drained and wakes cleanly on pulse.
+    // 3. Silent fast path skips hops before pulse, wakes on pulse, AND re-enters silence after
+    // trailing zeros so late hops are skipped (B3 regression).
     wola->Prepare(256, 8);
     wola->SetSkipSilentHops(true);
     int hopCalls = 0;
@@ -837,6 +867,28 @@ void StereoWolaColaUnityPreEchoAndO1Reset()
                            f.isUnity = true;
                        });
     CHECK(hopCalls > 0);
+    CHECK(std::fabs(pulseOut[10 + 256][0] - 1.0) < 1.0e-12);
+    CHECK(std::fabs(pulseOut[10 + 256][1] + 0.5) < 1.0e-12);
+
+    // Feed trailing silence: WOLA must drain back to IsSilent() == true and skip late hops.
+    std::vector<math::Double2> trail(2048, math::Double2::Splat(0.0));
+    std::vector<math::Double2> trailOut(2048);
+    wola->ProcessBlock(trail.data(), trailOut.data(), trail.size(),
+                       [](spectral::StereoWola<kMaxN>::HopFrame& f) noexcept { f.isUnity = false; });
+    CHECK(wola->IsSilent());
+    int lateHops = 0;
+    wola->ProcessBlock(trail.data(), trailOut.data(), trail.size(),
+                       [&](spectral::StereoWola<kMaxN>::HopFrame&) noexcept { ++lateHops; });
+    CHECK(lateHops == 0);
+    CHECK(wola->IsSilent());
+
+    // Wake cleanly again after silence re-entry.
+    wola->ProcessBlock(pulse.data(), pulseOut.data(), pulse.size(),
+                       [&](spectral::StereoWola<kMaxN>::HopFrame& f) noexcept {
+                           ++lateHops;
+                           f.isUnity = false;
+                       });
+    CHECK(lateHops > 0);
     CHECK(std::fabs(pulseOut[10 + 256][0] - 1.0) < 1.0e-12);
     CHECK(std::fabs(pulseOut[10 + 256][1] + 0.5) < 1.0e-12);
 

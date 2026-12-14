@@ -274,12 +274,13 @@ public:
     static constexpr std::size_t kMomentarySubBlocks = 4;  // [spec] 4 x 100 ms = 400 ms
     static constexpr std::size_t kShortTermSubBlocks = 30; // [spec] 30 x 100 ms = 3.0 s
 
-    // Generation-stamped 0.05 LU histogram spanning [-70.0, +20.0] LKFS (1800 bins).
+    // Generation-stamped 0.05 LU histogram spanning [-70.0, +40.0] LKFS (2200 bins;
+    // overflow bin also tracks exact per-bin energy for arbitrary float headroom).
     // Resolution is 0.05 LU (half of EBU Tech 3341's +/- 0.1 LU tolerance) with
     // exact per-bin energy accumulation and O(1) Reset().
     static constexpr double kHistMinLufs = -70.0;
     static constexpr double kHistBinWidthLu = 0.05;
-    static constexpr std::size_t kHistBins = 1800; // covers [-70.0, +20.0] LKFS
+    static constexpr std::size_t kHistBins = 2200; // covers [-70.0, +40.0] LKFS + overflow bin
 
     LoudnessMeter() noexcept { Prepare(48000.0); }
     explicit LoudnessMeter(double sampleRate) noexcept { Prepare(sampleRate); }
@@ -410,9 +411,9 @@ public:
                 continue;
             if (b == startBin)
             {
-                const double binMid =
-                    kHistMinLufs + (static_cast<double>(b) + 0.5) * kHistBinWidthLu;
-                if (binMid <= relativeGateLufs)
+                const double binMeanLufs =
+                    LoudnessFromMeanSquare(histEnergy_[b] / static_cast<double>(histCount_[b]));
+                if (binMeanLufs <= relativeGateLufs)
                     continue;
             }
             relCount += histCount_[b];

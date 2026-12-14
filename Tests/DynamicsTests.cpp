@@ -680,6 +680,46 @@ int main() {
         const double gatedInt = meter->IntegratedLufs();
         CHECK(std::fabs(gatedInt - (-10.0)) < 0.35);
 
+        // 5b. B4 regression: high-headroom float bus signals (+30, +35, +50 dBFS) must not
+        // collapse IntegratedLufs() to kSilentLufs, and tight relative-gate boundaries
+        // (-10.0 / -22.8 LKFS) must exclude blocks below Gamma_r without binMid drift.
+        for (double hotDb : {30.0, 35.0, 50.0})
+        {
+            meter->Reset();
+            const double hotAmp = std::pow(10.0, hotDb / 20.0);
+            for (std::size_t n = 0; n < 48000; ++n)
+            {
+                const double s = hotAmp * std::sin(2.0 * kPi * 997.0 * static_cast<double>(n) / 48000.0);
+                meter->ProcessSample(s, s);
+            }
+            CHECK(std::fabs(meter->MomentaryLufs() - hotDb) < 0.05);
+            CHECK(std::fabs(meter->IntegratedLufs() - hotDb) < 0.05);
+        }
+
+        // Tight relative-gate boundary: 2 s at -10.0 LKFS + 2 s at -22.8 LKFS.
+        // Ungated abs mean ~ -12.79 LKFS -> Gamma_r ~ -22.79 LKFS -> -22.80 LKFS blocks excluded.
+        meter->Reset();
+        const double amp228 = std::pow(10.0, -22.8 / 20.0);
+        for (std::size_t n = 0; n < 48000 * 4; ++n)
+        {
+            const double amp = (n < 48000 * 2) ? amp10 : amp228;
+            const double s = amp * std::sin(2.0 * kPi * 997.0 * static_cast<double>(n) / 48000.0);
+            meter->ProcessSample(s, s);
+        }
+        CHECK(std::fabs(meter->IntegratedLufs() - (-10.0)) < 0.4);
+
+        // Post-Reset() stale-bin check & NaN/Inf safety.
+        meter->Reset();
+        const double amp40 = std::pow(10.0, -40.0 / 20.0);
+        for (std::size_t n = 0; n < 48000; ++n)
+        {
+            const double s = amp40 * std::sin(2.0 * kPi * 997.0 * static_cast<double>(n) / 48000.0);
+            meter->ProcessSample(s, s);
+        }
+        CHECK(std::fabs(meter->IntegratedLufs() - (-40.0)) < 0.05);
+        meter->ProcessSample(std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity());
+        CHECK(std::isfinite(meter->MomentaryLufs()) && std::isfinite(meter->IntegratedLufs()));
+
         // 6. IEC 61672-1 A / B / C weighting at 1 kHz = 0.000 dB and standard octave points.
         CHECK(std::fabs(dyn::AWeightingDb(1000.0)) < 1.0e-12);
         CHECK(std::fabs(dyn::BWeightingDb(1000.0)) < 1.0e-12);
@@ -769,7 +809,34 @@ int main() {
         }
         CHECK(maxStep < 0.02f);
 
-        // 4. NaN / FLT_MAX / silence safety and FlushTiny + HasNoSubnormalState.
+        // 4. Direct C1 quadratic knee check (value + slope continuity at +/- 0.10) & 8000 Hz rate acceptance.
+        CHECK(dyn::AnalogLimiter::RectifiedOverdrive(-0.10f) == 0.0f);
+        CHECK(std::fabs(dyn::AnalogLimiter::RectifiedOverdrive(0.0f) - 0.025f) < 1.0e-6f);
+        CHECK(std::fabs(dyn::AnalogLimiter::RectifiedOverdrive(0.10f) - 0.10f) < 1.0e-6f);
+        CHECK(dyn::AnalogLimiter::RectifiedOverdrive(std::numeric_limits<float>::quiet_NaN()) == 0.0f);
+        {
+            const float h = 1.0e-4f;
+            const float dLo = (dyn::AnalogLimiter::RectifiedOverdrive(-0.10f + h) -
+                               dyn::AnalogLimiter::RectifiedOverdrive(-0.10f)) / h;
+            const float dHi = (dyn::AnalogLimiter::RectifiedOverdrive(0.10f) -
+                               dyn::AnalogLimiter::RectifiedOverdrive(0.10f - h)) / h;
+            CHECK(std::fabs(dLo) < 2.0e-3f);
+            CHECK(std::fabs(dHi - 1.0f) < 2.0e-3f);
+        }
+        {
+            dyn::AnalogLimiter lim8k(8000.0);
+            lim8k.SetAmount(0.20f);
+            lim8k.Reset();
+            float l = 0.0f, r = 0.0f;
+            lim8k.Process(0.1f, 0.1f, l, r);
+            lim8k.SetAmount(1.0f);
+            // At 8000 Hz, 2 ms crossfade finishes in 16 samples (would take 96 if clamped to 48 kHz).
+            for (int n = 0; n < 16; ++n)
+                lim8k.Process(0.1f, 0.1f, l, r);
+            CHECK(lim8k.Engagement() == 1.0f);
+        }
+
+        // 5. NaN / FLT_MAX / silence safety and FlushTiny + HasNoSubnormalState.
         float oL = 0.0f, oR = 0.0f;
         lim.Process(std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), oL, oR);
         CHECK(std::isfinite(oL) && std::isfinite(oR));

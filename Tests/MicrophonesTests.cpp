@@ -321,6 +321,16 @@ void ProximityMotionRelativeTransfer()
         const double dcGain = (prox.B0() + prox.B1()) / (1.0 + prox.A1());
         CHECK(std::fabs(dcGain - 2.0) < 1e-12);
 
+        // Moving farther (0.3 m -> 0.6 m) gives reciprocal -6.02 dB LF cut (DC gain = 0.5).
+        prox.Configure(0.6, 1.0, 0.3, 1.0);
+        CHECK(!prox.IsBypass());
+        CHECK(std::fabs((prox.B0() + prox.B1()) / (1.0 + prox.A1()) - 0.5) < 1e-12);
+
+        // Figure-8 rear lobe (cosTheta = -1, gradient = 1.0) retains full bidirectional proximity.
+        prox.Configure(0.3, -1.0, 0.6, -1.0, 1.0);
+        CHECK(!prox.IsBypass());
+        CHECK(std::fabs((prox.B0() + prox.B1()) / (1.0 + prox.A1()) - 2.0) < 1e-12);
+
         // Rear null (cosTheta = -1) & omni (gradient = 0) safely bypass.
         prox.Configure(0.2, -1.0, 0.5, 1.0, 0.5);
         CHECK(prox.IsBypass());

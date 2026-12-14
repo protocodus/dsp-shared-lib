@@ -1963,29 +1963,32 @@ void AirAbsorptionIsoAndShelfFit()
         reverbs::AirAbsorption::Filter zeroFilt;
         CHECK(std::fabs(zeroFilt.Process(1.0f, zeroSec) - 1.0f) < 1e-6f);
 
-        reverbs::AirAbsorptionSections sec10{};
-        air.Design(10.0, sec10);
-        for (double f : {1000.0, 4000.0, 8000.0, 16000.0})
+        for (double dist : {5.0, 10.0, 28.0})
         {
-            reverbs::AirAbsorption::Filter filt;
-            const int settle = static_cast<int>(sr * 0.05);
-            const int measure = static_cast<int>(sr * 0.05);
-            double re = 0.0, im = 0.0;
-            for (int n = 0; n < settle + measure; ++n)
+            reverbs::AirAbsorptionSections sec{};
+            air.Design(dist, sec);
+            for (double f : {1000.0, 4000.0, 8000.0, 16000.0})
             {
-                const double ph = 2.0 * kPi * f * n / sr;
-                const float y = filt.Process(static_cast<float>(std::sin(ph)), sec10);
-                CHECK(std::isfinite(y));
-                if (n >= settle)
+                reverbs::AirAbsorption::Filter filt;
+                const int settle = static_cast<int>(sr * 0.05);
+                const int measure = static_cast<int>(sr * 0.05);
+                double re = 0.0, im = 0.0;
+                for (int n = 0; n < settle + measure; ++n)
                 {
-                    re += static_cast<double>(y) * std::sin(ph);
-                    im += static_cast<double>(y) * std::cos(ph);
+                    const double ph = 2.0 * kPi * f * n / sr;
+                    const float y = filt.Process(static_cast<float>(std::sin(ph)), sec);
+                    CHECK(std::isfinite(y));
+                    if (n >= settle)
+                    {
+                        re += static_cast<double>(y) * std::sin(ph);
+                        im += static_cast<double>(y) * std::cos(ph);
+                    }
                 }
+                const double mag = 2.0 * std::hypot(re, im) / measure;
+                const double gotDb = 20.0 * std::log10(mag);
+                const double wantDb = -dist * reverbs::AirAbsorptionDbPerMetre(f);
+                CHECK(std::fabs(gotDb - wantDb) < 0.35);
             }
-            const double mag = 2.0 * std::hypot(re, im) / measure;
-            const double gotDb = 20.0 * std::log10(mag);
-            const double wantDb = -10.0 * reverbs::AirAbsorptionDbPerMetre(f);
-            CHECK(std::fabs(gotDb - wantDb) < 0.35);
         }
     }
     std::printf("AirAbsorption: ISO 9613-1 & 3-shelf fit verified across 44.1..192 kHz\n");
@@ -2040,10 +2043,26 @@ void EarlyReflectionScatterAllpassAndReset()
         CHECK(std::fabs(mag - 1.0) < 2e-3);
     }
 
-    // SetScale changes stage delays safely without out-of-bounds reads.
+    // SetScale changes stage delays safely without out-of-bounds reads, and unit energy holds
+    // across 44.1..192 kHz.
     scatter.SetScale(1.75);
     CHECK(scatter.Process(0.0f, mem.data(), 0.55f) == 0.0f);
     CHECK(std::isfinite(scatter.Process(std::numeric_limits<float>::quiet_NaN(), mem.data(), 0.55f)));
+    for (double rate : {44100.0, 96000.0, 192000.0})
+    {
+        reverbs::EarlyReflectionScatter rScat;
+        rScat.Prepare(rate, 1.0, 1.5);
+        std::vector<float> rMem(rScat.TotalSamples(), 42.0f);
+        rScat.Reset();
+        double e = 0.0;
+        const int nSamples = static_cast<int>(rate * 0.6);
+        for (int n = 0; n < nSamples; ++n)
+        {
+            const float y = rScat.Process(n == 0 ? 1.0f : 0.0f, rMem.data(), 0.55f);
+            e += static_cast<double>(y) * y;
+        }
+        CHECK(std::fabs(e - 1.0) < 2e-4);
+    }
     std::printf("EarlyReflectionScatter: unit energy %.6f, flat magnitude & O(1) dirty-memory Reset verified\n",
                 energy);
 }

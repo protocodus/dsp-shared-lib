@@ -52,7 +52,7 @@ public:
 
     void Prepare(double sampleRate) noexcept
     {
-        sampleRate_ = (math::IsFinite(sampleRate) && sampleRate > 8000.0)
+        sampleRate_ = (math::IsFinite(sampleRate) && sampleRate >= 8000.0)
                           ? sampleRate
                           : kDefaultSampleRate;
         // [estimate] 2 ms linear engagement ramp for click-free bypass transitions.
