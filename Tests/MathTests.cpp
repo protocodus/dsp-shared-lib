@@ -3830,5 +3830,211 @@ int main()
             CHECK(std::fabs(pRec[1] - m::WrightOmega(2.5)) / m::WrightOmega(2.5) < 1.0e-10);
         }
     }
+    // Portfolio audit regressions: FlushTiny(Sanitize(x), t), XorShift32 zero-seed finite bounds,
+    // 8x8 Inverse & SolveLinearSystem singular/near-singular (pivot < 1e-18), Double2 Turns + Hadamard8Unscaled.
+    {
+        const double dNan = std::numeric_limits<double>::quiet_NaN();
+        const double dInf = std::numeric_limits<double>::infinity();
+        const float fNan = std::numeric_limits<float>::quiet_NaN();
+        const float fInf = std::numeric_limits<float>::infinity();
+
+        // 1. FlushTiny(Sanitize(x, limit), t) zeroes tiny, NaN, AND +-Inf across float/double/Float4/Double2.
+        const float fThresh = 1.0e-18f;
+        const double dThresh = 1.0e-18;
+        for (float badF : { 0.0f, -0.0f, 1.0e-20f, -1.0e-20f, std::numeric_limits<float>::denorm_min(), fNan, -fNan, fInf, -fInf })
+        {
+            const float outF = m::FlushTiny(m::Sanitize(badF, 4.0f), fThresh);
+            CHECK(m::BitsOf(outF) == 0u);
+        }
+        CHECK(m::FlushTiny(m::Sanitize(0.5f, 4.0f), fThresh) == 0.5f);
+        CHECK(m::FlushTiny(m::Sanitize(-9.0f, 4.0f), fThresh) == -4.0f);
+
+        for (double badD : { 0.0, -0.0, 1.0e-20, -1.0e-20, std::numeric_limits<double>::denorm_min(), dNan, -dNan, dInf, -dInf })
+        {
+            const double outD = m::FlushTiny(m::Sanitize(badD, 4.0), dThresh);
+            CHECK(m::BitsOf(outD) == 0ull);
+        }
+        CHECK(m::FlushTiny(m::Sanitize(0.5, 4.0), dThresh) == 0.5);
+        CHECK(m::FlushTiny(m::Sanitize(-9.0, 4.0), dThresh) == -4.0);
+
+        const m::Float4 f4Out = m::FlushTiny(m::Sanitize(m::Float4::Of(1.0e-20f, fNan, fInf, -9.0f), 4.0f), fThresh);
+        CHECK(m::BitsOf(f4Out[0]) == 0u && m::BitsOf(f4Out[1]) == 0u && m::BitsOf(f4Out[2]) == 0u && f4Out[3] == -4.0f);
+        const m::Float4 f4NegInf = m::FlushTiny(m::Sanitize(m::Float4::Of(-fInf, -fNan, -0.0f, 0.25f), 4.0f), fThresh);
+        CHECK(m::BitsOf(f4NegInf[0]) == 0u && m::BitsOf(f4NegInf[1]) == 0u && m::BitsOf(f4NegInf[2]) == 0u && f4NegInf[3] == 0.25f);
+
+        const m::Double2 d2OutA = m::FlushTiny(m::Sanitize(m::Double2::Of(1.0e-20, dNan), 4.0), dThresh);
+        const m::Double2 d2OutB = m::FlushTiny(m::Sanitize(m::Double2::Of(dInf, -dInf), 4.0), dThresh);
+        const m::Double2 d2OutC = m::FlushTiny(m::Sanitize(m::Double2::Of(-0.0, 9.0), 4.0), dThresh);
+        CHECK(m::BitsOf(d2OutA[0]) == 0ull && m::BitsOf(d2OutA[1]) == 0ull);
+        CHECK(m::BitsOf(d2OutB[0]) == 0ull && m::BitsOf(d2OutB[1]) == 0ull);
+        CHECK(m::BitsOf(d2OutC[0]) == 0ull && d2OutC[1] == 4.0);
+
+        // 2. XorShift32Noise & SignedXorShift32: zero state repair and uniform finite bounds.
+        {
+            std::uint32_t s = 0u;
+            const float firstSigned = m::SignedXorShift32(s);
+            CHECK(s != 0u && std::isfinite(firstSigned) && firstSigned >= -1.0f && firstSigned <= 1.0f);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float draw = m::SignedXorShift32(s);
+                CHECK(s != 0u && std::isfinite(draw) && draw >= -1.0f && draw <= 1.0f);
+            }
+            m::XorShift32Noise rngZero(0u);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const double u = rngZero.Unit();
+                const double b = rngZero.Bipolar();
+                CHECK(std::isfinite(u) && u >= 0.0 && u < 1.0);
+                CHECK(std::isfinite(b) && b >= -1.0 && b < 1.0);
+            }
+        }
+
+        // 3. Inverse<double, 8> & SolveLinearSystem<8>: singular & near-singular (pivot < 1e-18) fail cleanly.
+        {
+            CheckInverseResidual<8>(1.0);
+
+            std::array<std::array<double, 8>, 8> valid8 {};
+            double sys8[8][8] {};
+            double rhs8[8] {};
+            for (std::size_t i = 0; i < 8; ++i)
+            {
+                valid8[i][i] = 4.0;
+                sys8[i][i] = 4.0;
+                if (i > 0)
+                {
+                    valid8[i][i - 1] = -1.0;
+                    sys8[i][i - 1] = -1.0;
+                }
+                if (i + 1 < 8)
+                {
+                    valid8[i][i + 1] = -1.0;
+                    sys8[i][i + 1] = -1.0;
+                }
+                rhs8[i] = static_cast<double>(i + 1);
+            }
+
+            std::array<std::array<double, 8>, 8> invOut {};
+            const auto invRef = m::Inverse(valid8);
+            CHECK((m::Inverse<double, 8>(valid8, invOut, 1.0e-18)));
+            for (std::size_t i = 0; i < 8; ++i)
+                for (std::size_t j = 0; j < 8; ++j)
+                    CHECK(m::BitsOf(invOut[i][j]) == m::BitsOf(invRef[i][j]));
+
+            double x8[8] {};
+            CHECK(m::SolveLinearSystem<8>(sys8, rhs8, x8, 1.0e-18));
+            for (double v : x8)
+                CHECK(std::isfinite(v));
+
+            // Singular 8x8 (row 7 == row 0): must return false and leave outputs untouched.
+            auto singularA = valid8;
+            double singularSys[8][8] {};
+            for (std::size_t i = 0; i < 8; ++i)
+                for (std::size_t j = 0; j < 8; ++j)
+                    singularSys[i][j] = valid8[i][j];
+            for (std::size_t j = 0; j < 8; ++j)
+            {
+                singularA[7][j] = singularA[0][j];
+                singularSys[7][j] = singularSys[0][j];
+            }
+            const auto savedInv = invOut;
+            double savedX[8] {};
+            for (std::size_t i = 0; i < 8; ++i)
+                savedX[i] = x8[i];
+
+            CHECK(!(m::Inverse<double, 8>(singularA, invOut, 1.0e-18)));
+            CHECK(!m::SolveLinearSystem<8>(singularSys, rhs8, x8, 1.0e-18));
+            for (std::size_t i = 0; i < 8; ++i)
+            {
+                CHECK(m::BitsOf(x8[i]) == m::BitsOf(savedX[i]));
+                for (std::size_t j = 0; j < 8; ++j)
+                    CHECK(m::BitsOf(invOut[i][j]) == m::BitsOf(savedInv[i][j]));
+            }
+
+            // Near-singular 8x8 (diagonal pivot 5e-19 < 1e-18) returns false cleanly; 2e-18 succeeds.
+            std::array<std::array<double, 8>, 8> nearSingA {};
+            double nearSingSys[8][8] {};
+            for (std::size_t i = 0; i < 8; ++i)
+            {
+                nearSingA[i][i] = (i == 7) ? 5.0e-19 : 1.0;
+                nearSingSys[i][i] = (i == 7) ? 5.0e-19 : 1.0;
+            }
+            CHECK(!(m::Inverse<double, 8>(nearSingA, invOut, 1.0e-18)));
+            CHECK(!m::SolveLinearSystem<8>(nearSingSys, rhs8, x8, 1.0e-18));
+            for (std::size_t i = 0; i < 8; ++i)
+            {
+                CHECK(std::isfinite(x8[i]));
+                for (std::size_t j = 0; j < 8; ++j)
+                    CHECK(std::isfinite(invOut[i][j]));
+            }
+
+            nearSingA[7][7] = 2.0e-18;
+            nearSingSys[7][7] = 2.0e-18;
+            CHECK((m::Inverse<double, 8>(nearSingA, invOut, 1.0e-18)));
+            CHECK(m::SolveLinearSystem<8>(nearSingSys, rhs8, x8, 1.0e-18));
+            CHECK(std::fabs(x8[7] - rhs8[7] / 2.0e-18) <= 1.0e-12 * std::fabs(x8[7]));
+
+            // Non-finite matrix elements return false cleanly.
+            auto nanA = valid8;
+            nanA[3][4] = dNan;
+            double infSys[8][8] {};
+            for (std::size_t i = 0; i < 8; ++i)
+                for (std::size_t j = 0; j < 8; ++j)
+                    infSys[i][j] = valid8[i][j];
+            infSys[2][5] = dInf;
+            CHECK(!(m::Inverse<double, 8>(nanA, invOut, 1.0e-18)));
+            CHECK(!m::SolveLinearSystem<8>(infSys, rhs8, x8, 1.0e-18));
+        }
+
+        // 4. Double2 CosTurns/SinTurns/SinCosTurns edge phases & Hadamard8Unscaled scalar parity.
+        {
+            const double edgePhases[] = { -0.0, 0.0, -0.25, 0.25, 0.5, -0.5, 0.75, 1.0e6 + 0.25, -2.0e6, dInf, -dInf, dNan };
+            for (double a : edgePhases)
+            {
+                for (double b : edgePhases)
+                {
+                    const m::Double2 p = m::Double2::Of(a, b);
+                    const m::Double2 s = m::SinTurns(p);
+                    const m::Double2 c = m::CosTurns(p);
+                    m::Double2 scS = m::Double2::Splat(0.0), scC = m::Double2::Splat(0.0);
+                    m::SinCosTurns(p, scS, scC);
+                    for (int k = 0; k < 2; ++k)
+                    {
+                        const double rs = m::SinTurns(p[k]);
+                        const double rc = m::CosTurns(p[k]);
+                        if (std::isnan(rs))
+                            CHECK(std::isnan(s[k]) && std::isnan(scS[k]));
+                        else
+                            CHECK(m::BitsOf(s[k]) == m::BitsOf(rs) && m::BitsOf(scS[k]) == m::BitsOf(rs));
+                        if (std::isnan(rc))
+                            CHECK(std::isnan(c[k]) && std::isnan(scC[k]));
+                        else
+                            CHECK(m::BitsOf(c[k]) == m::BitsOf(rc) && m::BitsOf(scC[k]) == m::BitsOf(rc));
+                    }
+                }
+            }
+
+            const double in8[8] = { 1.25, -0.5, 0.125, -2.75, 3.5, 0.0, -1.0, 0.625 };
+            m::Double2 p[4];
+            for (int i = 0; i < 4; ++i)
+                p[i] = m::Double2::Of(in8[i], in8[i + 4]);
+            m::Hadamard8Unscaled(p[0], p[1], p[2], p[3]);
+            // Exact scalar Sylvester H8 unscaled reference: H[r][c] = (-1)^parity(r & c).
+            double ref8[8] {};
+            for (int r = 0; r < 8; ++r)
+            {
+                for (int c = 0; c < 8; ++c)
+                {
+                    const int bits = r & c;
+                    const bool negative = ((bits ^ (bits >> 1) ^ (bits >> 2)) & 1) != 0;
+                    ref8[r] += negative ? -in8[c] : in8[c];
+                }
+            }
+            for (int i = 0; i < 4; ++i)
+            {
+                CHECK(m::BitsOf(p[i][0]) == m::BitsOf(ref8[i]));
+                CHECK(m::BitsOf(p[i][1]) == m::BitsOf(ref8[i + 4]));
+            }
+        }
+    }
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }

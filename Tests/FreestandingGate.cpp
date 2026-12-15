@@ -188,6 +188,33 @@ double ProbeMath(double x, double y, float fx, float fy,
         if (qr->Solve(sol))
             s += sol[0];
     }
+    {
+        std::array<std::array<double, 8>, 8> m8 {}, inv8 {};
+        double sys8[8][8] {}, rhs8[8] {}, sol8[8] {};
+        for (std::size_t i = 0; i < 8; ++i)
+        {
+            m8[i][i] = 2.0 + x;
+            sys8[i][i] = 2.0 + x;
+            rhs8[i] = y + static_cast<double>(i);
+        }
+        if ((math::Inverse<double, 8>(m8, inv8, 1.0e-18)))
+            s += inv8[0][0];
+        if (math::SolveLinearSystem<8>(sys8, rhs8, sol8, 1.0e-18))
+            s += sol8[0];
+        std::uint32_t rngWord = 0u;
+        s += static_cast<double>(math::SignedXorShift32(rngWord));
+        math::XorShift32Noise noise(0u);
+        s += noise.Bipolar();
+        math::Double2 th[4] { math::Double2::Of(x, y), math::Double2::Of(y, x),
+                               math::Double2::Of(x, -y), math::Double2::Of(-x, y) };
+        math::Hadamard8Unscaled(th[0], th[1], th[2], th[3]);
+        s += math::Sum(th[0]);
+        s += static_cast<double>(math::FlushTiny(math::Sanitize(fx, 4.0f), 1.0e-18f));
+        s += math::FlushTiny(math::Sanitize(x, 4.0), 1.0e-18);
+        math::Double2 st {}, ct {};
+        math::SinCosTurns(math::Double2::Of(x, y), st, ct);
+        s += math::Sum(st + ct);
+    }
     return s;
 }
 
@@ -247,6 +274,26 @@ double ProbeFilters(double sampleRate, double x,
             math::Double2::Splat(0.0), sampleRate);
         svf->SetCoefficients(sec);
         acc += math::Sum(svf->Process(math::Double2::Splat(x)));
+
+        const auto cfF = filters::TptSvfCoefficients<float>::FromFrequency(1200.0, 1.414, sampleRate);
+        const auto cfD = filters::TptSvfCoefficients<double>::FromFrequency(1200.0, 1.414, sampleRate);
+        const auto cfP = filters::TptSvfCoefficients<math::Double2>::FromFrequency(
+            math::Double2::Of(1200.0, 2400.0), math::Double2::Splat(1.414), sampleRate);
+        float ic1F = 0.0f, ic2F = 0.0f;
+        double ic1D = 0.0, ic2D = 0.0;
+        math::Double2 ic1P {}, ic2P {};
+        acc += static_cast<double>(cfF.Process(static_cast<float>(x), ic1F, ic2F,
+                                               [](float v) noexcept { return math::FlushDenormal(v); }).low);
+        acc += cfD.Process(x, ic1D, ic2D, [](double v) noexcept { return math::FlushDenormal(v); }).low;
+        acc += math::Sum(cfP.Process(math::Double2::Splat(x), ic1P, ic2P,
+                                     [](math::Double2 v) noexcept { return math::FlushDenormal(v); }).low);
+
+        filters::OnePoleSectionPair dcPair;
+        dcPair.SetDcBlocker(sampleRate, 5.0);
+        acc += math::Sum(dcPair.Process(math::Double2::Splat(x)));
+        filters::MatchedPolePair mpp;
+        mpp.Set(1000.0, 4000.0, sampleRate);
+        acc += math::Sum(mpp.Low(math::Double2::Splat(x)));
     }
     if (otaSvf != nullptr)
         acc += otaSvf->Process(x, 1200.0, 0.5, sampleRate, false);
@@ -1136,6 +1183,8 @@ double ProbeRestOfDomains(double sampleRate, double x, float fx,
     }
     const auto gains = control::EvaluateCrossfade(0.35, control::CrossfadeCurveType::EqualPower, 0.5, 0.5, 0.0, false);
     acc += gains.a + gains.b + control::TemperamentCentsForMidiNote(control::HistoricalTemperament::Vallotti, 69);
+    acc += static_cast<double>(control::SettlingGlide(fx, 0.5f, 0.05f))
+         + control::SettlingGlide(x, 0.5, 0.05);
     return acc;
 }
 

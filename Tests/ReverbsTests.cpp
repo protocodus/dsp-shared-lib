@@ -2644,6 +2644,73 @@ void ReverbsPassCW8ResetAndHardeningTests()
         CHECK(std::isfinite(l) && std::isfinite(r));
     }
 
+    // 3b. ChurchNetwork<1> & ChurchNetwork<4>: loud excitation -> silence re-entry (IsResting) ->
+    //     O(1) Reset() bit-exact equivalence to fresh SetSampleRate() + Clear() instance.
+    {
+        auto verifyChurchResetAndResting = [&](auto makeTag, double sampleRate) {
+            using Net = decltype(makeTag);
+            auto church = std::make_unique<Net>();
+            auto fresh = std::make_unique<Net>();
+            church->SetArchitecture(Net::kArchChurch);
+            fresh->SetArchitecture(Net::kArchChurch);
+            church->SetSampleRate(sampleRate);
+            fresh->SetSampleRate(sampleRate);
+            church->Set(0.25, 1.0, 0.3, 0.5, 0.8, 1.5);
+            fresh->Set(0.25, 1.0, 0.3, 0.5, 0.8, 1.5);
+            church->Clear();
+            fresh->Clear();
+            CHECK(church->IsResting() && fresh->IsResting());
+
+            // Loud excitation wakes IsResting() == false, then draining silence re-enters IsResting() == true.
+            float l = 0.0f, r = 0.0f;
+            church->Process(1.0f, -1.0f, l, r);
+            CHECK(!church->IsResting());
+            bool reEnteredSilence = false;
+            for (int n = 0; n < 160000; ++n)
+            {
+                church->Process(0.0f, 0.0f, l, r);
+                if (church->IsResting())
+                {
+                    reEnteredSilence = true;
+                    break;
+                }
+            }
+            CHECK(reEnteredSilence);
+
+            // Dirty again loudly, then O(1) Reset() must be bit-exact with fresh across Process & Direct.
+            for (int n = 0; n < 20000; ++n)
+            {
+                const float x = 0.8f * std::sin(0.07f * static_cast<float>(n));
+                church->Process(x, -x, l, r);
+                float dl = x, dr = -x;
+                church->Direct(dl, dr);
+            }
+            CHECK(!church->IsResting());
+            church->Reset();
+            CHECK(church->IsResting());
+
+            for (int n = 0; n < 12000; ++n)
+            {
+                const float xL = (n == 0) ? 1.0f : (n < 128 ? 0.3f * std::sin(0.11f * static_cast<float>(n)) : 0.0f);
+                const float xR = (n == 3) ? -0.75f : (n < 128 ? 0.3f * std::cos(0.19f * static_cast<float>(n)) : 0.0f);
+                float rl = 0.0f, rr = 0.0f, fl = 0.0f, fr = 0.0f;
+                church->Process(xL, xR, rl, rr);
+                fresh->Process(xL, xR, fl, fr);
+                CHECK(math::BitsOf(rl) == math::BitsOf(fl));
+                CHECK(math::BitsOf(rr) == math::BitsOf(fr));
+
+                float cdl = xL, cdr = xR, fdl = xL, fdr = xR;
+                church->Direct(cdl, cdr);
+                fresh->Direct(fdl, fdr);
+                CHECK(math::BitsOf(cdl) == math::BitsOf(fdl));
+                CHECK(math::BitsOf(cdr) == math::BitsOf(fdr));
+            }
+        };
+
+        verifyChurchResetAndResting(reverbs::ChurchNetwork<1>{}, 48000.0);
+        verifyChurchResetAndResting(reverbs::ChurchNetwork<4>{}, 48000.0);
+    }
+
     // 4. DiffuseRoom: negative / NaN earlyCornerHz & lateCornerHz keep poles <= 1 and output bounded.
     {
         auto room = std::make_unique<reverbs::DiffuseRoom>();

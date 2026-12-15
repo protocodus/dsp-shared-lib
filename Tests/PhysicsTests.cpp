@@ -346,16 +346,76 @@ void CheckStulovUnisonContact()
         CHECK(std::fabs(damped96[0] - damped192[0]) < 1.5e-2 * damped192[0]);
     }
 
-    // 4. NaN sanitization.
+    // 4. NaN / +-Inf recovery and passive energy bounds.
     {
+        const double dNan = std::numeric_limits<double>::quiet_NaN();
+        const double dInf = std::numeric_limits<double>::infinity();
+
         physics::StulovUnisonContact contact;
         physics::StulovUnisonContact::Setup s {};
         s.stringCount = 2;
-        contact.Start(s, std::numeric_limits<double>::quiet_NaN(), 1.0);
-        const auto res = contact.Step(std::numeric_limits<double>::quiet_NaN(),
-                                      std::numeric_limits<double>::infinity());
+        contact.Start(s, dNan, 1.0);
+        const auto res = contact.Step(dNan, dInf);
         CHECK(std::isfinite(res.totalForce));
         CHECK(contact.IsFinite());
+
+        // Start with +-Inf in position/velocity/setup and Step with -Inf/+Inf/NaN, then run clean rebound.
+        physics::StulovUnisonContact::Setup badS {};
+        badS.stringCount = 3;
+        badS.mass = dNan;
+        badS.exponent = dInf;
+        badS.invCore = -dInf;
+        badS.alpha = dNan;
+        badS.dt = dInf;
+        badS.instant[0] = dInf;
+        badS.memory[1] = dNan;
+        contact.Start(badS, -dInf, dInf);
+        const double badFree[3] { -dInf, dNan, dInf };
+        const auto resBad = contact.Step(badFree);
+        CHECK(std::isfinite(resBad.totalForce) && contact.IsFinite());
+
+        // Normal strike after non-finite probes: passive energy bound (KE_out <= KE_in) for elastic & damped.
+        for (double memoryRatio : { 0.0, 0.45 })
+        {
+            physics::StulovUnisonContact::Setup p {};
+            p.stringCount = 3;
+            p.mass = 0.0085;
+            p.exponent = 2.5;
+            p.invCore = 480.0;
+            p.alpha = std::exp(-(1.0 / 96000.0) / 0.0003);
+            p.givePerString = 2.0e-6;
+            p.giveCommon = 1.0e-6;
+            p.dt = 1.0 / 96000.0;
+            for (int j = 0; j < 3; ++j)
+            {
+                p.instant[j] = (1.0 + 0.1 * j) * 1.0e9;
+                p.memory[j] = memoryRatio * p.instant[j];
+            }
+            const double v0 = 2.5;
+            const double keIn = 0.5 * p.mass * v0 * v0;
+            contact.Start(p, 0.0, v0);
+            // Inject one non-finite free-string vector mid-approach, then verify clean contact & energy bound.
+            (void)contact.Step(badFree);
+            CHECK(contact.IsFinite());
+
+            const double zeroFree[3] {};
+            double totalImpulse = 0.0;
+            for (int step = 0; step < 2000; ++step)
+            {
+                const auto r = contact.Step(zeroFree);
+                CHECK(std::isfinite(r.totalForce) && r.totalForce >= 0.0);
+                for (int j = 0; j < 3; ++j)
+                    CHECK(r.compression[j] >= 0.0 && r.force[j] >= 0.0);
+                totalImpulse += r.totalForce * p.dt;
+                if (step > 10 && contact.Position() < 0.0 && contact.Velocity() < 0.0)
+                    break;
+            }
+            const double vOut = -contact.Velocity();
+            const double keOut = 0.5 * p.mass * vOut * vOut;
+            CHECK(totalImpulse > 0.0);
+            CHECK(vOut > 0.0);
+            CHECK(keOut <= keIn + 1.0e-12);
+        }
     }
 }
 

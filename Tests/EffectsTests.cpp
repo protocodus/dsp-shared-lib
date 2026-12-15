@@ -119,6 +119,39 @@ void CheckBbdTransferAndLine()
             const double ref = std::copysign(asym.level / std::pow(term, 1.0 / asym.exponent), x);
             CHECK(std::fabs(asym(x) - ref) < 1.0e-13);
         }
+
+        // Tail continuity across |u| == 1 boundary, wide-range monotonicity, and extreme/non-finite bounds.
+        for (const auto& curve : { sym, asym })
+        {
+            for (double sign : { -1.0, 1.0 })
+            {
+                const double boundary = sign * curve.level;
+                const double yAt = curve(boundary);
+                const double yBelow = curve(boundary * (1.0 - 1.0e-12));
+                const double yAbove = curve(boundary * (1.0 + 1.0e-12));
+                CHECK(std::fabs(yAt - yBelow) < 1.0e-10);
+                CHECK(std::fabs(yAbove - yAt) < 1.0e-10);
+            }
+            double prevWide = -curve.level - 1.0;
+            for (double x : { -1.0e6, -100.0, -10.0, -curve.level - 0.1, -curve.level, -curve.level + 0.1,
+                              -1.0, 0.0, 1.0, curve.level - 0.1, curve.level, curve.level + 0.1, 10.0, 100.0, 1.0e6 })
+            {
+                const double y = curve(x);
+                CHECK(std::isfinite(y) && std::fabs(y) <= curve.level + 1.0e-15);
+                CHECK(y >= prevWide);
+                prevWide = y;
+            }
+            for (double ext : { -1.0e300, -1.0e100, -1.0e20, 1.0e20, 1.0e100, 1.0e300 })
+            {
+                const double y = curve(ext);
+                CHECK(std::isfinite(y));
+                CHECK(std::fabs(std::fabs(y) - curve.level) < 1.0e-12);
+                CHECK((ext > 0.0 ? y > 0.0 : y < 0.0));
+            }
+            CHECK(curve(std::numeric_limits<double>::quiet_NaN()) == 0.0);
+            CHECK(curve(std::numeric_limits<double>::infinity()) == 0.0);
+            CHECK(curve(-std::numeric_limits<double>::infinity()) == 0.0);
+        }
     }
 
     // 2. Exact centre delay of 256-stage BBD (128 pairs): delay = 128 / f_CP = 192.0 samples.

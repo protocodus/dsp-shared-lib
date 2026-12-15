@@ -868,6 +868,48 @@ void CheckGeneralKaiserDecimators()
             dec3->Decimate(f0, f1, out);
         }
         CHECK(out[0] == 0.0f && out[1] == 0.0f && out[2] == 0.0f);
+
+        // Exact DC unity and stopband attenuation for KaiserHalfband2xN<32> with kKaiser127Taps.
+        dec3->SetQuietBypass(false);
+        dec3->Reset();
+        std::array<float, 3> dcIn { 1.0f, -0.75f, 0.5f };
+        std::array<float, 3> dcOut {};
+        for (int n = 0; n < 128; ++n)
+            dec3->Decimate(dcIn.data(), dcIn.data(), dcOut.data());
+        CHECK(std::fabs(dcOut[0] - 1.0f) < 1.0e-6f);
+        CHECK(std::fabs(dcOut[1] + 0.75f) < 1.0e-6f);
+        CHECK(std::fabs(dcOut[2] - 0.5f) < 1.0e-6f);
+
+        // Double-precision DC unity & stopband attenuation across [0.58 * fs_lo, fs_lo] (i.e. [0.29, 0.5] of high rate).
+        auto decD = std::make_unique<oversampling::KaiserHalfband2xN<32, double, 1>>();
+        decD->LoadOuterToInnerTaps(oversampling::kKaiser127Taps, 0.5000013751398048);
+        double dcAcc = 0.0;
+        for (int n = 0; n < 128; ++n)
+        {
+            const double x = 1.0;
+            decD->Decimate(&x, &x, &dcAcc);
+        }
+        CHECK(std::fabs(dcAcc - 1.0) < 1.0e-12);
+
+        double worstStop = 0.0;
+        for (double normFreq : { 0.29, 0.32, 0.37, 0.43, 0.49 })
+        {
+            decD->Reset();
+            const double w = 2.0 * kPi * normFreq;
+            double peak = 0.0;
+            for (int n = 0; n < 300; ++n)
+            {
+                const double x0 = std::sin(w * (2 * n));
+                const double x1 = std::sin(w * (2 * n + 1));
+                double y = 0.0;
+                decD->Decimate(&x0, &x1, &y);
+                if (n >= 120)
+                    peak = std::max(peak, std::fabs(y));
+            }
+            worstStop = std::max(worstStop, peak);
+        }
+        const double stopDb = -20.0 * std::log10(std::max(worstStop, 1.0e-15));
+        CHECK(stopDb >= 85.0);
     }
 
     // 3. IntegerFactorDecimator<32, 8, float, 2>: DC unity, passband/stopband for factor 3 & 4, and passthrough for 1.
@@ -2548,6 +2590,70 @@ int main()
                 const math::Double2 yf = fresh2.Process(x, kernel, [](math::Double2 s, int) noexcept { return s; });
                 CHECK(math::BitsOf(yr[0]) == math::BitsOf(yf[0]));
                 CHECK(math::BitsOf(yr[1]) == math::BitsOf(yf[1]));
+            }
+
+            // ContextRing & ContextualRateIsland<Ctrl, double/Double2, 48, 4> O(1) Reset() vs fresh.
+            struct Ctx
+            {
+                double gain = 1.0;
+            };
+            oversampling::ContextRing<Ctx, 48> ctxRing, ctxFresh;
+            for (int n = 0; n < 128; ++n)
+            {
+                ctxRing.Write({ 10.0 + n });
+                ctxRing.AdvanceFrame();
+            }
+            ctxRing.Reset({ 0.5 });
+            ctxFresh.Reset({ 0.5 });
+            CHECK(ctxRing.Frames() == 0 && ctxFresh.Frames() == 0);
+            for (int n = 0; n < 64; ++n)
+            {
+                ctxRing.Write({ 0.25 * n });
+                ctxFresh.Write({ 0.25 * n });
+                for (int ph = 0; ph < factor; ++ph)
+                {
+                    const auto a = ctxRing.IntervalFor(factor, ph);
+                    const auto b = ctxFresh.IntervalFor(factor, ph);
+                    CHECK(a.frame == b.frame && a.phase == b.phase);
+                    CHECK(math::BitsOf(a.Interpolate(a.previous.gain, a.current.gain))
+                          == math::BitsOf(b.Interpolate(b.previous.gain, b.current.gain)));
+                }
+                ctxRing.AdvanceFrame();
+                ctxFresh.AdvanceFrame();
+            }
+
+            oversampling::ContextualRateIsland<Ctx, double, 48, 4> cIsl, cFresh;
+            oversampling::ContextualRateIsland<Ctx, math::Double2, 48, 4> cIsl2, cFresh2;
+            cIsl.Reset({ 1.0 });
+            cFresh.Reset({ 1.0 });
+            cIsl2.Reset({ 1.0 });
+            cFresh2.Reset({ 1.0 });
+            for (int n = 0; n < 128; ++n)
+            {
+                (void)cIsl.Process(0.5 * std::sin(0.2 * n), { 0.8 }, kernel,
+                                   [](double s, const auto& iv) noexcept { return s * iv.Interpolate(iv.previous.gain, iv.current.gain); });
+                (void)cIsl2.Process(math::Double2::Of(0.5 * std::sin(0.2 * n), -0.4 * std::cos(0.3 * n)), { 0.8 }, kernel,
+                                    [](math::Double2 s, const auto& iv) noexcept { return s * iv.Interpolate(iv.previous.gain, iv.current.gain); });
+            }
+            cIsl.Reset({ 1.0 });
+            cIsl2.Reset({ 1.0 });
+            for (int n = 0; n < 192; ++n)
+            {
+                const Ctx ctx { 0.5 + 0.01 * n };
+                const double x = (n == 0) ? 1.0 : 0.3 * std::sin(0.15 * n);
+                const double yA = cIsl.Process(x, ctx, kernel,
+                    [](double s, const auto& iv) noexcept { return s * iv.Interpolate(iv.previous.gain, iv.current.gain); });
+                const double yB = cFresh.Process(x, ctx, kernel,
+                    [](double s, const auto& iv) noexcept { return s * iv.Interpolate(iv.previous.gain, iv.current.gain); });
+                CHECK(math::BitsOf(yA) == math::BitsOf(yB));
+
+                const math::Double2 x2 = math::Double2::Of(x, -0.5 * x);
+                const math::Double2 y2A = cIsl2.Process(x2, ctx, kernel,
+                    [](math::Double2 s, const auto& iv) noexcept { return s * iv.Interpolate(iv.previous.gain, iv.current.gain); });
+                const math::Double2 y2B = cFresh2.Process(x2, ctx, kernel,
+                    [](math::Double2 s, const auto& iv) noexcept { return s * iv.Interpolate(iv.previous.gain, iv.current.gain); });
+                CHECK(math::BitsOf(y2A[0]) == math::BitsOf(y2B[0]));
+                CHECK(math::BitsOf(y2A[1]) == math::BitsOf(y2B[1]));
             }
         }
 

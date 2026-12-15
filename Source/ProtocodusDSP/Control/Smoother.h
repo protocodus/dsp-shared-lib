@@ -168,20 +168,31 @@ struct OnePoleSmoother
 
 // One-pole step that snaps to exact target once the step stalls or falls
 // inside `tolerance`, preventing float followers from stopping one ULP short.
+// Non-finite targets recover to 0; non-finite values or steps snap to target.
 inline float SettlingGlide(float value, float target, float smoothing, float tolerance = 1.0e-4f) noexcept
 {
+    if (!math::IsFinite(target))
+        return 0.0f;
+    if (!math::IsFinite(value) || !math::IsFinite(smoothing))
+        return target;
     if (value == target)
         return target;
+    const float safeTolerance = (math::IsFinite(tolerance) && tolerance >= 0.0f) ? tolerance : 0.0f;
     const float next = value + smoothing * (target - value);
-    return (next == value || math::Abs(target - next) < tolerance) ? target : next;
+    return (!math::IsFinite(next) || next == value || math::Abs(target - next) < safeTolerance) ? target : next;
 }
 
 inline double SettlingGlide(double value, double target, double smoothing, double tolerance = 1.0e-12) noexcept
 {
+    if (!math::IsFinite(target))
+        return 0.0;
+    if (!math::IsFinite(value) || !math::IsFinite(smoothing))
+        return target;
     if (value == target)
         return target;
+    const double safeTolerance = (math::IsFinite(tolerance) && tolerance >= 0.0) ? tolerance : 0.0;
     const double next = value + smoothing * (target - value);
-    return (next == value || math::Abs(target - next) < tolerance) ? target : next;
+    return (!math::IsFinite(next) || next == value || math::Abs(target - next) < safeTolerance) ? target : next;
 }
 
 // Straight linear ramp over one host batch feeding three identical one-poles in

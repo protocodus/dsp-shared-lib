@@ -118,6 +118,46 @@ struct TptSvfCoefficients
         return FromPrewarped(math::Double2::Splat(g), math::Double2::Splat(damping));
     }
 
+    // Design directly from cutoffHz / sampleRate with Nyquist clamping [1e-6, 0.49]
+    // and non-finite / non-positive guards (returns zeroed pass-through state).
+    static TptSvfCoefficients FromFrequency(double cutoffHz, double damping, double sampleRate) noexcept
+    {
+        const double safeD = (math::IsFinite(damping) && damping > 0.0)
+            ? math::Clamp(damping, 1.0e-3, 1.0e3)
+            : 1.4142135623730951;
+        if (!(sampleRate > 0.0) || !math::IsFinite(sampleRate)
+            || !(cutoffHz > 0.0) || !math::IsFinite(cutoffHz))
+        {
+            return {
+                math::detail::Splat<T>(safeD),
+                math::detail::Splat<T>(0.0),
+                math::detail::Splat<T>(0.0),
+                math::detail::Splat<T>(0.0)
+            };
+        }
+        const double ratio = math::Clamp(cutoffHz / sampleRate, 1.0e-6, 0.49);
+        const double g = math::Tan(math::kPi * ratio);
+        if constexpr (std::is_same<T, math::Double2>::value)
+            return FromPrewarped(math::Double2::Splat(g), math::Double2::Splat(safeD));
+        else
+            return FromPrewarped(static_cast<T>(g), static_cast<T>(safeD));
+    }
+
+    // Per-lane Double2 design from independent cutoffHz and damping values.
+    template <typename U = T, typename std::enable_if<std::is_same<U, math::Double2>::value, int>::type = 0>
+    static TptSvfCoefficients FromFrequency(math::Double2 cutoffHz, math::Double2 damping,
+                                            double sampleRate) noexcept
+    {
+        const auto c0 = TptSvfCoefficients<double>::FromFrequency(cutoffHz[0], damping[0], sampleRate);
+        const auto c1 = TptSvfCoefficients<double>::FromFrequency(cutoffHz[1], damping[1], sampleRate);
+        return {
+            math::Double2::Of(c0.damping, c1.damping),
+            math::Double2::Of(c0.a1, c1.a1),
+            math::Double2::Of(c0.a2, c1.a2),
+            math::Double2::Of(c0.a3, c1.a3)
+        };
+    }
+
     // Coefficients may be shared across channels. Each channel supplies its
     // own integrator states and its established policy for flushing tails.
     template <typename Flush>

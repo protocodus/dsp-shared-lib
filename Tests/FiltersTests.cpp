@@ -8646,5 +8646,244 @@ int main()
         }
     }
 
+    // =========================================================================
+    // Portfolio audit regressions:
+    //  1. OnePoleT<float>, OnePole, OnePoleSectionPair::SetDcBlocker, MatchedPolePair
+    //     subnormal flush to zero, NaN-safe coefficient setup, and exact response.
+    //  2. TptSvfCoefficients<float/double/Double2>::FromFrequency + TptSvfSection::Design
+    //     Nyquist clamping (0.5*fs, 2.0*fs, 0, NaN).
+    //  3. FirDesign::DesignLowPass(..., 0.25, 1.0, Kaiser, 8.0) for 63 & 111 taps:
+    //     exact offset/kCentre symmetry, DC == 1.0, odd-index halfband zeros.
+    //  4. LazyRing<float/Double2, N>::Reset() O(1) bit-exact vs fresh after dirty fill.
+    // =========================================================================
+    {
+        const double dNan = std::numeric_limits<double>::quiet_NaN();
+        const double dInf = std::numeric_limits<double>::infinity();
+        const float fNan = std::numeric_limits<float>::quiet_NaN();
+
+        // 1. OnePole family: subnormal flush to zero, NaN-safe setup, exact response.
+        {
+            CHECK(filters::OnePoleT<float>::ComputeGain(fNan, 48000.0) == 0.0f);
+            CHECK(filters::OnePoleT<float>::ComputeGain(1000.0, dNan) == 0.0f);
+            CHECK(filters::OnePoleT<float>::ComputeGain(1000.0, 0.0) == 0.0f);
+            float fState = 1.0e-40f; // IEEE float subnormal
+            const float gF = filters::OnePoleT<float>::ComputeGain(1000.0, 48000.0);
+            const float ySubF = filters::OnePoleT<float>::StepLow(0.0f, gF, fState);
+            CHECK(std::isfinite(ySubF) && fState == 0.0f);
+
+            filters::OnePole op;
+            op.SetPrewarped(dNan);
+            CHECK(op.G == 0.0);
+            op.SetPrewarped(-1.0);
+            CHECK(op.G == 0.0);
+            op.SetPrewarped(dInf);
+            CHECK(op.G == 0.0);
+            op.Set(1000.0, 48000.0);
+            op.s = 1.0e-312; // IEEE double subnormal
+            (void)op.Low(0.0);
+            CHECK(op.s == 0.0);
+
+            filters::OnePoleSectionPair dcPair;
+            dcPair.SetDcBlocker(48000.0, dNan);
+            CHECK(dcPair.b0[0] == 1.0 && dcPair.b1[0] == 0.0 && dcPair.a1[0] == 0.0);
+            dcPair.SetDcBlocker(48000.0, -5.0);
+            CHECK(dcPair.b0[0] == 1.0 && dcPair.b1[0] == 0.0 && dcPair.a1[0] == 0.0);
+            dcPair.SetDcBlocker(48000.0, 5.0);
+            filters::OnePoleSection dcRef;
+            dcRef.SetDcBlocker(48000.0, 5.0);
+            // Parity with scalar OnePoleSection and exact DC rejection + subnormal flush.
+            for (int n = 0; n < 256; ++n)
+            {
+                const double xl = std::sin(2.0 * kPi * 1000.0 * n / 48000.0) + 0.5;
+                const double xr = std::cos(2.0 * kPi * 1000.0 * n / 48000.0) - 0.5;
+                const math::Double2 yp = dcPair.Process(math::Double2::Of(xl, xr));
+                CHECK(std::fabs(yp[0] - dcRef.Process(xl)) < 1.0e-14);
+                CHECK(std::isfinite(yp[1]));
+            }
+            dcPair.z1 = math::Double2::Of(1.0e-312, -1.0e-312);
+            (void)dcPair.Process(math::Double2::Splat(0.0));
+            CHECK(dcPair.z1[0] == 0.0 && dcPair.z1[1] == 0.0);
+            dcPair.SetDcBlocker(48000.0, 5.0);
+            for (int n = 0; n < 20000; ++n)
+                (void)dcPair.Process(math::Double2::Splat(1.0));
+            const math::Double2 dcOut = dcPair.Process(math::Double2::Splat(1.0));
+            CHECK(std::fabs(dcOut[0]) < 1.0e-5 && std::fabs(dcOut[1]) < 1.0e-5);
+
+            filters::MatchedPolePair mpp;
+            mpp.Set(dNan, dInf, 48000.0);
+            CHECK(mpp.b0[0] == 1.0 && mpp.b0[1] == 1.0 && mpp.a1[0] == 0.0 && mpp.a1[1] == 0.0);
+            mpp.Set(0.01, -1.0, 48000.0); // both clamp cleanly to minHz = 0.05 Hz
+            CHECK(std::isfinite(mpp.b0[0]) && std::isfinite(mpp.a1[0]) && std::fabs(mpp.a1[0]) < 1.0);
+            CHECK(mpp.b0[0] == mpp.b0[1] && mpp.a1[0] == mpp.a1[1]);
+            mpp.Set(1000.0, 4000.0, 48000.0);
+            mpp.x1 = math::Double2::Splat(0.0);
+            mpp.y1 = math::Double2::Of(1.0e-312, -1.0e-312);
+            (void)mpp.Low(math::Double2::Splat(0.0));
+            CHECK(mpp.y1[0] == 0.0 && mpp.y1[1] == 0.0);
+            // Exact analog magnitude response at corner frequencies 1 kHz & 4 kHz (-3.01 dB).
+            mpp.Reset();
+            const int measN = 4096;
+            double reL = 0.0, imL = 0.0, reR = 0.0, imR = 0.0;
+            for (int n = 0; n < 2048 + measN; ++n)
+            {
+                const double phL = 2.0 * kPi * 1000.0 * n / 48000.0;
+                const double phR = 2.0 * kPi * 4000.0 * n / 48000.0;
+                const math::Double2 y = mpp.Low(math::Double2::Of(std::sin(phL), std::sin(phR)));
+                if (n >= 2048)
+                {
+                    reL += y[0] * std::cos(phL);
+                    imL += y[0] * std::sin(phL);
+                    reR += y[1] * std::cos(phR);
+                    imR += y[1] * std::sin(phR);
+                }
+            }
+            const double magL = std::hypot(reL, imL) / (0.5 * measN);
+            const double magR = std::hypot(reR, imR) / (0.5 * measN);
+            CHECK(std::fabs(magL - 0.7071067811865475) < 5.0e-3);
+            CHECK(std::fabs(magR - 0.7071067811865475) < 5.0e-3);
+        }
+
+        // 2. TptSvfCoefficients<float/double/Double2> & TptSvfSection Nyquist clamping.
+        {
+            const double fs = 48000.0;
+            const double damp = 1.4142135623730951;
+            const double clampG = math::Tan(math::kPi * 0.49);
+
+            const auto cfClamp = filters::TptSvfCoefficients<float>::FromPrewarped(
+                static_cast<float>(clampG), static_cast<float>(damp));
+            const auto cfHalf = filters::TptSvfCoefficients<float>::FromFrequency(0.5 * fs, damp, fs);
+            const auto cfOver = filters::TptSvfCoefficients<float>::FromFrequency(2.0 * fs, damp, fs);
+            const auto cfZero = filters::TptSvfCoefficients<float>::FromFrequency(0.0, damp, fs);
+            const auto cfNan = filters::TptSvfCoefficients<float>::FromFrequency(dNan, damp, fs);
+            CHECK(math::BitsOf(cfHalf.a1) == math::BitsOf(cfClamp.a1) && math::BitsOf(cfOver.a1) == math::BitsOf(cfClamp.a1));
+            CHECK(math::BitsOf(cfHalf.a2) == math::BitsOf(cfClamp.a2) && math::BitsOf(cfOver.a2) == math::BitsOf(cfClamp.a2));
+            CHECK(cfZero.a1 == 0.0f && cfZero.a2 == 0.0f && cfZero.a3 == 0.0f);
+            CHECK(cfNan.a1 == 0.0f && cfNan.a2 == 0.0f && cfNan.a3 == 0.0f);
+
+            const auto cdClamp = filters::TptSvfCoefficients<double>::FromPrewarped(clampG, damp);
+            const auto cdHalf = filters::TptSvfCoefficients<double>::FromFrequency(0.5 * fs, damp, fs);
+            const auto cdOver = filters::TptSvfCoefficients<double>::FromFrequency(2.0 * fs, damp, fs);
+            const auto cdZero = filters::TptSvfCoefficients<double>::FromFrequency(0.0, damp, fs);
+            const auto cdNan = filters::TptSvfCoefficients<double>::FromFrequency(dNan, damp, fs);
+            CHECK(math::BitsOf(cdHalf.a1) == math::BitsOf(cdClamp.a1) && math::BitsOf(cdOver.a1) == math::BitsOf(cdClamp.a1));
+            CHECK(math::BitsOf(cdHalf.a3) == math::BitsOf(cdClamp.a3) && math::BitsOf(cdOver.a3) == math::BitsOf(cdClamp.a3));
+            CHECK(cdZero.a1 == 0.0 && cdZero.a2 == 0.0 && cdZero.a3 == 0.0);
+            CHECK(cdNan.a1 == 0.0 && cdNan.a2 == 0.0 && cdNan.a3 == 0.0);
+
+            const auto cpHalfOver = filters::TptSvfCoefficients<math::Double2>::FromFrequency(
+                math::Double2::Of(0.5 * fs, 2.0 * fs), math::Double2::Splat(damp), fs);
+            CHECK(math::BitsOf(cpHalfOver.a1[0]) == math::BitsOf(cdClamp.a1));
+            CHECK(math::BitsOf(cpHalfOver.a1[1]) == math::BitsOf(cdClamp.a1));
+            const auto cpZeroNan = filters::TptSvfCoefficients<math::Double2>::FromFrequency(
+                math::Double2::Of(0.0, dNan), math::Double2::Splat(damp), fs);
+            CHECK(cpZeroNan.a1[0] == 0.0 && cpZeroNan.a1[1] == 0.0);
+            CHECK(std::isfinite(cpZeroNan.damping[0]) && std::isfinite(cpZeroNan.damping[1]));
+
+            // TptSvfSection<float/double/Double2>::Design matching Nyquist clamps.
+            const auto sfHalf = filters::TptSvfSection<float>::Design(filters::TptSvfMode::LowPass, 0.5 * fs, 0.707, 0.0, fs);
+            const auto sfOver = filters::TptSvfSection<float>::Design(filters::TptSvfMode::LowPass, 2.0 * fs, 0.707, 0.0, fs);
+            const auto sfZero = filters::TptSvfSection<float>::Design(filters::TptSvfMode::LowPass, 0.0, 0.707, 0.0, fs);
+            const auto sfNan = filters::TptSvfSection<float>::Design(filters::TptSvfMode::LowPass, dNan, 0.707, 0.0, fs);
+            CHECK(math::BitsOf(sfHalf.a1) == math::BitsOf(sfOver.a1) && std::isfinite(sfHalf.a1));
+            CHECK(sfZero.a1 == 0.0f && sfNan.a1 == 0.0f);
+
+            const auto sdHalf = filters::TptSvfSection<double>::Design(filters::TptSvfMode::LowPass, 0.5 * fs, 0.707, 0.0, fs);
+            const auto sdOver = filters::TptSvfSection<double>::Design(filters::TptSvfMode::LowPass, 2.0 * fs, 0.707, 0.0, fs);
+            CHECK(math::BitsOf(sdHalf.a1) == math::BitsOf(sdOver.a1) && std::isfinite(sdHalf.a1));
+
+            const auto spClamp = filters::TptSvfSection<math::Double2>::Design(
+                filters::TptSvfMode::LowPass, math::Double2::Of(0.5 * fs, 2.0 * fs),
+                math::Double2::Splat(0.707), math::Double2::Splat(0.0), fs);
+            CHECK(math::BitsOf(spClamp.a1[0]) == math::BitsOf(sdHalf.a1));
+            CHECK(math::BitsOf(spClamp.a1[1]) == math::BitsOf(sdHalf.a1));
+            const auto spZeroNan = filters::TptSvfSection<math::Double2>::Design(
+                filters::TptSvfMode::LowPass, math::Double2::Of(0.0, dNan),
+                math::Double2::Splat(0.707), math::Double2::Splat(0.0), fs);
+            CHECK(spZeroNan.a1[0] == 0.0 && spZeroNan.a1[1] == 0.0);
+        }
+
+        // 3. FirDesign::DesignLowPass(..., 0.25, 1.0, FirWindow::Kaiser, 8.0) for 63 & 111 taps.
+        for (std::size_t taps : { std::size_t(63), std::size_t(111) })
+        {
+            std::vector<double> h(taps, 0.0);
+            CHECK(filters::DesignLowPass(h.data(), taps, 0.25, 1.0, filters::FirWindow::Kaiser, 8.0));
+            const std::size_t kCentre = taps / 2u;
+            double dc = 0.0;
+            for (std::size_t i = 0; i < taps; ++i)
+            {
+                CHECK(h[i] == h[taps - 1u - i]);
+                dc += h[i];
+                if (i != kCentre && ((i & 1u) == 1u))
+                    CHECK(std::fabs(h[i]) < 1.0e-14);
+            }
+            CHECK(std::fabs(dc - 1.0) < 1.0e-13);
+            CHECK(std::fabs(h[kCentre] - 0.5) < 1.0e-4);
+            // Independent Kaiser(beta=8.0) closed-form check at non-zero even offsets from kCentre.
+            const double invI0 = 1.0 / math::BesselI0(8.0);
+            for (std::size_t i = 0; i < kCentre; i += 2u)
+            {
+                const double m = static_cast<double>(i) - static_cast<double>(kCentre);
+                const double t = (2.0 * static_cast<double>(i) / static_cast<double>(taps - 1u)) - 1.0;
+                const double w = math::BesselI0(8.0 * std::sqrt(std::max(0.0, 1.0 - t * t))) * invI0;
+                const double expectedUnnorm = 0.5 * (std::sin(kPi * 0.5 * m) / (kPi * 0.5 * m)) * w;
+                CHECK(std::fabs(h[i] * 0.5 / h[kCentre] - expectedUnnorm) < 1.0e-12);
+            }
+        }
+
+        // 4. LazyRing<float/Double2, 32>::Reset() after dirty buffer fill: O(1) bit-exact vs fresh.
+        {
+            filters::LazyRing<float, 32> ringF, freshF;
+            for (int i = 0; i < 64; ++i)
+                ringF.Write(100.0f + static_cast<float>(i));
+            ringF.Reset();
+            CHECK(ringF.Filled() == 0);
+            for (int tap = 0; tap < 32; ++tap)
+                CHECK(math::BitsOf(ringF.Tap(tap)) == 0u);
+            float winF[16] {}, freshWinF[16] {};
+            for (int n = 0; n < 20; ++n)
+            {
+                const float x = (n == 0) ? 1.5f : -0.25f * static_cast<float>(n);
+                ringF.Write(x);
+                freshF.Write(x);
+                CHECK(ringF.Filled() == freshF.Filled());
+                for (int tap = 0; tap < 32; ++tap)
+                    CHECK(math::BitsOf(ringF.Tap(tap)) == math::BitsOf(freshF.Tap(tap)));
+                const float* pA = ringF.Window(15, 16, winF);
+                const float* pB = freshF.Window(15, 16, freshWinF);
+                for (int k = 0; k < 16; ++k)
+                    CHECK(math::BitsOf(pA[k]) == math::BitsOf(pB[k]));
+            }
+
+            filters::LazyRing<math::Double2, 32> ringD2, freshD2;
+            for (int i = 0; i < 64; ++i)
+                ringD2.Write(math::Double2::Of(50.0 + i, -50.0 - i));
+            ringD2.Reset();
+            CHECK(ringD2.Filled() == 0);
+            for (int tap = 0; tap < 32; ++tap)
+            {
+                const math::Double2 z = ringD2.Tap(tap);
+                CHECK(math::BitsOf(z[0]) == 0ull && math::BitsOf(z[1]) == 0ull);
+            }
+            math::Double2 winD2[16] {}, freshWinD2[16] {};
+            for (int n = 0; n < 20; ++n)
+            {
+                const math::Double2 x = math::Double2::Of(0.5 + n, -0.75 * n);
+                ringD2.Write(x);
+                freshD2.Write(x);
+                CHECK(ringD2.Filled() == freshD2.Filled());
+                for (int tap = 0; tap < 32; ++tap)
+                {
+                    const math::Double2 a = ringD2.Tap(tap);
+                    const math::Double2 b = freshD2.Tap(tap);
+                    CHECK(math::BitsOf(a[0]) == math::BitsOf(b[0]) && math::BitsOf(a[1]) == math::BitsOf(b[1]));
+                }
+                const math::Double2* pA = ringD2.Window(15, 16, winD2);
+                const math::Double2* pB = freshD2.Window(15, 16, freshWinD2);
+                for (int k = 0; k < 16; ++k)
+                    CHECK(math::BitsOf(pA[k][0]) == math::BitsOf(pB[k][0]) && math::BitsOf(pA[k][1]) == math::BitsOf(pB[k][1]));
+            }
+        }
+    }
+
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");
 }

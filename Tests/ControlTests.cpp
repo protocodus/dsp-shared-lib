@@ -1462,6 +1462,49 @@ void CheckPassAHardeningRegressions()
             CHECK(c == TemperamentCentsForPitchClass(HistoricalTemperament::Vallotti, expectedPc));
         }
     }
+
+    // 6. SettlingGlide: float ULP stalls, double subnormal decay, and NaN/Inf safety.
+    {
+        // Float ULP stall from both below and above with zero explicit tolerance.
+        float up = 0.999999f;
+        for (int i = 0; i < 32; ++i)
+            up = SettlingGlide(up, 1.0f, 1.0e-7f, 0.0f);
+        CHECK(up == 1.0f);
+
+        float down = 1.000001f;
+        for (int i = 0; i < 32; ++i)
+            down = SettlingGlide(down, 1.0f, 1.0e-7f, 0.0f);
+        CHECK(down == 1.0f);
+
+        // Double subnormal decay toward 0.0 snaps to exact +0.0 with both default and 0.0 tolerance.
+        double subDefault = 1.0e-310;
+        subDefault = SettlingGlide(subDefault, 0.0, 0.01);
+        CHECK(math::BitsOf(subDefault) == 0ull);
+
+        double subZeroTol = 1.0e-310;
+        for (int i = 0; i < 4096 && subZeroTol != 0.0; ++i)
+            subZeroTol = SettlingGlide(subZeroTol, 0.0, 0.01, 0.0);
+        CHECK(math::BitsOf(subZeroTol) == 0ull);
+
+        // Non-finite value, target, smoothing, and tolerance never propagate NaN/Inf.
+        CHECK(SettlingGlide(fNan, 0.5f, 0.1f) == 0.5f);
+        CHECK(SettlingGlide(fInf, 0.5f, 0.1f) == 0.5f);
+        CHECK(SettlingGlide(-fInf, 0.5f, 0.1f) == 0.5f);
+        CHECK(SettlingGlide(0.25f, fNan, 0.1f) == 0.0f);
+        CHECK(SettlingGlide(0.25f, fInf, 0.1f) == 0.0f);
+        CHECK(SettlingGlide(0.25f, 0.5f, fNan) == 0.5f);
+        CHECK(SettlingGlide(0.25f, 0.5f, fInf) == 0.5f);
+        CHECK(std::isfinite(SettlingGlide(0.25f, 0.5f, 0.1f, fNan)));
+
+        CHECK(SettlingGlide(dNan, 0.5, 0.1) == 0.5);
+        CHECK(SettlingGlide(dInf, 0.5, 0.1) == 0.5);
+        CHECK(SettlingGlide(-dInf, 0.5, 0.1) == 0.5);
+        CHECK(SettlingGlide(0.25, dNan, 0.1) == 0.0);
+        CHECK(SettlingGlide(0.25, dInf, 0.1) == 0.0);
+        CHECK(SettlingGlide(0.25, 0.5, dNan) == 0.5);
+        CHECK(SettlingGlide(0.25, 0.5, dInf) == 0.5);
+        CHECK(std::isfinite(SettlingGlide(0.25, 0.5, 0.1, dNan)));
+    }
 }
 
 } // namespace
