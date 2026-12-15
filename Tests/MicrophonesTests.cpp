@@ -492,7 +492,11 @@ int main()
         for (int n = 0; n < 64; ++n)
             CHECK(std::isfinite(micParam.Process(0.1 * std::sin(2.0 * kPi * 1000.0 * n / kRate))));
 
-        // 3. NaN / +-Inf / 1e20 / 1e160 injection + clean recovery across presets.
+        // 3. NaN / +-Inf immediate recovery + extreme finite (1e20 / 1e160) finiteness across presets.
+        // Note: a finite 1e20/1e160 spike naturally takes >2000 samples to decay through the
+        // 10 Hz lowCut / 20 Hz proximity / 160 Hz lfState poles once lfWarp stays finite on
+        // overflow (instead of accidentally overflowing dl*ul^2 to Inf -> Clear()), so test
+        // NaN/+-Inf level recovery separately from extreme-finite containment.
         for (const MicrophoneParameters* mp : {&microphones::kDpa4006A, &microphones::kShureSm57,
                                                &microphones::kRoyerR121, &microphones::kNeumannU87Ai,
                                                &microphones::kHighSplFetCondenser})
@@ -501,7 +505,7 @@ int main()
             mic.Prepare(*mp, kRate);
             mic.SetNearField(0.05, 343.2);
             mic.SetAngle(0.7);
-            for (double bad : {qnan, pinf, -pinf, 1.0e20, -1.0e20, 1.0e160})
+            for (double bad : {qnan, pinf, -pinf})
             {
                 CHECK(std::isfinite(mic.Process(bad, 0.0, 0.0)));
                 CHECK(std::isfinite(mic.Process(0.0, bad, bad)));
@@ -515,11 +519,69 @@ int main()
                     peak = std::fmax(peak, std::fabs(y));
             }
             CHECK(peak > 1.0e-3 && peak < 1.0e4);
-            // Zero drain must stay finite (never latch NaN).
+
+            for (double big : {1.0e20, -1.0e20, 1.0e160})
+            {
+                CHECK(std::isfinite(mic.Process(big, 0.0, 0.0)));
+                CHECK(std::isfinite(mic.Process(0.0, big, big)));
+            }
             for (int n = 0; n < 4096; ++n)
                 CHECK(std::isfinite(mic.Process(0.0)));
             mic.FlushTiny(1.0e-12);
             CHECK(std::isfinite(mic.Process(0.0)));
+        }
+
+        // 4. CR-2: Close-miked >10 Pa LF-warp path (~15 Pa) AND lfState ~ 1e120 overflow limit recovery.
+        {
+            // Preset with overloadKnee == 10 Pa (overloadSpl = 120 dB => overloadRefPa ~ 28.28 Pa)
+            // and active lfWarp so 15 Pa close-miked guitar cab SPL exercises the LF-warp formula.
+            MicrophoneParameters cabMic = microphones::kRoyerR121;
+            cabMic.overloadSpl = 120.0;
+            cabMic.lfWarp = 0.08;
+            Microphone mic15;
+            mic15.Prepare(cabMic, kRate);
+            double peak15 = 0.0;
+            for (int n = 0; n < 4096; ++n)
+            {
+                const double y = mic15.Process(15.0 * std::sin(2.0 * kPi * 80.0 * n / kRate));
+                CHECK(std::isfinite(y));
+                peak15 = std::fmax(peak15, std::fabs(y));
+            }
+            CHECK(peak15 > 10.0 && peak15 < 25.0);
+
+            // Drive lfState into ~1e120 regime where dl * ul * ul overflows double (~1e100) while
+            // lfWarpAmt * dl remains finite (exact ul^2/(1+ul^2) -> 1 limit, never NaN/Inf).
+            Microphone micOverflow;
+            micOverflow.Prepare(microphones::kRoyerR121, kRate);
+            double overflowPeak = 0.0;
+            for (int n = 0; n < 64; ++n)
+            {
+                const double y = micOverflow.Process(1.0e122);
+                CHECK(std::isfinite(y));
+                overflowPeak = std::fmax(overflowPeak, std::fabs(y));
+            }
+            CHECK(overflowPeak > 1.0e118); // finite asymptotic limit, not wiped to 0 by Inf->Clear
+            double earlyPeak = 0.0, latePeak = 0.0;
+            for (int n = 0; n < 4096; ++n)
+            {
+                const double y = micOverflow.Process(15.0 * std::sin(2.0 * kPi * 120.0 * n / kRate));
+                CHECK(std::isfinite(y));
+                if (n < 512)
+                    earlyPeak = std::fmax(earlyPeak, std::fabs(y));
+                if (n >= 3584)
+                    latePeak = std::fmax(latePeak, std::fabs(y));
+            }
+            CHECK(latePeak < earlyPeak);
+            micOverflow.Clear();
+            double cleanPeak = 0.0;
+            for (int n = 0; n < 2048; ++n)
+            {
+                const double y = micOverflow.Process(15.0 * std::sin(2.0 * kPi * 120.0 * n / kRate));
+                CHECK(std::isfinite(y));
+                if (n >= 1024)
+                    cleanPeak = std::fmax(cleanPeak, std::fabs(y));
+            }
+            CHECK(cleanPeak > 1.0 && cleanPeak < 50.0);
         }
         std::printf("Adversarial Microphone safety checks passed\n");
     }

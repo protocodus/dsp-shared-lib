@@ -23,40 +23,201 @@
 
 #include <array>
 #include <cstddef>
+#include <limits>
 #include <type_traits>
 
 namespace protocodus::dsp::oversampling {
 
 namespace detail {
 
+constexpr float kMaxF = std::numeric_limits<float>::max();
+constexpr double kMaxD = std::numeric_limits<double>::max();
+// Power-of-two safe input ceilings (1-instruction arm64 immediates) with >1e7x
+// headroom below max() so cascaded 1st-order allpass stages (L1 gain < 3^N) can
+// never overflow internally while passing all normal and hot-bus audio
+// (<= 2.0e31f / 9.7e288) bit-identically.
+constexpr float kSafeInputF = 0x1.0p104f;
+constexpr double kSafeInputD = 0x1.0p960;
+
+// Always-compiled portable FP-compare fallbacks (MSVC parity, unit-tested bit-for-bit).
+inline float FlushTinyFinitePortable(float x, float threshold) noexcept
+{
+    const float ax = math::Abs(x);
+    return (ax >= threshold && ax <= kMaxF) ? x : 0.0f;
+}
+
+inline double FlushTinyFinitePortable(double x, double threshold) noexcept
+{
+    const double ax = math::Abs(x);
+    return (ax >= threshold && ax <= kMaxD) ? x : 0.0;
+}
+
+inline float FlushDenormFastPortable(float x) noexcept
+{
+    return (math::Abs(x) >= 1.0e-20f) ? x : 0.0f;
+}
+
+inline double FlushDenormFastPortable(double x) noexcept
+{
+    return (math::Abs(x) >= 1.0e-100) ? x : 0.0;
+}
+
+inline float SanitizeInputPortable(float x) noexcept
+{
+    return (math::Abs(x) <= kSafeInputF) ? x : 0.0f;
+}
+
+inline double SanitizeInputPortable(double x) noexcept
+{
+    return (math::Abs(x) <= kSafeInputD) ? x : 0.0;
+}
+
+// Fast FP-compare finite+tiny flush: preserves finite values with |x| >= threshold
+// bit-for-bit and flushes subnormals/tiny values, NaN, and +-Inf to +0.0.
+// Uses <= max() rather than < +Inf so Clang keeps the comparison in FP/SIMD
+// registers instead of lowering < +Inf to FP->GP bit-mask moves.
+// Precondition: threshold >= 0 and not NaN.
+inline float FlushTinyFinite(float x, float threshold) noexcept
+{
+#if defined(__GNUC__) || defined(__clang__)
+    const float ax = math::Abs(x);
+    return (static_cast<unsigned>(__builtin_isgreaterequal(ax, threshold))
+          & static_cast<unsigned>(__builtin_islessequal(ax, kMaxF))) ? x : 0.0f;
+#else
+    return FlushTinyFinitePortable(x, threshold);
+#endif
+}
+
+inline double FlushTinyFinite(double x, double threshold) noexcept
+{
+#if defined(__GNUC__) || defined(__clang__)
+    const double ax = math::Abs(x);
+    return (static_cast<unsigned>(__builtin_isgreaterequal(ax, threshold))
+          & static_cast<unsigned>(__builtin_islessequal(ax, kMaxD))) ? x : 0.0;
+#else
+    return FlushTinyFinitePortable(x, threshold);
+#endif
+}
+
+inline math::Double2 FlushTinyFinite(math::Double2 x, double threshold) noexcept
+{
+#if defined(PROTOCODUSDSP_VECTOR_LANES)
+    const math::Double2 ax = math::Abs(x);
+    const math::Double2 lo = math::Double2::Splat(threshold);
+    const math::Double2 hi = math::Double2::Splat(kMaxD);
+    const math::Double2 zero = math::Double2::Splat(0.0);
+    return {((ax.v >= lo.v) & (ax.v <= hi.v)) ? x.v : zero.v};
+#else
+    return math::Double2::Of(FlushTinyFinite(x[0], threshold), FlushTinyFinite(x[1], threshold));
+#endif
+}
+
+inline math::Float2 FlushTinyFinite(math::Float2 x, float threshold) noexcept
+{
+    return math::Float2::Of(FlushTinyFinite(x[0], threshold), FlushTinyFinite(x[1], threshold));
+}
+
+// Single-compare per-step denormal + NaN flush for cascades whose inputs are
+// bounded by SanitizeInput (so internal allpass states cannot overflow to +-Inf).
+inline float FlushDenormFast(float x) noexcept
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_isgreaterequal(math::Abs(x), 1.0e-20f) ? x : 0.0f;
+#else
+    return FlushDenormFastPortable(x);
+#endif
+}
+
+inline double FlushDenormFast(double x) noexcept
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_isgreaterequal(math::Abs(x), 1.0e-100) ? x : 0.0;
+#else
+    return FlushDenormFastPortable(x);
+#endif
+}
+
+inline math::Double2 FlushDenormFast(math::Double2 x) noexcept
+{
+#if defined(PROTOCODUSDSP_VECTOR_LANES)
+    const math::Double2 lo = math::Double2::Splat(1.0e-100);
+    const math::Double2 zero = math::Double2::Splat(0.0);
+    return {math::Abs(x).v >= lo.v ? x.v : zero.v};
+#else
+    return math::Double2::Of(FlushDenormFast(x[0]), FlushDenormFast(x[1]));
+#endif
+}
+
+inline math::Float2 FlushDenormFast(math::Float2 x) noexcept
+{
+    return math::Float2::Of(FlushDenormFast(x[0]), FlushDenormFast(x[1]));
+}
+
+// Branchless once-per-call input guard: zeroes NaN, +-Inf, and overflow-imminent
+// magnitudes before entering an allpass cascade while preserving all normal and
+// hot-bus audio bit-identically (per-lane for Double2 / Float2).
+inline float SanitizeInput(float x) noexcept
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_islessequal(math::Abs(x), kSafeInputF) ? x : 0.0f;
+#else
+    return SanitizeInputPortable(x);
+#endif
+}
+
+inline double SanitizeInput(double x) noexcept
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_islessequal(math::Abs(x), kSafeInputD) ? x : 0.0;
+#else
+    return SanitizeInputPortable(x);
+#endif
+}
+
+inline math::Double2 SanitizeInput(math::Double2 x) noexcept
+{
+#if defined(PROTOCODUSDSP_VECTOR_LANES)
+    const math::Double2 hi = math::Double2::Splat(kSafeInputD);
+    const math::Double2 zero = math::Double2::Splat(0.0);
+    return {math::Abs(x).v <= hi.v ? x.v : zero.v};
+#else
+    return math::Double2::Of(SanitizeInput(x[0]), SanitizeInput(x[1]));
+#endif
+}
+
+inline math::Float2 SanitizeInput(math::Float2 x) noexcept
+{
+    return math::Float2::Of(SanitizeInput(x[0]), SanitizeInput(x[1]));
+}
+
 inline float FlushState(float x, float threshold) noexcept
 {
-    const std::uint32_t tBits = threshold > 0.0f ? math::BitsOf(threshold) : 0u;
-    const std::uint32_t mag = math::BitsOf(x) & 0x7fffffffu;
-    return (mag >= tBits && mag < 0x7f800000u) ? x : 0.0f;
+    const float t = threshold > 0.0f ? threshold : 0.0f;
+    return FlushTinyFinite(x, t);
 }
 
 inline double FlushState(double x, double threshold) noexcept
 {
-    const std::uint64_t tBits = threshold > 0.0 ? math::BitsOf(threshold) : 0ull;
-    const std::uint64_t mag = math::BitsOf(x) & 0x7fffffffffffffffull;
-    return (mag >= tBits && mag < 0x7ff0000000000000ull) ? x : 0.0;
+    const double t = threshold > 0.0 ? threshold : 0.0;
+    return FlushTinyFinite(x, t);
 }
 
 inline math::Double2 FlushState(math::Double2 x, double threshold) noexcept
 {
-    return math::Double2::Of(FlushState(x[0], threshold), FlushState(x[1], threshold));
+    const double t = threshold > 0.0 ? threshold : 0.0;
+    return FlushTinyFinite(x, t);
 }
 
 inline math::Float2 FlushState(math::Float2 x, float threshold) noexcept
 {
-    return math::Float2::Of(FlushState(x[0], threshold), FlushState(x[1], threshold));
+    const float t = threshold > 0.0f ? threshold : 0.0f;
+    return FlushTinyFinite(x, t);
 }
 
-inline double FlushDenorm(double x) noexcept { return FlushState(x, 1.0e-100); }
-inline float FlushDenorm(float x) noexcept { return FlushState(x, 1.0e-20f); }
-inline math::Float2 FlushDenorm(math::Float2 x) noexcept { return FlushState(x, 1.0e-20f); }
-inline math::Double2 FlushDenorm(math::Double2 x) noexcept { return FlushState(x, 1.0e-100); }
+inline double FlushDenorm(double x) noexcept { return FlushTinyFinite(x, 1.0e-100); }
+inline float FlushDenorm(float x) noexcept { return FlushTinyFinite(x, 1.0e-20f); }
+inline math::Float2 FlushDenorm(math::Float2 x) noexcept { return FlushTinyFinite(x, 1.0e-20f); }
+inline math::Double2 FlushDenorm(math::Double2 x) noexcept { return FlushTinyFinite(x, 1.0e-100); }
 
 inline void ClearSampleLane(float& s, int lane) noexcept
 {
@@ -206,25 +367,38 @@ public:
 
     void Upsample(Sample x, Sample& out0, Sample& out1) noexcept
     {
-        Sample a = x;
-        Sample b = x;
-        for (std::size_t i = 0; i < OrderA; ++i)
-            a = upA_[i].Process(a);
-        for (std::size_t i = 0; i < OrderB; ++i)
-            b = upB_[i].Process(b);
+        constexpr std::size_t kCommon = OrderA < OrderB ? OrderA : OrderB;
+        const Sample clean = detail::SanitizeInput(x);
+        Sample a = clean;
+        Sample b = clean;
+        for (std::size_t i = 0; i < kCommon; ++i)
+        {
+            a = ProcessFast(upA_[i], a);
+            b = ProcessFast(upB_[i], b);
+        }
+        for (std::size_t i = kCommon; i < OrderA; ++i)
+            a = ProcessFast(upA_[i], a);
+        for (std::size_t i = kCommon; i < OrderB; ++i)
+            b = ProcessFast(upB_[i], b);
         out0 = a;
         out1 = b;
     }
 
     Sample Downsample(Sample in0, Sample in1) noexcept
     {
-        Sample a = in0;
+        constexpr std::size_t kCommon = OrderA < OrderB ? OrderA : OrderB;
+        Sample a = detail::SanitizeInput(in0);
         Sample b = dnDelay_;
-        dnDelay_ = in1;
-        for (std::size_t i = 0; i < OrderA; ++i)
-            a = dnA_[i].Process(a);
-        for (std::size_t i = 0; i < OrderB; ++i)
-            b = dnB_[i].Process(b);
+        dnDelay_ = detail::SanitizeInput(in1);
+        for (std::size_t i = 0; i < kCommon; ++i)
+        {
+            a = ProcessFast(dnA_[i], a);
+            b = ProcessFast(dnB_[i], b);
+        }
+        for (std::size_t i = kCommon; i < OrderA; ++i)
+            a = ProcessFast(dnA_[i], a);
+        for (std::size_t i = kCommon; i < OrderB; ++i)
+            b = ProcessFast(dnB_[i], b);
         if constexpr (std::is_same_v<Sample, float> || std::is_same_v<Sample, math::Float2>)
             return 0.5f * (a + b);
         else
@@ -311,6 +485,18 @@ public:
     }
 
 private:
+    static inline Sample ProcessFast(PolyphaseAllpass1<Sample>& ap, Sample x) noexcept
+    {
+        Sample y {};
+        if constexpr (std::is_same_v<Sample, float> || std::is_same_v<Sample, math::Float2>)
+            y = static_cast<float>(ap.a) * (x - ap.y1) + ap.x1;
+        else
+            y = ap.a * (x - ap.y1) + ap.x1;
+        ap.x1 = x;
+        ap.y1 = detail::FlushDenormFast(y);
+        return y;
+    }
+
     static inline Sample ProcessNoFlush(PolyphaseAllpass1<Sample>& ap, Sample x) noexcept
     {
         Sample y {};
@@ -395,11 +581,13 @@ public:
 
     float Decimate(float even, float odd) noexcept
     {
-        const float a = static_cast<float>(Profile::kCoeffsA[0]) * (even - y_[0]) + x_[0];
+        const float cEven = detail::SanitizeInput(even);
+        const float cOdd = detail::SanitizeInput(odd);
+        const float a = static_cast<float>(Profile::kCoeffsA[0]) * (cEven - y_[0]) + x_[0];
         const float b = static_cast<float>(Profile::kCoeffsB[0]) * (delay_ - y_[1]) + x_[1];
-        x_ = { even, delay_ };
-        y_ = { detail::FlushDenorm(a), detail::FlushDenorm(b) };
-        delay_ = odd;
+        x_ = { cEven, delay_ };
+        y_ = { detail::FlushDenormFast(a), detail::FlushDenormFast(b) };
+        delay_ = cOdd;
         return (a + b) * 0.5f;
     }
 

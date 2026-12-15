@@ -2329,6 +2329,173 @@ int main()
             for (int n = 0; n < 64; ++n)
                 chainOut = chain.ProcessSample(0.0, [](double v) { return v; });
             CHECK(std::isfinite(chainOut) && chainOut == 0.0);
+
+            // CR-1: Portable-vs-builtin bit-for-bit parity & NaN threshold sanitization.
+            const float fNan = std::numeric_limits<float>::quiet_NaN();
+            const float fInf = std::numeric_limits<float>::infinity();
+            const float fEdges[] = {
+                0.0f, -0.0f, std::numeric_limits<float>::denorm_min(), -std::numeric_limits<float>::denorm_min(),
+                1.0e-21f, -1.0e-21f, 1.0e-20f, -1.0e-20f, 0.5f, -0.5f, 1.0e20f,
+                oversampling::detail::kSafeInputF, -oversampling::detail::kSafeInputF,
+                std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(),
+                fInf, -fInf, fNan
+            };
+            for (float v : fEdges)
+            {
+                const float ftf = oversampling::detail::FlushTinyFinite(v, 1.0e-20f);
+                const float ftfP = oversampling::detail::FlushTinyFinitePortable(v, 1.0e-20f);
+                CHECK(math::BitsOf(ftf) == math::BitsOf(ftfP));
+                CHECK(std::isfinite(ftf));
+
+                const float fdf = oversampling::detail::FlushDenormFast(v);
+                const float fdfP = oversampling::detail::FlushDenormFastPortable(v);
+                CHECK(math::BitsOf(fdf) == math::BitsOf(fdfP));
+
+                const float san = oversampling::detail::SanitizeInput(v);
+                const float sanP = oversampling::detail::SanitizeInputPortable(v);
+                CHECK(math::BitsOf(san) == math::BitsOf(sanP));
+                CHECK(std::isfinite(san));
+            }
+
+            const double dEdges[] = {
+                0.0, -0.0, std::numeric_limits<double>::denorm_min(), -std::numeric_limits<double>::denorm_min(),
+                1.0e-101, -1.0e-101, 1.0e-100, -1.0e-100, 0.5, -0.5, 1.0e20,
+                oversampling::detail::kSafeInputD, -oversampling::detail::kSafeInputD,
+                std::numeric_limits<double>::max(), -std::numeric_limits<double>::max(),
+                dInf, -dInf, dNan
+            };
+            for (double v : dEdges)
+            {
+                const double ftf = oversampling::detail::FlushTinyFinite(v, 1.0e-100);
+                const double ftfP = oversampling::detail::FlushTinyFinitePortable(v, 1.0e-100);
+                CHECK(math::BitsOf(ftf) == math::BitsOf(ftfP));
+                CHECK(std::isfinite(ftf));
+
+                const double fdf = oversampling::detail::FlushDenormFast(v);
+                const double fdfP = oversampling::detail::FlushDenormFastPortable(v);
+                CHECK(math::BitsOf(fdf) == math::BitsOf(fdfP));
+
+                const double san = oversampling::detail::SanitizeInput(v);
+                const double sanP = oversampling::detail::SanitizeInputPortable(v);
+                CHECK(math::BitsOf(san) == math::BitsOf(sanP));
+                CHECK(std::isfinite(san));
+            }
+
+            // Runtime-threshold FlushState must sanitize NaN/negative thresholds (never zero finite state).
+            CHECK(oversampling::detail::FlushState(0.25f, fNan) == 0.25f);
+            CHECK(oversampling::detail::FlushState(-0.25f, -1.0f) == -0.25f);
+            CHECK(oversampling::detail::FlushState(fNan, fNan) == 0.0f);
+            CHECK(oversampling::detail::FlushState(fInf, fNan) == 0.0f);
+            CHECK(oversampling::detail::FlushState(-fInf, fNan) == 0.0f);
+            CHECK(oversampling::detail::FlushState(0.25, dNan) == 0.25);
+            CHECK(oversampling::detail::FlushState(-0.25, -1.0) == -0.25);
+            CHECK(oversampling::detail::FlushState(dNan, dNan) == 0.0);
+            CHECK(oversampling::detail::FlushState(dInf, dNan) == 0.0);
+            CHECK(oversampling::detail::FlushState(-dInf, dNan) == 0.0);
+            {
+                const math::Double2 d2Keep = oversampling::detail::FlushState(math::Double2::Of(0.5, dInf), dNan);
+                CHECK(d2Keep[0] == 0.5 && d2Keep[1] == 0.0);
+                const math::Double2 d2Keep2 = oversampling::detail::FlushState(math::Double2::Of(dNan, -0.75), 1.0e-20);
+                CHECK(d2Keep2[0] == 0.0 && d2Keep2[1] == -0.75);
+                const math::Float2 f2Keep = oversampling::detail::FlushState(math::Float2::Of(0.5f, -fInf), fNan);
+                CHECK(f2Keep[0] == 0.5f && f2Keep[1] == 0.0f);
+            }
+
+            // CR-1: NaN / +-Inf / overflow-imminent recovery for float, Float2, Double2, Hiir19, Fast2Dec, Allpass1.
+            {
+                oversampling::Hiir19Halfband2x<float> hiirF;
+                float u0f = 0.0f, u1f = 0.0f;
+                for (float bad : {fNan, fInf, fInf, -fInf, 3.0e38f})
+                {
+                    hiirF.Upsample(bad, u0f, u1f);
+                    const float d = hiirF.Downsample(u0f, u1f);
+                    CHECK(std::isfinite(u0f) && std::isfinite(u1f) && std::isfinite(d));
+                }
+                // NaN threshold in FlushTiny must preserve non-zero finite state.
+                hiirF.Upsample(0.5f, u0f, u1f);
+                (void)hiirF.Downsample(u0f, u1f);
+                hiirF.FlushTiny(dNan);
+                hiirF.Upsample(0.0f, u0f, u1f);
+                const float afterNanFlush = hiirF.Downsample(u0f, u1f);
+                CHECK(std::isfinite(afterNanFlush) && afterNanFlush != 0.0f);
+                float drainF = 1.0f;
+                for (int n = 0; n < 512; ++n)
+                {
+                    hiirF.Upsample(0.0f, u0f, u1f);
+                    drainF = hiirF.Downsample(u0f, u1f);
+                }
+                CHECK(std::isfinite(drainF) && std::fabs(drainF) < 1.0e-6f);
+            }
+
+            {
+                // Float2: poison lane 0 while lane 1 runs clean sine; lane 1 must stay bit-exact!
+                oversampling::Hiir19Halfband2x<math::Float2> hiirF2;
+                oversampling::Hiir19Halfband2x<math::Float2> refF2;
+                const float badSeq[] = {fNan, fInf, fInf, -fInf, 3.0e38f};
+                for (int n = 0; n < 128; ++n)
+                {
+                    const float clean = 0.25f * std::sin(0.17f * static_cast<float>(n));
+                    const float lane0 = (n < 5) ? badSeq[n] : 0.0f;
+                    math::Float2 u0 {}, u1 {}, ru0 {}, ru1 {};
+                    hiirF2.Upsample(math::Float2::Of(lane0, clean), u0, u1);
+                    const math::Float2 y = hiirF2.Downsample(u0, u1);
+                    refF2.Upsample(math::Float2::Of(0.0f, clean), ru0, ru1);
+                    const math::Float2 ry = refF2.Downsample(ru0, ru1);
+                    CHECK(std::isfinite(y[0]) && std::isfinite(y[1]));
+                    CHECK(math::BitsOf(y[1]) == math::BitsOf(ry[1]));
+                }
+            }
+
+            {
+                // Double2: poison lane 0 while lane 1 runs clean sine; lane 1 must stay bit-exact!
+                oversampling::Hiir19Halfband2x<math::Double2> hiirD2;
+                oversampling::Hiir19Halfband2x<math::Double2> refD2;
+                const double badSeq[] = {dNan, dInf, dInf, -dInf, 1.0e308};
+                for (int n = 0; n < 128; ++n)
+                {
+                    const double clean = 0.25 * std::sin(0.17 * static_cast<double>(n));
+                    const double lane0 = (n < 5) ? badSeq[n] : 0.0;
+                    math::Double2 u0 {}, u1 {}, ru0 {}, ru1 {};
+                    hiirD2.Upsample(math::Double2::Of(lane0, clean), u0, u1);
+                    const math::Double2 y = hiirD2.Downsample(u0, u1);
+                    refD2.Upsample(math::Double2::Of(0.0, clean), ru0, ru1);
+                    const math::Double2 ry = refD2.Downsample(ru0, ru1);
+                    CHECK(std::isfinite(y[0]) && std::isfinite(y[1]));
+                    CHECK(math::BitsOf(y[1]) == math::BitsOf(ry[1]));
+                }
+            }
+
+            {
+                // Fast2Decimator2x & direct PolyphaseAllpass1 recovery from NaN / consecutive +-Inf.
+                oversampling::Fast2Decimator2x f2;
+                for (float bad : {fNan, fInf, fInf, -fInf, 3.0e38f})
+                    CHECK(std::isfinite(f2.Decimate(bad, bad)));
+                float f2Out = 1.0f;
+                for (int n = 0; n < 64; ++n)
+                    f2Out = f2.Decimate(0.0f, 0.0f);
+                CHECK(std::isfinite(f2Out) && f2Out == 0.0f);
+
+                oversampling::PolyphaseAllpass1<float> apF;
+                apF.a = 0.5;
+                (void)apF.Process(fNan);
+                (void)apF.Process(fInf);
+                (void)apF.Process(fInf);
+                (void)apF.Process(-fInf);
+                float apOutF = 1.0f;
+                for (int n = 0; n < 16; ++n)
+                    apOutF = apF.Process(0.0f);
+                CHECK(std::isfinite(apOutF) && apOutF == 0.0f);
+
+                oversampling::PolyphaseAllpass1<math::Double2> apD2;
+                apD2.a = 0.5;
+                (void)apD2.Process(math::Double2::Of(dNan, 0.25));
+                (void)apD2.Process(math::Double2::Of(dInf, 0.25));
+                (void)apD2.Process(math::Double2::Of(dInf, 0.25));
+                math::Double2 apOutD2 = math::Double2::Splat(1.0);
+                for (int n = 0; n < 16; ++n)
+                    apOutD2 = apD2.Process(math::Double2::Of(0.0, 0.25));
+                CHECK(std::isfinite(apOutD2[0]) && apOutD2[0] == 0.0 && std::isfinite(apOutD2[1]));
+            }
         }
     }
 

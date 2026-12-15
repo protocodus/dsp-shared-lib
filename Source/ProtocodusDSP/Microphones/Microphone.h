@@ -418,9 +418,10 @@ public:
             {
                 const double dl = lfState - (lfState >= 0.0 ? overloadKnee : -overloadKnee);
                 const double ul = dl * overloadInv;
-                const double ul2 = ul * ul;
-                if (math::IsFinite(ul2))
-                    x -= lfWarpAmt * (dl * ul2) / (1.0 + ul2);
+                const double num = lfWarpAmt * (dl * ul * ul);
+                const double den = 1.0 + ul * ul;
+                if (math::IsFinite(num) && math::IsFinite(den))
+                    x -= num / den;
                 else
                     x -= lfWarpAmt * dl;
             }
