@@ -23,11 +23,16 @@ LIBM_STEMS = (
     "sin", "cos", "tan",
     "asin", "acos", "atan", "atan2",
     "sinh", "cosh", "tanh",
+    "asinh", "acosh", "atanh",
     "exp", "exp2", "expm1", "exp10",
     "log", "log2", "log10", "log1p",
     "pow", "sqrt", "cbrt", "hypot",
-    "fabs", "floor", "ceil", "round", "lround", "llround", "lrint", "llrint",
-    "trunc", "fmod", "remainder", "copysign", "ldexp", "frexp", "sincos",
+    "erf", "erfc", "tgamma", "lgamma",
+    "fabs", "fmax", "fmin", "fma", "fdim",
+    "floor", "ceil", "round", "lround", "llround",
+    "rint", "nearbyint", "lrint", "llrint",
+    "trunc", "fmod", "remainder", "modf",
+    "copysign", "ldexp", "frexp", "scalbn", "scalbln", "sincos",
 )
 
 FORBIDDEN_SYMBOL_RE = re.compile(
@@ -36,6 +41,10 @@ FORBIDDEN_SYMBOL_RE = re.compile(
     r"|___?sincosf?_stret"
     r"|___?exp10f?"
     r"|_*u?(?:div|mod)ti3"
+    r"|_{2,3}multi3"
+    r"|_{2,3}powi[ds]f2"
+    r"|_{2,3}fix(?:uns)?dfti"
+    r"|_{2,3}float(?:un)?tidf"
     r"|_*(?:mul|div)[ds]c3"
     r"|___?cxa_guard_(?:acquire|release|abort)"
     r")(?:@.*)?$"
@@ -48,7 +57,7 @@ RELOC_LINE_RE = re.compile(
 
 
 def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, text=True, capture_output=True)
+    return subprocess.run(cmd, text=True, errors="replace", capture_output=True)
 
 
 def is_clang(cxx: str) -> bool:
@@ -63,10 +72,6 @@ def extract_nm_symbol(line: str) -> str | None:
         return None
     parts = stripped.split()
     # `nm -u` prints either "                 U _foo" or "_foo" (Apple nm -u)
-    if len(parts) == 1:
-        return parts[0]
-    if parts[-2] in ("U", "u"):
-        return parts[-1]
     return parts[-1]
 
 
@@ -161,7 +166,7 @@ def check_load_time_initializers(obj: pathlib.Path) -> list[str]:
             return [f"{objdump} -h failed ({res.returncode}): {res.stderr.strip()}"]
         for line in res.stdout.splitlines():
             m = re.search(
-                r"\b(__mod_init_func|__mod_term_func|\.(?:init_array|fini_array|ctors|dtors)(?:\.[^\s]*)?)\s+([0-9a-fA-F]+)",
+                r"(?<!\S)(__mod_init_func|__mod_term_func|\.(?:init_array|fini_array|ctors|dtors)(?:\.[^\s]*)?)\s+([0-9a-fA-F]+)",
                 line,
             )
             if m:
@@ -240,6 +245,7 @@ def main() -> int:
         "-std=c++17",
         "-O2",
         "-fno-builtin",
+        "-fno-math-errno",
         "-fno-exceptions",
         "-fno-rtti",
         "-Wall",

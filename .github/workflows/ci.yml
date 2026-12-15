@@ -50,7 +50,7 @@ jobs:
       - name: Configure, build and run
         env:
           CXX: ${{ matrix.cxx }}
-          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          ASAN_OPTIONS: halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           cmake -S . -B build-sanitized -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPROTOCODUSDSP_ENABLE_SANITIZERS=ON
@@ -79,7 +79,7 @@ jobs:
       - name: Configure, build and run
         env:
           CXX: ${{ matrix.cxx }}
-          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          ASAN_OPTIONS: halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           cmake -S . -B build-scalar -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DPROTOCODUSDSP_USE_SCALAR_LANES=ON -DPROTOCODUSDSP_ENABLE_SANITIZERS=${{ matrix.sanitizers }}

@@ -32,10 +32,10 @@ namespace detail {
 
 constexpr float kMaxF = std::numeric_limits<float>::max();
 constexpr double kMaxD = std::numeric_limits<double>::max();
-// Power-of-two safe input ceilings (loaded from literal pool) with >1e7x
-// headroom below max() so cascaded 1st-order allpass stages (L1 gain < 3^N) can
-// never overflow internally while passing all normal and hot-bus audio
-// (<= 2.0e31f / 9.7e288) bit-identically.
+// Exact power-of-two finite headroom ceilings well below max() (>1e7x margin)
+// so cascaded 1st-order allpass stages (L1 gain < 3^N) can never overflow
+// internally while passing all normal and hot-bus audio (<= 2.0e31f / 9.7e288)
+// bit-identically.
 constexpr float kSafeInputF = 0x1.0p104f;
 constexpr double kSafeInputD = 0x1.0p960;
 

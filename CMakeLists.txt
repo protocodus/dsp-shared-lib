@@ -65,6 +65,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_compile_options(ProtocodusDSPCxx17 PRIVATE
         -Wall -Wextra -Werror -fno-exceptions -fno-rtti -fno-builtin)
+    if(PROTOCODUSDSP_ENABLE_SANITIZERS)
+        target_compile_options(ProtocodusDSPCxx17 PRIVATE -fno-sanitize=all)
+    endif()
 
     # Again with Simd.h's arrays, which compilers without GNU vectors (MSVC,
     # for the plug-ins) get.
@@ -77,6 +80,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_compile_options(ProtocodusDSPScalarLanes PRIVATE
         -Wall -Wextra -Werror -fno-exceptions -fno-rtti -fno-builtin)
+    if(PROTOCODUSDSP_ENABLE_SANITIZERS)
+        target_compile_options(ProtocodusDSPScalarLanes PRIVATE -fno-sanitize=all)
+    endif()
     target_compile_definitions(ProtocodusDSPScalarLanes PRIVATE PROTOCODUSDSP_SCALAR_LANES)
 
     # The Rack's SDK refuses a global whose value is computed when the device
@@ -169,11 +175,15 @@ if(BUILD_TESTING AND Python3_FOUND)
     # Freestanding symbol & load-time-initializer gate on instantiated codegen
     # across all 24 domains (both vector and scalar-lanes; dual-arch on macOS).
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        set(PROTOCODUSDSP_FREESTANDING_CXX "${CMAKE_CXX_COMPILER}")
+        if(PROTOCODUSDSP_CLANGXX)
+            set(PROTOCODUSDSP_FREESTANDING_CXX "${PROTOCODUSDSP_CLANGXX}")
+        endif()
         add_test(NAME ProtocodusDSP.FreestandingSymbols
                  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Tools/check_freestanding_symbols.py"
                          --repo-root "${CMAKE_CURRENT_SOURCE_DIR}"
                          --include-dir "${CMAKE_CURRENT_BINARY_DIR}"
-                         --cxx "${CMAKE_CXX_COMPILER}")
+                         --cxx "${PROTOCODUSDSP_FREESTANDING_CXX}")
         set_tests_properties(ProtocodusDSP.FreestandingSymbols PROPERTIES LABELS unit)
     endif()
 endif()

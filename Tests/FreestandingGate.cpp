@@ -255,10 +255,12 @@ double ProbeOversampling(double sampleRate, math::Double2 x, float fx,
                          oversampling::Fast2Decimator2x* fast2,
                          oversampling::Hiir19Decimator2x* hiirDec,
                          oversampling::PolyphaseResampler<math::Double2, 64, 64>* resampler,
+                         oversampling::PolyphaseResampler<double, 64, 64>* resamplerD,
+                         oversampling::PolyphaseResampler<float, 64, 64>* resamplerF,
                          oversampling::RateBridge<2, 48000u, 32>* bridge,
                          oversampling::RateIsland<math::Double2, 16, 4>* island,
                          oversampling::StereoFirOversampler* firOs,
-                         math::Double2* outBuf) noexcept
+                         math::Double2* outBuf, double* outBufD, float* outBufF) noexcept
 {
     double acc = 0.0;
     if (hiirD2 != nullptr)
@@ -289,6 +291,21 @@ double ProbeOversampling(double sampleRate, math::Double2 x, float fx,
         const auto counts = resampler->Process(&x, 1u, outBuf, 4u);
         if (counts.produced > 0u)
             acc += math::Sum(outBuf[0]);
+    }
+    if (resamplerD != nullptr && outBufD != nullptr)
+    {
+        const double inD = x[0];
+        resamplerD->Prepare(48000.0, sampleRate, oversampling::ResamplerQuality::High);
+        const auto counts = resamplerD->Process(&inD, 1u, outBufD, 4u);
+        if (counts.produced > 0u)
+            acc += outBufD[0];
+    }
+    if (resamplerF != nullptr && outBufF != nullptr)
+    {
+        resamplerF->Prepare(48000.0, sampleRate, oversampling::ResamplerQuality::High);
+        const auto counts = resamplerF->Process(&fx, 1u, outBufF, 4u);
+        if (counts.produced > 0u)
+            acc += static_cast<double>(outBufF[0]);
     }
     if (bridge != nullptr)
     {
@@ -322,13 +339,16 @@ double ProbeOversampling(double sampleRate, math::Double2 x, float fx,
 // Domain 4: Reverbs
 double ProbeReverbs(double sampleRate, float inL, float inR,
                     reverbs::Church* church,
+                    reverbs::Church48k* church48,
                     reverbs::ConcertHall* hall,
+                    reverbs::ConcertHall48k* hall48,
                     reverbs::MultirateCaptureRoom* capture,
                     reverbs::HouseholderRoom* hh,
                     reverbs::LongCaptureRoom* longCap,
                     reverbs::DiffuseRoom* diffuse,
                     reverbs::SpringReverb* spring,
                     reverbs::DiffuseField* field,
+                    const reverbs::Room* room,
                     reverbs::AirAbsorption::Filter* air) noexcept
 {
     double acc = 0.0;
@@ -339,11 +359,25 @@ double ProbeReverbs(double sampleRate, float inL, float inR,
         church->Process(inL, inR, rl, rr);
         acc += static_cast<double>(rl + rr);
     }
+    if (church48 != nullptr)
+    {
+        church48->SetSampleRate(48000.0);
+        float rl = 0.0f, rr = 0.0f;
+        church48->Process(inL, inR, rl, rr);
+        acc += static_cast<double>(rl + rr);
+    }
     if (hall != nullptr)
     {
         hall->Prepare(sampleRate);
         float ol = 0.0f, orr = 0.0f;
         hall->ProcessBlock(&inL, &inR, &ol, &orr, 1);
+        acc += static_cast<double>(ol + orr);
+    }
+    if (hall48 != nullptr)
+    {
+        hall48->Prepare(48000.0);
+        float ol = 0.0f, orr = 0.0f;
+        hall48->ProcessBlock(&inL, &inR, &ol, &orr, 1);
         acc += static_cast<double>(ol + orr);
     }
     if (capture != nullptr)
@@ -386,6 +420,10 @@ double ProbeReverbs(double sampleRate, float inL, float inR,
         field->Process(static_cast<double>(inL), f0, f1);
         acc += f0 + f1;
     }
+    if (room != nullptr)
+    {
+        acc += room->Volume() + room->Constant() + room->MeanFreePath() + reverbs::Reflection(*room);
+    }
     if (air != nullptr)
     {
         reverbs::AirAbsorption model(sampleRate);
@@ -402,6 +440,7 @@ double ProbeAmpsTubesRigs(double sampleRate, double x, float fx,
                           tubes::TriodeModel* triode,
                           tubes::PentodeModel* pentode,
                           amps::TubeCircuit<6, 3, 1, 1>* tubeCircuit,
+                          amps::TubeCircuit<8, 4, 2, 2>* tubeCircuit8,
                           amps::HotRodPreamp* hotRod,
                           amps::BritishPreamp* british,
                           amps::CaliforniaPreamp* cali,
@@ -431,6 +470,12 @@ double ProbeAmpsTubesRigs(double sampleRate, double x, float fx,
         tubeCircuit->Prepare(sampleRate);
         tubeCircuit->Process();
         acc += tubeCircuit->Output(0);
+    }
+    if (tubeCircuit8 != nullptr)
+    {
+        tubeCircuit8->Prepare(sampleRate);
+        tubeCircuit8->Process();
+        acc += tubeCircuit8->Output(0) + tubeCircuit8->Output(1);
     }
     if (hotRod != nullptr)
     {
@@ -498,7 +543,12 @@ double ProbeTape(double sampleRate, double x,
 // Domains 10, 11, 12: Modal, Physics, Spatial
 double ProbeModalPhysicsSpatial(double sampleRate, double x, float fx,
                                 modal::ModalBank<16, 8, 4, 2>* modalBank,
+                                modal::ModalBank<64, 4, 1, 2>* modalBank64s,
+                                modal::ModalBank<64, 8, 4, 2>* modalBank64m,
+                                modal::ModalBank<64, 8, 4, 4>* modalBank64q,
                                 modal::BridgeMobility<8>* bridge,
+                                modal::BridgeResponse<16>* bridgeResp,
+                                const modal::BodyGeometry* bodyGeo,
                                 modal::FretboardAdmittance<4, 4>* fretAdm,
                                 modal::SympatheticBank<2, 4>* symp,
                                 physics::MalletContact* mallet,
@@ -517,6 +567,35 @@ double ProbeModalPhysicsSpatial(double sampleRate, double x, float fx,
         modalBank->Process(forces, outL, outR);
         acc += outL + outR;
     }
+    if (modalBank64s != nullptr)
+    {
+        modalBank64s->Reset();
+        const double part[1] = { 1.0 };
+        modalBank64s->ConfigureMode(0u, 196.0, 1.2, sampleRate, 1.0, part, 1u, 0.5, 0.5);
+        double force = x, outL = 0.0, outR = 0.0;
+        modalBank64s->Process(&force, outL, outR);
+        acc += outL + outR;
+    }
+    if (modalBank64m != nullptr)
+    {
+        modalBank64m->Reset();
+        const double part[4] = { 1.0, 0.5, 0.25, 0.1 };
+        modalBank64m->ConfigureMode(0u, 220.0, 1.5, sampleRate, 1.0, part, 4u, 0.5, 0.5);
+        double forces[4] = { x, 0.0, 0.0, 0.0 };
+        double outL = 0.0, outR = 0.0;
+        modalBank64m->Process(forces, outL, outR);
+        acc += outL + outR;
+    }
+    if (modalBank64q != nullptr)
+    {
+        modalBank64q->Reset();
+        const double part[4] = { 1.0, 0.5, 0.25, 0.1 };
+        modalBank64q->ConfigureMode(0u, 220.0, 1.5, sampleRate, 1.0, part, 4u, 0.5, 0.5);
+        double forces[4] = { x, 0.0, 0.0, 0.0 };
+        double outL = 0.0, outR = 0.0, outLQ = 0.0, outRQ = 0.0;
+        modalBank64q->Process4(forces, outL, outR, outLQ, outRQ);
+        acc += outL + outR + outLQ + outRQ;
+    }
     if (bridge != nullptr)
     {
         bridge->Reset();
@@ -525,6 +604,33 @@ double ProbeModalPhysicsSpatial(double sampleRate, double x, float fx,
         drive.impedance0 = 1.0f;
         bridge->Process(drive);
         acc += static_cast<double>(bridge->displacement + bridge->rotation);
+    }
+    if (bridgeResp != nullptr)
+    {
+        const float srF = static_cast<float>(sampleRate);
+        bridgeResp->Begin(1.0f);
+        const auto pole = modal::BridgeResponse<16>::Prewarp(220.0f, 15.0f, srF);
+        (void)bridgeResp->Add(pole, 1.0f, 0.1f, 0.2f, true);
+        const auto mob = bridgeResp->Evaluate(440.0f, srF, 0.3f, 0.2f);
+        acc += mob.normal.re + mob.transfer.im + mob.parallel.re;
+    }
+    if (bodyGeo != nullptr)
+    {
+        struct ProbeMode
+        {
+            float frequency, leftReal, leftImaginary, rightReal, rightImaginary, upperReal, upperImaginary;
+        };
+        const std::array<ProbeMode, 2> bank {{
+            { 100.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.5f, 0.0f },
+            { 200.0f, 0.8f, 0.2f, 0.8f, 0.2f, 0.4f, 0.1f },
+        }};
+        const modal::BodyGeometry scaled {
+            bodyGeo->width * 1.05f, bodyGeo->length, bodyGeo->depth * 0.95f,
+            bodyGeo->soundhole, bodyGeo->outline
+        };
+        const modal::BodyShapeMorph morph = modal::MorphStringBody<double>(
+            bank, [](float f, bool) noexcept { return f; }, *bodyGeo, scaled, 1.05f, 0.95f);
+        acc += static_cast<double>(bodyGeo->Helmholtz() + morph.a0Frequency + morph.t1Level);
     }
     if (fretAdm != nullptr)
     {
@@ -703,6 +809,18 @@ double ProbeCircuitsPickupsSpeakersMics(double sampleRate, double x, float fx,
         magPickup->Prepare(sampleRate, 0.003, 0.0002, 5.0, 1.0, 0.2f);
         float swing = 0.0f, swingTop = 0.0f;
         acc += static_cast<double>(magPickup->Process(fx, 0.0f, 1.0f, 0.0f, 0.5f, swing, swingTop));
+    }
+    {
+        const pickups::GaussianPluck pluck(0.25f, 0.02f);
+        std::array<float, 32> pluckRing {};
+        pluck.Write(pluckRing, 32, fx);
+        acc += static_cast<double>(pluckRing[0]);
+
+        const pickups::PickRelease release(0.25f, 0.02f);
+        const auto wave = release.At(32, 4);
+        const double pole = pickups::PickRelease::SlipPole(sampleRate, 300.0f, fx, 0.1f, 0.65f, 0.001f);
+        const auto refGrid = release.ReferenceAt48k(sampleRate, 32, pole, 32.0f, 0.0f, 64);
+        acc += static_cast<double>(wave.displacement + wave.velocity + refGrid.position) + refGrid.pole;
     }
     if (klippel != nullptr)
     {
