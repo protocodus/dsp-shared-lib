@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ProtocodusDSP/Filters/Biquad.h"
+#include "ProtocodusDSP/Filters/TptStateVariable.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/LinearAlgebra.h"
@@ -15,12 +15,13 @@ namespace protocodus::dsp::modal {
 // Yielding fretboard / neck modal admittance solver
 // -----------------------------------------------------------------------------
 // Models a finite bank of structural wood/neck resonances at the string
-// bearings (frets / nut):
+// bearings (frets / nut) using prewarped double-precision TPT SVF resonators:
 //   - Cached-inverse fast path: forms M = C Z C^T and caches A^-1 = (I + B M)^-1
 //     and G = A^-1 B C whenever fret positions or impedances change, then runs
-//     a Float4 SIMD per-sample update (from Basstra BassNeck, BassString.cpp).
+//     a double-precision SVF recurrence with Float4 SIMD bearing readout
+//     (from Basstra BassNeck, BassString.cpp).
 //   - Continuous coupling path: BeginContinuous() / Arrive() / MoveContinuous()
-//     / VelocityAt() solves (I + B load) w = rhs directly each sample when
+//     / VelocityAt() solves (I + B load) u = rhs directly each sample when
 //     string contact coordinates move continuously (from Electry StratBody.h).
 //   - NeckPhaseDelay(): analytical bilinear-warped fret reflection phase delay
 //     for loop-length tuning compensation (from Basstra BassString.cpp).
@@ -100,7 +101,6 @@ public:
         const double fs = (math::IsFinite(sampleRate) && sampleRate > 1.0)
             ? math::Clamp(sampleRate, 8000.0, 1536000.0)
             : 48000.0;
-        useDoubleMove_ = false;
         for (std::size_t k = 0; k < ModeCount; ++k)
         {
             const double hz = (math::IsFinite(specs[k].hz) && specs[k].hz > 1.0 && specs[k].hz < 0.495 * fs)
@@ -109,35 +109,11 @@ public:
             const double q = (math::IsFinite(specs[k].q) && specs[k].q > 0.1)
                 ? math::Min(specs[k].q, 1.0e5)
                 : 5.0;
-            const filters::Biquad res = filters::DesignResonator(hz, q, 1.0, fs);
-            const bool stable = math::IsFinite(res.b0) && math::IsFinite(res.a1) && math::IsFinite(res.a2)
-                && filters::detail::IsJuryStable(res.a1, res.a2);
-            if (stable)
-            {
-                modes_[k].b0 = res.b0;
-                modes_[k].a1 = res.a1;
-                modes_[k].a2 = res.a2;
-                modes_[k].b0F = static_cast<float>(res.b0);
-                modes_[k].a1F = static_cast<float>(res.a1);
-                modes_[k].a2F = static_cast<float>(res.a2);
-                const double a1F = static_cast<double>(modes_[k].a1F);
-                const double a2F = static_cast<double>(modes_[k].a2F);
-                const bool stableFloat = filters::detail::IsJuryStable(a1F, a2F)
-                    && (1.0 - a2F) > 1.0e-6
-                    && (1.0 + a1F + a2F) > 1.0e-6
-                    && (1.0 - a1F + a2F) > 1.0e-6;
-                if (!stableFloat)
-                    useDoubleMove_ = true;
-            }
-            else
-            {
-                modes_[k].b0 = 0.0;
-                modes_[k].a1 = 0.0;
-                modes_[k].a2 = 0.0;
-                modes_[k].b0F = 0.0f;
-                modes_[k].a1F = 0.0f;
-                modes_[k].a2F = 0.0f;
-            }
+            const double g = math::Tan(math::kPi * hz / fs);
+            const auto svf = filters::TptSvfCoefficients<double>::FromPrewarped(g, 1.0 / q);
+            modes_[k].direct = svf.damping * svf.a2;
+            modes_[k].feedback = svf.a1;
+            modes_[k].lowStep = 2.0 * g * q;
         }
         dirty_ = true;
         Reset();
@@ -148,10 +124,8 @@ public:
     {
         for (ModeState& m : modes_)
         {
-            m.v1 = 0.0;
-            m.v2 = 0.0;
-            m.f1 = 0.0;
-            m.f2 = 0.0;
+            m.band = 0.0;
+            m.low = 0.0;
         }
         velocities_.fill(0.0f);
         peakVelocity_ = 0.0f;
@@ -200,7 +174,6 @@ public:
                         * static_cast<double>(coupling_[j][s]);
                 }
                 m[k][j] = sum;
-                cachedLoad_[k][j] = static_cast<float>(sum);
             }
         }
 
@@ -208,23 +181,18 @@ public:
         for (std::size_t k = 0; k < ModeCount; ++k)
         {
             for (std::size_t j = 0; j < ModeCount; ++j)
-                a[k][j] = (k == j ? 1.0 : 0.0) + modes_[k].b0 * m[k][j];
+                a[k][j] = (k == j ? 1.0 : 0.0) + modes_[k].direct * m[k][j];
         }
-        const auto aInv = math::Inverse(a);
+        history_ = math::Inverse(a);
 
         for (std::size_t k = 0; k < ModeCount; ++k)
         {
-            for (std::size_t j = 0; j < ModeCount; ++j)
-            {
-                history_[k][j] = static_cast<float>(aInv[k][j]);
-                historyDouble_[k][j] = aInv[k][j];
-            }
             for (std::size_t s = 0; s < StringSlots; ++s)
             {
                 double sum = 0.0;
                 for (std::size_t j = 0; j < ModeCount; ++j)
-                    sum += aInv[k][j] * modes_[j].b0 * static_cast<double>(coupling_[j][s]);
-                gain_[k][s] = static_cast<float>(sum);
+                    sum += history_[k][j] * modes_[j].direct * static_cast<double>(coupling_[j][s]);
+                gain_[k][s] = sum;
             }
         }
         dirty_ = false;
@@ -238,53 +206,38 @@ public:
         if (dirty_)
             Solve();
 
-        if (useDoubleMove_)
-        {
-            MoveDouble(push, velocity);
-            return;
-        }
-
-        float safePush[StringSlots] {};
+        double safePush[StringSlots] {};
         for (std::size_t s = 0; s < StringSlots; ++s)
-            safePush[s] = math::IsFinite(push[s]) ? push[s] : 0.0f;
+            safePush[s] = math::IsFinite(push[s]) ? static_cast<double>(push[s]) : 0.0;
 
-        float rest[ModeCount] {};
+        double rest[ModeCount] {};
         for (std::size_t k = 0; k < ModeCount; ++k)
         {
             const ModeState& mode = modes_[k];
-            rest[k] = -mode.b0F * static_cast<float>(mode.f2)
-                - mode.a1F * static_cast<float>(mode.v1)
-                - mode.a2F * static_cast<float>(mode.v2);
+            rest[k] = mode.feedback * mode.band - mode.direct * mode.low;
         }
 
-        float u[ModeCount] {};
+        for (std::size_t k = 0; k < ModeCount; ++k)
+        {
+            double u = 0.0;
+            for (std::size_t s = 0; s < StringSlots; ++s)
+                u += gain_[k][s] * safePush[s];
+            for (std::size_t j = 0; j < ModeCount; ++j)
+                u += history_[k][j] * rest[j];
+            const double uk = math::IsFinite(u) ? math::FlushDenormal(u) : 0.0;
+            ModeState& mode = modes_[k];
+            const double nextBand = 2.0 * uk - mode.band;
+            const double nextLow = mode.low + mode.lowStep * uk;
+            mode.band = math::IsFinite(nextBand) ? math::FlushDenormal(nextBand) : 0.0;
+            mode.low = math::IsFinite(nextLow) ? math::FlushDenormal(nextLow) : 0.0;
+            velocities_[k] = static_cast<float>(math::Clamp(uk, -1.0e18, 1.0e18));
+        }
+
         if constexpr (StringSlots == 4)
         {
-            const math::Float4 pushVec = math::Float4::Load(safePush);
-            for (std::size_t k = 0; k < ModeCount; ++k)
-            {
-                const math::Float4 prod = math::Float4::Load(gain_[k].data()) * pushVec;
-                float sum = ((prod[0] + prod[1]) + prod[2]) + prod[3];
-                for (std::size_t j = 0; j < ModeCount; ++j)
-                    sum += history_[k][j] * rest[j];
-                u[k] = sum;
-            }
-            for (std::size_t k = 0; k < ModeCount; ++k)
-            {
-                const math::Float4 prod = math::Float4::Load(coupling_[k].data()) * pushVec;
-                float force = ((prod[0] + prod[1]) + prod[2]) + prod[3];
-                for (std::size_t j = 0; j < ModeCount; ++j)
-                    force -= cachedLoad_[k][j] * u[j];
-                ModeState& mode = modes_[k];
-                mode.f2 = mode.f1;
-                mode.f1 = static_cast<double>(force);
-                mode.v2 = mode.v1;
-                mode.v1 = static_cast<double>(u[k]);
-                velocities_[k] = u[k];
-            }
             math::Float4 vel = math::Float4::Splat(0.0f);
             for (std::size_t k = 0; k < ModeCount; ++k)
-                vel = math::MulAdd(vel, math::Float4::Load(coupling_[k].data()), math::Float4::Splat(u[k]));
+                vel = math::MulAdd(vel, math::Float4::Load(coupling_[k].data()), math::Float4::Splat(velocities_[k]));
             vel.Store(velocity);
             const math::Float4 absVel = math::Abs(vel);
             float peak = 0.0f;
@@ -294,35 +247,12 @@ public:
         }
         else
         {
-            for (std::size_t k = 0; k < ModeCount; ++k)
-            {
-                float sum = 0.0f;
-                for (std::size_t s = 0; s < StringSlots; ++s)
-                    sum += gain_[k][s] * safePush[s];
-                for (std::size_t j = 0; j < ModeCount; ++j)
-                    sum += history_[k][j] * rest[j];
-                u[k] = sum;
-            }
-            for (std::size_t k = 0; k < ModeCount; ++k)
-            {
-                float force = 0.0f;
-                for (std::size_t s = 0; s < StringSlots; ++s)
-                    force += coupling_[k][s] * safePush[s];
-                for (std::size_t j = 0; j < ModeCount; ++j)
-                    force -= cachedLoad_[k][j] * u[j];
-                ModeState& mode = modes_[k];
-                mode.f2 = mode.f1;
-                mode.f1 = static_cast<double>(force);
-                mode.v2 = mode.v1;
-                mode.v1 = static_cast<double>(u[k]);
-                velocities_[k] = u[k];
-            }
             float peak = 0.0f;
             for (std::size_t s = 0; s < StringSlots; ++s)
             {
                 float v = 0.0f;
                 for (std::size_t k = 0; k < ModeCount; ++k)
-                    v += coupling_[k][s] * u[k];
+                    v += coupling_[k][s] * velocities_[k];
                 velocity[s] = v;
                 const float av = math::Abs(v);
                 if (av > peak)
@@ -362,36 +292,30 @@ public:
     {
         double m[ModeCount][ModeCount] {};
         double rhs[ModeCount] {};
-        double w[ModeCount] {};
+        double u[ModeCount] {};
         for (std::size_t k = 0; k < ModeCount; ++k)
         {
             const ModeState& mode = modes_[k];
             for (std::size_t l = 0; l < ModeCount; ++l)
             {
                 const double loadKL = (k <= l) ? contLoad_[k][l] : contLoad_[l][k];
-                m[k][l] = mode.b0 * loadKL + (k == l ? 1.0 : 0.0);
+                m[k][l] = mode.direct * loadKL + (k == l ? 1.0 : 0.0);
             }
-            rhs[k] = mode.b0 * (contPush_[k] - mode.f2) - mode.a1 * mode.v1 - mode.a2 * mode.v2;
+            rhs[k] = mode.feedback * mode.band - mode.direct * mode.low + mode.direct * contPush_[k];
         }
-        if (!math::SolveLinearSystem(m, rhs, w, 1.0e-15))
+        if (!math::SolveLinearSystem(m, rhs, u, 1.0e-15))
             return;
 
         float peak = 0.0f;
         for (std::size_t k = 0; k < ModeCount; ++k)
         {
-            double force = contPush_[k];
-            for (std::size_t l = 0; l < ModeCount; ++l)
-            {
-                const double loadKL = (k <= l) ? contLoad_[k][l] : contLoad_[l][k];
-                force -= loadKL * w[l];
-            }
+            const double uk = math::IsFinite(u[k]) ? math::FlushDenormal(u[k]) : 0.0;
             ModeState& mode = modes_[k];
-            mode.f2 = mode.f1;
-            mode.f1 = math::IsFinite(force) ? math::FlushDenormal(force) : 0.0;
-            mode.v2 = mode.v1;
-            const double wk = math::IsFinite(w[k]) ? math::FlushDenormal(w[k]) : 0.0;
-            mode.v1 = wk;
-            velocities_[k] = static_cast<float>(math::Clamp(wk, -1.0e18, 1.0e18));
+            const double nextBand = 2.0 * uk - mode.band;
+            const double nextLow = mode.low + mode.lowStep * uk;
+            mode.band = math::IsFinite(nextBand) ? math::FlushDenormal(nextBand) : 0.0;
+            mode.low = math::IsFinite(nextLow) ? math::FlushDenormal(nextLow) : 0.0;
+            velocities_[k] = static_cast<float>(math::Clamp(uk, -1.0e18, 1.0e18));
             const float av = math::Abs(velocities_[k]);
             if (av > peak)
                 peak = av;
@@ -412,96 +336,36 @@ public:
         return (mode < ModeCount) ? velocities_[mode] : 0.0f;
     }
 
+    float ModeVelocity(int mode) const noexcept
+    {
+        return (mode >= 0 && static_cast<std::size_t>(mode) < ModeCount)
+            ? velocities_[static_cast<std::size_t>(mode)]
+            : 0.0f;
+    }
+
     float PeakVelocity() const noexcept { return peakVelocity_; }
     bool IsDirty() const noexcept { return dirty_; }
 
 private:
-    // Double-precision fallback used only when Prepare() detects a low-frequency /
-    // high-Q pole whose float-quantized denominator loses Jury stability margin.
-#if defined(__GNUC__) || defined(__clang__)
-    __attribute__((noinline))
-#endif
-    void MoveDouble(
-        const float (&push)[StringSlots], float (&velocity)[StringSlots]) noexcept
-    {
-        float safePush[StringSlots] {};
-        for (std::size_t s = 0; s < StringSlots; ++s)
-            safePush[s] = math::IsFinite(push[s]) ? push[s] : 0.0f;
-
-        double rest[ModeCount] {};
-        for (std::size_t k = 0; k < ModeCount; ++k)
-        {
-            const ModeState& mode = modes_[k];
-            rest[k] = -mode.b0 * mode.f2 - mode.a1 * mode.v1 - mode.a2 * mode.v2;
-        }
-
-        double u[ModeCount] {};
-        float uF[ModeCount] {};
-        for (std::size_t k = 0; k < ModeCount; ++k)
-        {
-            double sum = 0.0;
-            for (std::size_t s = 0; s < StringSlots; ++s)
-                sum += static_cast<double>(gain_[k][s]) * static_cast<double>(safePush[s]);
-            for (std::size_t j = 0; j < ModeCount; ++j)
-                sum += historyDouble_[k][j] * rest[j];
-            u[k] = math::IsFinite(sum) ? math::FlushDenormal(sum) : 0.0;
-            uF[k] = static_cast<float>(math::Clamp(u[k], -1.0e18, 1.0e18));
-        }
-        for (std::size_t k = 0; k < ModeCount; ++k)
-        {
-            double force = 0.0;
-            for (std::size_t s = 0; s < StringSlots; ++s)
-                force += static_cast<double>(coupling_[k][s]) * static_cast<double>(safePush[s]);
-            for (std::size_t j = 0; j < ModeCount; ++j)
-                force -= static_cast<double>(cachedLoad_[k][j]) * u[j];
-            ModeState& mode = modes_[k];
-            mode.f2 = mode.f1;
-            mode.f1 = math::IsFinite(force) ? math::FlushDenormal(force) : 0.0;
-            mode.v2 = mode.v1;
-            mode.v1 = u[k];
-            velocities_[k] = uF[k];
-        }
-        float peak = 0.0f;
-        for (std::size_t s = 0; s < StringSlots; ++s)
-        {
-            float v = 0.0f;
-            for (std::size_t k = 0; k < ModeCount; ++k)
-                v += coupling_[k][s] * uF[k];
-            velocity[s] = v;
-            const float av = math::Abs(v);
-            if (av > peak)
-                peak = av;
-        }
-        peakVelocity_ = peak;
-    }
-
     struct ModeState
     {
-        double b0 = 0.0;
-        double a1 = 0.0;
-        double a2 = 0.0;
-        float b0F = 0.0f;
-        float a1F = 0.0f;
-        float a2F = 0.0f;
-        double v1 = 0.0;
-        double v2 = 0.0;
-        double f1 = 0.0;
-        double f2 = 0.0;
+        double direct = 0.0;
+        double feedback = 0.0;
+        double lowStep = 0.0;
+        double band = 0.0;
+        double low = 0.0;
     };
 
     std::array<ModeState, ModeCount> modes_ {};
     std::array<float, ModeCount> velocities_ {};
     std::array<float, StringSlots> impedance_ {};
     std::array<std::array<float, StringSlots>, ModeCount> coupling_ {};
-    std::array<std::array<float, ModeCount>, ModeCount> cachedLoad_ {};
-    std::array<std::array<float, ModeCount>, ModeCount> history_ {};
-    std::array<std::array<double, ModeCount>, ModeCount> historyDouble_ {};
-    std::array<std::array<float, StringSlots>, ModeCount> gain_ {};
+    std::array<std::array<double, ModeCount>, ModeCount> history_ {};
+    std::array<std::array<double, StringSlots>, ModeCount> gain_ {};
     std::array<double, ModeCount> contPush_ {};
     std::array<std::array<double, ModeCount>, ModeCount> contLoad_ {};
     float peakVelocity_ = 0.0f;
     bool dirty_ = true;
-    bool useDoubleMove_ = false;
 };
 
 } // namespace protocodus::dsp::modal

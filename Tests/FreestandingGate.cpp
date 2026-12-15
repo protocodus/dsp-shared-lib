@@ -682,9 +682,18 @@ double ProbeModalPhysicsSpatial(double sampleRate, double x, float fx,
         const double part[4] = { 1.0, 0.5, 0.25, 0.1 };
         modalBank64q->ConfigureMode(0u, 220.0, 1.5, sampleRate, 1.0, part, 4u, 0.5, 0.5);
         double forces[4] = { x, 0.0, 0.0, 0.0 };
-        double outL = 0.0, outR = 0.0, outLQ = 0.0, outRQ = 0.0;
-        modalBank64q->Process4(forces, outL, outR, outLQ, outRQ);
-        acc += outL + outR + outLQ + outRQ;
+        double pull[4] {};
+        modalBank64q->Preload(forces);
+        modalBank64q->Preload(forces, 2u);
+        modalBank64q->ComputePull(pull);
+        modalBank64q->ComputePull(pull, 2u);
+        float strikeShape[64] {};
+        strikeShape[0] = 0.5f;
+        double outL = 0.0, outR = 0.0, outLQ = 0.0, outRQ = 0.0, strikeVel = 0.0;
+        modalBank64q->Process4(forces, outL, outR, outLQ, outRQ, pull, strikeShape, x, &strikeVel);
+        acc += outL + outR + outLQ + outRQ + strikeVel + pull[0];
+        modalBank64q->RunModesPrecise4(forces, outL, outR, outLQ, outRQ, pull, strikeShape, x, &strikeVel);
+        acc += outL + outR + outLQ + outRQ + strikeVel + pull[1];
     }
     if (bridge != nullptr)
     {
@@ -727,6 +736,16 @@ double ProbeModalPhysicsSpatial(double sampleRate, double x, float fx,
         std::array<modal::NeckResonanceSpec, 4> specs {};
         fretAdm->Prepare(sampleRate, specs);
         fretAdm->Reset();
+        const modal::FretboardAdmittance<4, 4>::PortVector port { 0.1f, 0.2f, 0.05f, -0.05f };
+        fretAdm->SetStringPort(0u, port, 0.8);
+        const float push[4] { fx, 0.0f, 0.0f, 0.0f };
+        float vel[4] {};
+        fretAdm->Move(push, vel);
+        fretAdm->BeginContinuous();
+        fretAdm->Arrive(port, 0.8f, fx);
+        fretAdm->MoveContinuous();
+        acc += static_cast<double>(vel[0] + fretAdm->VelocityAt(port)
+                                   + fretAdm->ModeVelocity(0) + fretAdm->ModeVelocity(std::size_t { 1 }));
     }
     if (symp != nullptr)
     {

@@ -432,25 +432,159 @@ public:
         }
     }
 
+    // Seeds static modal displacement into (s1, s2, s1Float) from coordinate
+    // preload forces (matching Acukoto/Aculyre static pluck preload):
+    // s1 -= sum_c shape[c] * preload[c], s2 -= ..., s1Float = float(s1).
+    void Preload(const double* coordinatePreload) noexcept
+    {
+        Preload(coordinatePreload, activeCoordinates_);
+    }
+
+    void Preload(const double* coordinatePreload, std::size_t numCoords) noexcept
+    {
+        if (coordinatePreload == nullptr || numCoords == 0
+            || activeGroups_ == 0 || activeCoordinates_ == 0)
+            return;
+
+        const std::size_t coords = math::Min(numCoords, activeCoordinates_);
+        std::array<double, MaxCoordinates> safePre {};
+        bool anyNonZero = false;
+        for (std::size_t c = 0; c < coords; ++c)
+        {
+            const double p = math::IsFinite(coordinatePreload[c])
+                ? math::Clamp(coordinatePreload[c], -1.0e100, 1.0e100)
+                : 0.0;
+            safePre[c] = p;
+            if (p != 0.0)
+                anyNonZero = true;
+        }
+        if (!anyNonZero)
+            return;
+
+        if (pendingReset_)
+            MaterializePendingReset();
+
+        constexpr std::size_t kDoubleVecs = Lanes / 2;
+        bool anyStateNonZero = false;
+        for (std::size_t g = 0; g < activeGroups_; ++g)
+        {
+            if (groupKind_[g] == GroupKind::Unheard)
+                continue;
+            const std::size_t base = g * Lanes;
+            Group& grp = groups_[g];
+            std::array<math::Double2, kDoubleVecs> modal {};
+            for (std::size_t v = 0; v < kDoubleVecs; ++v)
+                modal[v] = math::Double2::Splat(0.0);
+
+            for (std::size_t c = 0; c < coords; ++c)
+            {
+                const double pc = safePre[c];
+                if (pc == 0.0)
+                    continue;
+                const math::Double2 preD2 = math::Double2::Splat(pc);
+                const float* row = shape_[c].data() + base;
+                for (std::size_t v = 0; v < kDoubleVecs; ++v)
+                {
+                    const math::Double2 sh = math::Double2::Of(
+                        static_cast<double>(row[2 * v]),
+                        static_cast<double>(row[2 * v + 1]));
+                    modal[v] = math::MulAdd(modal[v], sh, preD2);
+                }
+            }
+
+            for (std::size_t v = 0; v < kDoubleVecs; ++v)
+            {
+                const std::size_t offset = 2 * v;
+                const math::Double2 s1New = math::Double2::Load(grp.s1.data() + offset) - modal[v];
+                const math::Double2 s2New = math::Double2::Load(grp.s2.data() + offset) - modal[v];
+                s1New.Store(grp.s1.data() + offset);
+                s2New.Store(grp.s2.data() + offset);
+                grp.s1Float[offset] = static_cast<float>(math::Clamp(s1New[0], -1.0e30, 1.0e30));
+                grp.s1Float[offset + 1] = static_cast<float>(math::Clamp(s1New[1], -1.0e30, 1.0e30));
+                if (s1New[0] != 0.0 || s1New[1] != 0.0 || s2New[0] != 0.0 || s2New[1] != 0.0)
+                    anyStateNonZero = true;
+            }
+        }
+        if (anyStateNonZero)
+            silent_ = false;
+    }
+
+    // Recomputes the past modal pull vector from current s1 states:
+    // outPull[c] = sum_{m in Sounding} shape[c][m] * s1[m].
+    void ComputePull(double* outPull) const noexcept
+    {
+        ComputePull(outPull, activeCoordinates_);
+    }
+
+    void ComputePull(double* outPull, std::size_t numCoords) const noexcept
+    {
+        if (outPull == nullptr)
+            return;
+        for (std::size_t c = 0; c < numCoords; ++c)
+            outPull[c] = 0.0;
+        const std::size_t coords = math::Min(numCoords, activeCoordinates_);
+        if (coords == 0 || activeGroups_ == 0 || pendingReset_ || silent_)
+            return;
+
+        constexpr std::size_t kDoubleVecs = Lanes / 2;
+        std::array<std::array<math::Double2, kDoubleVecs>, MaxCoordinates> pullAcc {};
+        for (std::size_t c = 0; c < coords; ++c)
+            for (std::size_t v = 0; v < kDoubleVecs; ++v)
+                pullAcc[c][v] = math::Double2::Splat(0.0);
+
+        for (std::size_t g = 0; g < activeGroups_; ++g)
+        {
+            if (groupKind_[g] != GroupKind::Sounding)
+                continue;
+            const std::size_t base = g * Lanes;
+            const Group& grp = groups_[g];
+            for (std::size_t c = 0; c < coords; ++c)
+            {
+                const float* row = shape_[c].data() + base;
+                for (std::size_t v = 0; v < kDoubleVecs; ++v)
+                {
+                    const math::Double2 sh = math::Double2::Of(
+                        static_cast<double>(row[2 * v]),
+                        static_cast<double>(row[2 * v + 1]));
+                    const math::Double2 s1 = math::Double2::Load(grp.s1.data() + 2 * v);
+                    pullAcc[c][v] = math::MulAdd(pullAcc[c][v], sh, s1);
+                }
+            }
+        }
+
+        for (std::size_t c = 0; c < coords; ++c)
+        {
+            double sum = 0.0;
+            for (std::size_t v = 0; v < kDoubleVecs; ++v)
+                sum += math::Sum(pullAcc[c][v]);
+            outPull[c] = sum;
+        }
+    }
+
     // Fast SIMD step: Float4 shape excitation/pull + Double2 (or AVX2/FMA3) DF-II state update.
     // Optional per-mode strikeShape (at least ActiveGroups() * Lanes floats, zero-padded
-    // beyond ModeCount()) adds strikeForce * strikeShape[mode] before precision truncation.
+    // beyond ModeCount()) adds strikeForce * strikeShape[mode] before precision truncation,
+    // and when outStrikeVelocity != nullptr accumulates sum(strikeShape[k] * y[k]).
     void Process(const double* force, double& outLeft, double& outRight,
                  double* outPull = nullptr,
-                 const float* strikeShape = nullptr, double strikeForce = 0.0) noexcept
+                 const float* strikeShape = nullptr, double strikeForce = 0.0,
+                 double* outStrikeVelocity = nullptr) noexcept
     {
         double unusedLQ = 0.0;
         double unusedRQ = 0.0;
-        StepDispatch<false, false>(force, outLeft, outRight, unusedLQ, unusedRQ, outPull, strikeShape, strikeForce);
+        StepDispatch<false, false>(force, outLeft, outRight, unusedLQ, unusedRQ, outPull,
+                                   strikeShape, strikeForce, outStrikeVelocity);
     }
 
     // 4-channel fast SIMD step (in-phase + quadrature radiation) for Outputs == 4.
     template <std::size_t O = Outputs, typename std::enable_if<O == 4, int>::type = 0>
     void Process4(const double* force, double& outLeft, double& outRight,
                   double& outLeftQuad, double& outRightQuad, double* outPull = nullptr,
-                  const float* strikeShape = nullptr, double strikeForce = 0.0) noexcept
+                  const float* strikeShape = nullptr, double strikeForce = 0.0,
+                  double* outStrikeVelocity = nullptr) noexcept
     {
-        StepDispatch<false, true>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull, strikeShape, strikeForce);
+        StepDispatch<false, true>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull,
+                                  strikeShape, strikeForce, outStrikeVelocity);
     }
 
     // Full double-precision step (RunModesPrecise): widens single-precision
@@ -458,20 +592,24 @@ public:
     // float preload rounding floor so quiet Nyquist tails decay cleanly to sleep.
     void RunModesPrecise(const double* force, double& outLeft, double& outRight,
                          double* outPull = nullptr,
-                         const float* strikeShape = nullptr, double strikeForce = 0.0) noexcept
+                         const float* strikeShape = nullptr, double strikeForce = 0.0,
+                         double* outStrikeVelocity = nullptr) noexcept
     {
         double unusedLQ = 0.0;
         double unusedRQ = 0.0;
-        StepDispatch<true, false>(force, outLeft, outRight, unusedLQ, unusedRQ, outPull, strikeShape, strikeForce);
+        StepDispatch<true, false>(force, outLeft, outRight, unusedLQ, unusedRQ, outPull,
+                                  strikeShape, strikeForce, outStrikeVelocity);
     }
 
     // 4-channel full double-precision step for Outputs == 4.
     template <std::size_t O = Outputs, typename std::enable_if<O == 4, int>::type = 0>
     void RunModesPrecise4(const double* force, double& outLeft, double& outRight,
                           double& outLeftQuad, double& outRightQuad, double* outPull = nullptr,
-                          const float* strikeShape = nullptr, double strikeForce = 0.0) noexcept
+                          const float* strikeShape = nullptr, double strikeForce = 0.0,
+                          double* outStrikeVelocity = nullptr) noexcept
     {
-        StepDispatch<true, true>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull, strikeShape, strikeForce);
+        StepDispatch<true, true>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull,
+                                 strikeShape, strikeForce, outStrikeVelocity);
     }
 
     // Flushes sub-threshold states and sets silent_ if all active groups reach zero.
@@ -538,7 +676,8 @@ private:
     template <bool Precise, bool QuadOutputs>
     void StepDispatch(const double* force, double& outLeft, double& outRight,
                       double& outLeftQuad, double& outRightQuad, double* outPull,
-                      const float* strikeShape, double strikeForce) noexcept
+                      const float* strikeShape, double strikeForce,
+                      double* outStrikeVelocity) noexcept
     {
         outLeft = 0.0;
         outRight = 0.0;
@@ -552,6 +691,8 @@ private:
             for (std::size_t c = 0; c < activeCoordinates_; ++c)
                 outPull[c] = 0.0;
         }
+        if (outStrikeVelocity != nullptr)
+            *outStrikeVelocity = 0.0;
         const double safeStrike = math::IsFinite(strikeForce) ? strikeForce : 0.0;
         const bool hasStrike = (strikeShape != nullptr && safeStrike != 0.0);
         if (activeGroups_ == 0)
@@ -586,18 +727,21 @@ private:
         {
             if (useAvx2Fma_)
             {
-                StepAvx2<Precise, QuadOutputs>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull, strikeShape, safeStrike);
+                StepAvx2<Precise, QuadOutputs>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull,
+                                               strikeShape, safeStrike, outStrikeVelocity);
                 return;
             }
         }
 #endif
-        StepPortable<Precise, QuadOutputs>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull, strikeShape, safeStrike);
+        StepPortable<Precise, QuadOutputs>(force, outLeft, outRight, outLeftQuad, outRightQuad, outPull,
+                                           strikeShape, safeStrike, outStrikeVelocity);
     }
 
     template <bool Precise, bool QuadOutputs>
     void StepPortable(const double* force, double& outLeft, double& outRight,
                       double& outLeftQuad, double& outRightQuad, double* outPull,
-                      const float* strikeShape, double strikeForce) noexcept
+                      const float* strikeShape, double strikeForce,
+                      double* outStrikeVelocity) noexcept
     {
         constexpr std::size_t kDoubleVecs = Lanes / 2;
         constexpr std::size_t kFloatVecs = Lanes / 4;
@@ -605,16 +749,19 @@ private:
         std::array<math::Double2, kDoubleVecs> accRight {};
         std::array<math::Double2, kDoubleVecs> accLeftQ {};
         std::array<math::Double2, kDoubleVecs> accRightQ {};
+        std::array<math::Double2, kDoubleVecs> accStrike {};
         for (std::size_t v = 0; v < kDoubleVecs; ++v)
         {
             accLeft[v] = math::Double2::Splat(0.0);
             accRight[v] = math::Double2::Splat(0.0);
+            accStrike[v] = math::Double2::Splat(0.0);
             if constexpr (QuadOutputs)
             {
                 accLeftQ[v] = math::Double2::Splat(0.0);
                 accRightQ[v] = math::Double2::Splat(0.0);
             }
         }
+        const bool needStrikeVel = (outStrikeVelocity != nullptr && strikeShape != nullptr);
 
         std::array<math::Float4, kFloatVecs> pullAccF[MaxCoordinates] {};
         std::array<math::Double2, kDoubleVecs> pullAccD[MaxCoordinates] {};
@@ -730,6 +877,14 @@ private:
                                 accLeftQ[v] = math::MulAdd(accLeftQ[v], math::Double2::Load(grp.quad.leftQuad.data() + 2 * v), y);
                                 accRightQ[v] = math::MulAdd(accRightQ[v], math::Double2::Load(grp.quad.rightQuad.data() + 2 * v), y);
                             }
+                            if (needStrikeVel)
+                            {
+                                const float* sRow = strikeShape + base + offset;
+                                const math::Double2 ss = math::Double2::Of(
+                                    static_cast<double>(sRow[0]),
+                                    static_cast<double>(sRow[1]));
+                                accStrike[v] = math::MulAdd(accStrike[v], ss, y);
+                            }
                         }
                     }
 
@@ -806,6 +961,14 @@ private:
                                 accRightQ[dIdx1] = math::MulAdd(accRightQ[dIdx1],
                                     math::Double2::Load(grp.quad.rightQuad.data() + 2 * dIdx1), y1);
                             }
+                            if (needStrikeVel)
+                            {
+                                const float* sRow = strikeShape + base + offset;
+                                accStrike[dIdx0] = math::MulAdd(accStrike[dIdx0],
+                                    math::Double2::Of(static_cast<double>(sRow[0]), static_cast<double>(sRow[1])), y0);
+                                accStrike[dIdx1] = math::MulAdd(accStrike[dIdx1],
+                                    math::Double2::Of(static_cast<double>(sRow[2]), static_cast<double>(sRow[3])), y1);
+                            }
                         }
                     }
 
@@ -837,6 +1000,13 @@ private:
                 outRightQuad += math::Sum(accRightQ[v]);
             }
         }
+        if (needStrikeVel)
+        {
+            double sv = 0.0;
+            for (std::size_t v = 0; v < kDoubleVecs; ++v)
+                sv += math::Sum(accStrike[v]);
+            *outStrikeVelocity = sv;
+        }
         if (outPull != nullptr)
         {
             for (std::size_t c = 0; c < activeCoordinates_; ++c)
@@ -866,7 +1036,8 @@ private:
     __attribute__((target("avx2,fma"))) void StepAvx2(const double* force, double& outLeft, double& outRight,
                                                       double& outLeftQuad, double& outRightQuad,
                                                       double* outPull,
-                                                      const float* strikeShape, double strikeForce) noexcept
+                                                      const float* strikeShape, double strikeForce,
+                                                      double* outStrikeVelocity) noexcept
     {
         // typedefs, not alias-declarations: in `using X = T __attribute__((aligned))`
         // clang drops `aligned` and loads the bank's 8-aligned members with
@@ -882,8 +1053,10 @@ private:
         Double4 accRight[kD4] {};
         Double4 accLeftQ[kD4] {};
         Double4 accRightQ[kD4] {};
+        Double4 accStrike[kD4] {};
         Float4Vec pullAccF[MaxCoordinates][kF4] {};
         Double4 pullAccD[MaxCoordinates][kD4] {};
+        const bool needStrikeVel = (outStrikeVelocity != nullptr && strikeShape != nullptr);
 
         Float4Vec forceF[MaxCoordinates] {};
         Double4 forceD[MaxCoordinates] {};
@@ -983,6 +1156,11 @@ private:
                                 accLeftQ[v] += toLQ[v] * y;
                                 accRightQ[v] += toRQ[v] * y;
                             }
+                            if (needStrikeVel)
+                            {
+                                const Float4Vec* const sRow = reinterpret_cast<const Float4Vec*>(strikeShape + base);
+                                accStrike[v] += __builtin_convertvector(sRow[v], Double4) * y;
+                            }
                         }
                     }
                     if (sounding && outPull != nullptr)
@@ -1035,6 +1213,11 @@ private:
                                 accLeftQ[v] += toLQ[v] * y;
                                 accRightQ[v] += toRQ[v] * y;
                             }
+                            if (needStrikeVel)
+                            {
+                                const Float4Vec* const sRow = reinterpret_cast<const Float4Vec*>(strikeShape + base);
+                                accStrike[v] += __builtin_convertvector(sRow[v], Double4) * y;
+                            }
                         }
                     }
                     if (sounding && outPull != nullptr)
@@ -1060,6 +1243,13 @@ private:
                 outLeftQuad += (accLeftQ[v][0] + accLeftQ[v][1]) + (accLeftQ[v][2] + accLeftQ[v][3]);
                 outRightQuad += (accRightQ[v][0] + accRightQ[v][1]) + (accRightQ[v][2] + accRightQ[v][3]);
             }
+        }
+        if (needStrikeVel)
+        {
+            double sv = 0.0;
+            for (std::size_t v = 0; v < kD4; ++v)
+                sv += (accStrike[v][0] + accStrike[v][1]) + (accStrike[v][2] + accStrike[v][3]);
+            *outStrikeVelocity = sv;
         }
         if (outPull != nullptr)
         {
