@@ -47,6 +47,8 @@ struct ContactGestureProfile
     float spreadSeconds = 0.0f;           // Inter-contact stagger interval (s)
     float roughness = 0.18f;              // Friction noise modulation depth on contact force [estimate]
     float referenceSlideSeconds = 0.098f; // Reference slide duration for travelSpeed = ref / duration [estimate]
+    float impact = -1.0f;                 // If >= 0: blend [0, 1] for impact * envelope + (1 - 0.8 * impact) * friction; < 0 keeps roughness mode
+    bool equalPulses = false;             // True for equally spaced, equal-gain pulses normalized by 1 / (1 + extraContacts)
 };
 
 struct ContactGestureDrive
@@ -183,6 +185,8 @@ public:
         voice.channel = channel;
         voice.slide = profile.slide;
         voice.roughness = math::IsFinite(profile.roughness) ? math::Max(0.0f, profile.roughness) : 0.0f;
+        voice.useImpactBlend = math::IsFinite(profile.impact) && profile.impact >= 0.0f;
+        voice.impact = voice.useImpactBlend ? math::Clamp(profile.impact, 0.0f, 1.0f) : 0.0f;
 
         const float duration = math::Max(1.0e-5f, profile.seconds
             * (voice.slide ? (1.15f - 0.80f * strength) : (1.27f - 0.42f * strength))
@@ -208,17 +212,39 @@ public:
         const int extras = math::Clamp(profile.extraContacts, 0, kMaxExtraContacts);
         const float spread = (math::IsFinite(profile.spreadSeconds) && profile.spreadSeconds > 0.0f)
             ? profile.spreadSeconds : 0.0f;
-        for (int finger = 0; finger < extras; ++finger)
+        if (profile.equalPulses)
         {
-            ExtraContact& extra = voice.extra[static_cast<std::size_t>(finger)];
-            const double startPos = sampleRate * static_cast<double>(spread)
-                * (static_cast<double>(finger) + 0.8 + 0.10 * static_cast<double>(Draw(voice.random)));
-            extra.start = math::Max(0, static_cast<int>(math::Clamp(startPos, 0.0, 1.0e8)));
-            extra.samples = math::Max(3, static_cast<int>(
-                static_cast<float>(voice.contact) * (0.62f + 0.08f * Draw(voice.random))));
-            extra.gain = (0.55f - 0.10f * static_cast<float>(finger))
-                * (1.0f + 0.10f * Draw(voice.random));
-            voice.end = math::Max(voice.end, extra.start + extra.samples);
+            voice.primaryGain = 1.0f / static_cast<float>(1 + extras);
+            if (extras > 0)
+            {
+                const double spacingPos = sampleRate * static_cast<double>(spread)
+                    * (1.25 - 0.42 * static_cast<double>(strength) + 0.12 * static_cast<double>(Draw(voice.random)));
+                for (int finger = 0; finger < extras; ++finger)
+                {
+                    ExtraContact& extra = voice.extra[static_cast<std::size_t>(finger)];
+                    const double startPos = static_cast<double>(finger + 1) * spacingPos;
+                    extra.start = static_cast<int>(math::Clamp(startPos, 0.0, 1.0e8));
+                    extra.samples = voice.contact;
+                    extra.gain = voice.primaryGain;
+                    voice.end = math::Max(voice.end, extra.start + extra.samples);
+                }
+            }
+        }
+        else
+        {
+            voice.primaryGain = 1.0f;
+            for (int finger = 0; finger < extras; ++finger)
+            {
+                ExtraContact& extra = voice.extra[static_cast<std::size_t>(finger)];
+                const double startPos = sampleRate * static_cast<double>(spread)
+                    * (static_cast<double>(finger) + 0.8 + 0.10 * static_cast<double>(Draw(voice.random)));
+                extra.start = math::Max(0, static_cast<int>(math::Clamp(startPos, 0.0, 1.0e8)));
+                extra.samples = math::Max(3, static_cast<int>(
+                    static_cast<float>(voice.contact) * (0.62f + 0.08f * Draw(voice.random))));
+                extra.gain = (0.55f - 0.10f * static_cast<float>(finger))
+                    * (1.0f + 0.10f * Draw(voice.random));
+                voice.end = math::Max(voice.end, extra.start + extra.samples);
+            }
         }
 
         const float pressure = level * travelSpeed * (1.0f + 0.08f * Draw(voice.random));
@@ -270,7 +296,7 @@ public:
             if (!IsVoiceActive(voice))
                 continue;
             const int age = voice.age++;
-            const float first = QuarticPulse(age, voice.contact);
+            const float first = voice.primaryGain * QuarticPulse(age, voice.contact);
             const float second = voice.secondGain * QuarticPulse(age - voice.secondStart, voice.secondContact);
             float contact = first + second;
             for (const ExtraContact& extra : voice.extra)
@@ -283,8 +309,8 @@ public:
             voice.low += voice.slow * (white - voice.low);
             voice.high += voice.fast * (white - voice.high);
             const float rough = voice.noiseGain * (voice.high - voice.low);
-            float force = contact * math::Max(0.0f, 1.0f + voice.roughness * rough);
             float air = contact * rough;
+            float force = 0.0f;
 
             if (voice.slide)
             {
@@ -307,12 +333,20 @@ public:
                 air = contact * (0.65f * rough + 0.35f * ridge);
                 force = air;
             }
+            else if (voice.useImpactBlend)
+            {
+                force = voice.impact * contact + (1.0f - 0.8f * voice.impact) * air;
+            }
+            else
+            {
+                force = contact * math::Max(0.0f, 1.0f + voice.roughness * rough);
+            }
 
             const float heave = voice.body * force;
             const float direct = voice.air * air;
             result.force += heave;
             result.moment += heave * voice.arm;
-            result.pickup += voice.pickup * (voice.slide ? air : force + 0.2f * air);
+            result.pickup += voice.pickup * (voice.slide ? air : (voice.useImpactBlend ? force : (force + 0.2f * air)));
             result.air += direct;
             result.airSide += direct * (4.0f * voice.arm);
 
@@ -358,8 +392,11 @@ private:
         float ridgeSweep = 0.0f;
         std::array<float, 3> ridgeWeights {};
         float roughness = 0.0f;
+        float primaryGain = 1.0f;
+        float impact = 0.0f;
         std::array<ExtraContact, kMaxExtraContacts> extra {};
         bool slide = false;
+        bool useImpactBlend = false;
 
         [[nodiscard]] int Remaining() const noexcept { return end > age ? (end - age) : 0; }
     };

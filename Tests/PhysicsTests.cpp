@@ -457,6 +457,172 @@ void CheckUnilateralFretObstacle()
         CHECK(dv == 0.0);
         CHECK(std::isfinite(obs.Displacement()));
     }
+
+    // 4. LastTouchSeconds() accuracy across strike onset, sustained contact, separation & re-strike.
+    {
+        physics::UnilateralFretObstacle pre;
+        CHECK(pre.LastTouchSeconds() == 0.0);
+        CHECK(pre.Step(10.0) == 0.0);
+
+        physics::UnilateralFretObstacle obs;
+        physics::UnilateralFretObstacle::Setup s {};
+        s.sampleRate = 48000.0;
+        s.characteristicImpedance = 0.85;
+        s.clearanceMeters = 1.0e-3;
+        s.stiffness = physics::UnilateralFretObstacle::kDefaultCrownRowStiffness;
+        s.huntCrossley = physics::UnilateralFretObstacle::kDefaultHuntCrossley;
+        s.leakHz = 0.0; // exact zero-leak displacement for closed-form touch verification
+        obs.Prepare(s);
+        CHECK(obs.LastTouchSeconds() == 0.0);
+
+        const double dt = obs.SamplePeriod();
+        // Below clearance: no contact, LastTouchSeconds stays 0.0.
+        CHECK(obs.Step(0.0) == 0.0);
+        CHECK(!obs.InContact());
+        CHECK(obs.LastTouchSeconds() == 0.0);
+
+        // Strike onset at exact sub-sample fraction 0.35 * dt.
+        const double vStrike1 = s.clearanceMeters / (0.35 * dt);
+        const double dv1 = obs.Step(vStrike1);
+        CHECK(dv1 < 0.0);
+        CHECK(obs.InContact());
+        CHECK(std::fabs(obs.LastTouchSeconds() - 0.35 * dt) < 1.0e-14);
+
+        // Sustained contact (start > 0): LastTouchSeconds must retain strike onset time, not overwrite with 0.0.
+        const double dv2 = obs.Step(0.5);
+        CHECK(dv2 < 0.0);
+        CHECK(obs.InContact());
+        CHECK(std::fabs(obs.LastTouchSeconds() - 0.35 * dt) < 1.0e-14);
+
+        // Pull back until separated, then strike again at exact fraction 0.75 * dt.
+        for (int i = 0; i < 64 && obs.InContact(); ++i)
+            (void)obs.Step(-2.0);
+        CHECK(!obs.InContact());
+        // Place displacement cleanly at 0.0 by resetting, or step to known negative displacement:
+        obs.Reset();
+        CHECK(obs.LastTouchSeconds() == 0.0);
+        const double vStrike2 = s.clearanceMeters / (0.75 * dt);
+        const double dv3 = obs.Step(vStrike2);
+        CHECK(dv3 < 0.0);
+        CHECK(obs.InContact());
+        CHECK(std::fabs(obs.LastTouchSeconds() - 0.75 * dt) < 1.0e-14);
+
+        // Re-strike from rest after non-Reset separation via negative velocity return.
+        obs.Prepare(s);
+        (void)obs.Step(vStrike1);
+        CHECK(obs.InContact());
+        for (int i = 0; i < 200; ++i)
+            (void)obs.Step(-1.0);
+        CHECK(!obs.InContact());
+        // LastTouchSeconds persists after separation until next strike onset or Reset().
+        CHECK(std::fabs(obs.LastTouchSeconds() - 0.35 * dt) < 1.0e-14);
+        // Strike again via pressLineOffset step-in (start > 0 on onset -> touch == 0.0).
+        const double dv4 = obs.Step(0.2, 1.0, 0.0, obs.Displacement() - s.clearanceMeters - 1.0e-4);
+        CHECK(dv4 < 0.0);
+        CHECK(obs.InContact());
+        CHECK(obs.LastTouchSeconds() == 0.0);
+    }
+
+    // 5. Adversarial NaN / +-Inf / hot float bus recovery across input and all modulation args.
+    {
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        const double pinf = std::numeric_limits<double>::infinity();
+        const double ninf = -pinf;
+
+        physics::UnilateralFretObstacle obs;
+        physics::UnilateralFretObstacle::Setup s {};
+        s.sampleRate = 48000.0;
+        s.characteristicImpedance = 0.85;
+        s.clearanceMeters = 1.0e-3;
+        obs.Prepare(s);
+
+        const double badVals[4] = { qnan, pinf, ninf, 1.0e20 };
+        for (int i = 0; i < 4; ++i)
+        {
+            const double dv = obs.Step(badVals[i], badVals[(i + 1) % 4], badVals[(i + 2) % 4], badVals[(i + 3) % 4]);
+            CHECK(std::isfinite(dv));
+            CHECK(dv <= 0.0);
+            CHECK(std::isfinite(obs.Displacement()));
+            CHECK(std::isfinite(obs.Echo()));
+            CHECK(std::isfinite(obs.LastTouchSeconds()));
+        }
+
+        // Reset and verify clean recovery to normal collision physics.
+        obs.Reset();
+        bool recoveredHit = false;
+        for (int i = 0; i < 960; ++i)
+        {
+            const double v = 1.8 * std::sin(2.0 * math::kPi * 100.0 * i / s.sampleRate);
+            const double dv = obs.Step(v);
+            CHECK(std::isfinite(dv));
+            CHECK(dv <= 0.0);
+            if (dv < 0.0)
+                recoveredHit = true;
+        }
+        CHECK(recoveredHit);
+
+        // Also verify recovery without calling Reset() after NaN/Inf injection.
+        obs.Reset();
+        (void)obs.Step(50.0); // enter contact
+        CHECK(obs.InContact());
+        (void)obs.Step(qnan, qnan, qnan, qnan);
+        (void)obs.Step(pinf, ninf, pinf, ninf);
+        CHECK(std::isfinite(obs.Displacement()));
+        CHECK(std::isfinite(obs.Echo()));
+        CHECK(std::isfinite(obs.LastTouchSeconds()));
+        for (int i = 0; i < 480; ++i)
+        {
+            const double dv = obs.Step(1.5 * std::sin(2.0 * math::kPi * 120.0 * i / s.sampleRate));
+            CHECK(std::isfinite(dv));
+            CHECK(dv <= 0.0);
+        }
+    }
+
+    // 6. Mid-sample departure & rest < 0 log-div guard (from > 0 && rest < 0 vs rest >= 0).
+    {
+        physics::UnilateralFretObstacle obs;
+        physics::UnilateralFretObstacle::Setup s {};
+        s.sampleRate = 48000.0;
+        s.characteristicImpedance = 0.85;
+        s.clearanceMeters = 1.0e-3;
+        s.stiffness = 1.6e6;
+        s.huntCrossley = 0.0;
+        s.leakHz = 0.0;
+        obs.Prepare(s);
+
+        // Case A: from > 0 && rest < 0 with mid-sample crown departure (end < 0 before log-div branch).
+        // Drive into positive penetration first.
+        const double dvEnter = obs.Step(80.0);
+        CHECK(dvEnter < 0.0);
+        CHECK(obs.Displacement() > s.clearanceMeters);
+        const double pen = obs.Displacement() - s.clearanceMeters;
+        const double dt = obs.SamplePeriod();
+        // Choose negative velocity v so free = pen + v * dt > 0 (stays inside free > 0 branch)
+        // while strong rebound stiffness relaxes end < 0 within dt (v = -0.8 * pen / dt).
+        const double vDepart = -0.8 * pen / dt;
+        const double dvDepart = obs.Step(vDepart, 1.0, 1.0e10, 0.0);
+        CHECK(std::isfinite(dvDepart));
+        CHECK(dvDepart <= 0.0);
+        CHECK(std::isfinite(obs.Displacement()));
+        CHECK(obs.Displacement() < s.clearanceMeters); // departed crown within the sample
+
+        // Case B: rest >= 0 boundary (v == 0.0 from positive penetration, and grazing from == 0 with v > 0).
+        obs.Reset();
+        (void)obs.Step(80.0);
+        CHECK(obs.Displacement() > s.clearanceMeters);
+        // v == 0 -> rest == 0.0 (>= 0): must not divide by 0 or take log(inf).
+        const double dvZeroV = obs.Step(0.0);
+        CHECK(std::isfinite(dvZeroV));
+        CHECK(dvZeroV <= 0.0);
+        CHECK(std::isfinite(obs.Displacement()));
+
+        // Grazing from == 0 with tiny positive v -> rest > 0.
+        obs.Reset();
+        const double dvGraze = obs.Step(s.clearanceMeters / (0.99 * dt));
+        CHECK(std::isfinite(dvGraze));
+        CHECK(dvGraze <= 0.0);
+        CHECK(std::isfinite(obs.Displacement()));
+    }
 }
 
 } // namespace

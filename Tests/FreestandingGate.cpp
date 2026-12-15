@@ -303,6 +303,12 @@ double ProbeFilters(double sampleRate, double x,
     {
         delay->Write(math::Double2::Splat(x));
         acc += math::Sum(delay->Read(12.35, filters::DelayInterpolation::Lagrange5));
+        filters::LazyRing<math::Double2, 256> lazyRing;
+        lazyRing.Write(math::Double2::Splat(x));
+        filters::CrossfadeTap xtap;
+        xtap.Jump(10u);
+        xtap.Retarget(20u);
+        acc += math::Sum(xtap.Read(lazyRing, 0.05));
     }
     if (hilbert != nullptr)
     {
@@ -520,6 +526,14 @@ double ProbeReverbs(double sampleRate, float inL, float inR,
         reverbs::AirAbsorptionSections sections {};
         model.Design(8.0, sections);
         acc += static_cast<double>(air->Process(inL, sections));
+    }
+    {
+        reverbs::EarlyReflectionScatter scatter;
+        float scatterMem[512] {};
+        const std::array<float, 4> gains { 0.7071f, 0.7071f, 0.5f, 0.35355f };
+        scatter.Prepare(sampleRate, 0.002, gains, 1.0);
+        scatter.Configure(sampleRate, 0.002, gains);
+        acc += static_cast<double>(scatter.Process(inL, scatterMem, gains));
     }
     return acc;
 }
@@ -773,7 +787,7 @@ double ProbeModalPhysicsSpatial(double sampleRate, double x, float fx,
         physics::UnilateralFretObstacle::Setup setup {};
         setup.sampleRate = sampleRate;
         fretObs->Prepare(setup);
-        acc += fretObs->Step(x, 0.0, 1.0);
+        acc += fretObs->Step(x, 0.0, 1.0) + fretObs->LastTouchSeconds();
     }
     if (nearField != nullptr)
     {
@@ -950,6 +964,12 @@ double ProbeCircuitsPickupsSpeakersMics(double sampleRate, double x, float fx,
         nlSpeaker->Prepare(sampleRate);
         acc += math::Sum(nlSpeaker->ProcessSample(math::Double2::Splat(x)));
     }
+    {
+        speakers::HornThroatShock throat;
+        throat.Prepare(sampleRate, 1500.0);
+        throat.SetFlareCutoff(sampleRate, 1800.0);
+        acc += math::Sum(throat.ProcessSample(math::Double2::Splat(x)));
+    }
     if (cone != nullptr)
     {
         cone->Prepare(speakers::kATypeCone, speakers::kCelestionAType, sampleRate);
@@ -1078,6 +1098,17 @@ double ProbeRestOfDomains(double sampleRate, double x, float fx,
     {
         rub->Reset();
         acc += static_cast<double>(rub->Process(0.15f, 0.0005, 0.5, 0.25));
+    }
+    {
+        oscillators::ContactGestures<8> gestures;
+        oscillators::ContactGestureProfile profile {};
+        profile.seconds = 0.008f;
+        profile.colourHz = 1200.0f;
+        profile.extraContacts = 2;
+        profile.impact = 0.65f;
+        profile.equalPulses = true;
+        gestures.Trigger(profile, 0.5f, 0, sampleRate);
+        acc += static_cast<double>(gestures.Render().force);
     }
     if (clock != nullptr && divider != nullptr)
     {

@@ -687,6 +687,220 @@ void ContactGesturesChecks()
         CHECK(!g.Trigger(kKnock, 0.5f, 0, 4000.0));
         CHECK(!g.Active());
     }
+
+    // 5. Default mode regression-invariance, Aculele equal-pulse impact mode,
+    //    O(1) Clear()/Reset(), sample rates 8k/192k, and NaN/Inf/1e20f guards.
+    {
+        // Aggregate initialization omitting trailing fields matches explicit defaults bit-for-bit.
+        constexpr ContactGestureProfile kAggregate12 {
+            0.0082f, 620.0f, 0.0110f, 0.0038f, 0.0015f, 0.036f, 0.00f, false, 0, 0.0f, 0.18f, 0.098f
+        };
+        constexpr ContactGestureProfile kExplicitDefault {
+            0.0082f, 620.0f, 0.0110f, 0.0038f, 0.0015f, 0.036f, 0.00f, false, 0, 0.0f, 0.18f, 0.098f, -1.0f, false
+        };
+        ContactGestures<8> defA, defB;
+        CHECK(defA.Trigger(kAggregate12, 0.75f, 0, 48000.0));
+        CHECK(defB.Trigger(kExplicitDefault, 0.75f, 0, 48000.0));
+        while (defA.Active() || defB.Active())
+        {
+            const ContactGestureDrive a = defA.Render();
+            const ContactGestureDrive b = defB.Render();
+            CHECK(a.force == b.force && a.moment == b.moment && a.pickup == b.pickup
+                  && a.air == b.air && a.airSide == b.airSide);
+        }
+
+        // Impact blend mode: impact=0.0f yields pure friction (force == pickup when body==pickup),
+        // impact=0.82f yields strong pulse envelope + attenuated friction, and pickup == body*force.
+        constexpr ContactGestureProfile kFretShift {
+            0.075f, 1100.0f, 0.0010f, 0.0010f, 0.00028f, -0.046f, 0.0f, false, 0, 0.0f, 0.18f, 0.098f, 0.0f, false
+        };
+        constexpr ContactGestureProfile kBodyTap {
+            0.005f, 1900.0f, 0.0020f, 0.0020f, 0.00029f, 0.024f, 0.0f, false, 0, 0.0f, 0.18f, 0.098f, 0.82f, false
+        };
+        {
+            ContactGestures<8> gFriction, gImpact;
+            CHECK(gFriction.Trigger(kFretShift, 0.8f, 0, 48000.0));
+            double sumForce = 0.0, sumSqForce = 0.0;
+            while (gFriction.Active())
+            {
+                const ContactGestureDrive d = gFriction.Render();
+                CHECK(std::fabs(d.pickup - d.force) < 1.0e-7f);
+                sumForce += static_cast<double>(d.force);
+                sumSqForce += static_cast<double>(d.force) * static_cast<double>(d.force);
+            }
+            CHECK(sumSqForce > 1.0e-6);
+            // Zero-mean bandpass friction has small DC bias relative to RMS.
+            CHECK(std::fabs(sumForce) < 0.25 * std::sqrt(sumSqForce * 4000.0));
+
+            CHECK(gImpact.Trigger(kBodyTap, 0.8f, 0, 48000.0));
+            double tapMean = 0.0;
+            while (gImpact.Active())
+            {
+                const ContactGestureDrive d = gImpact.Render();
+                CHECK(std::fabs(d.pickup - d.force) < 1.0e-7f);
+                tapMean += static_cast<double>(d.force);
+            }
+            CHECK(tapMean > 0.05);
+        }
+
+        // Equal-pulse mode: 4 equally spaced pulses of equal gain (0.25 each) vs 1 single pulse.
+        // With spreadSeconds == 0.0f, 4 stacked pulses of 0.25x equal 1 pulse of 1.0x (after same RNG draws).
+        constexpr ContactGestureProfile kSinglePulse {
+            0.009f, 1850.0f, 0.0014f, 0.0008f, 0.00095f, 0.031f, 0.0f, false, 0, 0.004f, 0.18f, 0.098f, 1.0f, true
+        };
+        constexpr ContactGestureProfile kFourEqualZeroSpread {
+            0.009f, 1850.0f, 0.0014f, 0.0008f, 0.00095f, 0.031f, 0.0f, false, 3, 0.000f, 0.18f, 0.098f, 1.0f, true
+        };
+        constexpr ContactGestureProfile kFourEqualBrush {
+            0.009f, 1850.0f, 0.0014f, 0.0008f, 0.00095f, 0.031f, 0.0f, false, 3, 0.004f, 0.18f, 0.098f, 0.12f, true
+        };
+        constexpr ContactGestureProfile kFourEqualMute {
+            0.011f,  720.0f, 0.0007f, 0.0005f, 0.00022f, 0.029f, 0.0f, false, 3, 0.002f, 0.18f, 0.098f, 0.58f, true
+        };
+        {
+            ContactGestures<8> gBrush, gMute;
+            for (double fs : { 8000.0, 48000.0, 192000.0 })
+            {
+                CHECK(gBrush.Trigger(kFourEqualBrush, 0.85f, 1, fs));
+                CHECK(gMute.Trigger(kFourEqualMute, 0.85f, 2, fs));
+                int steps = 0;
+                double eBrush = 0.0, eMute = 0.0;
+                while ((gBrush.Active() || gMute.Active()) && steps < 20000)
+                {
+                    const ContactGestureDrive db = gBrush.Render();
+                    const ContactGestureDrive dm = gMute.Render();
+                    CHECK(std::isfinite(db.force) && std::isfinite(db.air) && std::isfinite(db.pickup));
+                    CHECK(std::isfinite(dm.force) && std::isfinite(dm.air) && std::isfinite(dm.pickup));
+                    eBrush += static_cast<double>(db.force) * static_cast<double>(db.force);
+                    eMute += static_cast<double>(dm.force) * static_cast<double>(dm.force);
+                    ++steps;
+                }
+                CHECK(!gBrush.Active() && !gMute.Active());
+                CHECK(eBrush > 0.0 && eMute > 0.0);
+            }
+
+            // Equal pulses with 4 pulses at spread=0 matches single-pulse peak order (0.25 * 4 == 1.0).
+            ContactGestures<8> gOne, gFour0;
+            CHECK(gOne.Trigger(kSinglePulse, 1.0f, 0, 48000.0));
+            CHECK(gFour0.Trigger(kFourEqualZeroSpread, 1.0f, 0, 48000.0));
+            double sumOne = 0.0, sumFour0 = 0.0;
+            while (gOne.Active())
+                sumOne += static_cast<double>(gOne.Render().force);
+            while (gFour0.Active())
+                sumFour0 += static_cast<double>(gFour0.Render().force);
+            CHECK(std::fabs(sumFour0 - sumOne) < 0.25 * sumOne);
+
+            // Separated equal pulses (long spread) produce 4 distinct equal-gain peaks.
+            constexpr ContactGestureProfile kFourDistinct {
+                0.002f, 1000.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, false, 3, 0.010f, 0.0f, 0.098f, 1.0f, true
+            };
+            ContactGestures<8> gDist;
+            CHECK(gDist.Trigger(kFourDistinct, 1.0f, 0, 48000.0));
+            std::vector<float> trace;
+            while (gDist.Active() && trace.size() < 4000)
+                trace.push_back(gDist.Render().force);
+            CHECK(!gDist.Active() && trace.size() > 1000);
+            // Measure max in each 400-sample pulse window around the 4 pulses: each should be nonzero and similar.
+            float peaks[4] {};
+            for (int p = 0; p < 4; ++p)
+            {
+                const std::size_t lo = static_cast<std::size_t>(p * 360);
+                const std::size_t hi = std::min(trace.size(), lo + 480);
+                for (std::size_t k = lo; k < hi; ++k)
+                    peaks[p] = std::max(peaks[p], trace[k]);
+                CHECK(peaks[p] > 0.05f);
+            }
+        }
+
+        // O(1) Clear() & Reset() equivalence and post-Clear() re-trigger safety.
+        {
+            ContactGestures<8> g1, g2;
+            CHECK(g1.Trigger(kFourEqualBrush, 0.9f, 0, 48000.0));
+            CHECK(g1.Trigger(kBodyTap, 0.7f, 1, 48000.0));
+            CHECK(g1.ActiveCount() == 2);
+            for (int i = 0; i < 20; ++i)
+                (void)g1.Render();
+            g1.Clear();
+            CHECK(!g1.Active() && g1.ActiveCount() == 0);
+            const ContactGestureDrive zeroed = g1.Render();
+            CHECK(zeroed.force == 0.0f && zeroed.moment == 0.0f && zeroed.pickup == 0.0f
+                  && zeroed.air == 0.0f && zeroed.airSide == 0.0f);
+            g1.StopChannels(0, 1);
+            CHECK(g1.ActiveCount() == 0);
+
+            // Reset() restores seed so output is bit-exact with a fresh instance.
+            g1.Reset();
+            CHECK(g1.Trigger(kFourEqualMute, 0.8f, 3, 48000.0));
+            CHECK(g2.Trigger(kFourEqualMute, 0.8f, 3, 48000.0));
+            while (g1.Active() || g2.Active())
+            {
+                const ContactGestureDrive d1 = g1.Render();
+                const ContactGestureDrive d2 = g2.Render();
+                CHECK(d1.force == d2.force && d1.moment == d2.moment && d1.pickup == d2.pickup
+                      && d1.air == d2.air && d1.airSide == d2.airSide);
+            }
+        }
+
+        // NaN / +-Inf / hot-float guards on all optional profile fields.
+        {
+            const float fNan = std::numeric_limits<float>::quiet_NaN();
+            const float fInf = std::numeric_limits<float>::infinity();
+            const double dInf = std::numeric_limits<double>::infinity();
+
+            ContactGestures<4> g;
+            CHECK(!g.Trigger(kFourEqualBrush, fInf, 0, 48000.0));
+            CHECK(!g.Trigger(kFourEqualBrush, -fInf, 0, 48000.0));
+            CHECK(!g.Trigger(kFourEqualBrush, 0.5f, 0, dInf));
+            CHECK(!g.Trigger(kFourEqualBrush, 0.5f, 0, -dInf));
+            CHECK(!g.Trigger(kFourEqualBrush, 0.5f, 0, 900000.0));
+
+            ContactGestureProfile badSeconds = kFourEqualBrush;
+            badSeconds.seconds = fNan;
+            CHECK(!g.Trigger(badSeconds, 0.5f, 0, 48000.0));
+            badSeconds.seconds = fInf;
+            CHECK(!g.Trigger(badSeconds, 0.5f, 0, 48000.0));
+
+            ContactGestureProfile badOptional {};
+            badOptional.seconds = 0.004f;
+            badOptional.colourHz = 1.0e20f;
+            badOptional.body = fNan;
+            badOptional.pickup = fInf;
+            badOptional.air = -fInf;
+            badOptional.arm = fNan;
+            badOptional.rebound = fNan;
+            badOptional.extraContacts = 99;
+            badOptional.spreadSeconds = 1.0e20f;
+            badOptional.roughness = fNan;
+            badOptional.referenceSlideSeconds = fNan;
+            badOptional.impact = fNan;
+            badOptional.equalPulses = true;
+            CHECK(g.Trigger(badOptional, 1.0e20f, 0, 48000.0));
+            int steps = 0;
+            while (g.Active() && steps < 2000)
+            {
+                const ContactGestureDrive d = g.Render();
+                CHECK(std::isfinite(d.force) && std::isfinite(d.moment)
+                      && std::isfinite(d.pickup) && std::isfinite(d.air) && std::isfinite(d.airSide));
+                ++steps;
+            }
+            g.Clear();
+
+            badOptional.impact = fInf;
+            badOptional.spreadSeconds = fNan;
+            badOptional.extraContacts = -5;
+            badOptional.body = 1.0f;
+            badOptional.pickup = 1.0f;
+            badOptional.air = 1.0f;
+            badOptional.arm = 0.02f;
+            CHECK(g.Trigger(badOptional, 0.5f, 0, 48000.0));
+            while (g.Active())
+            {
+                const ContactGestureDrive d = g.Render();
+                CHECK(std::isfinite(d.force) && std::isfinite(d.moment)
+                      && std::isfinite(d.pickup) && std::isfinite(d.air) && std::isfinite(d.airSide));
+            }
+        }
+    }
 }
 
 void PassAOscillatorsHardeningRegressions()

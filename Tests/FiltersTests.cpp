@@ -4387,6 +4387,124 @@ void DelayLineDouble2KaiserSincAndCrossfadeTap()
     for (int i = 0; i < 4; ++i)
         (void)tap.Read(tapLine, 0.25);
     CHECK(std::fabs(tap.Read(tapLine, 0.25) - tapLine.ReadTap(20)) < 1.0e-12);
+
+    // CrossfadeTap::Read(LazyRing) bit-exact parity with DelayLine (double, Float2),
+    // including across O(1) LazyRing::Reset(), mid-fade pending retarget, out-of-range
+    // delays, and NaN/negative fadeStep.
+    {
+        static_assert(alignof(filters::LazyRing<math::Float2, 64>) <= 8, "LazyRing<Float2> align > 8");
+        static_assert(alignof(filters::LazyRing<math::Float2, 16384>) <= 8, "LazyRing<Float2,16384> align > 8");
+
+        // 1. Scalar double parity across Jump, Retarget, pending queue, wraparound, and NaN fadeStep.
+        filters::DelayLine<double, 32> lineD;
+        filters::LazyRing<double, 32> ringD;
+        lineD.Clear();
+        ringD.Reset();
+        filters::CrossfadeTap tapLineD, tapRingD;
+        tapLineD.Jump(5);
+        tapRingD.Jump(5);
+        for (int n = 0; n < 90; ++n)
+        {
+            const double x = std::sin(0.17 * n + 0.3);
+            lineD.Write(x);
+            ringD.Write(x);
+            if (n == 10)
+            {
+                tapLineD.Retarget(18);
+                tapRingD.Retarget(18);
+            }
+            if (n == 12)
+            {
+                tapLineD.Retarget(3);
+                tapRingD.Retarget(3);
+            }
+            if (n == 40)
+            {
+                tapLineD.Retarget(999); // exceeds Capacity -> clamped to kMask
+                tapRingD.Retarget(999);
+            }
+            const double step = (n == 45) ? std::numeric_limits<double>::quiet_NaN()
+                              : (n == 46) ? -0.5
+                              : 0.125;
+            const double yd = tapLineD.Read(lineD, step);
+            const double yr = tapRingD.Read(ringD, step);
+            CHECK(math::BitsOf(yd) == math::BitsOf(yr));
+        }
+
+        // 2. Float2 parity after O(1) LazyRing::Reset() vs O(N) DelayLine::Clear().
+        // Dirty every slot in LazyRing first so stale history would leak if horizon tracking failed.
+        filters::DelayLine<math::Float2, 64> lineF2;
+        filters::LazyRing<math::Float2, 64> ringF2;
+        for (int n = 0; n < 128; ++n)
+        {
+            const math::Float2 dirty = math::Float2::Of(100.0f + n, -200.0f - n);
+            lineF2.Write(dirty);
+            ringF2.Write(dirty);
+        }
+        lineF2.Clear();
+        ringF2.Reset();
+        CHECK(ringF2.Filled() == 0);
+
+        filters::CrossfadeTap tLine, tRing;
+        tLine.Jump(12);
+        tRing.Jump(12);
+        for (int n = 0; n < 200; ++n)
+        {
+            const math::Float2 x = math::Float2::Of(
+                static_cast<float>(std::sin(0.23 * n)),
+                static_cast<float>(std::cos(0.31 * n)));
+            lineF2.Write(x);
+            ringF2.Write(x);
+            if (n == 2)
+            {
+                tLine.Retarget(24);
+                tRing.Retarget(24);
+            }
+            if (n == 4)
+            {
+                tLine.Retarget(3);
+                tRing.Retarget(3);
+            }
+            if (n == 30)
+            {
+                tLine.Retarget(48);
+                tRing.Retarget(48);
+            }
+            if (n == 120)
+            {
+                tLine.Retarget(static_cast<std::size_t>(-1));
+                tRing.Retarget(static_cast<std::size_t>(-1));
+            }
+            const math::Float2 yl = tLine.Read(lineF2, 0.1);
+            const math::Float2 yr = tRing.Read(ringF2, 0.1);
+            CHECK(math::BitsOf(yl[0]) == math::BitsOf(yr[0]));
+            CHECK(math::BitsOf(yl[1]) == math::BitsOf(yr[1]));
+        }
+
+        // 3. Heap-allocated 128 KB Oregana/Churech preDelay size LazyRing<Float2, 16384>.
+        auto bigLine = std::make_unique<filters::DelayLine<math::Float2, 16384>>();
+        auto bigRing = std::make_unique<filters::LazyRing<math::Float2, 16384>>();
+        bigLine->Clear();
+        bigRing->Reset();
+        filters::CrossfadeTap bLineTap, bRingTap;
+        bLineTap.Jump(9600);
+        bRingTap.Jump(9600);
+        for (int n = 0; n < 128; ++n)
+        {
+            const math::Float2 x = math::Float2::Of(0.25f * (n + 1), -0.125f * (n + 1));
+            bigLine->Write(x);
+            bigRing->Write(x);
+            if (n == 10)
+            {
+                bLineTap.Retarget(64);
+                bRingTap.Retarget(64);
+            }
+            const math::Float2 yl = bLineTap.Read(*bigLine, 0.05);
+            const math::Float2 yr = bRingTap.Read(*bigRing, 0.05);
+            CHECK(math::BitsOf(yl[0]) == math::BitsOf(yr[0]));
+            CHECK(math::BitsOf(yl[1]) == math::BitsOf(yr[1]));
+        }
+    }
 }
 
 void OtaSvfPrototypeNonlinearAndPairParity()

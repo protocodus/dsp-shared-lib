@@ -822,6 +822,7 @@ public:
     {
         displacement_ = 0.0;
         echo_ = 0.0;
+        lastTouchSeconds_ = 0.0;
         inContact_ = false;
     }
 
@@ -829,6 +830,7 @@ public:
     bool InContact() const noexcept { return inContact_; }
     double Displacement() const noexcept { return displacement_; }
     double Echo() const noexcept { return echo_; }
+    double LastTouchSeconds() const noexcept { return lastTouchSeconds_; }
     double SamplePeriod() const noexcept { return dt_; }
     double LeakCoefficient() const noexcept { return leak_; }
 
@@ -862,10 +864,11 @@ public:
         const double free = start + v * dt_;
         double dv = 0.0;
         double end = free;
+        double touch = 0.0;
 
         if (free > 0.0)
         {
-            const double touch = (start > 0.0) ? 0.0 : math::Clamp(-start / v, 0.0, dt_);
+            touch = (start >= 0.0) ? 0.0 : math::Clamp(-start / v, 0.0, dt_);
             const double from = (start > 0.0) ? start : 0.0;
             const double span = math::Max(0.0, dt_ - touch);
 
@@ -911,7 +914,10 @@ public:
 
         displacement_ = end + effClearance + safePress;
         echo_ = dv;
+        const bool wasInContact = inContact_;
         inContact_ = (dv < 0.0);
+        if (inContact_ && !wasInContact)
+            lastTouchSeconds_ = touch;
         return dv;
     }
 
@@ -925,6 +931,7 @@ private:
     double grazeMeters_ = kDefaultCrownGrazeMeters;
     double displacement_ = 0.0;
     double echo_ = 0.0;
+    double lastTouchSeconds_ = 0.0;
     bool inContact_ = false;
 };
 

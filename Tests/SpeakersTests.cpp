@@ -708,6 +708,91 @@ void NonlinearSpeakerPhysicsChecks()
             std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()));
         CHECK(dBad[0] == 0.0 && dBad[1] == 0.0);
     }
+
+    // 6. HornThroatShock::SetFlareCutoff: state preservation, pre-Prepare safety, NaN/extreme cutoffs, & Prepare parity.
+    {
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        const double pinf = std::numeric_limits<double>::infinity();
+        const double ninf = -pinf;
+
+        // Pre-Prepare SetFlareCutoff safety & bit-exact parity with Prepare().
+        speakers::HornThroatShock preHorn;
+        CHECK(!preHorn.Enabled());
+        CHECK(preHorn.ProcessSample(math::Double2::Splat(0.5))[0] == 0.5);
+        preHorn.SetFlareCutoff(96000.0, 450.0);
+        CHECK(preHorn.Enabled());
+
+        speakers::HornThroatShock prepHorn;
+        prepHorn.Prepare(96000.0, 450.0);
+        CHECK(preHorn.LeanFactor() == prepHorn.LeanFactor());
+        for (int i = 0; i < 64; ++i)
+        {
+            const auto in = math::Double2::Of(0.8 * std::sin(2.0 * kPi * 1200.0 * i / 96000.0),
+                                              0.6 * std::cos(2.0 * kPi * 900.0 * i / 96000.0));
+            const auto a = preHorn.ProcessSample(in);
+            const auto b = prepHorn.ProcessSample(in);
+            CHECK(a[0] == b[0] && a[1] == b[1]);
+        }
+
+        // State preservation across SetFlareCutoff during live Size automation:
+        // Feed a non-zero sample so prev_ == {0.75, -0.4}, then change flare cutoff without Reset.
+        speakers::HornThroatShock autoHorn;
+        autoHorn.Prepare(48000.0, 400.0);
+        (void)autoHorn.ProcessSample(math::Double2::Of(0.75, -0.4));
+        autoHorn.SetFlareCutoff(48000.0, 800.0);
+        // Parity of LeanFactor with Prepare(48000.0, 800.0).
+        speakers::HornThroatShock refHorn;
+        refHorn.Prepare(48000.0, 800.0);
+        CHECK(autoHorn.LeanFactor() == refHorn.LeanFactor());
+        // If prev_ was preserved, repeating {0.75, -0.4} yields zero slope (output == input exactly).
+        const auto flatOut = autoHorn.ProcessSample(math::Double2::Of(0.75, -0.4));
+        CHECK(std::fabs(flatOut[0] - 0.75) < 1.0e-15);
+        CHECK(std::fabs(flatOut[1] - (-0.4)) < 1.0e-15);
+
+        // Next changing sample must match the closed-form Beranek update using preserved prev_ = {0.75, -0.4}.
+        const math::Double2 nextIn = math::Double2::Of(1.25, -0.9);
+        const auto stepOut = autoHorn.ProcessSample(nextIn);
+        const double lf = refHorn.LeanFactor();
+        const double invShock = 1.0 / speakers::HornThroatShock::kDefaultShock;
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            const double prevVal = (ch == 0) ? 0.75 : -0.4;
+            const double rawSlope = (nextIn[ch] - prevVal) * lf;
+            const double slope = rawSlope / (1.0 + std::fabs(rawSlope) * invShock);
+            const double expected = nextIn[ch] + 0.5 * (nextIn[ch] + prevVal) * slope;
+            CHECK(std::fabs(stepOut[ch] - expected) < 1.0e-14);
+        }
+
+        // Custom lean & shock configured in Prepare() are retained by SetFlareCutoff().
+        speakers::HornThroatShock customHorn;
+        customHorn.Prepare(48000.0, 450.0, 0.015, 0.25);
+        customHorn.SetFlareCutoff(192000.0, 620.0);
+        speakers::HornThroatShock customRef;
+        customRef.Prepare(192000.0, 620.0, 0.015, 0.25);
+        CHECK(customHorn.LeanFactor() == customRef.LeanFactor());
+
+        // NaN / +-Inf / extreme cutoffs & sample rates stay finite and recover cleanly.
+        const double badCutoffs[] = { qnan, pinf, ninf, -500.0, 0.0, 1.0, 1.0e300, 1.0e308 };
+        const double testRates[] = { qnan, pinf, ninf, -48000.0, 0.0, 8000.0, 192000.0, 1.0e9 };
+        for (double badFc : badCutoffs)
+        {
+            for (double sr : testRates)
+            {
+                autoHorn.SetFlareCutoff(sr, badFc);
+                CHECK(std::isfinite(autoHorn.LeanFactor()));
+                const auto y = autoHorn.ProcessSample(math::Double2::Of(qnan, 0.3));
+                CHECK(std::isfinite(y[0]) && std::isfinite(y[1]));
+            }
+        }
+        // Recover to valid automation state and process clean audio.
+        autoHorn.SetFlareCutoff(48000.0, 450.0);
+        CHECK(autoHorn.Enabled());
+        for (int i = 0; i < 64; ++i)
+        {
+            const auto y = autoHorn.ProcessSample(math::Double2::Splat(0.5 * std::sin(2.0 * kPi * 1000.0 * i / 48000.0)));
+            CHECK(std::isfinite(y[0]) && std::isfinite(y[1]));
+        }
+    }
 }
 
 void AdversarialRadiationSafety()

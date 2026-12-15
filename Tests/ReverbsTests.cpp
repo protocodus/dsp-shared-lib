@@ -2067,6 +2067,153 @@ void EarlyReflectionScatterAllpassAndReset()
     }
     std::printf("EarlyReflectionScatter: unit energy %.6f, flat magnitude & O(1) dirty-memory Reset verified\n",
                 energy);
+
+    // Custom descending gains {0.7071f, 0.7071f, 0.5f, 0.35355f} & per-wall meanDelaySeconds budget.
+    {
+        const float fNan = std::numeric_limits<float>::quiet_NaN();
+        const float fInf = std::numeric_limits<float>::infinity();
+        const double dNan = std::numeric_limits<double>::quiet_NaN();
+        const double dInf = std::numeric_limits<double>::infinity();
+
+        // 1. Pre-Prepare Configure() safety.
+        reverbs::EarlyReflectionScatter preScat;
+        const std::array<float, 4> descGains{ 0.7071f, 0.7071f, 0.5f, 0.35355f };
+        preScat.Configure(48000.0, 0.015, descGains);
+        CHECK(preScat.TotalSamples() == 0);
+        CHECK(preScat.Process(0.5f, nullptr) == 0.5f);
+        CHECK(preScat.Process(fNan, nullptr) == 0.0f);
+
+        // 2. 2-arg Process(x, mem) after default Prepare matches Process(x, mem, 0.55f) bit-for-bit.
+        reverbs::EarlyReflectionScatter defA, defB;
+        defA.Prepare(48000.0, 1.0, 2.0);
+        defB.Prepare(48000.0, 1.0, 2.0);
+        std::vector<float> memA(defA.TotalSamples(), 777.0f);
+        std::vector<float> memB(defB.TotalSamples(), -777.0f);
+        for (int n = 0; n < 512; ++n)
+        {
+            const float x = (n == 0) ? 1.0f : 0.1f * std::sin(0.15f * static_cast<float>(n));
+            CHECK(defA.Process(x, memA.data()) == defB.Process(x, memB.data(), 0.55f));
+        }
+
+        // 3. Delays(budget) pi-ratio geometry & sum == budget.
+        const double customBudget = 0.012;
+        const auto d = reverbs::EarlyReflectionScatter::Delays(customBudget);
+        const double dSum = d[0] + d[1] + d[2] + d[3];
+        CHECK(std::fabs(dSum - customBudget) < 1.0e-12);
+        CHECK(std::fabs(d[1] / d[0] - kPi) < 1.0e-12);
+        CHECK(std::fabs(d[2] / d[1] - kPi) < 1.0e-12);
+        CHECK(std::fabs(d[3] / d[2] - kPi) < 1.0e-12);
+
+        // 4. Prepare with custom budget + descending gains (std::array & C-array overloads).
+        reverbs::EarlyReflectionScatter customScat;
+        const std::size_t req = reverbs::EarlyReflectionScatter::RequiredSamplesForBudget(48000.0, customBudget);
+        customScat.Prepare(48000.0, customBudget, descGains);
+        CHECK(customScat.TotalSamples() == req);
+        for (int s = 0; s < 4; ++s)
+            CHECK(std::fabs(customScat.StageGain(s) - descGains[static_cast<std::size_t>(s)]) < 1.0e-7f);
+
+        const float rawGains[4] = { 0.7071f, 0.7071f, 0.5f, 0.35355f };
+        reverbs::EarlyReflectionScatter cArrScat;
+        cArrScat.Prepare(48000.0, customBudget, rawGains);
+        CHECK(cArrScat.TotalSamples() == req);
+
+        // Dirty-memory O(1) Reset() vs Clear() bit-exact equivalence, closed-form first tap, & Parseval energy.
+        std::vector<float> dirtyMem(customScat.TotalSamples(), -9876.5f);
+        std::vector<float> cleanMem(cArrScat.TotalSamples(), 1234.5f);
+        customScat.Reset();
+        cArrScat.Clear(cleanMem.data());
+
+        // Silence in on dirty memory after Reset() -> exact 0.0f out.
+        for (int n = 0; n < 2048; ++n)
+            CHECK(customScat.Process(0.0f, dirtyMem.data()) == 0.0f);
+
+        std::fill(dirtyMem.begin(), dirtyMem.end(), 555.5f);
+        customScat.Reset();
+        double customEnergy = 0.0;
+        const float expectedFirstSample = descGains[0] * descGains[1] * descGains[2] * descGains[3];
+        for (int n = 0; n < 16384; ++n)
+        {
+            const float x = (n == 0) ? 1.0f : 0.0f;
+            const float yDirty = customScat.Process(x, dirtyMem.data());
+            const float yClean = cArrScat.Process(x, cleanMem.data());
+            CHECK(std::isfinite(yDirty));
+            CHECK(yDirty == yClean);
+            if (n == 0)
+                CHECK(std::fabs(yDirty - expectedFirstSample) < 1.0e-6f);
+            customEnergy += static_cast<double>(yDirty) * yDirty;
+        }
+        CHECK(std::fabs(customEnergy - 1.0) < 1.0e-4);
+
+        // Compare custom descending gains & budget against uniform 0.55f default: distinct IR shape.
+        defA.Reset();
+        customScat.Reset();
+        double maxDiff = 0.0;
+        for (int n = 0; n < 1024; ++n)
+        {
+            const float x = (n == 0) ? 1.0f : 0.0f;
+            maxDiff = std::max(maxDiff,
+                static_cast<double>(std::fabs(customScat.Process(x, dirtyMem.data()) - defA.Process(x, memA.data()))));
+        }
+        CHECK(maxDiff > 0.01);
+
+        // 5. Flat magnitude across audio band for custom descending gains & custom budget.
+        for (double f : { 250.0, 1000.0, 4000.0, 12000.0 })
+        {
+            customScat.Reset();
+            const int settle = 8192, len = 4800;
+            double re = 0.0, im = 0.0;
+            for (int n = 0; n < settle + len; ++n)
+            {
+                const double ph = 2.0 * kPi * f * n / 48000.0;
+                const float y = customScat.Process(static_cast<float>(std::sin(ph)), dirtyMem.data());
+                if (n >= settle)
+                {
+                    re += static_cast<double>(y) * std::sin(ph);
+                    im += static_cast<double>(y) * std::cos(ph);
+                }
+            }
+            const double mag = 2.0 * std::hypot(re, im) / len;
+            CHECK(std::fabs(mag - 1.0) < 2.0e-3);
+        }
+
+        // 6. Configure() post-Prepare within capacity (including dirty memory O(1) Reset & capacity clamp).
+        reverbs::EarlyReflectionScatter cfgScat;
+        cfgScat.Prepare(96000.0, 0.025, descGains);
+        std::vector<float> cfgMem(cfgScat.TotalSamples(), -4321.0f);
+        cfgScat.Configure(48000.0, 0.008, rawGains);
+        for (int n = 0; n < 2048; ++n)
+            CHECK(cfgScat.Process(0.0f, cfgMem.data()) == 0.0f);
+        // Attempting to Configure a larger budget/rate than prepared must clamp safely within TotalSamples().
+        cfgScat.Configure(192000.0, 0.250, descGains);
+        for (int n = 0; n < 2048; ++n)
+            CHECK(std::isfinite(cfgScat.Process(n == 0 ? 1.0f : 0.0f, cfgMem.data())));
+
+        // 7. Adversarial NaN / +-Inf / extreme budget & gain recovery.
+        const std::array<float, 4> badGains{ fNan, fInf, -fInf, 5.0f };
+        customScat.Configure(dNan, dInf, badGains);
+        CHECK(customScat.StageGain(0) == 0.0f && customScat.StageGain(1) == 0.0f && customScat.StageGain(2) == 0.0f);
+        CHECK(std::fabs(customScat.StageGain(3) - 0.95f) < 1.0e-7f);
+        customScat.Configure(48000.0, customBudget, descGains);
+
+        // Hot +36 dBFS / 1e20f bus stays finite and recovers cleanly on O(1) Reset().
+        CHECK(std::isfinite(customScat.Process(1.0e20f, dirtyMem.data())));
+        customScat.Reset();
+
+        // NaN / +-Inf injection recovers immediately without Reset() and preserves unit impulse energy.
+        for (float badIn : { fNan, fInf, -fInf })
+        {
+            const float y = customScat.Process(badIn, dirtyMem.data());
+            CHECK(std::isfinite(y));
+        }
+        double recEnergy = 0.0;
+        for (int n = 0; n < 8192; ++n)
+        {
+            const float y = customScat.Process(n == 0 ? 1.0f : 0.0f, dirtyMem.data());
+            CHECK(std::isfinite(y));
+            recEnergy += static_cast<double>(y) * y;
+        }
+        CHECK(std::fabs(recEnergy - 1.0) < 1.0e-4);
+    }
 }
 
 void ReverbsWave11AdversarialRegressions()

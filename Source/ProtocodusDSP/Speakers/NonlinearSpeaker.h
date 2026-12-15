@@ -315,17 +315,29 @@ public:
                  double lean = kDefaultLean,
                  double shock = kDefaultShock) noexcept
     {
+        lean_ = (math::IsFinite(lean) && lean > 0.0) ? lean : kDefaultLean;
+        const double safeShock = (math::IsFinite(shock) && shock > 1.0e-3) ? shock : kDefaultShock;
+        invShock_ = 1.0 / safeShock;
+        SetFlareCutoff(sampleRate, flareCutoffHz);
+        Reset();
+    }
+
+    // Non-resetting flare cutoff update for live Size automation: updates
+    // leanFactor_ while preserving prev_. Safe to call before Prepare().
+    void SetFlareCutoff(double sampleRate, double flareCutoffHz) noexcept
+    {
         const double fs = (math::IsFinite(sampleRate) && sampleRate > 1.0)
             ? math::Clamp(sampleRate, 8000.0, 1536000.0)
             : 48000.0;
-        const double safeLean = (math::IsFinite(lean) && lean > 0.0) ? lean : kDefaultLean;
-        const double safeShock = (math::IsFinite(shock) && shock > 1.0e-3) ? shock : kDefaultShock;
         if (math::IsFinite(flareCutoffHz) && flareCutoffHz > 1.0)
-            leanFactor_ = safeLean * fs / (math::kTwoPi * flareCutoffHz);
+        {
+            const double next = lean_ * fs / (math::kTwoPi * flareCutoffHz);
+            leanFactor_ = math::IsFinite(next) ? next : 0.0;
+        }
         else
+        {
             leanFactor_ = 0.0;
-        invShock_ = 1.0 / safeShock;
-        Reset();
+        }
     }
 
     // O(1) audio-thread-safe reset.
@@ -350,6 +362,7 @@ public:
     double LeanFactor() const noexcept { return leanFactor_; }
 
 private:
+    double lean_ = kDefaultLean;
     double leanFactor_ = 0.0;
     double invShock_ = 1.0 / kDefaultShock;
     math::Double2 prev_ = math::Double2::Splat(0.0);

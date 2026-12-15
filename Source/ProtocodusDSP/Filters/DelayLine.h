@@ -641,62 +641,6 @@ private:
     std::size_t writeIndex_ = 0;
 };
 
-// Smoothstep integer delay tap crossfader: changing delay crossfades cleanly
-// between old and new integer tap positions without pitch-shifting. A retarget
-// arriving mid-fade is queued as pending and starts once the current fade ends.
-struct CrossfadeTap
-{
-    std::size_t from = 1;
-    std::size_t to = 1;
-    std::size_t pending = 1;
-    double mix = 1.0;
-    bool hasPending = false;
-
-    void Jump(std::size_t delay) noexcept
-    {
-        from = delay;
-        to = delay;
-        pending = delay;
-        mix = 1.0;
-        hasPending = false;
-    }
-
-    void Retarget(std::size_t delay) noexcept
-    {
-        if (mix < 1.0)
-        {
-            pending = delay;
-            hasPending = (delay != to);
-        }
-        else if (delay != to)
-        {
-            from = to;
-            to = delay;
-            mix = 0.0;
-        }
-    }
-
-    template <typename T, std::size_t Capacity>
-    T Read(const DelayLine<T, Capacity>& line, double fadeStep) noexcept
-    {
-        if (mix >= 1.0)
-            return line.ReadTap(to);
-        const T a = line.ReadTap(from);
-        const double w = mix * mix * (3.0 - 2.0 * mix);
-        const T y = a + (line.ReadTap(to) - a) * math::detail::Splat<T>(w);
-        const double step = (fadeStep > 0.0 && math::IsFinite(fadeStep)) ? fadeStep : 1.0;
-        mix = math::Min(1.0, mix + step);
-        if (mix >= 1.0 && hasPending)
-        {
-            from = to;
-            to = pending;
-            mix = 0.0;
-            hasPending = false;
-        }
-        return y;
-    }
-};
-
 // A power-of-two ring buffer whose Reset() is O(1) (zeroes two counters rather
 // than clearing the array). Until the ring has been filled, any tap older than
 // the samples written since Reset() reads as T{}. Tap(0) is the latest write.
@@ -747,6 +691,78 @@ private:
     std::array<T, static_cast<std::size_t>(Capacity)> data_ {};
     int write_ = 0;
     int filled_ = 0;
+};
+
+// Smoothstep integer delay tap crossfader: changing delay crossfades cleanly
+// between old and new integer tap positions without pitch-shifting. A retarget
+// arriving mid-fade is queued as pending and starts once the current fade ends.
+struct CrossfadeTap
+{
+    std::size_t from = 1;
+    std::size_t to = 1;
+    std::size_t pending = 1;
+    double mix = 1.0;
+    bool hasPending = false;
+
+    void Jump(std::size_t delay) noexcept
+    {
+        from = delay;
+        to = delay;
+        pending = delay;
+        mix = 1.0;
+        hasPending = false;
+    }
+
+    void Retarget(std::size_t delay) noexcept
+    {
+        if (mix < 1.0)
+        {
+            pending = delay;
+            hasPending = (delay != to);
+        }
+        else if (delay != to)
+        {
+            from = to;
+            to = delay;
+            mix = 0.0;
+        }
+    }
+
+    template <typename T, std::size_t Capacity>
+    T Read(const DelayLine<T, Capacity>& line, double fadeStep) noexcept
+    {
+        return ReadWith<T>([&](std::size_t delay) noexcept { return line.ReadTap(delay); }, fadeStep);
+    }
+
+    template <typename T, int Capacity>
+    T Read(const LazyRing<T, Capacity>& ring, double fadeStep) noexcept
+    {
+        return ReadWith<T>([&](std::size_t delay) noexcept {
+            const int clamped = static_cast<int>(math::Min(delay, static_cast<std::size_t>(LazyRing<T, Capacity>::kMask)));
+            return ring.Tap(clamped);
+        }, fadeStep);
+    }
+
+private:
+    template <typename T, typename TapReader>
+    T ReadWith(TapReader readTap, double fadeStep) noexcept
+    {
+        if (mix >= 1.0)
+            return readTap(to);
+        const T a = readTap(from);
+        const double w = mix * mix * (3.0 - 2.0 * mix);
+        const T y = a + (readTap(to) - a) * math::detail::Splat<T>(w);
+        const double step = (fadeStep > 0.0 && math::IsFinite(fadeStep)) ? fadeStep : 1.0;
+        mix = math::Min(1.0, mix + step);
+        if (mix >= 1.0 && hasPending)
+        {
+            from = to;
+            to = pending;
+            mix = 0.0;
+            hasPending = false;
+        }
+        return y;
+    }
 };
 
 // Two-lane modulated fractional delay with O(1) LazyRing reset, bit-exact
