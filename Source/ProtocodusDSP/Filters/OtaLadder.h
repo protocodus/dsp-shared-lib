@@ -926,11 +926,8 @@ private:
         return value * factor;
     }
 
-    PROTOCODUSDSP_OTA_ALWAYS_INLINE static Quad TanhFastQuadHot(Quad value) noexcept
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static Quad TanhFastQuadInner(Quad value) noexcept
     {
-        if (math::AnyMagBitsExceed(value, 0x3f7fffffu))
-            return math::TanhFast(value);
-
         const Quad u = value * value;
         const Quad u2 = u * u;
         const Quad top = math::MulAdd(Quad::Splat(0.016720855179576926f), u, Quad::Splat(-0.00305822903759879f));
@@ -939,6 +936,22 @@ private:
         const Quad upper = math::MulAdd(high, top, u2);
         const Quad factor = math::MulAdd(low, upper, u2);
         return value * factor;
+    }
+
+    PROTOCODUSDSP_OTA_NOINLINE static Quad TanhFastQuadFallback(Quad value) noexcept
+    {
+        // Preserve bit-exact inner-zone (|x| < 1.0f) lane independence even when
+        // partner lanes cross into the |x| >= 1.0f fallback path.
+        const auto innerMask = math::Abs(value) < Quad::Splat(1.0f);
+        const Quad safeInner = math::Select(innerMask, value, Quad::Splat(0.0f));
+        return math::Select(innerMask, TanhFastQuadInner(safeInner), math::TanhFast(value));
+    }
+
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static Quad TanhFastQuadHot(Quad value) noexcept
+    {
+        if (math::AnyMagBitsExceed(value, 0x3f7fffffu))
+            return TanhFastQuadFallback(value);
+        return TanhFastQuadInner(value);
     }
 
     PROTOCODUSDSP_OTA_ALWAYS_INLINE bool AnyStageNoiseHistoryNonZero() const noexcept

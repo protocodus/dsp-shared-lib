@@ -8642,6 +8642,74 @@ int main()
                     CHECK(math::BitsOf(ao0) == math::BitsOf(aro0));
                     CHECK(math::BitsOf(ao1) == math::BitsOf(aro1));
                 }
+
+                // 13h. v0.98.5: Float4 Merson quad preserves bit-exact inner-zone (|x| < 1.0f)
+                //      lane independence even when partner lanes cross |x| >= 1.0f.
+                {
+                    struct LaneFixture
+                    {
+                        std::array<double, 4> state;
+                        std::array<float, 4> offset;
+                        std::array<double, 3> history;
+                        std::array<float, 4> scale;
+                        float input, omega, feedback, headroom;
+                    };
+                    const std::array<LaneFixture, 4> fixtures {{
+                        { { 0.024, 0.008, -0.012, 0.006 }, { 0.0011f, -0.0005f, 0.0009f, -0.0013f },
+                          { 0.031, 0.017, -0.009 }, { 1.03f, 0.98f, 1.01f, 0.96f },
+                          0.027f, 2.10f, 8.0f, 0.36f },
+                        { { 0.82, -0.61, 0.47, -0.34 }, { 0.021f, -0.013f, 0.008f, -0.017f },
+                          { 0.73, -0.52, 0.36 }, { 1.06f, 0.94f, 1.03f, 0.97f },
+                          0.69f, 2.00f, 8.0f, 0.32f },
+                        { { -0.018, 0.011, 0.004, -0.007 }, { -0.0008f, 0.0014f, -0.0010f, 0.0006f },
+                          { -0.025, 0.014, 0.003 }, { 0.95f, 1.05f, 0.99f, 1.02f },
+                          -0.022f, 2.04f, 7.0f, 0.40f },
+                        { { -0.78, 0.55, -0.42, 0.31 }, { -0.018f, 0.015f, -0.011f, 0.019f },
+                          { -0.67, 0.49, -0.33 }, { 0.93f, 1.07f, 0.96f, 1.04f },
+                          -0.64f, 2.20f, 6.5f, 0.28f }
+                    }};
+                    const auto makeLane = [](const LaneFixture& f) {
+                        Cascade c;
+                        c.state = f.state;
+                        c.offsetVoltage = f.offset;
+                        c.gScale = f.scale;
+                        c.clampStageOmega = false;
+                        c.loopHeadroomRatio = 0.070 / 0.360;
+                        c.fixedLoopHeadroom = 0.070;
+                        c.SeedHistory(f.history, 2);
+                        c.SeedParameterHistory(f.omega, f.feedback, f.headroom, true);
+                        return c;
+                    };
+                    std::array<Cascade, 4> mixed {}, allInner {};
+                    std::array<double, 4> inM {}, omM {}, fbM {}, hdM {};
+                    std::array<double, 4> inI {}, omI {}, fbI {}, hdI {};
+                    for (std::size_t l = 0; l < 4; ++l)
+                    {
+                        mixed[l] = makeLane(fixtures[l]);
+                        inM[l] = fixtures[l].input;
+                        omM[l] = fixtures[l].omega;
+                        fbM[l] = fixtures[l].feedback;
+                        hdM[l] = fixtures[l].headroom;
+                        allInner[l] = makeLane(fixtures[0]);
+                        inI[l] = fixtures[0].input;
+                        omI[l] = fixtures[0].omega;
+                        fbI[l] = fixtures[0].feedback;
+                        hdI[l] = fixtures[0].headroom;
+                    }
+                    const auto ptrs = [](std::array<Cascade, 4>& arr) {
+                        return std::array<Cascade*, 4> { &arr[0], &arr[1], &arr[2], &arr[3] };
+                    };
+                    filters::OtaLadderSettledOptions opts;
+                    opts.earlyAmount = 0.70;
+                    opts.useCubicEarly = true;
+                    opts.solverMode = Solver::Rk4Single;
+                    std::array<float, 4> outM {}, outI {};
+                    CHECK(Cascade::TryProcessSettledQuad(ptrs(mixed), inM, omM, fbM, hdM, outM, nullptr, opts));
+                    CHECK(Cascade::TryProcessSettledQuad(ptrs(allInner), inI, omI, fbI, hdI, outI, nullptr, opts));
+                    CHECK(math::BitsOf(outM[0]) == math::BitsOf(outI[0]));
+                    for (std::size_t s = 0; s < 4; ++s)
+                        CHECK(math::BitsOf(mixed[0].state[s]) == math::BitsOf(allInner[0].state[s]));
+                }
             }
         }
     }
