@@ -12,13 +12,16 @@
 #include "ProtocodusDSP/Rigs/InstrumentTaps.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <complex>
+#include <cstddef>
 #include <cstdio>
 #include <limits>
 #include <memory>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace protocodus::dsp;

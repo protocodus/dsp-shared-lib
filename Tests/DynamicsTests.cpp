@@ -8,14 +8,17 @@
 #include "ProtocodusDSP/Dynamics/StereoPeakGuard.h"
 #include "ProtocodusDSP/Dynamics/VuMeter.h"
 #include <algorithm>
-#include <functional>
-#include <limits>
-
+#include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <vector>
+#include <functional>
+#include <limits>
+#include <memory>
 #include <type_traits>
+#include <vector>
 
 namespace {
 using Stage = protocodus::OutputStage<2>;

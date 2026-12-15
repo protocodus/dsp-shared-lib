@@ -19,7 +19,9 @@
 #include "ProtocodusDSP/Reverbs/StudioRoom.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <limits>
 #include <memory>

@@ -28,6 +28,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <utility>
 #include <vector>
 
 namespace m = protocodus::dsp::math;

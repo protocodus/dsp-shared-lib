@@ -22,11 +22,13 @@
 #include <cfenv>
 #include <cmath>
 #include <complex>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <memory>
 #include <new>
+#include <utility>
 #include <vector>
 
 using namespace protocodus::dsp::tape;

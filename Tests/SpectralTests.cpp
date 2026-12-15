@@ -18,6 +18,7 @@
 #include "ProtocodusDSP/Spectral/StereoWola.h"
 #include "ProtocodusDSP/Spectral/Windows.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>

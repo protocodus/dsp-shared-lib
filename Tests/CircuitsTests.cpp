@@ -14,10 +14,14 @@
 #include "ProtocodusDSP/Circuits/Transformer.h"
 #include "PiezoPreampTestAccess.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <random>
 
 using protocodus::dsp::circuits::LinearCircuit;

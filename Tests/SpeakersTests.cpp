@@ -11,6 +11,7 @@
 #include "ProtocodusDSP/Speakers/NonlinearSpeaker.h"
 #include "ProtocodusDSP/Speakers/Radiation.h"
 
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstdio>
