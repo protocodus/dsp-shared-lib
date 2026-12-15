@@ -224,6 +224,8 @@ public:
         const double normalisedStep = poleStep * ClosedLoopSpectralFactor(feedback);
         if (!(normalisedStep > kMersonHalfStepLimit))
             return kIntegrationSubsteps;
+        if (!(normalisedStep <= 16.0 * kMersonSubstepLimit))
+            return 16;
         const int needed = static_cast<int>(math::Ceil(normalisedStep / kMersonSubstepLimit));
         return math::Clamp(needed, kIntegrationSubsteps + 1, 16);
     }

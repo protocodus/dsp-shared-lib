@@ -510,15 +510,20 @@ public:
         return group < kGroups ? groupKind_[group] : GroupKind::Unheard;
     }
     bool IsSilent() const noexcept { return silent_; }
-    const Group& GetGroup(std::size_t group) const noexcept
+    const Group& GetGroup(std::size_t group) noexcept
     {
         if (pendingReset_)
             MaterializePendingReset();
         return groups_[group];
     }
+    const Group& GetGroup(std::size_t group) const noexcept
+    {
+        static constexpr Group kZeroGroup {};
+        return pendingReset_ ? kZeroGroup : groups_[group];
+    }
 
 private:
-    void MaterializePendingReset() const noexcept
+    void MaterializePendingReset() noexcept
     {
         const std::size_t limit = math::Min(math::Max(resetHighWaterGroups_, activeGroups_), kGroups);
         for (std::size_t g = 0; g < limit; ++g)
@@ -1164,7 +1169,7 @@ private:
             RebuildParityCoords();
     }
 
-    mutable std::array<Group, kGroups> groups_ {};
+    std::array<Group, kGroups> groups_ {};
     std::array<std::array<float, kCapacity>, MaxCoordinates> shape_ {};
     std::conditional_t<Outputs == 4, std::array<double, kCapacity>, EmptyQuad> root_ {};
     std::array<bool, kCapacity> heard_ {};
@@ -1176,12 +1181,12 @@ private:
     std::size_t modeCount_ = 0;
     std::size_t activeCoordinates_ = 0;
     std::size_t activeGroups_ = 0;
-    mutable std::size_t resetHighWaterGroups_ = 0;
+    std::size_t resetHighWaterGroups_ = 0;
     std::size_t evenEnd_ = 0;
     std::size_t oddEnd_ = 0;
     bool parityPartitioned_ = false;
     bool runsDirty_ = false;
-    mutable bool pendingReset_ = false;
+    bool pendingReset_ = false;
     bool silent_ = true;
     bool useAvx2Fma_ = false;
 };

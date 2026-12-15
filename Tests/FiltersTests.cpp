@@ -7944,6 +7944,15 @@ int main()
                     const double y = extreme.Process(0.5, 2.5, 2.0, 1.0);
                     CHECK(std::isfinite(y) && std::fabs(y) < 10.0);
                 }
+
+                // PlanMersonSubsteps must guard static_cast<int> against float-cast-overflow UB.
+                const double dInf = std::numeric_limits<double>::infinity();
+                const double dNan = std::numeric_limits<double>::quiet_NaN();
+                CHECK(Cascade::PlanMersonSubsteps(1.0e12, 0.5, true) == 16);
+                CHECK(Cascade::PlanMersonSubsteps(dInf, 0.5, true) == 16);
+                CHECK(Cascade::PlanMersonSubsteps(dNan, 0.5, true) == Cascade::kIntegrationSubsteps);
+                CHECK(Cascade::PlanMersonSubsteps(-dInf, 0.5, true) == Cascade::kIntegrationSubsteps);
+                CHECK(Cascade::PlanMersonSubsteps(1.0e12, 0.5, false) == Cascade::kIntegrationSubsteps);
             }
         }
     }

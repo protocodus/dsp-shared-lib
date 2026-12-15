@@ -5899,13 +5899,18 @@ int main()
         CHECK(protocodus::dsp::tape::detail::FlushDenormal(1.0e-20) == 0.0);
         CHECK(protocodus::dsp::tape::detail::FlushDenormal(0.5) == 0.5);
 
-        // 3. PolyAtanClip(1e200, ..., c5=0) must not produce 0 * Inf = NaN; BehavioralSaturator stays finite.
+        // 3. PolyAtanClip(1e26/1e200/1e308/±Inf/NaN, ..., c5=0) must stay finite; BehavioralSaturator stays finite.
         const double clipScalar = PolyAtanClip(1.0e200, 1.0, 0.12, 0.0);
         CHECK(std::isfinite(clipScalar) && std::fabs(clipScalar - 0.5 * kPi) < 1.0e-12);
         const Double2 clipPair = PolyAtanClip(Double2::Of(1.0e200, -1.0e200), 1.0, 0.12, 0.0);
         CHECK(std::isfinite(clipPair[0]) && std::isfinite(clipPair[1]));
         CHECK(std::fabs(clipPair[0] - 0.5 * kPi) < 1.0e-12 && std::fabs(clipPair[1] + 0.5 * kPi) < 1.0e-12);
         CHECK(PolyAtanClip(dNan, 1.0, 0.12, 0.0) == 0.0);
+        CHECK(std::isfinite(PolyAtanClip(1.0e26, 1.0, 0.12, 0.0)));
+        CHECK(std::isfinite(PolyAtanClip(1.0e308, 1.0, 0.12, 0.0)));
+        CHECK(std::isfinite(PolyAtanClip(dInf, 1.0, 0.12, 0.0)) && std::isfinite(PolyAtanClip(-dInf, 1.0, 0.12, 0.0)));
+        const Double2 clipExt = PolyAtanClip(Double2::Of(dInf, dNan), 1.0, 0.12, 0.0);
+        CHECK(std::isfinite(clipExt[0]) && clipExt[1] == 0.0);
 
         BehavioralSaturator sat;
         sat.Configure(96000.0, GetFormulationSpec(TapeFormulation::Flux250), 0.0, TapeSpeed::Ips15);

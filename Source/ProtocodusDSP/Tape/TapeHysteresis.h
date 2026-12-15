@@ -445,61 +445,36 @@ inline double SoftClipP4Sym(double x, double invThreshold) noexcept
     return x / math::Sqrt(math::Sqrt(1.0 + u2 * u2));
 }
 
-namespace detail {
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
-inline double PolyAtanClipFallback(
-    double x, double threshold, double c3, double c5) noexcept
-{
-    if (!math::IsFinite(x))
-        return 0.0;
-    const double t = (math::IsFinite(threshold) && threshold > 1.0e-4) ? threshold : 1.0e-4;
-    const double u = math::Clamp(x * (1.0 / t), -1.0e50, 1.0e50);
-    const double u2 = u * u;
-    const double poly = (c5 != 0.0) ? (c3 + c5 * u2) : c3;
-    const double arg = u * (1.0 + u2 * poly);
-    return math::IsFinite(arg) ? (t * math::Atan(arg)) : math::Copysign(t * math::kHalfPi, u);
-}
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
-inline math::Double2 PolyAtanClipFallback(
-    math::Double2 x, double threshold, double c3, double c5) noexcept
-{
-    return math::Double2::Of(
-        PolyAtanClipFallback(x[0], threshold, c3, c5),
-        PolyAtanClipFallback(x[1], threshold, c3, c5));
-}
-
-} // namespace detail
-
 // Odd-polynomial atan waveshaper with unity small-signal slope.
+// Clamps |u| <= 1e30 (preserving the exact polynomial on |x| <= 1e26 for
+// threshold >= 1e-4) and zeroes NaN lanes inline without branches or out-of-line
+// calls so scalar map loops auto-vectorize cleanly.
 inline double PolyAtanClip(double x, double threshold, double c3, double c5) noexcept
 {
-    if (math::Abs(x) <= 1.0e26)
-    {
-        const double invT = 1.0 / math::Max(1.0e-4, threshold);
-        const double u = x * invT;
-        const double u2 = u * u;
-        const double arg = u * (1.0 + u2 * (c3 + c5 * u2));
-        return threshold * math::Atan(arg);
-    }
-    return detail::PolyAtanClipFallback(x, threshold, c3, c5);
+    const double invT = 1.0 / math::Max(1.0e-4, threshold);
+    const double uRaw = x * invT;
+    const double u = math::Min(math::Max(uRaw, -1.0e30), 1.0e30);
+    const double u2 = u * u;
+    const double arg = u * (1.0 + u2 * (c3 + c5 * u2));
+    const double res = threshold * math::Atan(arg);
+    return (x == x) ? res : 0.0;
 }
 
 inline math::Double2 PolyAtanClip(math::Double2 x, double threshold, double c3, double c5) noexcept
 {
-    if (math::Abs(x[0]) <= 1.0e26 && math::Abs(x[1]) <= 1.0e26)
-    {
-        const math::Double2 u = x * (1.0 / math::Max(1.0e-4, threshold));
-        const math::Double2 u2 = u * u;
-        const math::Double2 arg = u * (1.0 + u2 * (c3 + c5 * u2));
-        return math::Atan(arg) * threshold;
-    }
-    return detail::PolyAtanClipFallback(x, threshold, c3, c5);
+    const math::Double2 uRaw = x * (1.0 / math::Max(1.0e-4, threshold));
+    const math::Double2 u = math::Min(math::Max(uRaw, math::Double2::Splat(-1.0e30)),
+                                      math::Double2::Splat(1.0e30));
+    const math::Double2 u2 = u * u;
+    const math::Double2 arg = u * (1.0 + u2 * (c3 + c5 * u2));
+    const math::Double2 res = math::Atan(arg) * threshold;
+#if defined(PROTOCODUSDSP_VECTOR_LANES)
+    const math::Double2 zero = math::Double2::Splat(0.0);
+    return {x.v == x.v ? res.v : zero.v};
+#else
+    return math::Double2::Of(x[0] == x[0] ? res[0] : 0.0,
+                             x[1] == x[1] ? res[1] : 0.0);
+#endif
 }
 
 // The Behavioral engine's saturation (the Eco tier): an HF band and two mid
@@ -593,9 +568,14 @@ struct BehavioralSaturator
 
     inline math::Double2 Process(math::Double2 x) noexcept
     {
-        if (!math::IsFinite(x[0]) || !math::IsFinite(x[1]))
-            x = math::Double2::Of(math::IsFinite(x[0]) ? x[0] : 0.0,
-                                  math::IsFinite(x[1]) ? x[1] : 0.0);
+#if defined(PROTOCODUSDSP_VECTOR_LANES)
+        const math::Double2 diff = x - x;
+        const math::Double2 zero = math::Double2::Splat(0.0);
+        x = {diff.v == diff.v ? x.v : zero.v};
+#else
+        x = math::Double2::Of(math::IsFinite(x[0]) ? x[0] : 0.0,
+                              math::IsFinite(x[1]) ? x[1] : 0.0);
+#endif
         math::Double2 lf, hf;
         hfSplit.Process(x * driveScale, lf, hf);
         // [fit, as driveScale] 1.10 puts a 10 kHz tone's squash at +3 and

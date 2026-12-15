@@ -1836,11 +1836,18 @@ void PassBModalAndSurfaceRadiationRegressions()
 
             // GetGroup() immediately after Reset() (before any Process()) must never expose stale state.
             reused16->Reset();
+            const auto& constReused16 = *reused16;
+            for (std::size_t g = 0; g < 2; ++g)
+            {
+                const auto& cgrp = constReused16.GetGroup(g);
+                for (std::size_t l = 0; l < 8; ++l)
+                    CHECK(cgrp.s1[l] == 0.0 && cgrp.s2[l] == 0.0 && cgrp.s1Float[l] == 0.0f);
+            }
             for (std::size_t g = 0; g < 2; ++g)
             {
                 const auto& grp = reused16->GetGroup(g);
                 for (std::size_t l = 0; l < 8; ++l)
-                    CHECK(grp.s1[l] == 0.0 && grp.s2[l] == 0.0 && grp.s1Float[l] == 0.0f);
+                    CHECK(grp.s1[l] == 0.0 && grp.s2[l] == 0.0 && grp.s1Float[l] == 0.0f && grp.a2[l] > 0.0);
             }
         }
 
