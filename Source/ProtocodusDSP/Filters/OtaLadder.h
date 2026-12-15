@@ -429,7 +429,7 @@ public:
             history[3] = history[2];
             history[2] = history[1];
             history[1] = history[0];
-            history[0] = v[stage];
+            history[0] = incomingNonZero ? v[stage] : 0.0;
         }
         if (incomingNonZero)
         {
@@ -3904,8 +3904,8 @@ private:
             if (((nodeMask >> p) & 1u) != 0u && feedbackAt[p] != 0.0)
                 anyFeedback = true;
 
-        std::array<double, kPointCount> loopHeadroomAt;
-        std::array<double, kPointCount> inverseLoopHeadroomAt;
+        std::array<double, kPointCount> loopHeadroomAt {};
+        std::array<double, kPointCount> inverseLoopHeadroomAt {};
         if (anyFeedback)
         {
             const bool hasFixedLoop = math::IsFinite(fixedLoopHeadroom) && fixedLoopHeadroom > 0.0;
