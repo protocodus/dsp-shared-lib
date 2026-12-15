@@ -99,7 +99,10 @@ public:
             const std::size_t base = p * blockSize_;
             const std::size_t avail = impulseLength_ > base ? math::Min(blockSize_, impulseLength_ - base) : 0;
             for (std::size_t i = 0; i < avail; ++i)
-                timeScratch_[i] = ir[base + i];
+            {
+                const T tap = ir[base + i];
+                timeScratch_[i] = math::IsFinite(tap) ? tap : T(0);
+            }
 
             T* partRe = irSpecRe_.data() + p * kMaxBins;
             T* partIm = irSpecIm_.data() + p * kMaxBins;
@@ -110,10 +113,21 @@ public:
         return true;
     }
 
+    // Strictly O(1) audio-thread-safe reset via lazy partition horizon tracking
+    // (bit-exact vs a freshly constructed/cleared convolver; zero buffer fills).
     void Reset() noexcept
     {
         pos_ = 0;
         fdlHead_ = 0;
+        validPartitions_ = 0;
+        prevInputValid_ = false;
+        outBufValid_ = false;
+    }
+
+    // Setup-time full zeroing of all time and frequency delay buffers.
+    void Clear() noexcept
+    {
+        Reset();
         prevInput_.fill(T(0));
         inBuf_.fill(T(0));
         outBuf_.fill(T(0));
@@ -136,15 +150,20 @@ public:
 
         for (std::size_t i = 0; i < blockSize_; ++i)
         {
-            timeScratch_[i] = prevInput_[i];
-            const T sample = blockIn[i];
+            timeScratch_[i] = prevInputValid_ ? prevInput_[i] : T(0);
+            const T raw = blockIn[i];
+            const T sample = math::IsFinite(raw) ? raw : T(0);
             timeScratch_[blockSize_ + i] = sample;
             prevInput_[i] = sample;
         }
+        prevInputValid_ = true;
 
         T* headRe = fdlRe_.data() + fdlHead_ * kMaxBins;
         T* headIm = fdlIm_.data() + fdlHead_ * kMaxBins;
         ForwardReal(timeScratch_.data(), headRe, headIm);
+
+        if (validPartitions_ < numPartitions_)
+            ++validPartitions_;
 
         for (std::size_t k = 0; k < bins_; ++k)
         {
@@ -153,7 +172,7 @@ public:
         }
 
         std::size_t fdlIdx = fdlHead_;
-        for (std::size_t p = 0; p < numPartitions_; ++p)
+        for (std::size_t p = 0; p < validPartitions_; ++p)
         {
             const T* xRe = fdlRe_.data() + fdlIdx * kMaxBins;
             const T* xIm = fdlIm_.data() + fdlIdx * kMaxBins;
@@ -185,11 +204,12 @@ public:
         if (blockSize_ == 0 || numPartitions_ == 0)
             return T(0);
 
-        const T out = outBuf_[pos_];
-        inBuf_[pos_] = input;
+        const T out = outBufValid_ ? outBuf_[pos_] : T(0);
+        inBuf_[pos_] = math::IsFinite(input) ? input : T(0);
         if (++pos_ == blockSize_)
         {
             ProcessPartition(inBuf_.data(), outBuf_.data());
+            outBufValid_ = true;
             pos_ = 0;
         }
         return out;
@@ -394,6 +414,9 @@ private:
     std::size_t impulseLength_ = 0;
     std::size_t pos_ = 0;
     std::size_t fdlHead_ = 0;
+    std::size_t validPartitions_ = 0;
+    bool prevInputValid_ = false;
+    bool outBufValid_ = false;
 
     std::array<T, MaxBlockSize / 2> twCos_ {};
     std::array<T, MaxBlockSize / 2> twSin_ {};

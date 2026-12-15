@@ -2263,6 +2263,217 @@ void ReverbsWave11AdversarialRegressions()
     }
 }
 
+void ReverbsPassCW8ResetAndHardeningTests()
+{
+    const double dNan = std::numeric_limits<double>::quiet_NaN();
+
+    // 1. ConcertHall: SetSize before Prepare preserved, O(1) Reset() bit-exact vs fresh,
+    //    subnormal tail drains to exact 0.0f, and ProcessChunk clamps frames > kMaxChunk.
+    {
+        auto preSized = std::make_unique<reverbs::ConcertHall48k>();
+        auto postSized = std::make_unique<reverbs::ConcertHall48k>();
+        preSized->SetSize(0.85f, false);
+        preSized->Prepare(48000.0);
+        postSized->Prepare(48000.0);
+        postSized->SetSize(0.85f, false);
+        CHECK(preSized->Design().sized == 0.85f);
+        CHECK(postSized->Design().sized == 0.85f);
+
+        std::array<float, 256> inL {}, inR {}, outAL {}, outAR {}, outBL {}, outBR {};
+        inL[0] = 1.0f;
+        inR[0] = -0.75f;
+        for (int i = 1; i < 64; ++i)
+        {
+            inL[static_cast<std::size_t>(i)] = 0.25f * std::sin(0.19f * static_cast<float>(i));
+            inR[static_cast<std::size_t>(i)] = 0.25f * std::cos(0.23f * static_cast<float>(i));
+        }
+        preSized->ProcessBlock(inL.data(), inR.data(), outAL.data(), outAR.data(), 256);
+        postSized->ProcessBlock(inL.data(), inR.data(), outBL.data(), outBR.data(), 256);
+        for (int i = 0; i < 256; ++i)
+        {
+            CHECK(math::BitsOf(outAL[static_cast<std::size_t>(i)]) == math::BitsOf(outBL[static_cast<std::size_t>(i)]));
+            CHECK(math::BitsOf(outAR[static_cast<std::size_t>(i)]) == math::BitsOf(outBR[static_cast<std::size_t>(i)]));
+        }
+
+        // Dirty preSized heavily across many blocks, then Reset() and compare bit-exact vs fresh.
+        std::array<float, 64> hotL {}, hotR {}, sinkL {}, sinkR {};
+        hotL.fill(5.0f);
+        hotR.fill(-3.0f);
+        for (int b = 0; b < 400; ++b)
+            preSized->ProcessBlock(hotL.data(), hotR.data(), sinkL.data(), sinkR.data(), 64);
+
+        preSized->Reset();
+        auto fresh = std::make_unique<reverbs::ConcertHall48k>();
+        fresh->Prepare(48000.0);
+        fresh->SetSize(0.85f, false);
+        for (int b = 0; b < 300; ++b)
+        {
+            std::array<float, 64> xL {}, xR {}, rL {}, rR {}, fL {}, fR {};
+            if (b == 0)
+            {
+                xL[0] = 0.9f;
+                xR[3] = -0.6f;
+            }
+            else if (b == 50)
+            {
+                for (int s = 0; s < 64; ++s)
+                {
+                    xL[static_cast<std::size_t>(s)] = 0.2f * std::sin(0.11f * static_cast<float>(s));
+                    xR[static_cast<std::size_t>(s)] = 0.2f * std::cos(0.13f * static_cast<float>(s));
+                }
+            }
+            preSized->ProcessBlock(xL.data(), xR.data(), rL.data(), rR.data(), 64);
+            fresh->ProcessBlock(xL.data(), xR.data(), fL.data(), fR.data(), 64);
+            for (int s = 0; s < 64; ++s)
+            {
+                CHECK(math::BitsOf(rL[static_cast<std::size_t>(s)]) == math::BitsOf(fL[static_cast<std::size_t>(s)]));
+                CHECK(math::BitsOf(rR[static_cast<std::size_t>(s)]) == math::BitsOf(fR[static_cast<std::size_t>(s)]));
+            }
+        }
+
+        // Subnormal tail check: short hall drains cleanly to exact 0.0f without subnormal latch.
+        auto hall = std::make_unique<reverbs::ConcertHall48k>();
+        hall->Prepare(48000.0);
+        hall->SetSize(0.0f, false);
+        std::array<float, 64> impL {}, impR {}, zL {}, zR {}, oL {}, oR {};
+        impL[0] = 1.0f;
+        hall->ProcessBlock(impL.data(), impR.data(), oL.data(), oR.data(), 64);
+        for (int b = 0; b < 6000; ++b)
+            hall->ProcessBlock(zL.data(), zR.data(), oL.data(), oR.data(), 64);
+        for (int s = 0; s < 64; ++s)
+        {
+            CHECK(!math::IsSubnormal(oL[static_cast<std::size_t>(s)]));
+            CHECK(!math::IsSubnormal(oR[static_cast<std::size_t>(s)]));
+            CHECK(oL[static_cast<std::size_t>(s)] == 0.0f && oR[static_cast<std::size_t>(s)] == 0.0f);
+        }
+
+        // Direct ProcessChunk frames > kMaxChunk clamp safety.
+        reverbs::ConcertHallDesign design {};
+        design.Prepare(48000.0, 1);
+        auto tank = std::make_unique<reverbs::ConcertHallTankState<1>>();
+        tank->Reset();
+        std::array<float, 128> bigIn {}, bigOutL {}, bigOutR {};
+        bigIn[0] = 1.0f;
+        const reverbs::ConcertHallTankState<1>::TankTap tap { 2, bigOutL.data(), bigOutR.data() };
+        tank->ProcessChunk(design, bigIn.data(), bigIn.data(), nullptr, &tap, 1, 128);
+        CHECK(std::isfinite(bigOutL[0]) && std::isfinite(bigOutR[0]));
+    }
+
+    // 2. MultirateCaptureRoom (legacy & corrected FIR, directional & non-directional): O(1) Reset() bit-exact vs fresh.
+    for (bool directional : { false, true })
+    {
+        for (bool corrected : { false, true })
+        {
+            auto room = std::make_unique<reverbs::MultirateCaptureRoom>();
+            auto fresh = std::make_unique<reverbs::MultirateCaptureRoom>();
+            room->Prepare(96000.0, directional, corrected);
+            fresh->Prepare(96000.0, directional, corrected);
+
+            for (int n = 0; n < 4096; ++n)
+            {
+                float l = 0.0f, r = 0.0f;
+                room->Process(0.8f * std::sin(0.07f * static_cast<float>(n)), l, r);
+            }
+            room->Reset();
+
+            for (int n = 0; n < 12000; ++n)
+            {
+                const float x = (n == 0) ? 1.0f : (n < 64 ? 0.3f * std::sin(0.17f * static_cast<float>(n)) : 0.0f);
+                float rl = 0.0f, rr = 0.0f, fl = 0.0f, fr = 0.0f;
+                room->Process(x, rl, rr);
+                fresh->Process(x, fl, fr);
+                CHECK(math::BitsOf(rl) == math::BitsOf(fl));
+                CHECK(math::BitsOf(rr) == math::BitsOf(fr));
+            }
+        }
+    }
+
+    // 3. Church48k: O(1) Reset() bit-exact vs fresh (including Direct()) + extreme Stand/Set W2/W3 guards.
+    {
+        auto church = std::make_unique<reverbs::Church48k>();
+        auto fresh = std::make_unique<reverbs::Church48k>();
+        church->SetArchitecture(reverbs::Church48k::kArchChurch);
+        fresh->SetArchitecture(reverbs::Church48k::kArchChurch);
+        church->SetSampleRate(48000.0);
+        fresh->SetSampleRate(48000.0);
+        church->Set(1.8, 1.0, 0.4, 1.0, 0.8, 1.5);
+        fresh->Set(1.8, 1.0, 0.4, 1.0, 0.8, 1.5);
+        church->Clear();
+        fresh->Clear();
+
+        for (int n = 0; n < 20000; ++n)
+        {
+            float l = 0.0f, r = 0.0f;
+            const float x = 0.7f * std::sin(0.09f * static_cast<float>(n));
+            church->Process(x, -x, l, r);
+            float dl = x, dr = -x;
+            church->Direct(dl, dr);
+        }
+        church->Reset();
+
+        for (int n = 0; n < 20000; ++n)
+        {
+            const float xL = (n == 0) ? 1.0f : (n < 128 ? 0.25f * std::sin(0.13f * static_cast<float>(n)) : 0.0f);
+            const float xR = (n == 3) ? -0.8f : (n < 128 ? 0.25f * std::cos(0.17f * static_cast<float>(n)) : 0.0f);
+            float rl = 0.0f, rr = 0.0f, fl = 0.0f, fr = 0.0f;
+            church->Process(xL, xR, rl, rr);
+            fresh->Process(xL, xR, fl, fr);
+            CHECK(math::BitsOf(rl) == math::BitsOf(fl));
+            CHECK(math::BitsOf(rr) == math::BitsOf(fr));
+
+            float cdl = xL, cdr = xR, fdl = xL, fdr = xR;
+            church->Direct(cdl, cdr);
+            fresh->Direct(fdl, fdr);
+            CHECK(math::BitsOf(cdl) == math::BitsOf(fdl));
+            CHECK(math::BitsOf(cdr) == math::BitsOf(fdr));
+        }
+
+        // Extreme coordinates & setup args (W2/W3 float-cast-overflow guard).
+        church->Stand(0, 1.0e12, 1.0e12);
+        church->StandPair(1, 1.0e12, 1.0e12, dNan);
+        church->Set(1.0e20, 1.0e-20, 1.0e20, 100.0, 100.0, 1.0e9);
+        church->Reset();
+        float l = 0.0f, r = 0.0f;
+        church->Process(0.5f, 0.5f, l, r);
+        CHECK(std::isfinite(l) && std::isfinite(r));
+    }
+
+    // 4. DiffuseRoom: negative / NaN earlyCornerHz & lateCornerHz keep poles <= 1 and output bounded.
+    {
+        auto room = std::make_unique<reverbs::DiffuseRoom>();
+        reverbs::DiffuseRoomConfig cfg {};
+        cfg.earlyCornerHz = -1000.0;
+        cfg.lateCornerHz = -500.0;
+        cfg.sizeScale = dNan;
+        cfg.diffuserGain = dNan;
+        cfg.scatterDepth = dNan;
+        cfg.rt60 = 0.3;
+        room->Prepare(cfg, 48000.0);
+        room->SetDecay(dNan, dNan);
+        for (int n = 0; n < 2048; ++n)
+        {
+            double l = 0.0, r = 0.0;
+            room->Process(n == 0 ? 1.0 : 0.0, n == 0 ? 1.0 : 0.0, l, r);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+            CHECK(std::fabs(l) < 10.0 && std::fabs(r) < 10.0);
+        }
+    }
+
+    // 5. StudioRoom::DiffuseField extreme room geometry W3 float-cast-overflow guard.
+    {
+        reverbs::Room hugeRoom;
+        hugeRoom.length = 1.0e9;
+        hugeRoom.width = 1.0e9;
+        hugeRoom.height = 1.0e9;
+        hugeRoom.reverberation = 2.0;
+        auto df = std::make_unique<reverbs::DiffuseField>();
+        df->Prepare(hugeRoom, 48000.0);
+        double f = 0.0, s = 0.0;
+        df->Process(1.0, f, s);
+        CHECK(std::isfinite(f) && std::isfinite(s));
+    }
+}
+
 } // namespace
 
 int main()
@@ -2294,5 +2505,6 @@ int main()
     AirAbsorptionIsoAndShelfFit();
     EarlyReflectionScatterAllpassAndReset();
     ReverbsWave11AdversarialRegressions();
+    ReverbsPassCW8ResetAndHardeningTests();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");
 }

@@ -167,8 +167,11 @@ public:
 
     void Set(double rt60, double bass, double treble, double size, double width, double seat = 0.0) {
         if (!math::IsFinite(rt60) || rt60 <= 0.0) rt60 = 2.0;
+        rt60 = math::Clamp(rt60, 0.05, 1000.0);
         if (!math::IsFinite(bass) || bass <= 0.0) bass = 1.0;
+        bass = math::Clamp(bass, 0.05, 20.0);
         if (!math::IsFinite(treble)) treble = 0.5;
+        treble = math::Clamp(treble, 0.0, 2.0);
         size = (math::IsFinite(size) && size > 0.0) ? math::Clamp(size, 0.05, 2.0) : 1.0;
         if (!math::IsFinite(width)) width = 0.0;
         if (!math::IsFinite(seat)) seat = 0.0;
@@ -237,17 +240,22 @@ public:
             widthGlide = static_cast<float>(1.0 / (0.01 * sr));
             fadeStep = static_cast<float>(1.0 / (0.05 * sr));
             freezeStep = static_cast<float>(1.0 / (0.04 * sr));
-            freezeCaptureLimit = static_cast<int>((useArchScale ? 0.16 * math::Sqrt(math::Max(1.0, lineScale)) : 0.16) * sr);
+            freezeCaptureLimit = math::Clamp(
+                static_cast<int>(math::Clamp((useArchScale ? 0.16 * math::Sqrt(math::Max(1.0, lineScale)) : 0.16) * sr,
+                                             1.0, 1.0e8)),
+                1, 100000000);
 
-            earlySidePreDelayLag = math::Max(1, static_cast<int>(kEarlySidePreDelay * rateRatio + 0.5));
+            const int earlyDiffCap = RingSize(kEarlyDiffSize) - 1;
+            earlySidePreDelayLag = math::Clamp(static_cast<int>(math::Clamp(kEarlySidePreDelay * rateRatio + 0.5, 1.0, static_cast<double>(earlyDiffCap))), 1, earlyDiffCap);
             for (std::size_t kStage = 0; kStage < kEarlyCommonSamples.size(); ++kStage)
-                earlyCommonLag[kStage] = math::Max(1, static_cast<int>(kEarlyCommonSamples[kStage] * rateRatio + 0.5));
+                earlyCommonLag[kStage] = math::Clamp(static_cast<int>(math::Clamp(kEarlyCommonSamples[kStage] * rateRatio + 0.5, 1.0, static_cast<double>(earlyDiffCap))), 1, earlyDiffCap);
             for (std::size_t kStage = 0; kStage < kEarlySideSamples.size(); ++kStage)
-                earlySideLag[kStage] = math::Max(1, static_cast<int>(kEarlySideSamples[kStage] * rateRatio + 0.5));
+                earlySideLag[kStage] = math::Clamp(static_cast<int>(math::Clamp(kEarlySideSamples[kStage] * rateRatio + 0.5, 1.0, static_cast<double>(earlyDiffCap))), 1, earlyDiffCap);
             const double diffScale = useArchScale ? math::Sqrt(lineScale) : 1.0;
+            const int diffCap = RingSize(kDiffuserSize) - 1;
             for (std::size_t kStage = 0; kStage < 4; ++kStage) {
-                diffuserLagL[kStage] = math::Clamp(static_cast<int>(kDiffuserSamplesL[kStage] * diffScale * rateRatio + 0.5), 1, RingSize(kDiffuserSize) - 1);
-                diffuserLagR[kStage] = math::Clamp(static_cast<int>(kDiffuserSamplesR[kStage] * diffScale * rateRatio + 0.5), 1, RingSize(kDiffuserSize) - 1);
+                diffuserLagL[kStage] = math::Clamp(static_cast<int>(math::Clamp(kDiffuserSamplesL[kStage] * diffScale * rateRatio + 0.5, 1.0, static_cast<double>(diffCap))), 1, diffCap);
+                diffuserLagR[kStage] = math::Clamp(static_cast<int>(math::Clamp(kDiffuserSamplesR[kStage] * diffScale * rateRatio + 0.5, 1.0, static_cast<double>(diffCap))), 1, diffCap);
             }
 
             lastDesignArch = architecture;
@@ -329,8 +337,11 @@ public:
     }
 
     void Stand(int source, double forward, double higher) {
+        if (source < 0 || source >= kSources) return;
         const BuildingSpec& spec = SpecFor(architecture, useArchScale);
-        const Place next { math::Max(forward, 0.5 - spec.fromWall), higher, -1.0 };
+        const double safeForward = math::IsFinite(forward) ? math::Clamp(forward, -1.0e4, 1.0e4) : 0.0;
+        const double safeHigher = math::IsFinite(higher) ? math::Clamp(higher, -1.0e4, 1.0e4) : 0.0;
+        const Place next { math::Max(safeForward, 0.5 - spec.fromWall), safeHigher, -1.0 };
         Place& cur = places[static_cast<std::size_t>(source)];
         if (next.forward != cur.forward || next.higher != cur.higher || next.listenerY != cur.listenerY) {
             cur = next;
@@ -340,8 +351,12 @@ public:
     }
 
     void StandPair(int source, double srcY, double listenerY, double higher) {
+        if (source < 0 || source >= kSources) return;
         const BuildingSpec& spec = SpecFor(architecture, useArchScale);
-        const Place next { math::Max(srcY - spec.fromWall, 0.5 - spec.fromWall), higher, math::Max(0.5, listenerY) };
+        const double safeSrcY = math::IsFinite(srcY) ? math::Clamp(srcY, -1.0e4, 1.0e4) : spec.fromWall;
+        const double safeListenerY = math::IsFinite(listenerY) ? math::Clamp(listenerY, 0.5, 1.0e4) : 0.5;
+        const double safeHigher = math::IsFinite(higher) ? math::Clamp(higher, -1.0e4, 1.0e4) : 0.0;
+        const Place next { math::Max(safeSrcY - spec.fromWall, 0.5 - spec.fromWall), safeHigher, math::Max(0.5, safeListenerY) };
         Place& cur = places[static_cast<std::size_t>(source)];
         if (next.forward != cur.forward || next.higher != cur.higher || next.listenerY != cur.listenerY) {
             cur = next;
@@ -350,7 +365,9 @@ public:
         }
     }
 
-    void Clear() {
+    // Strictly O(1) audio-thread-safe reset via horizon tracking (zeroes scalar
+    // state and resets write/filled horizons; stale delay slots are never read).
+    void Reset() noexcept {
         for (std::size_t i = 0; i < kLines; ++i) {
             airIn[i] = airOut[i] = shelfOut[i] = freezeApState[i] = freezeApA[i] = 0.0f;
             coupApV[i] = 0.0f;
@@ -360,25 +377,18 @@ public:
             offset[i] = static_cast<float>(driftPeak * driftSin[i]);
             offsetStep[i] = 0.0f;
         }
-        for (auto& ch : diffuserBuffer)
-            for (auto& b : ch) b.fill(0.0f);
-        for (auto& b : earlyCommonBuf)
-            for (auto& sub : b) sub.fill(0.0f);
-        for (auto& b : earlySideBuf) b.fill(0.0f);
-        earlySidePreBuf.fill(0.0f);
-        for (auto& b : earlyBuffer) b.fill(0.0f);
-        for (auto& b : earlyDiffBuffer) b.fill(0.0f);
         earlyQuiet.fill(RingSize(kEarlySize));
         earlyDiffQuiet.fill(RingSize(kEarlySize));
         reflected = {};
         reflectedWarm = {};
         overhead = {};
         write = 0;
+        directAt = 0;
+        directWritten = 0;
         shortFilled = longFilled = false;
         untilTurn = 0;
         stEarlyL = stEarlyR = stEarlyWarmL = stEarlyWarmR = stOverL = stOverR = 0.0f;
         stMidLow = stLateL = stLateR = stMidBass = stSideBass = stFreezeL = stFreezeR = 0.0f;
-        for (auto& ear : directBuffer) ear.fill(0.0f);
         activeShape = 1;
         Build(shapes[1], asked);
         fade = 1.0f;
@@ -405,6 +415,20 @@ public:
         fdnRmsSq = 0.0f;
         resting = true;
         quietFor = 0;
+    }
+
+    // Setup-time full zeroing of all delay buffers and scalar state.
+    void Clear() {
+        for (auto& ch : diffuserBuffer)
+            for (auto& b : ch) b.fill(0.0f);
+        for (auto& b : earlyCommonBuf)
+            for (auto& sub : b) sub.fill(0.0f);
+        for (auto& b : earlySideBuf) b.fill(0.0f);
+        earlySidePreBuf.fill(0.0f);
+        for (auto& b : earlyBuffer) b.fill(0.0f);
+        for (auto& b : earlyDiffBuffer) b.fill(0.0f);
+        for (auto& ear : directBuffer) ear.fill(0.0f);
+        Reset();
     }
 
     void Process(float left, float right, float& roomLeft, float& roomRight,
@@ -621,19 +645,21 @@ public:
 
         // Common mono-safe 3-stage stone/statuary Schroeder allpass (0 dB flat, zero mono comb).
         float cL = stEarlyL, cR = stEarlyR;
+        const int earlyDiffMask = RingSize(kEarlyDiffSize) - 1;
         for (std::size_t st = 0; st < kEarlyCommonSamples.size(); ++st) {
             const float gEarly = (archMode && (st & 1u)) ? -earlyScat : earlyScat;
             const int lag = earlyCommonLag[st];
+            const bool valid = longFilled || write >= lag;
             auto& bL = earlyCommonBuf[0][st];
-            const float dL = bL[static_cast<std::size_t>((write - lag) & (RingSize(kEarlyDiffSize) - 1))];
+            const float dL = valid ? bL[static_cast<std::size_t>((write - lag) & earlyDiffMask)] : 0.0f;
             const float vL = cL - gEarly * dL;
-            bL[static_cast<std::size_t>(write & (RingSize(kEarlyDiffSize) - 1))] = Settled(vL);
+            bL[static_cast<std::size_t>(write & earlyDiffMask)] = Settled(vL);
             cL = dL + gEarly * vL;
 
             auto& bR = earlyCommonBuf[1][st];
-            const float dR = bR[static_cast<std::size_t>((write - lag) & (RingSize(kEarlyDiffSize) - 1))];
+            const float dR = valid ? bR[static_cast<std::size_t>((write - lag) & earlyDiffMask)] : 0.0f;
             const float vR = cR - gEarly * dR;
-            bR[static_cast<std::size_t>(write & (RingSize(kEarlyDiffSize) - 1))] = Settled(vR);
+            bR[static_cast<std::size_t>(write & earlyDiffMask)] = Settled(vR);
             cR = dR + gEarly * vR;
         }
 
@@ -641,14 +667,18 @@ public:
         const float eMid = 0.5f * (cL + cR), eSide = 0.5f * (cL - cR);
         stMidLow = Settled(eMid + sideScatPole * (stMidLow - eMid));
         const float eMidHi = eMid - stMidLow;
-        earlySidePreBuf[static_cast<std::size_t>(write & (RingSize(kEarlyDiffSize) - 1))] = Settled(eMidHi);
-        float scatSide = earlySidePreBuf[static_cast<std::size_t>((write - earlySidePreDelayLag) & (RingSize(kEarlyDiffSize) - 1))];
+        earlySidePreBuf[static_cast<std::size_t>(write & earlyDiffMask)] = Settled(eMidHi);
+        float scatSide = (longFilled || write >= earlySidePreDelayLag)
+            ? earlySidePreBuf[static_cast<std::size_t>((write - earlySidePreDelayLag) & earlyDiffMask)]
+            : 0.0f;
         for (std::size_t st = 0; st < kEarlySideSamples.size(); ++st) {
             auto& bS = earlySideBuf[st];
             const float gS = kEarlySideGains[st];
-            const float dS = bS[static_cast<std::size_t>((write - earlySideLag[st]) & (RingSize(kEarlyDiffSize) - 1))];
+            const float dS = (longFilled || write >= earlySideLag[st])
+                ? bS[static_cast<std::size_t>((write - earlySideLag[st]) & earlyDiffMask)]
+                : 0.0f;
             const float vS = scatSide - gS * dS;
-            bS[static_cast<std::size_t>(write & (RingSize(kEarlyDiffSize) - 1))] = Settled(vS);
+            bS[static_cast<std::size_t>(write & earlyDiffMask)] = Settled(vS);
             scatSide = dS + gS * vS;
         }
 
@@ -669,18 +699,23 @@ public:
         stLateR = Settled(feedR + latePole * (stLateR - feedR));
         float spreadL = stLateL, spreadR = stLateR;
         static constexpr std::array<float, 4> kArchDiffGains { { 0.60f, -0.58f, 0.55f, -0.52f } };
+        const int diffMask = RingSize(kDiffuserSize) - 1;
         for (std::size_t st = 0; st < 4; ++st) {
             const float gDiff = archMode ? kArchDiffGains[st] : kDiffuserGain;
             auto& bL = diffuserBuffer[0][st];
-            const float dL = bL[static_cast<std::size_t>((write - diffuserLagL[st]) & (RingSize(kDiffuserSize) - 1))];
+            const float dL = (longFilled || write >= diffuserLagL[st])
+                ? bL[static_cast<std::size_t>((write - diffuserLagL[st]) & diffMask)]
+                : 0.0f;
             const float vL = spreadL + gDiff * dL;
-            bL[static_cast<std::size_t>(write & (RingSize(kDiffuserSize) - 1))] = Settled(vL);
+            bL[static_cast<std::size_t>(write & diffMask)] = Settled(vL);
             spreadL = dL - gDiff * vL;
 
             auto& bR = diffuserBuffer[1][st];
-            const float dR = bR[static_cast<std::size_t>((write - diffuserLagR[st]) & (RingSize(kDiffuserSize) - 1))];
+            const float dR = (longFilled || write >= diffuserLagR[st])
+                ? bR[static_cast<std::size_t>((write - diffuserLagR[st]) & diffMask)]
+                : 0.0f;
             const float vR = spreadR + gDiff * dR;
-            bR[static_cast<std::size_t>(write & (RingSize(kDiffuserSize) - 1))] = Settled(vR);
+            bR[static_cast<std::size_t>(write & diffMask)] = Settled(vR);
             spreadR = dR - gDiff * vR;
         }
 
@@ -867,6 +902,10 @@ public:
         if (quietFor >= RingSize(kLongCap)) {
             resting = true;
             quietFor = 0;
+            write = 0;
+            shortFilled = longFilled = false;
+            earlyQuiet.fill(RingSize(kEarlySize));
+            earlyDiffQuiet.fill(RingSize(kEarlySize));
             airIn.fill(0.0f);
             airOut.fill(0.0f);
             shelfOut.fill(0.0f);
@@ -874,12 +913,6 @@ public:
             freezeApA.fill(0.0f);
             freezeApC.fill(1.0f);
             coupApV.fill(0.0f);
-            for (auto& ch : diffuserBuffer)
-                for (auto& b : ch) b.fill(0.0f);
-            for (auto& b : earlyCommonBuf)
-                for (auto& sub : b) sub.fill(0.0f);
-            for (auto& b : earlySideBuf) b.fill(0.0f);
-            earlySidePreBuf.fill(0.0f);
             stEarlyL = stEarlyR = stEarlyWarmL = stEarlyWarmR = stOverL = stOverR = 0.0f;
             stMidLow = stLateL = stLateR = stMidBass = stSideBass = stFreezeL = stFreezeR = 0.0f;
         }
@@ -890,12 +923,18 @@ public:
         directBuffer[0][at] = left;
         directBuffer[1][at] = right;
         directAt = (directAt + 1) & (kDirectSize - 1);
+        const int writtenNow = directWritten;
+        if (directWritten < kDirectSize) ++directWritten;
         const bool fading = fade < 1.0f;
         if (!fading && shapes[activeShape].seat == 0.0) return;
         float* const ears[2] = { &left, &right };
         for (std::size_t ear = 0; ear < 2; ++ear) {
             const auto heard = [&](const Shape& shape) {
-                return shape.directGain[ear] * directBuffer[ear][(at - static_cast<std::size_t>(shape.directLate[ear])) & (kDirectSize - 1)];
+                const int lag = shape.directLate[ear];
+                const float sample = (lag <= writtenNow)
+                    ? directBuffer[ear][(at - static_cast<std::size_t>(lag)) & (kDirectSize - 1)]
+                    : 0.0f;
+                return shape.directGain[ear] * sample;
             };
             float now = heard(shapes[activeShape]);
             if (fading) {
@@ -1027,7 +1066,9 @@ private:
         const std::size_t farEar = to.seat > 0.0 ? 1 : 0;
         shape.directLate = {};
         shape.directGain = { { 1.0f, 1.0f } };
-        shape.directLate[farEar] = static_cast<int>(hSpan * far + 0.5);
+        shape.directLate[farEar] = math::Clamp(
+            static_cast<int>(math::Clamp(hSpan * far + 0.5, 0.0, static_cast<double>(kDirectSize - 1))),
+            0, kDirectSize - 1);
         shape.directGain[farEar] = static_cast<float>(1.0 - far);
 
         for (std::size_t source = 0; source < kSources; ++source) {
@@ -1075,9 +1116,11 @@ private:
             auto push = [&](double across, double along, double rise, double atten, std::uint8_t isOver) {
                 if (count >= kMostReflections) return;
                 const double path = math::Sqrt(across * across + along * along + rise * rise);
-                if (path <= direct + 0.05) return;
+                if (!math::IsFinite(path) || path <= direct + 0.05) return;
                 const double samples = (path - direct) * asked.size / kSoundSpeed * sr;
                 const double aside = asked.width * across / path, far = aside < 0.0 ? -aside : aside;
+                const double maxEarly = static_cast<double>(RingSize(kEarlySize) - kAhead);
+                if (!math::IsFinite(samples) || samples < 0.0 || samples + hSpan * far + 0.5 >= maxEarly) return;
                 const int near = math::Max(kAhead, static_cast<int>(samples + 0.5));
                 const int late = math::Max(kAhead, static_cast<int>(samples + hSpan * far + 0.5));
                 if (late >= RingSize(kEarlySize) - kAhead) return;
@@ -1154,9 +1197,11 @@ private:
         auto pushArch = [&](double across, double along, double rise, double atten, std::uint8_t isOver, double warmth) {
             if (count >= kMostReflections) return;
             const double path = math::Sqrt(across * across + along * along + rise * rise);
-            if (path <= direct + 0.05) return;
+            if (!math::IsFinite(path) || path <= direct + 0.05) return;
             const double samples = (path - direct) / kSoundSpeed * sr;
             const double aside = asked.width * across / path, far = aside < 0.0 ? -aside : aside;
+            const double maxEarly = static_cast<double>(RingSize(kEarlySize) - kAhead);
+            if (!math::IsFinite(samples) || samples < 0.0 || samples + hSpan * far + 0.5 >= maxEarly) return;
             const int near = math::Max(kAhead, static_cast<int>(samples + 0.5));
             const int late = math::Max(kAhead, static_cast<int>(samples + hSpan * far + 0.5));
             if (late >= RingSize(kEarlySize) - kAhead) return;
@@ -1385,6 +1430,71 @@ private:
     void Reflect(const Shape& shape, std::array<std::array<float, kAhead>, 2>& walls,
                  std::array<std::array<float, kAhead>, 2>& wallsWarm,
                  std::array<std::array<float, kAhead>, 2>& over) const {
+        const int earlyMask = RingSize(kEarlySize) - 1;
+        // During the first RingSize(kEarlySize) samples after O(1) Reset(),
+        // only slots [0 .. write - 1] hold fresh samples; unread slots read 0.
+        if (!longFilled) {
+            walls[0].fill(0.0f);     walls[1].fill(0.0f);
+            wallsWarm[0].fill(0.0f); wallsWarm[1].fill(0.0f);
+            over[0].fill(0.0f);      over[1].fill(0.0f);
+            auto addHorizon = [&](float* dst, float gain, const float* buf, int lag) noexcept {
+                const int start = write - lag;
+                if (start + kAhead <= 0)
+                    return;
+                if (start >= 0) {
+                    const float* src = buf + (start & earlyMask);
+                    for (int k = 0; k < kAhead; ++k) dst[k] += gain * src[k];
+                } else {
+                    const int firstValid = -start;
+                    for (int k = firstValid; k < kAhead; ++k)
+                        dst[k] += gain * buf[(start + k) & earlyMask];
+                }
+            };
+            for (std::size_t source = 0; source < kSources; ++source) {
+                const int wEnd = shape.wallCount[source];
+                const int tEnd = shape.tapCount[source];
+                const Reflection* const taps = shape.reflections[source].data();
+                if (earlyQuiet[source] < RingSize(kEarlySize)) {
+                    const float* const buffer = earlyBuffer[source].data();
+                    for (int i = 0; i < wEnd; ++i) {
+                        const Reflection& r = taps[i];
+                        const float w = r.warmth, b = 1.0f - w;
+                        addHorizon(walls[0].data(), b * r.leftGain, buffer, r.left);
+                        addHorizon(walls[1].data(), b * r.rightGain, buffer, r.right);
+                        if (w != 0.0f) {
+                            addHorizon(wallsWarm[0].data(), w * r.leftGain, buffer, r.left);
+                            addHorizon(wallsWarm[1].data(), w * r.rightGain, buffer, r.right);
+                        }
+                    }
+                    for (int i = wEnd; i < tEnd; ++i) {
+                        const Reflection& r = taps[i];
+                        addHorizon(over[0].data(), r.leftGain, buffer, r.left);
+                        addHorizon(over[1].data(), r.rightGain, buffer, r.right);
+                    }
+                }
+                if (earlyDiffQuiet[source] < RingSize(kEarlySize)) {
+                    const float* const dbuf = earlyDiffBuffer[source].data();
+                    const float sideScale = static_cast<float>(0.65 * shape.width);
+                    for (int i = 0; i < wEnd; ++i) {
+                        const Reflection& r = taps[i];
+                        const float w = r.warmth, b = 1.0f - w;
+                        const float gl = sideScale * r.leftGain, gr = -sideScale * r.rightGain;
+                        addHorizon(walls[0].data(), b * gl, dbuf, r.left);
+                        addHorizon(walls[1].data(), b * gr, dbuf, r.right);
+                        if (w != 0.0f) {
+                            addHorizon(wallsWarm[0].data(), w * gl, dbuf, r.left);
+                            addHorizon(wallsWarm[1].data(), w * gr, dbuf, r.right);
+                        }
+                    }
+                    for (int i = wEnd; i < tEnd; ++i) {
+                        const Reflection& r = taps[i];
+                        addHorizon(over[0].data(), sideScale * r.leftGain, dbuf, r.left);
+                        addHorizon(over[1].data(), -sideScale * r.rightGain, dbuf, r.right);
+                    }
+                }
+            }
+            return;
+        }
 #if defined(PROTOCODUSDSP_VECTOR_LANES)
         Float4 l0 = Four(0.0f), l1 = Four(0.0f), l2 = Four(0.0f), l3 = Four(0.0f);
         Float4 r0 = Four(0.0f), r1 = Four(0.0f), r2 = Four(0.0f), r3 = Four(0.0f);
@@ -1599,7 +1709,7 @@ private:
 
     // Hot scalar state FIRST so offsets fit in small ARM64/x86 immediate displacements.
     int write = 0, untilTurn = 0, quietFor = 0, storageScale = 1;
-    int directAt = 0, glidesLeft = 0, lossStepsLeft = 0, freezeCaptureLimit = 7680;
+    int directAt = 0, directWritten = 0, glidesLeft = 0, lossStepsLeft = 0, freezeCaptureLimit = 7680;
     std::size_t activeShape = 1;
     bool shortFilled = false, longFilled = false, resting = true;
     int earlySidePreDelayLag = kEarlySidePreDelay;

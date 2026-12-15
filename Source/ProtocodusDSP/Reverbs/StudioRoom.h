@@ -131,7 +131,11 @@ public:
         double lowArr[kLines], poleArr[kLines], gainArr[kLines];
         for (int i = 0; i < kLines; ++i)
         {
-            length[i] = math::Min(NextPrime(static_cast<int>(kSpread[i] * meanFree + 0.5)), kLength - 1);
+            const double rawLen = kSpread[i] * meanFree + 0.5;
+            const int clampedLen = math::IsFinite(rawLen)
+                ? static_cast<int>(math::Clamp(rawLen, 2.0, static_cast<double>(kLength - 1)))
+                : 2;
+            length[i] = math::Min(NextPrime(clampedLen), kLength - 1);
             const double low = math::Exp2((-3.0 * length[i] / (room.reverberation * sampleRate)) * kLog2_10);
             const double r = math::Exp2((-3.0 * length[i] / (treble * sampleRate)) * kLog2_10) / low;
             // |k (1 - p) / (1 - p e^-jw)| = r k at freqRef.

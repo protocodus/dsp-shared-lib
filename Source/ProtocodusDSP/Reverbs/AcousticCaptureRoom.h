@@ -269,6 +269,7 @@ public:
         prepareWetCalibrated(hostRate, rate, conversionDelay, directionalReflections, correctedRateConversion, nullptr);
     }
     void resetWet() noexcept;
+    void clearWet() noexcept;
     float filterInput(float input) noexcept
     {
         if (!math::IsFinite(input))
@@ -301,7 +302,7 @@ private:
     using Arrival = RoomDesign::Arrival;
 
     // The converter can stop driving only once the longest path is empty.
-    int quietSamples { 0 }, longest { 1 };
+    int quietSamples { 0 }, longest { 1 }, wetWritten { 0 };
     int earlyHead { 0 }, lateDelay { 1 };
     float inputCoefficient { 1.0f }, inputState { 0.0f };
     float earlyCoefficient { 1.0f }, earlyLeft { 0.0f }, earlyRight { 0.0f };
@@ -447,6 +448,22 @@ inline void AcousticCaptureRoomCore<LongDecay>::prepareWetCalibrated(double host
 template<bool LongDecay>
 inline void AcousticCaptureRoomCore<LongDecay>::resetWet() noexcept
 {
+    heads.fill(0);
+    absorptionState.fill(0.0f);
+    earlyHead = 0;
+    diffuserHeads.fill(0);
+    inputState = 0.0f;
+    earlyLeft = earlyRight = 0.0f;
+    currentLeft = currentRight = 0.0f;
+    sideHighpassState.fill(0.0);
+    quietSamples = 0;
+    wetWritten = 0;
+    active = false;
+}
+
+template<bool LongDecay>
+inline void AcousticCaptureRoomCore<LongDecay>::clearWet() noexcept
+{
     for (std::size_t i = 0; i < lines.size(); ++i)
     {
         if constexpr (LongDecay)
@@ -454,10 +471,7 @@ inline void AcousticCaptureRoomCore<LongDecay>::resetWet() noexcept
         else
             lines[i].fill(0.0f);
     }
-    heads.fill(0);
-    absorptionState.fill(0.0f);
     early.fill(0.0f);
-    earlyHead = 0;
     for (std::size_t i = 0; i < diffusers.size(); ++i)
     {
         if constexpr (LongDecay)
@@ -465,13 +479,7 @@ inline void AcousticCaptureRoomCore<LongDecay>::resetWet() noexcept
         else
             diffusers[i].fill(0.0f);
     }
-    diffuserHeads.fill(0);
-    inputState = 0.0f;
-    earlyLeft = earlyRight = 0.0f;
-    currentLeft = currentRight = 0.0f;
-    sideHighpassState.fill(0.0);
-    quietSamples = 0;
-    active = false;
+    resetWet();
 }
 
 // The Rack compiler accepts these register shuffles even on targets without
@@ -495,12 +503,15 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
     early[static_cast<std::size_t>(earlyHead)] = input;
     if (earlyHead < 3)
         early[static_cast<std::size_t>(earlyHead + earlyCapacity)] = input;
-    const auto delayed = [this] (int delay)
+    const bool earlyFull = wetWritten >= earlyCapacity;
+    const auto delayed = [this, earlyFull] (int delay)
     {
         // The power-of-two ring maps the same signed difference without a
         // conditional wrap for each receiver interpolation tap.
         static_assert((earlyCapacity & (earlyCapacity - 1)) == 0,
                       "early reflection ring must be a power of two");
+        if (!earlyFull && delay > wetWritten)
+            return 0.0f;
         const auto index = static_cast<unsigned>(earlyHead - delay)
             & static_cast<unsigned>(earlyCapacity - 1);
         return early[static_cast<std::size_t>(index)];
@@ -510,6 +521,8 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
     if (directional)
     {
 #if (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUSDSP_SCALAR_LANES)
+        if (earlyFull)
+        {
         // Four arrivals at a time, one per lane: each lane is its arrival's
         // own scalar sum below, the same products added to zero in the same
         // order, so every value is the scalar one bit for bit. Its four taps
@@ -564,6 +577,23 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
             reflectedLeft += tapLeft[tap] * values[tap];
             reflectedRight += tapRight[tap] * values[tap + tapCount];
         }
+        }
+        else
+        {
+            const auto arrivalValue = [&delayed] (const Arrival& arrival)
+            {
+                float value = 0.0f;
+                for (std::size_t index = 0; index < arrival.weights.size(); ++index)
+                    value += arrival.weights[index]
+                        * delayed(arrival.firstDelay + static_cast<int>(index));
+                return value;
+            };
+            for (std::size_t tap = 0; tap < tapDelays.size(); ++tap)
+            {
+                reflectedLeft += tapLeft[tap] * arrivalValue(arrivalsLeft[tap]);
+                reflectedRight += tapRight[tap] * arrivalValue(arrivalsRight[tap]);
+            }
+        }
 #else
         const auto arrivalValue = [&delayed] (const Arrival& arrival)
         {
@@ -596,7 +626,8 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
     {
         auto& line = diffusers[diffuser];
         int& head = diffuserHeads[diffuser];
-        const float stored = line[static_cast<std::size_t>(head)];
+        const float stored = (wetWritten >= diffuserLengths[diffuser])
+            ? line[static_cast<std::size_t>(head)] : 0.0f;
         float written = late + RoomDesign::kDiffusion * stored;
         written = flushFinite(written, 1.0e-20f);
         line[static_cast<std::size_t>(head)] = written;
@@ -626,14 +657,25 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
     {
         __builtin_memcpy(p, &v, sizeof(v));
     };
-    const Vector stored0 = { lines[0][static_cast<std::size_t>(heads[0])],
-                             lines[1][static_cast<std::size_t>(heads[1])],
-                             lines[2][static_cast<std::size_t>(heads[2])],
-                             lines[3][static_cast<std::size_t>(heads[3])] };
-    const Vector stored1 = { lines[4][static_cast<std::size_t>(heads[4])],
-                             lines[5][static_cast<std::size_t>(heads[5])],
-                             lines[6][static_cast<std::size_t>(heads[6])],
-                             lines[7][static_cast<std::size_t>(heads[7])] };
+    const bool linesFull = wetWritten >= longest;
+    const Vector stored0 = linesFull
+        ? Vector { lines[0][static_cast<std::size_t>(heads[0])],
+                   lines[1][static_cast<std::size_t>(heads[1])],
+                   lines[2][static_cast<std::size_t>(heads[2])],
+                   lines[3][static_cast<std::size_t>(heads[3])] }
+        : Vector { wetWritten >= lengths[0] ? lines[0][static_cast<std::size_t>(heads[0])] : 0.0f,
+                   wetWritten >= lengths[1] ? lines[1][static_cast<std::size_t>(heads[1])] : 0.0f,
+                   wetWritten >= lengths[2] ? lines[2][static_cast<std::size_t>(heads[2])] : 0.0f,
+                   wetWritten >= lengths[3] ? lines[3][static_cast<std::size_t>(heads[3])] : 0.0f };
+    const Vector stored1 = linesFull
+        ? Vector { lines[4][static_cast<std::size_t>(heads[4])],
+                   lines[5][static_cast<std::size_t>(heads[5])],
+                   lines[6][static_cast<std::size_t>(heads[6])],
+                   lines[7][static_cast<std::size_t>(heads[7])] }
+        : Vector { wetWritten >= lengths[4] ? lines[4][static_cast<std::size_t>(heads[4])] : 0.0f,
+                   wetWritten >= lengths[5] ? lines[5][static_cast<std::size_t>(heads[5])] : 0.0f,
+                   wetWritten >= lengths[6] ? lines[6][static_cast<std::size_t>(heads[6])] : 0.0f,
+                   wetWritten >= lengths[7] ? lines[7][static_cast<std::size_t>(heads[7])] : 0.0f };
     silent = input == 0.0f && late == 0.0f
         && stored0[0] == 0.0f && stored0[1] == 0.0f
         && stored0[2] == 0.0f && stored0[3] == 0.0f
@@ -671,7 +713,8 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
     silent = input == 0.0f && late == 0.0f;
     for (std::size_t line = 0; line < RoomDesign::kLineCount; ++line)
     {
-        const float stored = lines[line][static_cast<std::size_t>(heads[line])];
+        const float stored = (wetWritten >= lengths[line])
+            ? lines[line][static_cast<std::size_t>(heads[line])] : 0.0f;
         silent = silent && stored == 0.0f;
         float& state = absorptionState[line];
         state = flushFinite(absorptionGain[line] * stored + absorptionPole[line] * state, 1.0e-20f);
@@ -696,6 +739,8 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
     const float outR = outputScale * (earlyRight + 0.35355339f * lateRight);
     currentLeft = math::IsFinite(outL) ? outL : 0.0f;
     currentRight = math::IsFinite(outR) ? outR : 0.0f;
+    if (wetWritten < earlyCapacity + longest)
+        ++wetWritten;
     silent = silent && earlyLeft == 0.0f && earlyRight == 0.0f;
     quietSamples = silent ? quietSamples + 1 : 0;
     // Past the longest path with nothing in or out, every state is zero.
@@ -736,6 +781,7 @@ public:
     void Prepare(double hostRate, bool directionalReflections = false,
                  bool correctedRateConversion = false) noexcept;
     void Reset() noexcept;
+    void Clear() noexcept;
     void Process(float input, float& left, float& right) noexcept;
     int Decimation() const noexcept { return decimation; }
 
@@ -756,6 +802,7 @@ private:
     float previousLeft { 0.0f }, previousRight { 0.0f };
     int converterLength { 1 };
     int converterInputHead { 0 }, converterOutputHead { 0 };
+    int converterInWritten { 0 }, converterOutWritten { 0 };
     std::array<float, converterCapacity> converterCoefficients {};
     // The room's input as doubles, written twice, converterLength apart,
     // so the newest converterLength samples are one run of memory.
@@ -829,15 +876,22 @@ inline void MultirateCaptureRoom::Reset() noexcept
     ResetConverter();
 }
 
+inline void MultirateCaptureRoom::Clear() noexcept
+{
+    clearWet();
+    converterInput.fill(0.0);
+    for (auto& pair : converterStereo)
+        pair = { 0.0, 0.0 };
+    ResetConverter();
+}
+
 inline void MultirateCaptureRoom::ResetConverter() noexcept
 {
     phase = 0;
     accumulator = 0.0f;
     previousLeft = previousRight = 0.0f;
-    converterInput.fill(0.0);
-    for (auto& pair : converterStereo)
-        pair = { 0.0, 0.0 };
     converterInputHead = converterOutputHead = 0;
+    converterInWritten = converterOutWritten = 0;
 }
 
 inline void MultirateCaptureRoom::Process(float input, float& left, float& right) noexcept
@@ -866,10 +920,13 @@ inline void MultirateCaptureRoom::Process(float input, float& left, float& right
         {
             // The newest sample first: coefficient k takes the sample k old.
             const double* samples = converterInput.data() + converterInputHead + converterLength;
+            const bool inFull = converterInWritten >= converterLength;
             // Preserve the four-way reduction and the original float
             // coefficient rounding. The float products are exact in double.
             const auto tap = [&] (int coefficient)
             {
+                if (!inFull && coefficient > converterInWritten)
+                    return 0.0;
                 return static_cast<double>(converterCoefficients[static_cast<std::size_t>(coefficient)])
                     * samples[-coefficient];
             };
@@ -892,15 +949,22 @@ inline void MultirateCaptureRoom::Process(float input, float& left, float& right
                 = converterStereo[static_cast<std::size_t>(converterOutputHead
                                                            + converterOrder + 1)]
                 = { currentLeft, currentRight };
+            if (converterOutWritten < converterOrder + 1)
+                ++converterOutWritten;
         }
         converterInputHead = converterInputHead + 1 == converterLength
             ? 0 : converterInputHead + 1;
+        if (converterInWritten < converterLength)
+            ++converterInWritten;
         const auto& coefficients = converterPhases[static_cast<std::size_t>(phase)];
         // Index the outer ring before loading the two channels. Pointer
         // arithmetic on one inner pair cannot reach an adjacent pair.
         const auto newest = static_cast<std::size_t>(converterOutputHead + converterOrder + 1);
+        const bool outFull = converterOutWritten >= converterOrder + 1;
         const auto tap = [&] (std::size_t coefficient)
         {
+            if (!outFull && static_cast<int>(coefficient) >= converterOutWritten)
+                return math::Double2::Splat(0.0);
             return math::Double2::Splat(coefficients[coefficient])
                 * math::Double2::Load(converterStereo[newest - coefficient].data());
         };

@@ -1507,9 +1507,15 @@ public:
             ? math::Clamp(sampleRate, 8000.0, 192000.0 * Capacity)
             : 48000.0;
         config_ = config;
-        config_.sizeScale = math::Clamp(config_.sizeScale, 0.25, 2.5);
-        config_.diffuserGain = math::Clamp(config_.diffuserGain, 0.0, 0.85);
-        config_.scatterDepth = math::Clamp(config_.scatterDepth, 0.0, 1.0);
+        config_.sizeScale = math::IsFinite(config_.sizeScale) ? math::Clamp(config_.sizeScale, 0.25, 2.5) : 1.0;
+        config_.diffuserGain = math::IsFinite(config_.diffuserGain) ? math::Clamp(config_.diffuserGain, 0.0, 0.85) : 0.62;
+        config_.scatterDepth = math::IsFinite(config_.scatterDepth) ? math::Clamp(config_.scatterDepth, 0.0, 1.0) : 0.35;
+        config_.rt60 = math::IsFinite(config_.rt60) ? math::Max(0.05, config_.rt60) : 1.0;
+        config_.trebleShare = math::IsFinite(config_.trebleShare) ? math::Clamp(config_.trebleShare, 0.05, 1.0) : 0.5;
+        config_.earlyCornerHz = math::IsFinite(config_.earlyCornerHz) ? math::Clamp(config_.earlyCornerHz, 0.0, 0.45 * rate_) : 0.0;
+        config_.lateCornerHz = math::IsFinite(config_.lateCornerHz) ? math::Clamp(config_.lateCornerHz, 0.0, 0.45 * rate_) : 0.0;
+        config_.earCoherenceHz = (math::IsFinite(config_.earCoherenceHz) && config_.earCoherenceHz > 0.0)
+            ? math::Min(config_.earCoherenceHz, 0.45 * rate_) : 0.0;
 
         drift_ = kDriftSeconds * rate_;
         for (int i = 0; i < kLines; ++i)
@@ -1526,23 +1532,23 @@ public:
         for (int i = 0; i < kDiffusers; ++i)
         {
             const std::size_t idx = static_cast<std::size_t>(i);
-            diffusers_[idx].length = math::Clamp(
-                math::FloorToInt(kDiffuserSeconds[idx] * config_.sizeScale * rate_),
-                1, kMaxDiffuser - 1);
+            const double rawDiff = math::Clamp(kDiffuserSeconds[idx] * config_.sizeScale * rate_,
+                                               1.0, static_cast<double>(kMaxDiffuser - 1));
+            diffusers_[idx].length = math::Clamp(math::FloorToInt(rawDiff), 1, kMaxDiffuser - 1);
         }
 
         for (int i = 0; i < kEarlyCount; ++i)
         {
             const std::size_t idx = static_cast<std::size_t>(i);
-            early_[idx].length = math::Clamp(
-                math::FloorToInt(kReflections[idx].seconds * config_.sizeScale * rate_),
-                1, kMaxEarly - 1);
+            const double rawEarly = math::Clamp(kReflections[idx].seconds * config_.sizeScale * rate_,
+                                                1.0, static_cast<double>(kMaxEarly - 1));
+            early_[idx].length = math::Clamp(math::FloorToInt(rawEarly), 1, kMaxEarly - 1);
         }
 
         widthSmoothing_ = 1.0 - math::Exp(-1.0 / (0.02 * rate_));
         widthSettleSamples_ = math::CeilToInt(0.64 * rate_);
-        earlyPole_ = math::Exp(-math::kTwoPi * math::Min(config_.earlyCornerHz, 0.45 * rate_) / rate_);
-        latePole_ = math::Exp(-math::kTwoPi * math::Min(config_.lateCornerHz, 0.45 * rate_) / rate_);
+        earlyPole_ = math::Exp(-math::kTwoPi * config_.earlyCornerHz / rate_);
+        latePole_ = math::Exp(-math::kTwoPi * config_.lateCornerHz / rate_);
 
         if (config_.earCoherenceHz > 0.0)
             coherenceFilter_.Set(config_.earCoherenceHz, rate_);
@@ -1561,8 +1567,8 @@ public:
 
     void SetDecay(double rt60, double trebleShare) noexcept
     {
-        config_.rt60 = math::Max(0.05, rt60);
-        config_.trebleShare = math::Clamp(trebleShare, 0.05, 1.0);
+        config_.rt60 = math::IsFinite(rt60) ? math::Max(0.05, rt60) : 1.0;
+        config_.trebleShare = math::IsFinite(trebleShare) ? math::Clamp(trebleShare, 0.05, 1.0) : 0.5;
         config_.useMultiAnchor = false;
         ApplyDecayCoefficients();
     }

@@ -122,9 +122,11 @@ public:
     // capacity its ring, which together bound the excursion.
     void Prepare(double fs, int baseDelay, int capacity) noexcept
     {
-        fs_ = math::Max(1.0, fs);
-        base_ = static_cast<double>(baseDelay);
-        capacity_ = static_cast<double>(capacity);
+        fs_ = (math::IsFinite(fs) && fs > 0.0) ? math::Clamp(fs, 1.0, 1.0e7) : 48000.0;
+        const int safeCap = math::Max(capacity, 16);
+        const int safeBase = math::Clamp(baseDelay, 0, safeCap - 1);
+        base_ = static_cast<double>(safeBase);
+        capacity_ = static_cast<double>(safeCap);
         interval_ = static_cast<double>(kControlInterval) / fs_;
         controlRate_ = fs_ / static_cast<double>(kControlInterval);
         wow_.Prepare(interval_, 0.5);
@@ -141,7 +143,8 @@ public:
     // The interpolator's reach sets how close to zero delay a read may come.
     void SetInterpolatorTaps(int taps) noexcept
     {
-        guard_ = static_cast<double>(taps / 2 + 1);
+        const int safeTaps = math::Clamp(taps, 2, 256);
+        guard_ = static_cast<double>(safeTaps / 2 + 1);
         maxExcursion_ = math::Max(1.0, 0.5 * (capacity_ - base_ - 2.0 * guard_));
     }
 
@@ -150,17 +153,20 @@ public:
     void Configure(const MachineSpec& m, double speedMetresPerSecond) noexcept
     {
         spec_ = m;
-        speed_ = math::Max(1.0e-3, speedMetresPerSecond);
-        reelHz_ = speed_ / (math::kTwoPi * math::Max(1.0e-3, m.reelRadiusM));
-        capstanHz_ = speed_ / (math::kPi * math::Max(1.0e-4, m.capstanDiameterM));
-        rollerHz_ = speed_ / (math::kPi * math::Max(1.0e-4, m.rollerDiameterM));
+        speed_ = (math::IsFinite(speedMetresPerSecond) && speedMetresPerSecond > 0.0)
+            ? math::Clamp(speedMetresPerSecond, 1.0e-3, 1.0e6) : 0.381;
+        reelHz_ = speed_ / (math::kTwoPi * math::Max(1.0e-3, math::IsFinite(m.reelRadiusM) ? m.reelRadiusM : 0.1));
+        capstanHz_ = speed_ / (math::kPi * math::Max(1.0e-4, math::IsFinite(m.capstanDiameterM) ? m.capstanDiameterM : 0.01));
+        rollerHz_ = speed_ / (math::kPi * math::Max(1.0e-4, math::IsFinite(m.rollerDiameterM) ? m.rollerDiameterM : 0.02));
         reel_.SetFrequency(controlRate_, reelHz_);
         capstan_.SetFrequency(controlRate_, capstanHz_);
         roller_.SetFrequency(controlRate_, rollerHz_);
 
+        const double scrapeHz = math::IsFinite(m.scrapeHz) ? m.scrapeHz : 3000.0;
+        const double scrapeQ = math::IsFinite(m.scrapeQ) ? m.scrapeQ : 1.0;
         const filters::Biquad band = filters::Design(filters::Shape::BandPass,
-                                                     math::Clamp(m.scrapeHz, 20.0, 0.45 * fs_),
-                                                     math::Max(0.3, m.scrapeQ), 0.0, fs_);
+                                                     math::Clamp(scrapeHz, 20.0, 0.45 * fs_),
+                                                     math::Max(0.3, scrapeQ), 0.0, fs_);
         scrapeFilter_.SetBoth(band);
         // A band-pass b0 (1 - z^-2) / (1 + a1 z^-1 + a2 z^-2) passes white
         // noise of variance s^2 with variance s^2 * 2 b0^2 / (1 - a2); the
@@ -169,7 +175,16 @@ public:
         scrapeUnit_ = variance > 0.0 ? 1.0 / math::Sqrt(variance) : 0.0;
     }
 
-    void SetTargets(const Settings& s) noexcept { target_ = s; }
+    void SetTargets(const Settings& s) noexcept
+    {
+        target_.depth = math::IsFinite(s.depth) ? math::Max(0.0, s.depth) : 0.0;
+        target_.wowGain = math::IsFinite(s.wowGain) ? math::Max(0.0, s.wowGain) : 1.0;
+        target_.flutterGain = math::IsFinite(s.flutterGain) ? math::Max(0.0, s.flutterGain) : 1.0;
+        target_.scrape = math::IsFinite(s.scrape) ? math::Max(0.0, s.scrape) : 0.0;
+        target_.amPeak = math::IsFinite(s.amPeak) ? math::Clamp(s.amPeak, 0.0, 1.0) : 0.0;
+        target_.azimuth = math::IsFinite(s.azimuth) ? math::Clamp(s.azimuth, -math::kHalfPi, math::kHalfPi) : 0.0;
+        target_.differential = math::IsFinite(s.differential) ? math::Clamp(s.differential, 0.0, 2.0) : 0.0;
+    }
     const Settings& Targets() const noexcept { return target_; }
 
     // Take the targets at once, with no glide: at setup, or behind a muted output.
@@ -481,7 +496,8 @@ public:
 
     void Prepare(double fs) noexcept
     {
-        fs_ = math::Max(1.0, fs);
+        fs_ = (math::IsFinite(fs) && fs > 0.0) ? math::Clamp(fs, 1.0, 1.0e7) : 48000.0;
+        Configure(age_, chew_, speed_);
         Reset(0);
     }
 
@@ -497,9 +513,10 @@ public:
 
     void Configure(double age, double chew, double speedMetresPerSecond) noexcept
     {
-        age_ = detail::Unit(age);
-        chew_ = detail::Unit(chew);
-        speed_ = math::Max(1.0e-3, speedMetresPerSecond);
+        age_ = detail::Unit(math::IsFinite(age) ? age : 0.0);
+        chew_ = detail::Unit(math::IsFinite(chew) ? chew : 0.0);
+        speed_ = (math::IsFinite(speedMetresPerSecond) && speedMetresPerSecond > 0.0)
+            ? math::Clamp(speedMetresPerSecond, 1.0e-3, 1.0e6) : 0.381;
         const double perDraw = static_cast<double>(kDrawInterval) / fs_ * (speed_ / 0.381);
         ageChance_ = AgeEventsPerSecond(age_) * perDraw;
         chewChance_ = ChewEventsPerSecond(chew_) * perDraw;
@@ -569,7 +586,10 @@ private:
 
     void Start(Event& e, double lengthMetres) noexcept
     {
-        const int samples = math::Max(8, static_cast<int>(lengthMetres / speed_ * fs_));
+        const double raw = lengthMetres / speed_ * fs_;
+        const int samples = math::IsFinite(raw)
+            ? math::Clamp(static_cast<int>(math::Clamp(raw, 8.0, 1.0e8)), 8, 100000000)
+            : 8;
         e.left = samples;
         // One turn over the event: w = (1 - cos) / 2 rises from 0 and returns to it.
         e.osc.Prepare(static_cast<double>(samples), 1.0, 0.0);
@@ -655,8 +675,9 @@ public:
 
     void Prepare(double fs) noexcept
     {
-        fs_ = math::Max(1.0, fs);
-        resyncSamples_ = math::Max(8, static_cast<int>(0.030 * fs_));
+        fs_ = (math::IsFinite(fs) && fs > 0.0) ? math::Clamp(fs, 1.0, 1.0e7) : 48000.0;
+        resyncSamples_ = math::Clamp(static_cast<int>(math::Clamp(0.030 * fs_, 8.0, 1.0e7)), 8, 10000000);
+        UpdateStepRates();
         Reset();
     }
 
@@ -681,9 +702,9 @@ public:
 
     void SetTimes(double stopSeconds, double startSeconds) noexcept
     {
-        const double cap = 2.0 * static_cast<double>(kCapacity - 64) / fs_;
-        stopStep_ = 1.0 / (math::Clamp(stopSeconds, 0.01, cap) * fs_);
-        startStep_ = 1.0 / (math::Clamp(startSeconds, 0.01, cap) * fs_);
+        stopSeconds_ = math::IsFinite(stopSeconds) ? math::Max(0.01, stopSeconds) : 0.6;
+        startSeconds_ = math::IsFinite(startSeconds) ? math::Max(0.01, startSeconds) : 0.35;
+        UpdateStepRates();
     }
 
     void SetRunning(bool run) noexcept
@@ -796,10 +817,19 @@ private:
         return math::Double2::Of(static_cast<double>(ring_[0].Tap(ago)), static_cast<double>(ring_[1].Tap(ago)));
     }
 
+    void UpdateStepRates() noexcept
+    {
+        const double cap = math::Max(0.01, 2.0 * static_cast<double>(kCapacity - 64) / fs_);
+        stopStep_ = 1.0 / (math::Clamp(stopSeconds_, 0.01, cap) * fs_);
+        startStep_ = 1.0 / (math::Clamp(startSeconds_, 0.01, cap) * fs_);
+    }
+
     double fs_ = 48000.0;
     State state_ = State::Running;
     double rate_ = 1.0;
     double lag_ = 0.0;
+    double stopSeconds_ = 0.6;
+    double startSeconds_ = 0.35;
     double stopStep_ = 1.0 / (0.6 * 48000.0);
     double startStep_ = 1.0 / (0.35 * 48000.0);
     int resyncSamples_ = 1440;
@@ -819,25 +849,33 @@ public:
 
     void Prepare(double fs, double phaseOffsetRad = 0.0, std::uint64_t seedVal = 0xA5A55A5A12345678ull) noexcept
     {
-        sampleRate = fs;
-        buffer.fill(0.0);
-        writeIdx = 0;
+        sampleRate = (math::IsFinite(fs) && fs > 0.0) ? math::Clamp(fs, 1.0, 1.0e7) : 48000.0;
+        const double safePhase = math::IsFinite(phaseOffsetRad) ? phaseOffsetRad : 0.0;
         // [estimate] Non-harmonic reel wow (0.55 Hz), pinch-roller flutter (3.80 Hz), and contact AM (6.20 Hz)
-        wowOsc.Prepare(fs, 0.55, phaseOffsetRad);
-        flutterOsc.Prepare(fs, 3.80, phaseOffsetRad * 1.7);
-        amOsc.Prepare(fs, 6.20, phaseOffsetRad * 0.9);
-        driftState = 0.0;
-        driftCoeff = math::Exp(-math::kTwoPi * 1.4 / fs);
+        wowOsc.Prepare(sampleRate, 0.55, safePhase);
+        flutterOsc.Prepare(sampleRate, 3.80, safePhase * 1.7);
+        amOsc.Prepare(sampleRate, 6.20, safePhase * 0.9);
+        driftCoeff = math::Exp(-math::kTwoPi * 1.4 / sampleRate);
         rng = math::Random(seedVal);
         // Reserve >2 ms headroom so negative wow excursion never hits zero delay.
-        baseDelaySamples = math::Ceil(0.002 * fs) + 4.0;
+        baseDelaySamples = math::Clamp(math::Ceil(0.002 * sampleRate) + 4.0,
+                                       4.0, static_cast<double>(kMaxDelaySamples - 8));
+        Reset();
     }
 
+    // Strictly O(1) audio-thread-safe reset via ring horizon tracking.
     void Reset() noexcept
     {
-        buffer.fill(0.0);
         writeIdx = 0;
+        validSamples = 0;
         driftState = 0.0;
+    }
+
+    // Setup-time full zeroing of delay buffer.
+    void Clear() noexcept
+    {
+        buffer.fill(0.0);
+        Reset();
     }
 
     int LatencySamples() const noexcept
@@ -855,10 +893,26 @@ public:
         const double frac = readPos - idxFloor;
         const std::size_t i0 = static_cast<std::size_t>(idxFloor);
 
-        const double ym1 = buffer[(i0 - 1u) & kMask];
-        const double y0  = buffer[i0 & kMask];
-        const double y1  = buffer[(i0 + 1u) & kMask];
-        const double y2  = buffer[(i0 + 2u) & kMask];
+        double ym1, y0, y1, y2;
+        if (validSamples >= kMaxDelaySamples)
+        {
+            ym1 = buffer[(i0 - 1u) & kMask];
+            y0  = buffer[i0 & kMask];
+            y1  = buffer[(i0 + 1u) & kMask];
+            y2  = buffer[(i0 + 2u) & kMask];
+        }
+        else
+        {
+            const auto tap = [&](std::size_t idx) noexcept -> double {
+                const std::size_t slot = idx & kMask;
+                const std::size_t age = (writeSlot - slot) & kMask;
+                return age < validSamples ? buffer[slot] : 0.0;
+            };
+            ym1 = tap(i0 - 1u);
+            y0  = tap(i0);
+            y1  = tap(i0 + 1u);
+            y2  = tap(i0 + 2u);
+        }
 
         const double c0 = y0;
         const double c1 = 0.5 * (y1 - ym1);
@@ -875,6 +929,8 @@ public:
         amOsc.Tick();
         const double amGain = 1.0 + (safeAm * 0.015) * amOsc.s;
         buffer[writeIdx & kMask] = safeX * amGain;
+        if (validSamples < kMaxDelaySamples)
+            ++validSamples;
 
         wowOsc.Tick();
         flutterOsc.Tick();
@@ -891,6 +947,7 @@ private:
     friend struct WowFlutterTestAccess;
     std::array<double, kMaxDelaySamples> buffer{};
     std::size_t writeIdx = 0;
+    std::size_t validSamples = 0;
     double sampleRate = 48000.0;
     double baseDelaySamples = 100.0;
     QuadratureOsc wowOsc;

@@ -201,13 +201,22 @@ public:
         Reset();
     }
 
+    // Strictly O(1) audio-thread-safe reset via lazy ring horizon tracking.
     void Reset() noexcept
+    {
+        phase_ = 0;
+        inboxClean_ = 0;
+        historyClean_.fill(false);
+    }
+
+    // Setup-time full zeroing of history and inbox buffers.
+    void Clear() noexcept
     {
         for (auto& channel : history_)
             channel.fill(0.0f);
         for (auto& channel : inbox_)
             channel.fill(0.0f);
-        phase_ = 0;
+        Reset();
     }
 
     bool Direct() const noexcept { return direct_; }
@@ -247,6 +256,14 @@ public:
             const int count = math::Min(frames, kChunk);
             const int fresh = static_cast<int>(
                 (phase_ + static_cast<std::uint64_t>(count) * kEngineRate) / rate_);
+            const int needInbox = fresh + kTaps;
+            if (inboxClean_ < needInbox)
+            {
+                const std::size_t zeroCount = static_cast<std::size_t>(needInbox - inboxClean_);
+                math::MemSet(inbox_[0].data() + inboxClean_, 0, zeroCount * sizeof(float));
+                math::MemSet(inbox_[1].data() + inboxClean_, 0, zeroCount * sizeof(float));
+                inboxClean_ = needInbox;
+            }
 
             if (in != nullptr)
             {
@@ -282,11 +299,19 @@ public:
 
             process(taken, fresher, fresh);
 
+            const int keepInbox = inboxClean_ - fresh;
             for (auto& channel : inbox_)
+                math::MemMove(channel.data(), channel.data() + fresh, static_cast<std::size_t>(keepInbox) * sizeof(float));
+            inboxClean_ = keepInbox;
+
+            for (int n = 0; n < outputs; ++n)
             {
-                const std::size_t keep = channel.size() - static_cast<std::size_t>(fresh);
-                math::MemMove(channel.data(), channel.data() + fresh, keep * sizeof(float));
-                math::MemSet(channel.data() + keep, 0, static_cast<std::size_t>(fresh) * sizeof(float));
+                const std::size_t ns = static_cast<std::size_t>(n);
+                if (!historyClean_[ns])
+                {
+                    math::MemSet(history_[ns].data(), 0, static_cast<std::size_t>(kTaps) * sizeof(float));
+                    historyClean_[ns] = true;
+                }
             }
 
             Walk(count, [&](int i, int passed, const float* a, const float* b, float mix) noexcept {
@@ -404,7 +429,8 @@ private:
         // at that rate's Nyquist.
         const double lower = math::Min(static_cast<double>(rate_), engineF);
         const double stop = math::Max(lower - 20000.0, 0.5 * lower);
-        const double corner = math::Min(passbandMaxHz, stop - 1900.0) / engineF;
+        const double safePassband = (math::IsFinite(passbandMaxHz) && passbandMaxHz > 0.0) ? passbandMaxHz : 22000.0;
+        const double corner = math::Clamp(math::Min(safePassband, stop - 1900.0) / engineF, 0.005, 0.49);
         const double denom = math::BesselI0(kBeta);
         for (int row = 0; row <= kPhases; ++row)
         {
@@ -433,6 +459,8 @@ private:
     std::uint64_t phase_ = 0;
     float phaseScale_ = 0.0f;
     float inputScale_ = 1.0f;
+    int inboxClean_ = 0;
+    std::array<bool, Outputs> historyClean_ {};
     std::array<std::array<float, kTaps + kFresh>, Outputs> history_ {};
     std::array<std::array<float, kTaps + kFresh>, 2> inbox_ {};
     std::array<float, (kPhases + 1) * kTaps> kernel_ {};
@@ -538,18 +566,26 @@ public:
         Reset();
     }
 
+    // Strictly O(1) audio-thread-safe reset via mirrored-ring horizon tracking.
     void Reset() noexcept
     {
-        history_.fill(0.0f);
         position_ = 0.0;
         ratPhase_ = 0;
         write_ = 0;
+        historyValid_ = 0;
         silentSamples_ = Taps;
+    }
+
+    // Setup-time full zeroing of history ring.
+    void Clear() noexcept
+    {
+        history_.fill(0.0f);
+        Reset();
     }
 
     void ResetHistoryOnly() noexcept
     {
-        history_.fill(0.0f);
+        historyValid_ = 0;
         silentSamples_ = Taps;
     }
 
@@ -718,17 +754,45 @@ private:
         history_[static_cast<std::size_t>(w2 + 2 * Taps)] = l;
         history_[static_cast<std::size_t>(w2 + 2 * Taps + 1)] = r;
         write_ = (write_ + 1) & (Taps - 1);
+        if (historyValid_ < Taps)
+            ++historyValid_;
     }
 
     void ConvolveRow(const float* w, float& outL, float& outR) const noexcept
     {
-        if (silentSamples_ >= Taps)
+        if (silentSamples_ >= Taps || historyValid_ <= 0)
         {
             outL = 0.0f;
             outR = 0.0f;
             return;
         }
         const float* h = history_.data() + write_ * 2;
+        if (historyValid_ < Taps)
+        {
+            const int firstValid = Taps - historyValid_;
+            math::Float4 s0 = math::Float4::Splat(0.0f);
+            math::Float4 s1 = math::Float4::Splat(0.0f);
+            math::Float4 s2 = math::Float4::Splat(0.0f);
+            math::Float4 s3 = math::Float4::Splat(0.0f);
+            auto loadPair = [&](int idx) noexcept {
+                const float l0 = (idx >= firstValid) ? h[2 * idx] : 0.0f;
+                const float r0 = (idx >= firstValid) ? h[2 * idx + 1] : 0.0f;
+                const float l1 = (idx + 1 >= firstValid) ? h[2 * idx + 2] : 0.0f;
+                const float r1 = (idx + 1 >= firstValid) ? h[2 * idx + 3] : 0.0f;
+                return math::Float4::Of(l0, r0, l1, r1);
+            };
+            for (int i = 0; i < Taps; i += 8)
+            {
+                s0 = math::MulAdd(s0, math::Float4::Of(w[i],     w[i],     w[i + 1], w[i + 1]), loadPair(i));
+                s1 = math::MulAdd(s1, math::Float4::Of(w[i + 2], w[i + 2], w[i + 3], w[i + 3]), loadPair(i + 2));
+                s2 = math::MulAdd(s2, math::Float4::Of(w[i + 4], w[i + 4], w[i + 5], w[i + 5]), loadPair(i + 4));
+                s3 = math::MulAdd(s3, math::Float4::Of(w[i + 6], w[i + 6], w[i + 7], w[i + 7]), loadPair(i + 6));
+            }
+            const math::Float4 sum = (s0 + s1) + (s2 + s3);
+            outL = sum[0] + sum[2];
+            outR = sum[1] + sum[3];
+            return;
+        }
         math::Float4 s0 = math::Float4::Splat(0.0f);
         math::Float4 s1 = math::Float4::Splat(0.0f);
         math::Float4 s2 = math::Float4::Splat(0.0f);
@@ -747,7 +811,7 @@ private:
 
     void ConvolveInterpolated(float& outL, float& outR) const noexcept
     {
-        if (silentSamples_ >= Taps)
+        if (silentSamples_ >= Taps || historyValid_ <= 0)
         {
             outL = 0.0f;
             outR = 0.0f;
@@ -759,6 +823,40 @@ private:
         const float* a = &aTable_[static_cast<std::size_t>(phase * Taps)];
         const float* d = &dTable_[static_cast<std::size_t>(phase * Taps)];
         const float* h = history_.data() + write_ * 2;
+        if (historyValid_ < Taps)
+        {
+            const int firstValid = Taps - historyValid_;
+            math::Float4 s0 = math::Float4::Splat(0.0f);
+            math::Float4 s1 = math::Float4::Splat(0.0f);
+            math::Float4 s2 = math::Float4::Splat(0.0f);
+            math::Float4 s3 = math::Float4::Splat(0.0f);
+            auto loadPair = [&](int idx) noexcept {
+                const float l0 = (idx >= firstValid) ? h[2 * idx] : 0.0f;
+                const float r0 = (idx >= firstValid) ? h[2 * idx + 1] : 0.0f;
+                const float l1 = (idx + 1 >= firstValid) ? h[2 * idx + 2] : 0.0f;
+                const float r1 = (idx + 1 >= firstValid) ? h[2 * idx + 3] : 0.0f;
+                return math::Float4::Of(l0, r0, l1, r1);
+            };
+            for (int i = 0; i < Taps; i += 8)
+            {
+                const float w0 = a[i]     + f32 * d[i];
+                const float w1 = a[i + 1] + f32 * d[i + 1];
+                const float w2 = a[i + 2] + f32 * d[i + 2];
+                const float w3 = a[i + 3] + f32 * d[i + 3];
+                const float w4 = a[i + 4] + f32 * d[i + 4];
+                const float w5 = a[i + 5] + f32 * d[i + 5];
+                const float w6 = a[i + 6] + f32 * d[i + 6];
+                const float w7 = a[i + 7] + f32 * d[i + 7];
+                s0 = math::MulAdd(s0, math::Float4::Of(w0, w0, w1, w1), loadPair(i));
+                s1 = math::MulAdd(s1, math::Float4::Of(w2, w2, w3, w3), loadPair(i + 2));
+                s2 = math::MulAdd(s2, math::Float4::Of(w4, w4, w5, w5), loadPair(i + 4));
+                s3 = math::MulAdd(s3, math::Float4::Of(w6, w6, w7, w7), loadPair(i + 6));
+            }
+            const math::Float4 sum = (s0 + s1) + (s2 + s3);
+            outL = sum[0] + sum[2];
+            outR = sum[1] + sum[3];
+            return;
+        }
         math::Float4 s0 = math::Float4::Splat(0.0f);
         math::Float4 s1 = math::Float4::Splat(0.0f);
         math::Float4 s2 = math::Float4::Splat(0.0f);
@@ -794,6 +892,7 @@ private:
     int ratNum_ = 1;
     int ratDen_ = 1;
     int write_ = 0;
+    int historyValid_ = 0;
     int silentSamples_ = Taps;
     bool passthrough_ = true;
     bool rational_ = false;

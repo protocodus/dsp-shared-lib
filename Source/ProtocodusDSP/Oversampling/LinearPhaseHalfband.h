@@ -171,18 +171,19 @@ struct KaiserHalfbandKernel
 
     void Design(double beta = 7.5) noexcept
     {
+        const double safeBeta = (math::IsFinite(beta) && beta >= 0.0) ? math::Clamp(beta, 0.0, 700.0) : 7.5;
         const double edge = static_cast<double>(2 * OddTaps);
-        const double denom = math::BesselI0(beta);
+        const double denom = math::BesselI0(safeBeta);
         double sum = 0.0;
         for (std::size_t m = 1; m <= OddTaps; ++m)
         {
             const double distance = static_cast<double>(2 * m - 1);
             const double ratio = distance / edge;
-            const double window = math::BesselI0(beta * math::Sqrt(1.0 - ratio * ratio)) / denom;
+            const double window = math::BesselI0(safeBeta * math::Sqrt(1.0 - ratio * ratio)) / denom;
             taps[m - 1] = window * ((m & 1u) ? 1.0 : -1.0) / (math::kPi * distance);
             sum += taps[m - 1];
         }
-        const double scale = 0.25 / sum;
+        const double scale = (math::IsFinite(sum) && sum != 0.0) ? (0.25 / sum) : 0.0;
         for (double& tap : taps)
             tap *= scale;
     }
@@ -904,10 +905,12 @@ public:
         symmetric_ = false;
         delayAt1x_ = false;
 
+        const double safeBeta = (math::IsFinite(beta) && beta >= 0.0) ? math::Clamp(beta, 0.0, 700.0) : 8.0;
+        const double safeCutoffRatio = math::IsFinite(cutoffRatio) ? cutoffRatio : 0.5;
         const double half = 0.5 * static_cast<double>(totalTaps_ - 1);
         const double windowRadius = 0.5 * static_cast<double>(totalTaps_);
-        const double cutoff = math::Clamp(cutoffRatio / static_cast<double>(factor_), 0.01, 0.49);
-        const double denom = math::BesselI0(beta);
+        const double cutoff = math::Clamp(safeCutoffRatio / static_cast<double>(factor_), 0.01, 0.49);
+        const double denom = math::BesselI0(safeBeta);
         double raw[kMaxStorageTaps] {};
         double sum = 0.0;
         for (int k = 0; k < totalTaps_; ++k)
@@ -915,14 +918,14 @@ public:
             const double d = static_cast<double>(k) - half;
             const double r = d / windowRadius;
             const double r2 = r * r;
-            const double window = (r2 < 1.0) ? (math::BesselI0(beta * math::Sqrt(1.0 - r2)) / denom) : 0.0;
+            const double window = (r2 < 1.0) ? (math::BesselI0(safeBeta * math::Sqrt(1.0 - r2)) / denom) : 0.0;
             const double angle = math::kTwoPi * cutoff * d;
             const double sinc = math::Abs(angle) < 1.0e-12 ? 1.0 : math::Sin(angle) / angle;
             const double tap = sinc * window;
             raw[static_cast<std::size_t>(k)] = tap;
             sum += tap;
         }
-        const double invSum = sum != 0.0 ? (1.0 / sum) : 1.0;
+        const double invSum = (math::IsFinite(sum) && sum != 0.0) ? (1.0 / sum) : 1.0;
         for (int k = 0; k < totalTaps_; ++k)
             taps_[static_cast<std::size_t>(k)] = static_cast<Scalar>(raw[static_cast<std::size_t>(k)] * invSum);
         Reset();
@@ -962,9 +965,11 @@ public:
         tapsPerPhase_ = 2 * hostDelay_;
         totalTaps_ = 2 * hostDelay_ * factor_ + 1;
 
+        const double safeBeta = (math::IsFinite(beta) && beta >= 0.0) ? math::Clamp(beta, 0.0, 700.0) : 10.0;
+        const double safeCutoffRatio = math::IsFinite(cutoffRatio) ? cutoffRatio : 0.45;
         const int middle = totalTaps_ / 2;
-        const double cutoff = math::Clamp(cutoffRatio / static_cast<double>(factor_), 0.01, 0.49);
-        const double denom = math::BesselI0(beta);
+        const double cutoff = math::Clamp(safeCutoffRatio / static_cast<double>(factor_), 0.01, 0.49);
+        const double denom = math::BesselI0(safeBeta);
         // The convolution only reads through the centre tap. Design that
         // half once, retaining the full left-to-right normalization order.
         double raw[kMaxStorageTaps / 2 + 1] {};
@@ -973,7 +978,7 @@ public:
         {
             const double d = static_cast<double>(k) - middle;
             const double r = d / middle;
-            const double window = math::BesselI0(beta * math::Sqrt(math::Max(0.0, 1.0 - r * r))) / denom;
+            const double window = math::BesselI0(safeBeta * math::Sqrt(math::Max(0.0, 1.0 - r * r))) / denom;
             const double sinc = (d == 0.0) ? (2.0 * cutoff) : (math::Sin(math::kTwoPi * cutoff * d) / (math::kPi * d));
             const double tap = sinc * window;
             raw[static_cast<std::size_t>(k)] = tap;
@@ -981,7 +986,7 @@ public:
         }
         for (int k = middle - 1; k >= 0; --k)
             sum += raw[static_cast<std::size_t>(k)];
-        const double invSum = sum != 0.0 ? (1.0 / sum) : 1.0;
+        const double invSum = (math::IsFinite(sum) && sum != 0.0) ? (1.0 / sum) : 1.0;
         for (int k = 0; k <= middle; ++k)
             taps_[static_cast<std::size_t>(k)] = static_cast<Scalar>(raw[static_cast<std::size_t>(k)] * invSum);
         Reset();

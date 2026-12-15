@@ -526,5 +526,35 @@ int main()
     CheckBbdTransferAndLine();
     CheckPackDelay16AndModDelay();
     CheckModDelayAndDcBlockerNanRecovery();
+
+    // W8: BbdLine O(1) Reset() bit-exact equivalence vs freshly constructed instance.
+    {
+        for (bool useBlep : { false, true })
+        {
+            effects::BbdLine<256> bbd;
+            effects::BbdLine<256> fresh;
+            bbd.transferSmear = effects::BbdLine<256>::kMn3009TransferSmear;
+            fresh.transferSmear = effects::BbdLine<256>::kMn3009TransferSmear;
+            bbd.bucketNoise = effects::BbdBucketNoise::Design(0.5, 0.8);
+            fresh.bucketNoise = effects::BbdBucketNoise::Design(0.5, 0.8);
+            bbd.Reset(0xCAFEBABEu);
+            fresh.Reset(0xCAFEBABEu);
+
+            // Dirty every bucket cell with hot audio before Reset().
+            for (int n = 0; n < 2048; ++n)
+                (void)bbd.Process(2.5 * std::sin(0.13 * n), 40000.0, 48000.0, 1.0e-3, useBlep);
+
+            bbd.Reset(0xCAFEBABEu);
+            for (int n = 0; n < 1024; ++n)
+            {
+                const double x = (n == 0) ? 0.9 : 0.4 * std::sin(2.0 * kPi * 700.0 * n / 48000.0);
+                const double clk = 32000.0 + 8000.0 * std::sin(0.01 * n);
+                const double yr = bbd.Process(x, clk, 48000.0, 1.0e-3, useBlep);
+                const double yf = fresh.Process(x, clk, 48000.0, 1.0e-3, useBlep);
+                CHECK(math::BitsOf(yr) == math::BitsOf(yf));
+            }
+        }
+    }
+
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Effects");
 }

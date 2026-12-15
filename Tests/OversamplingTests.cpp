@@ -2501,5 +2501,156 @@ int main()
         }
     }
 
+    // W8 & W2: O(1) Reset() bit-exactness on RateIsland / RateBridge / WindowedSincResampler
+    // and non-finite / out-of-range kernel guards on LinearPhaseHalfband / RateBridge.
+    {
+        const double dNan = std::numeric_limits<double>::quiet_NaN();
+        const double dInf = std::numeric_limits<double>::infinity();
+
+        // RateIsland<double> & RateIsland<Double2> (2x and 4x) Reset() bit-exact vs fresh.
+        for (int factor : { 2, 4 })
+        {
+            const auto kernel = oversampling::RateIsland<double>::Kernel::PrepareFactor(factor, 9.0);
+            oversampling::RateIsland<double> island;
+            oversampling::RateIsland<double> fresh;
+            island.Reset();
+            fresh.Reset();
+
+            // Dirty both rings heavily, then feed silence to enter zeroLocalOutputs_ skip, then Reset().
+            for (int n = 0; n < 256; ++n)
+                (void)island.Process(std::sin(0.2 * n), kernel, [](double x, int) noexcept { return x * 0.9; });
+            for (int n = 0; n < 512; ++n)
+                (void)island.Process(0.0, kernel, [](double x, int) noexcept { return x * 0.9; });
+
+            island.Reset();
+            for (int n = 0; n < 512; ++n)
+            {
+                const double x = (n < 16) ? 0.0 : (n == 16 ? 1.0 : 0.4 * std::sin(0.17 * n));
+                const double yr = island.Process(x, kernel, [](double s, int) noexcept { return s; });
+                const double yf = fresh.Process(x, kernel, [](double s, int) noexcept { return s; });
+                CHECK(math::BitsOf(yr) == math::BitsOf(yf));
+            }
+
+            oversampling::RateIsland<math::Double2> island2;
+            oversampling::RateIsland<math::Double2> fresh2;
+            island2.Reset();
+            fresh2.Reset();
+            for (int n = 0; n < 256; ++n)
+                (void)island2.Process(math::Double2::Of(std::sin(0.2 * n), std::cos(0.3 * n)),
+                                      kernel, [](math::Double2 x, int) noexcept { return x; });
+            island2.Reset();
+            for (int n = 0; n < 384; ++n)
+            {
+                const math::Double2 x = (n == 0)
+                    ? math::Double2::Of(1.0, -0.5)
+                    : math::Double2::Of(0.3 * std::sin(0.11 * n), 0.3 * std::cos(0.15 * n));
+                const math::Double2 yr = island2.Process(x, kernel, [](math::Double2 s, int) noexcept { return s; });
+                const math::Double2 yf = fresh2.Process(x, kernel, [](math::Double2 s, int) noexcept { return s; });
+                CHECK(math::BitsOf(yr[0]) == math::BitsOf(yf[0]));
+                CHECK(math::BitsOf(yr[1]) == math::BitsOf(yf[1]));
+            }
+        }
+
+        // RateBridge O(1) Reset() bit-exact vs fresh + NaN passbandMaxHz guard.
+        {
+            auto bridge = std::make_unique<oversampling::RateBridge<48000, 2>>();
+            auto fresh = std::make_unique<oversampling::RateBridge<48000, 2>>();
+            bridge->Prepare(44100.0, dNan);
+            bridge->Prepare(44100.0);
+            fresh->Prepare(44100.0);
+
+            std::array<float, 128> inL {}, inR {}, outAL {}, outAR {}, outBL {}, outBR {};
+            for (std::size_t i = 0; i < 128; ++i)
+            {
+                inL[i] = std::sin(0.13f * static_cast<float>(i));
+                inR[i] = std::cos(0.19f * static_cast<float>(i));
+            }
+            const float* inPtrs[2] { inL.data(), inR.data() };
+            float* outAPtrs[2] { outAL.data(), outAR.data() };
+            float* outBPtrs[2] { outBL.data(), outBR.data() };
+            auto passthrough = [](const float* const* in, float* const* out, int n) noexcept {
+                for (int i = 0; i < n; ++i)
+                {
+                    out[0][i] = in[0][i];
+                    out[1][i] = in[1][i];
+                }
+            };
+            for (int b = 0; b < 8; ++b)
+                bridge->Render(inPtrs, outAPtrs, 2, 128, passthrough);
+
+            bridge->Reset();
+            for (int b = 0; b < 4; ++b)
+            {
+                bridge->Render(inPtrs, outAPtrs, 2, 128, passthrough);
+                fresh->Render(inPtrs, outBPtrs, 2, 128, passthrough);
+                for (std::size_t i = 0; i < 128; ++i)
+                {
+                    CHECK(math::BitsOf(outAL[i]) == math::BitsOf(outBL[i]));
+                    CHECK(math::BitsOf(outAR[i]) == math::BitsOf(outBR[i]));
+                }
+            }
+        }
+
+        // WindowedSincResampler (rational + interpolated) O(1) Reset() bit-exact vs fresh.
+        for (double hostRate : { 44100.0, 44101.0 })
+        {
+            auto res = std::make_unique<oversampling::WindowedSincResampler<64, 256>>();
+            auto fresh = std::make_unique<oversampling::WindowedSincResampler<64, 256>>();
+            res->Prepare(48000.0, hostRate);
+            fresh->Prepare(48000.0, hostRate);
+
+            int tick = 0;
+            for (int n = 0; n < 512; ++n)
+            {
+                float l = 0.0f, r = 0.0f;
+                res->Process([&](double& dl, double& dr) noexcept {
+                    dl = std::sin(0.11 * tick);
+                    dr = std::cos(0.17 * tick);
+                    ++tick;
+                }, l, r);
+            }
+            res->Reset();
+            int tA = 0, tB = 0;
+            for (int n = 0; n < 256; ++n)
+            {
+                float lA = 0.0f, rA = 0.0f, lB = 0.0f, rB = 0.0f;
+                res->Process([&](double& dl, double& dr) noexcept {
+                    dl = std::sin(0.09 * tA);
+                    dr = std::cos(0.13 * tA);
+                    ++tA;
+                }, lA, rA);
+                fresh->Process([&](double& dl, double& dr) noexcept {
+                    dl = std::sin(0.09 * tB);
+                    dr = std::cos(0.13 * tB);
+                    ++tB;
+                }, lB, rB);
+                CHECK(math::BitsOf(lA) == math::BitsOf(lB));
+                CHECK(math::BitsOf(rA) == math::BitsOf(rB));
+            }
+        }
+
+        // W2: LinearPhaseHalfband KaiserHalfbandKernel & IntegerFactorDecimator non-finite/huge beta guards.
+        {
+            oversampling::KaiserHalfbandKernel<6> k;
+            for (double badBeta : { dNan, -5.0, 1000.0, dInf })
+            {
+                k.Design(badBeta);
+                for (double tap : k.taps)
+                    CHECK(std::isfinite(tap));
+            }
+            oversampling::IntegerFactorDecimator<16, 4, double, 1> dec;
+            const double in4[4] { 1.0, 0.5, 0.25, 0.0 };
+            for (double badBeta : { dNan, -5.0, 1000.0, dInf })
+            {
+                dec.Prepare(4, 16, badBeta, dNan);
+                const double y = dec.Decimate(in4);
+                CHECK(std::isfinite(y));
+                dec.PrepareSymmetric(4, 8, badBeta, dNan);
+                dec.Push(1.0);
+                CHECK(std::isfinite(dec.Output()));
+            }
+        }
+    }
+
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Oversampling");
 }

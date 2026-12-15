@@ -495,9 +495,10 @@ struct ConcertHallDesign
         ringAt = 0;
         earlyAt = 0;
         earlyDiffAt = 0;
+        const float keepSize = (sized >= 0.0f) ? sized : 0.5f;
         sized = -1.0f;
         gliding = 0;
-        SetSize(0.5f, false);
+        SetSize(keepSize, false);
     }
 
     void SetSize(float sizeIn, bool glide = true) noexcept
@@ -796,15 +797,23 @@ struct ConcertHallTankState
         float* outRight = nullptr;
     };
 
-    void Clear() noexcept
+    // Strictly O(1) audio-thread-safe reset via horizon tracking.
+    void Reset() noexcept
     {
-        ring.fill(0.0f);
         airIn.fill(0.0f);
         airState.fill(0.0f);
         loIn.fill(0.0f);
         loState.fill(0.0f);
         subIn.fill(0.0f);
         subState.fill(0.0f);
+        validFrames = 0;
+    }
+
+    // Setup-time full zeroing of all delay buffers and filter states.
+    void Clear() noexcept
+    {
+        Reset();
+        ring.fill(0.0f);
         for (auto& ch : preBuf)
             ch.fill(0.0f);
         for (auto& ch : diffBuf)
@@ -861,6 +870,7 @@ struct ConcertHallTankState
         loState = src.loState;
         subIn = src.subIn;
         subState = src.subState;
+        validFrames = src.validFrames;
 
         const int preCap = design.preMask + 1;
         for (int c = 0; c < 2; ++c)
@@ -896,8 +906,15 @@ struct ConcertHallTankState
     {
         if (frames <= 0)
             return;
+        if (frames > C::kMaxChunk)
+            frames = C::kMaxChunk;
 
         const int gliding = math::Min(frames, design.gliding);
+        const int baseValid = validFrames;
+        const bool preFull = baseValid > design.preMask;
+        const bool diffFull = baseValid > design.diffMask;
+        const bool ringFull = baseValid > design.longestRingMask;
+        const bool innerFull = baseValid > design.innerDiffMask;
         float diffFeed[2][C::kMaxChunk] {};
 
         // Stage 0: golden-ratio pre-delay + fixed 42 Hz sub-bass clarity shelf.
@@ -919,8 +936,8 @@ struct ConcertHallTankState
                 const int whole = static_cast<int>(preD);
                 const float pt = static_cast<float>(preD - static_cast<double>(whole));
                 pre[pa & preMask] = in[s];
-                const float a = pre[(pa - whole) & preMask];
-                const float b = pre[(pa - whole - 1) & preMask];
+                const float a = (preFull || baseValid + s >= whole) ? pre[(pa - whole) & preMask] : 0.0f;
+                const float b = (preFull || baseValid + s >= whole + 1) ? pre[(pa - whole - 1) & preMask] : 0.0f;
                 const float x = a + (b - a) * pt;
                 sSt = sb0 * x + sb1 * sIn - sa1 * sSt;
                 sIn = x;
@@ -930,20 +947,37 @@ struct ConcertHallTankState
             {
                 const int whole = static_cast<int>(design.preTarget);
                 const float pt = static_cast<float>(design.preTarget - static_cast<double>(whole));
-                for (int s = gliding; s < frames; ++s)
+                if (preFull)
                 {
-                    const int pa = design.preAt + s;
-                    pre[pa & preMask] = in[s];
-                    const float a = pre[(pa - whole) & preMask];
-                    const float b = pre[(pa - whole - 1) & preMask];
-                    const float x = a + (b - a) * pt;
-                    sSt = sb0 * x + sb1 * sIn - sa1 * sSt;
-                    sIn = x;
-                    diffFeed[c][s] = sSt;
+                    for (int s = gliding; s < frames; ++s)
+                    {
+                        const int pa = design.preAt + s;
+                        pre[pa & preMask] = in[s];
+                        const float a = pre[(pa - whole) & preMask];
+                        const float b = pre[(pa - whole - 1) & preMask];
+                        const float x = a + (b - a) * pt;
+                        sSt = sb0 * x + sb1 * sIn - sa1 * sSt;
+                        sIn = x;
+                        diffFeed[c][s] = sSt;
+                    }
+                }
+                else
+                {
+                    for (int s = gliding; s < frames; ++s)
+                    {
+                        const int pa = design.preAt + s;
+                        pre[pa & preMask] = in[s];
+                        const float a = (baseValid + s >= whole) ? pre[(pa - whole) & preMask] : 0.0f;
+                        const float b = (baseValid + s >= whole + 1) ? pre[(pa - whole - 1) & preMask] : 0.0f;
+                        const float x = a + (b - a) * pt;
+                        sSt = sb0 * x + sb1 * sIn - sa1 * sSt;
+                        sIn = x;
+                        diffFeed[c][s] = sSt;
+                    }
                 }
             }
-            subIn[static_cast<std::size_t>(c)] = sIn;
-            subState[static_cast<std::size_t>(c)] = sSt;
+            subIn[static_cast<std::size_t>(c)] = math::FlushTiny(sIn, 1.0e-18f);
+            subState[static_cast<std::size_t>(c)] = math::FlushTiny(sSt, 1.0e-18f);
         }
 
         // Stage 1: 4 Fibonacci allpasses per channel with golden-ratio orthogonal
@@ -963,19 +997,33 @@ struct ConcertHallTankState
                     gNow += design.diffGStep;
                     const float g = sgn * static_cast<float>(gNow);
                     const int pos = (design.diffAt + s) & dMask;
-                    const float delayed = buf[(pos - delayLen) & dMask];
+                    const float delayed = (diffFull || baseValid + s >= delayLen) ? buf[(pos - delayLen) & dMask] : 0.0f;
                     const float w = out[s] + g * delayed;
-                    buf[pos] = math::Abs(w) < 1.0e-18f ? 0.0f : w;
+                    buf[pos] = math::FlushTiny(w, 1.0e-18f);
                     out[s] = delayed - g * w;
                 }
                 const float gFixed = sgn * static_cast<float>(design.diffGTarget);
-                for (int s = gliding; s < frames; ++s)
+                if (diffFull)
                 {
-                    const int pos = (design.diffAt + s) & dMask;
-                    const float delayed = buf[(pos - delayLen) & dMask];
-                    const float w = out[s] + gFixed * delayed;
-                    buf[pos] = math::Abs(w) < 1.0e-18f ? 0.0f : w;
-                    out[s] = delayed - gFixed * w;
+                    for (int s = gliding; s < frames; ++s)
+                    {
+                        const int pos = (design.diffAt + s) & dMask;
+                        const float delayed = buf[(pos - delayLen) & dMask];
+                        const float w = out[s] + gFixed * delayed;
+                        buf[pos] = math::FlushTiny(w, 1.0e-18f);
+                        out[s] = delayed - gFixed * w;
+                    }
+                }
+                else
+                {
+                    for (int s = gliding; s < frames; ++s)
+                    {
+                        const int pos = (design.diffAt + s) & dMask;
+                        const float delayed = (baseValid + s >= delayLen) ? buf[(pos - delayLen) & dMask] : 0.0f;
+                        const float w = out[s] + gFixed * delayed;
+                        buf[pos] = math::FlushTiny(w, 1.0e-18f);
+                        out[s] = delayed - gFixed * w;
+                    }
                 }
             }
         }
@@ -1022,19 +1070,33 @@ struct ConcertHallTankState
                     gNow += design.diffGStep;
                     const float g = sgn * static_cast<float>(gNow);
                     const int pos = (design.diffAt + s) & dMask;
-                    const float delayed = buf[(pos - delayLen) & dMask];
+                    const float delayed = (diffFull || baseValid + s >= delayLen) ? buf[(pos - delayLen) & dMask] : 0.0f;
                     const float w = out[s] + g * delayed;
-                    buf[pos] = math::Abs(w) < 1.0e-18f ? 0.0f : w;
+                    buf[pos] = math::FlushTiny(w, 1.0e-18f);
                     out[s] = delayed - g * w;
                 }
                 const float gFixed = sgn * static_cast<float>(design.diffGTarget);
-                for (int s = gliding; s < frames; ++s)
+                if (diffFull)
                 {
-                    const int pos = (design.diffAt + s) & dMask;
-                    const float delayed = buf[(pos - delayLen) & dMask];
-                    const float w = out[s] + gFixed * delayed;
-                    buf[pos] = math::Abs(w) < 1.0e-18f ? 0.0f : w;
-                    out[s] = delayed - gFixed * w;
+                    for (int s = gliding; s < frames; ++s)
+                    {
+                        const int pos = (design.diffAt + s) & dMask;
+                        const float delayed = buf[(pos - delayLen) & dMask];
+                        const float w = out[s] + gFixed * delayed;
+                        buf[pos] = math::FlushTiny(w, 1.0e-18f);
+                        out[s] = delayed - gFixed * w;
+                    }
+                }
+                else
+                {
+                    for (int s = gliding; s < frames; ++s)
+                    {
+                        const int pos = (design.diffAt + s) & dMask;
+                        const float delayed = (baseValid + s >= delayLen) ? buf[(pos - delayLen) & dMask] : 0.0f;
+                        const float w = out[s] + gFixed * delayed;
+                        buf[pos] = math::FlushTiny(w, 1.0e-18f);
+                        out[s] = delayed - gFixed * w;
+                    }
                 }
             }
         }
@@ -1089,10 +1151,22 @@ struct ConcertHallTankState
                 const int whole = static_cast<int>(d);
                 const float part = d - static_cast<float>(whole);
                 const int index = design.ringAt + s - whole;
-                const float xm1 = lineRing[(index + 1) & mask];
-                const float x0 = lineRing[index & mask];
-                const float x1 = lineRing[(index - 1) & mask];
-                const float x2 = lineRing[(index - 2) & mask];
+                float xm1, x0, x1, x2;
+                if (ringFull)
+                {
+                    xm1 = lineRing[(index + 1) & mask];
+                    x0 = lineRing[index & mask];
+                    x1 = lineRing[(index - 1) & mask];
+                    x2 = lineRing[(index - 2) & mask];
+                }
+                else
+                {
+                    const int avail = baseValid + s;
+                    xm1 = (avail >= whole - 1) ? lineRing[(index + 1) & mask] : 0.0f;
+                    x0 = (avail >= whole) ? lineRing[index & mask] : 0.0f;
+                    x1 = (avail >= whole + 1) ? lineRing[(index - 1) & mask] : 0.0f;
+                    x2 = (avail >= whole + 2) ? lineRing[(index - 2) & mask] : 0.0f;
+                }
                 const float c1 = 0.5f * (x1 - xm1);
                 const float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
                 const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
@@ -1148,34 +1222,54 @@ struct ConcertHallTankState
                     const float flb1 = static_cast<float>(lb1N);
                     const float fla1 = design.loA1;
                     float* dst = back[k];
-                    const auto stepRead = [&](const float* src, int start, int count) noexcept {
-                        for (int s = 0; s < count; ++s)
+                    if (ringFull)
+                    {
+                        const auto stepRead = [&](const float* src, int start, int count) noexcept {
+                            for (int s = 0; s < count; ++s)
+                            {
+                                const float x = src[s];
+                                state = fb0 * x + fb1 * in - fa1 * state;
+                                in = x;
+                                lState = flb0 * state + flb1 * lIn - fla1 * lState;
+                                lIn = state;
+                                dst[start + s] = lState;
+                            }
+                        };
+                        const int r0 = read & mask;
+                        const int first = math::Min(frames, mask + 1 - r0);
+                        stepRead(lineRing + r0, 0, first);
+                        if (first < frames)
+                            stepRead(lineRing, first, frames - first);
+                    }
+                    else
+                    {
+                        const int delayK = design.delay[ks];
+                        for (int s = 0; s < frames; ++s)
                         {
-                            const float x = src[s];
+                            const float x = (baseValid + s >= delayK) ? lineRing[(read + s) & mask] : 0.0f;
                             state = fb0 * x + fb1 * in - fa1 * state;
                             in = x;
                             lState = flb0 * state + flb1 * lIn - fla1 * lState;
                             lIn = state;
-                            dst[start + s] = lState;
+                            dst[s] = lState;
                         }
-                    };
-                    const int r0 = read & mask;
-                    const int first = math::Min(frames, mask + 1 - r0);
-                    stepRead(lineRing + r0, 0, first);
-                    if (first < frames)
-                        stepRead(lineRing, first, frames - first);
+                    }
                 }
                 else
                 {
+                    const int delayK = design.delay[ks];
                     for (int s = gliding; s < frames; ++s)
-                        filterTarget(s, lineRing[(read + s) & mask]);
+                    {
+                        const float x = (ringFull || baseValid + s >= delayK) ? lineRing[(read + s) & mask] : 0.0f;
+                        filterTarget(s, x);
+                    }
                 }
             }
 
-            airIn[ks] = in;
-            airState[ks] = state;
-            loIn[ks] = lIn;
-            loState[ks] = lState;
+            airIn[ks] = math::FlushTiny(in, 1.0e-18f);
+            airState[ks] = math::FlushTiny(state, 1.0e-18f);
+            loIn[ks] = math::FlushTiny(lIn, 1.0e-18f);
+            loState[ks] = math::FlushTiny(lState, 1.0e-18f);
 
             if (C::HasInnerDiffuser(k))
             {
@@ -1191,19 +1285,33 @@ struct ConcertHallTankState
                     gNow += design.innerGStep;
                     const float g = sgn * static_cast<float>(gNow);
                     const int pos = (design.innerDiffAt + s) & iMask;
-                    const float delayed = buf[(pos - dLen) & iMask];
+                    const float delayed = (innerFull || baseValid + s >= dLen) ? buf[(pos - dLen) & iMask] : 0.0f;
                     const float w = bk[s] + g * delayed;
-                    buf[pos] = math::Abs(w) < 1.0e-18f ? 0.0f : w;
+                    buf[pos] = math::FlushTiny(w, 1.0e-18f);
                     bk[s] = delayed - g * w;
                 }
                 const float gFixed = sgn * static_cast<float>(design.innerGTarget);
-                for (int s = gliding; s < frames; ++s)
+                if (innerFull)
                 {
-                    const int pos = (design.innerDiffAt + s) & iMask;
-                    const float delayed = buf[(pos - dLen) & iMask];
-                    const float w = bk[s] + gFixed * delayed;
-                    buf[pos] = math::Abs(w) < 1.0e-18f ? 0.0f : w;
-                    bk[s] = delayed - gFixed * w;
+                    for (int s = gliding; s < frames; ++s)
+                    {
+                        const int pos = (design.innerDiffAt + s) & iMask;
+                        const float delayed = buf[(pos - dLen) & iMask];
+                        const float w = bk[s] + gFixed * delayed;
+                        buf[pos] = math::FlushTiny(w, 1.0e-18f);
+                        bk[s] = delayed - gFixed * w;
+                    }
+                }
+                else
+                {
+                    for (int s = gliding; s < frames; ++s)
+                    {
+                        const int pos = (design.innerDiffAt + s) & iMask;
+                        const float delayed = (baseValid + s >= dLen) ? buf[(pos - dLen) & iMask] : 0.0f;
+                        const float w = bk[s] + gFixed * delayed;
+                        buf[pos] = math::FlushTiny(w, 1.0e-18f);
+                        bk[s] = delayed - gFixed * w;
+                    }
                 }
             }
         }
@@ -1287,8 +1395,9 @@ struct ConcertHallTankState
                     for (int s = 0; s < count; ++s)
                     {
                         const int i = srcOff + s;
-                        lineRing[dstOff + s] = C::kRoomMix * bk[i]
+                        const float v = C::kRoomMix * bk[i]
                             + (feed[i] * kf + auxSpreadFeed[i] * sf) * feedScalePerSample[i];
+                        lineRing[dstOff + s] = math::FlushTiny(v, 1.0e-18f);
                     }
                 }
                 else
@@ -1296,8 +1405,9 @@ struct ConcertHallTankState
                     for (int s = 0; s < count; ++s)
                     {
                         const int i = srcOff + s;
-                        lineRing[dstOff + s] = C::kRoomMix * bk[i]
+                        const float v = C::kRoomMix * bk[i]
                             + (feed[i] * kf) * feedScalePerSample[i];
+                        lineRing[dstOff + s] = math::FlushTiny(v, 1.0e-18f);
                     }
                 }
             };
@@ -1305,9 +1415,11 @@ struct ConcertHallTankState
             if (first < frames)
                 writeSlice(0, first, frames - first);
         }
+        validFrames = math::Min(baseValid + frames, C::kLongestRing48k * MaximumRateMultiple + 8);
     }
 
     // Scalar state kept compact; large delay buffers placed last.
+    int validFrames = 0;
     std::array<float, C::kLines> airIn {}, airState {}, loIn {}, loState {};
     std::array<float, 2> subIn {}, subState {};
     std::array<std::array<float, C::kPreCapacity48k * MaximumRateMultiple>, 2> preBuf {};
@@ -1342,19 +1454,18 @@ public:
     void Prepare(double sampleRate) noexcept
     {
         design.Prepare(sampleRate, MaximumRateMultiple);
+        design.SetSize(parameters.size, false);
         Reset();
         UpdateEarlyGeometry(parameters.size, false);
     }
 
+    // Strictly O(1) audio-thread-safe reset via horizon tracking.
     void Reset() noexcept
     {
-        tank.Clear();
-        for (auto& ch : earlyHistory)
-            ch.fill(0.0f);
-        for (auto& ch : earlyDiffBuf)
-            ch.fill(0.0f);
+        tank.Reset();
         earlyShelfIn.fill(0.0f);
         earlyShelfState.fill(0.0f);
+        earlyValidFrames = 0;
         design.ResetPhase();
         design.preAt = 0;
         design.diffAt = 0;
@@ -1363,6 +1474,17 @@ public:
         design.earlyAt = 0;
         design.earlyDiffAt = 0;
         Settle();
+    }
+
+    // Setup-time full zeroing of all delay buffers and filter states.
+    void Clear() noexcept
+    {
+        tank.Clear();
+        for (auto& ch : earlyHistory)
+            ch.fill(0.0f);
+        for (auto& ch : earlyDiffBuf)
+            ch.fill(0.0f);
+        Reset();
     }
 
     void SetSize(float size, bool glide = true) noexcept
@@ -1554,6 +1676,9 @@ private:
     {
         const int eMask = design.earlyMask;
         const int edMask = design.earlyDiffMask;
+        const int baseValid = earlyValidFrames;
+        const bool earlyFull = baseValid > eMask;
+        const bool earlyDiffFull = baseValid > edMask;
         float* eh0 = earlyHistory[0].data();
         float* eh1 = earlyHistory[1].data();
 
@@ -1572,6 +1697,7 @@ private:
             }
             earlyShelfIn.fill(0.0f);
             earlyShelfState.fill(0.0f);
+            earlyValidFrames = math::Min(baseValid + frames, C::kEarlyCapacity48k * MaximumRateMultiple + 8);
             return;
         }
 
@@ -1607,6 +1733,7 @@ private:
             {
                 const int ea = design.earlyAt + s;
                 const int eda = (design.earlyDiffAt + s) & edMask;
+                const int avail = baseValid + s;
                 eh0[ea & eMask] = inL[s];
                 eh1[ea & eMask] = inR[s];
 
@@ -1632,16 +1759,16 @@ private:
                         const float at = static_cast<float>(curDelay[c][w]);
                         const int wh = static_cast<int>(at);
                         const float pt = at - static_cast<float>(wh);
-                        const float a = selfEh[(ea - wh) & eMask];
-                        const float b = selfEh[(ea - wh - 1) & eMask];
+                        const float a = (earlyFull || avail >= wh) ? selfEh[(ea - wh) & eMask] : 0.0f;
+                        const float b = (earlyFull || avail >= wh + 1) ? selfEh[(ea - wh - 1) & eMask] : 0.0f;
                         float tap = a + (b - a) * pt;
                         if (w == 2 || w == 3 || (w >= 6 && w <= 11))
                         {
                             const float cross = w >= 6 ? static_cast<float>(C::kInvPhi2) : eCross;
                             if (cross != 0.0f)
                             {
-                                const float oa = otherEh[(ea - wh) & eMask];
-                                const float ob = otherEh[(ea - wh - 1) & eMask];
+                                const float oa = (earlyFull || avail >= wh) ? otherEh[(ea - wh) & eMask] : 0.0f;
+                                const float ob = (earlyFull || avail >= wh + 1) ? otherEh[(ea - wh - 1) & eMask] : 0.0f;
                                 tap = (1.0f - cross) * tap + cross * (oa + (ob - oa) * pt);
                             }
                         }
@@ -1652,9 +1779,9 @@ private:
                         float y = eb0 * sum + eb1 * shIn0 - ea1 * shSt0;
                         shIn0 = sum;
                         shSt0 = y;
-                        const float delayed = edBuf0[(eda - edDelay0) & edMask];
+                        const float delayed = (earlyDiffFull || avail >= edDelay0) ? edBuf0[(eda - edDelay0) & edMask] : 0.0f;
                         const float wAp = y + edGN * delayed;
-                        edBuf0[eda] = math::Abs(wAp) < 1.0e-18f ? 0.0f : wAp;
+                        edBuf0[eda] = math::FlushTiny(wAp, 1.0e-18f);
                         outL[s] = delayed - edGN * wAp;
                     }
                     else
@@ -1662,9 +1789,9 @@ private:
                         float y = eb0 * sum + eb1 * shIn1 - ea1 * shSt1;
                         shIn1 = sum;
                         shSt1 = y;
-                        const float delayed = edBuf1[(eda - edDelay1) & edMask];
+                        const float delayed = (earlyDiffFull || avail >= edDelay1) ? edBuf1[(eda - edDelay1) & edMask] : 0.0f;
                         const float wAp = y - edGN * delayed;
-                        edBuf1[eda] = math::Abs(wAp) < 1.0e-18f ? 0.0f : wAp;
+                        edBuf1[eda] = math::FlushTiny(wAp, 1.0e-18f);
                         outR[s] = delayed + edGN * wAp;
                     }
                 }
@@ -1695,6 +1822,7 @@ private:
             {
                 const int ea = design.earlyAt + s;
                 const int eda = (design.earlyDiffAt + s) & edMask;
+                const int avail = baseValid + s;
                 eh0[ea & eMask] = inL[s];
                 eh1[ea & eMask] = inR[s];
 
@@ -1707,16 +1835,16 @@ private:
                             continue;
                         const int wh = wWhole[0][w];
                         const float pt = wPart[0][w];
-                        const float a = eh0[(ea - wh) & eMask];
-                        const float b = eh0[(ea - wh - 1) & eMask];
+                        const float a = (earlyFull || avail >= wh) ? eh0[(ea - wh) & eMask] : 0.0f;
+                        const float b = (earlyFull || avail >= wh + 1) ? eh0[(ea - wh - 1) & eMask] : 0.0f;
                         float tap = a + (b - a) * pt;
                         if (w == 2 || w == 3 || (w >= 6 && w <= 11))
                         {
                             const float cross = w >= 6 ? static_cast<float>(C::kInvPhi2) : eCross;
                             if (cross != 0.0f)
                             {
-                                const float oa = eh1[(ea - wh) & eMask];
-                                const float ob = eh1[(ea - wh - 1) & eMask];
+                                const float oa = (earlyFull || avail >= wh) ? eh1[(ea - wh) & eMask] : 0.0f;
+                                const float ob = (earlyFull || avail >= wh + 1) ? eh1[(ea - wh - 1) & eMask] : 0.0f;
                                 tap = (1.0f - cross) * tap + cross * (oa + (ob - oa) * pt);
                             }
                         }
@@ -1725,9 +1853,9 @@ private:
                     const float y = eb0 * sum + eb1 * shIn0 - ea1 * shSt0;
                     shIn0 = sum;
                     shSt0 = y;
-                    const float delayed = edBuf0[(eda - edDelay0) & edMask];
+                    const float delayed = (earlyDiffFull || avail >= edDelay0) ? edBuf0[(eda - edDelay0) & edMask] : 0.0f;
                     const float wAp = y + edG * delayed;
-                    edBuf0[eda] = math::Abs(wAp) < 1.0e-18f ? 0.0f : wAp;
+                    edBuf0[eda] = math::FlushTiny(wAp, 1.0e-18f);
                     outL[s] = delayed - edG * wAp;
                 }
                 {
@@ -1739,16 +1867,16 @@ private:
                             continue;
                         const int wh = wWhole[1][w];
                         const float pt = wPart[1][w];
-                        const float a = eh1[(ea - wh) & eMask];
-                        const float b = eh1[(ea - wh - 1) & eMask];
+                        const float a = (earlyFull || avail >= wh) ? eh1[(ea - wh) & eMask] : 0.0f;
+                        const float b = (earlyFull || avail >= wh + 1) ? eh1[(ea - wh - 1) & eMask] : 0.0f;
                         float tap = a + (b - a) * pt;
                         if (w == 2 || w == 3 || (w >= 6 && w <= 11))
                         {
                             const float cross = w >= 6 ? static_cast<float>(C::kInvPhi2) : eCross;
                             if (cross != 0.0f)
                             {
-                                const float oa = eh0[(ea - wh) & eMask];
-                                const float ob = eh0[(ea - wh - 1) & eMask];
+                                const float oa = (earlyFull || avail >= wh) ? eh0[(ea - wh) & eMask] : 0.0f;
+                                const float ob = (earlyFull || avail >= wh + 1) ? eh0[(ea - wh - 1) & eMask] : 0.0f;
                                 tap = (1.0f - cross) * tap + cross * (oa + (ob - oa) * pt);
                             }
                         }
@@ -1757,20 +1885,22 @@ private:
                     const float y = eb0 * sum + eb1 * shIn1 - ea1 * shSt1;
                     shIn1 = sum;
                     shSt1 = y;
-                    const float delayed = edBuf1[(eda - edDelay1) & edMask];
+                    const float delayed = (earlyDiffFull || avail >= edDelay1) ? edBuf1[(eda - edDelay1) & edMask] : 0.0f;
                     const float wAp = y - edG * delayed;
-                    edBuf1[eda] = math::Abs(wAp) < 1.0e-18f ? 0.0f : wAp;
+                    edBuf1[eda] = math::FlushTiny(wAp, 1.0e-18f);
                     outR[s] = delayed + edG * wAp;
                 }
             }
         }
 
-        earlyShelfIn[0] = shIn0;
-        earlyShelfState[0] = shSt0;
-        earlyShelfIn[1] = shIn1;
-        earlyShelfState[1] = shSt1;
+        earlyShelfIn[0] = math::FlushTiny(shIn0, 1.0e-18f);
+        earlyShelfState[0] = math::FlushTiny(shSt0, 1.0e-18f);
+        earlyShelfIn[1] = math::FlushTiny(shIn1, 1.0e-18f);
+        earlyShelfState[1] = math::FlushTiny(shSt1, 1.0e-18f);
+        earlyValidFrames = math::Min(baseValid + frames, C::kEarlyCapacity48k * MaximumRateMultiple + 8);
     }
 
+    int earlyValidFrames = 0;
     Parameters parameters {};
     ConcertHallDesign design {};
     std::array<std::array<double, C::kEarlyReflections>, 2> earlyDelay {}, earlyStep {}, earlyTarget {};

@@ -192,25 +192,24 @@ public:
     void SetGroupCeiling(std::size_t group, float ceiling) noexcept {
         if (group >= groupCount_)
             return;
-        const float clamped = math::Max(ceiling, 1.0e-6f);
+        const float clamped = math::IsFinite(ceiling) ? math::Max(ceiling, 1.0e-6f) : kCeiling;
         groups_[group].ceiling = clamped;
         groups_[group].firSkipThreshold = static_cast<float>(static_cast<double>(clamped) / detail::kTruePeakMaximumL1);
     }
 
-    // Resets a single channel's delay and detector history while preserving
-    // its link group's queued gain reduction (safe when another channel in the
-    // same bus group still has a queued peak in its look-ahead delay).
+    // Resets a single channel's delay and detector history in O(1) via horizon
+    // tracking while preserving its link group's queued gain reduction.
     void ResetChannel(std::size_t channel) noexcept {
         if (channel >= Channels)
             return;
-        delayed_[channel].fill(0.0f);
+        channelDelayValid_[channel] = 0;
+        channelFirValid_[channel] = 0;
         previous1_[channel] = 0.0;
         previous2_[channel] = 0.0;
-        firHistory_[channel].fill(0.0f);
         firHotFrames_[channel] = 0;
     }
 
-    // Resets one link group's limiter gain state and all channels assigned to it.
+    // Resets one link group's limiter gain state and all channels assigned to it in O(1).
     void ResetGroup(std::size_t group) noexcept {
         if (group >= groupCount_)
             return;
@@ -221,6 +220,7 @@ public:
         }
     }
 
+    // Strictly O(1) audio-thread-safe reset via lookahead/FIR/gain-window horizon tracking.
     void Reset() noexcept {
         averaged_ = envelope_ = 0.0f;
         from_ = to_ = 1.0f;
@@ -231,6 +231,17 @@ public:
             ResetGroupState(groups_[g]);
         frame_ = 0;
         delayIndex_ = windowIndex_ = firWrite_ = 0;
+    }
+
+    // Setup-time full zeroing of all lookahead, FIR, and gain-window rings.
+    void Clear() noexcept {
+        for (std::size_t ch = 0; ch < Channels; ++ch) {
+            delayed_[ch].fill(0.0f);
+            firHistory_[ch].fill(0.0f);
+        }
+        for (std::size_t g = 0; g < Channels; ++g)
+            groups_[g].gains.fill(1.0f);
+        Reset();
     }
 
     [[nodiscard]] int DelaySamples() const noexcept { return delay_; }
@@ -254,15 +265,16 @@ private:
         double sum = 2.0;
         int reduced = 0;
         int holdRemaining = 0;
+        int validGains = 0;
     };
 
     void ResetGroupState(LimiterGroup& group) noexcept {
-        group.gains.fill(1.0f);
         group.held.Reset();
         group.reduction = 0.0f;
         group.sum = static_cast<double>(gainWindow_);
         group.reduced = 0;
         group.holdRemaining = 0;
+        group.validGains = 0;
     }
 
     void Compress(std::array<float, Channels>& frame) noexcept {
@@ -331,8 +343,11 @@ private:
         const float gain = 1.0f - group.reduction;
 
         // The window's mean, exactly 1 while every gain in it is.
-        const float leaving = group.gains[static_cast<std::size_t>(windowIndex_)];
+        const float leaving = (group.validGains >= gainWindow_)
+            ? group.gains[static_cast<std::size_t>(windowIndex_)] : 1.0f;
         group.gains[static_cast<std::size_t>(windowIndex_)] = gain;
+        if (group.validGains < gainWindow_)
+            ++group.validGains;
         group.reduced += (gain < 1.0f ? 1 : 0) - (leaving < 1.0f ? 1 : 0);
         group.sum += static_cast<double>(gain) - static_cast<double>(leaving);
         if (group.reduced == 0)
@@ -381,14 +396,17 @@ private:
                 const std::size_t g = channelGroup_[ch];
                 auto& history = firHistory_[ch];
                 history[write] = history[write + detail::kTruePeakTaps] = sampleF;
+                if (channelFirValid_[ch] < detail::kTruePeakTaps)
+                    ++channelFirValid_[ch];
                 if (math::Abs(sampleF) > groups_[g].firSkipThreshold)
                     firHotFrames_[ch] = detail::kTruePeakTaps;
                 if (firHotFrames_[ch] > 0) {
                     --firHotFrames_[ch];
                     const float* samples = history.data() + write + 1;
+                    const int firstTap = detail::kTruePeakTaps - channelFirValid_[ch];
                     for (const auto& phase : detail::kTruePeakPhases) {
                         float sum = 0.0f;
-                        for (int tap = 0; tap < detail::kTruePeakTaps; ++tap)
+                        for (int tap = firstTap; tap < detail::kTruePeakTaps; ++tap)
                             sum += phase[tap] * samples[tap];
                         if (math::IsFinite(sum))
                             chPeak = math::Max(math::Abs(static_cast<double>(sum)), chPeak);
@@ -418,9 +436,12 @@ private:
         windowIndex_ = windowIndex_ + 1 == gainWindow_ ? 0 : windowIndex_ + 1;
 
         for (std::size_t channel = 0; channel < Channels; ++channel) {
-            const float out = delayed_[channel][static_cast<std::size_t>(delayIndex_)];
+            const float out = (channelDelayValid_[channel] >= delay_)
+                ? delayed_[channel][static_cast<std::size_t>(delayIndex_)] : 0.0f;
             delayed_[channel][static_cast<std::size_t>(delayIndex_)] =
                 math::IsFinite(frame[channel]) ? frame[channel] : 0.0f;
+            if (channelDelayValid_[channel] < delay_)
+                ++channelDelayValid_[channel];
             const std::size_t g = channelGroup_[channel];
             const float applied = groupApplied[g];
             const float groupCeiling = groups_[g].ceiling;
@@ -442,6 +463,8 @@ private:
     std::array<double, Channels> previous1_ {}, previous2_ {};
     std::array<std::array<float, detail::kTruePeakTaps * 2>, Channels> firHistory_ {};
     std::array<int, Channels> firHotFrames_ {};
+    std::array<int, Channels> channelDelayValid_ {};
+    std::array<int, Channels> channelFirValid_ {};
     std::array<LimiterGroup, Channels> groups_ {};
     std::array<std::size_t, Channels> channelGroup_ {};
     std::size_t groupCount_ = 1;

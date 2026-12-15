@@ -106,7 +106,7 @@ struct RateIslandKernel
 
         k.taps = DelaySamples * k.factor + 1;
         const int centre = (k.taps - 1) / 2;
-        const double safeBeta = math::Max(0.0, math::IsFinite(beta) ? beta : kDefaultBeta);
+        const double safeBeta = math::IsFinite(beta) ? math::Clamp(beta, 0.0, 700.0) : kDefaultBeta;
         const double denominator = math::BesselI0(safeBeta);
 
         std::array<double, static_cast<std::size_t>(kMaxTaps)> h {};
@@ -248,13 +248,22 @@ public:
     static constexpr int kInputRingSize = detail::NextPowerOfTwoAtLeast(DelaySamples + 2);
     static constexpr int kOutputRingSize = detail::NextPowerOfTwoAtLeast(DelaySamples * MaxFactor + 2);
 
+    // Strictly O(1) audio-thread-safe reset via mirrored-ring horizon tracking.
     void Reset() noexcept
+    {
+        inputWrite_ = 0;
+        outputWrite_ = 0;
+        inputsWritten_ = 0;
+        outputsValid_ = 0;
+        zeroLocalOutputs_ = kOutputRingSize;
+    }
+
+    // Setup-time full zeroing of input and output rings.
+    void Clear() noexcept
     {
         inputs_.fill(Sample {});
         outputs_.fill(Sample {});
-        inputWrite_ = 0;
-        outputWrite_ = 0;
-        zeroLocalOutputs_ = kOutputRingSize;
+        Reset();
     }
 
     // Roundtrip latency in parent-rate samples (0 when factor == 1, else DelaySamples).
@@ -273,15 +282,27 @@ public:
 
         inputs_[static_cast<std::size_t>(inputWrite_)] = input;
         inputs_[static_cast<std::size_t>(inputWrite_ + kInputRingSize)] = input;
+        if (inputsWritten_ < kInputRingSize)
+            ++inputsWritten_;
 
         const Sample* const recent = inputs_.data() + inputWrite_ + kInputRingSize;
         std::array<Sample, static_cast<std::size_t>(kMaxFactor)> reconstructed {};
-        reconstructed[0] = recent[-kHalfDelay];
+        reconstructed[0] = (inputsWritten_ > kHalfDelay) ? recent[-kHalfDelay] : Sample {};
 
-        if (k.factor == 4)
-            ReconstructPhases<3>(recent, k, reconstructed);
+        if (inputsWritten_ >= kDelaySamples)
+        {
+            if (k.factor == 4)
+                ReconstructPhases<3>(recent, k, reconstructed);
+            else
+                ReconstructPhases<1>(recent, k, reconstructed);
+        }
         else
-            ReconstructPhases<1>(recent, k, reconstructed);
+        {
+            if (k.factor == 4)
+                ReconstructPhasesHorizon<3>(recent, k, inputsWritten_, reconstructed);
+            else
+                ReconstructPhasesHorizon<1>(recent, k, inputsWritten_, reconstructed);
+        }
 
         Sample result {};
         for (int phase = 0; phase < k.factor; ++phase)
@@ -294,6 +315,12 @@ public:
                     outputs_[static_cast<std::size_t>(outputWrite_)] = Sample {};
                     outputs_[static_cast<std::size_t>(outputWrite_ + kOutputRingSize)] = Sample {};
                     ++zeroLocalOutputs_;
+                    if (outputsValid_ < kOutputRingSize)
+                        ++outputsValid_;
+                }
+                else
+                {
+                    outputsValid_ = 0;
                 }
             }
             else
@@ -301,14 +328,18 @@ public:
                 outputs_[static_cast<std::size_t>(outputWrite_)] = produced;
                 outputs_[static_cast<std::size_t>(outputWrite_ + kOutputRingSize)] = produced;
                 zeroLocalOutputs_ = 0;
+                if (outputsValid_ < kOutputRingSize)
+                    ++outputsValid_;
             }
 
             if (phase == 0)
             {
                 if (zeroLocalOutputs_ >= k.taps)
                     result = Sample {};
-                else
+                else if (outputsValid_ >= k.taps)
                     result = DecimateAt(outputs_.data() + outputWrite_ + kOutputRingSize, k);
+                else
+                    result = DecimateAtHorizon(outputs_.data() + outputWrite_ + kOutputRingSize, k, outputsValid_);
             }
             outputWrite_ = (outputWrite_ + 1) & (kOutputRingSize - 1);
         }
@@ -393,10 +424,69 @@ private:
              + ((partial[0] + partial[1]) + (partial[2] + partial[3]));
     }
 
+    template <int Phases>
+    static void ReconstructPhasesHorizon(const Sample* recent,
+                                         const Kernel& k,
+                                         int validCount,
+                                         std::array<Sample, static_cast<std::size_t>(kMaxFactor)>& out) noexcept
+    {
+        std::array<std::array<Sample, 4>, static_cast<std::size_t>(Phases)> partial {};
+        for (int tap = 0; tap < kDelaySamples; tap += 4)
+        {
+            for (int lane = 0; lane < 4; ++lane)
+            {
+                const int age = tap + lane;
+                const Sample s = (age < validCount) ? recent[-age] : Sample {};
+                const std::size_t t = static_cast<std::size_t>(age);
+                for (int p = 0; p < Phases; ++p)
+                {
+                    partial[static_cast<std::size_t>(p)][static_cast<std::size_t>(lane)] =
+                        MulAcc(partial[static_cast<std::size_t>(p)][static_cast<std::size_t>(lane)],
+                               k.interpolation[static_cast<std::size_t>(p + 1)][t], s);
+                }
+            }
+        }
+        for (int p = 0; p < Phases; ++p)
+        {
+            const auto& sum = partial[static_cast<std::size_t>(p)];
+            out[static_cast<std::size_t>(p + 1)] = (sum[0] + sum[1]) + (sum[2] + sum[3]);
+        }
+    }
+
+    static Sample DecimateAtHorizon(const Sample* recentOutput, const Kernel& k, int validCount) noexcept
+    {
+        const int centre = (k.taps - 1) / 2;
+        std::array<Sample, 4> partial {};
+        int index = 0;
+        for (; index + 4 <= k.pairCount; index += 4)
+        {
+            for (int lane = 0; lane < 4; ++lane)
+            {
+                const auto& pair = k.pairs[static_cast<std::size_t>(index + lane)];
+                const Sample a = (pair.tap < validCount) ? recentOutput[-pair.tap] : Sample {};
+                const Sample b = (pair.opposite < validCount) ? recentOutput[-pair.opposite] : Sample {};
+                partial[static_cast<std::size_t>(lane)] =
+                    MulAcc(partial[static_cast<std::size_t>(lane)], pair.weight, a + b);
+            }
+        }
+        for (; index < k.pairCount; ++index)
+        {
+            const auto& pair = k.pairs[static_cast<std::size_t>(index)];
+            const Sample a = (pair.tap < validCount) ? recentOutput[-pair.tap] : Sample {};
+            const Sample b = (pair.opposite < validCount) ? recentOutput[-pair.opposite] : Sample {};
+            partial[0] = MulAcc(partial[0], pair.weight, a + b);
+        }
+        const Sample c = (centre < validCount) ? recentOutput[-centre] : Sample {};
+        return Scale(k.decimation[static_cast<std::size_t>(centre)], c)
+             + ((partial[0] + partial[1]) + (partial[2] + partial[3]));
+    }
+
     std::array<Sample, static_cast<std::size_t>(2 * kInputRingSize)> inputs_ {};
     std::array<Sample, static_cast<std::size_t>(2 * kOutputRingSize)> outputs_ {};
     int inputWrite_ = 0;
     int outputWrite_ = 0;
+    int inputsWritten_ = 0;
+    int outputsValid_ = 0;
     int zeroLocalOutputs_ = kOutputRingSize;
 };
 

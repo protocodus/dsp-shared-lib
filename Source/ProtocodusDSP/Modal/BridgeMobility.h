@@ -214,6 +214,7 @@ struct BridgeMobility
     float mainIntegratedForce = 0.0f, mainIntegratedMoment = 0.0f;
     float bodyIntegratedForce = 0.0f, bodyIntegratedMoment = 0.0f;
     bool silent = true;
+    bool pendingModeReset_ = false;
     std::array<BridgeMode, Capacity> modes {};
 
     // Call once after setting the modes, leaving empty slots zeroed. An
@@ -238,14 +239,27 @@ struct BridgeMobility
         {
             pastHeave = pastRock = 0.0f;
             silent = true;
+            pendingModeReset_ = false;
         }
     }
 
+    // Strictly O(1) audio-thread-safe reset: defers per-mode state zeroing
+    // until the next active excitation (bit-exact vs fresh / Clear()).
     void Reset() noexcept
     {
         ClearOutput();
         pastHeave = pastRock = 0.0f;
         silent = true;
+        pendingModeReset_ = true;
+    }
+
+    // Setup-time full zeroing of every mode's history.
+    void Clear() noexcept
+    {
+        ClearOutput();
+        pastHeave = pastRock = 0.0f;
+        silent = true;
+        pendingModeReset_ = false;
         for (auto& m : modes)
             m.Reset();
     }
@@ -272,7 +286,7 @@ struct BridgeMobility
         if (!(math::Abs(determinant) > 1.0e-12f) || !math::IsFinite(determinant)
             || !math::IsFinite(b0) || !math::IsFinite(b1))
         {
-            Reset();
+            FaultReset();
             return;
         }
         displacement = (r0 * m11 - r1 * m01) / determinant;
@@ -282,7 +296,7 @@ struct BridgeMobility
         if (!math::IsFinite(displacement) || !math::IsFinite(rotation)
             || !math::IsFinite(force) || !math::IsFinite(moment))
         {
-            Reset();
+            FaultReset();
             return;
         }
         mainIntegratedForce = bodyIntegratedForce = force;
@@ -316,6 +330,14 @@ private:
         bodyIntegratedForce = bodyIntegratedMoment = 0.0f;
     }
 
+    void FaultReset() noexcept
+    {
+        for (int i = 0; i < activeModeCount; ++i)
+            modes[activeModes[static_cast<std::size_t>(i)]].Reset();
+        Reset();
+        pendingModeReset_ = false;
+    }
+
     void AdvanceModes(float force, float moment) noexcept
     {
         if (silent && force == 0.0f && moment == 0.0f)
@@ -324,11 +346,15 @@ private:
             return;
         }
         silent = false;
+        const bool resetNow = pendingModeReset_;
+        pendingModeReset_ = false;
         const auto drive = math::Double2::Of(force, moment);
         double h = 0.0, r = 0.0;
         for (int i = 0; i < activeModeCount; ++i)
         {
             auto& m = modes[activeModes[static_cast<std::size_t>(i)]];
+            if (resetNow)
+                m.Reset();
             const auto state = m.Advance(drive);
             h += m.residueHeave * state[0];
             if (m.rocking)
@@ -341,7 +367,7 @@ private:
         pastRock = static_cast<float>(r);
         if (!math::IsFinite(pastHeave) || !math::IsFinite(pastRock))
         {
-            Reset();
+            FaultReset();
             return;
         }
         if (pastHeave == 0.0f && pastRock == 0.0f && force == 0.0f && moment == 0.0f)

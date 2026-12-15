@@ -179,17 +179,18 @@ public:
     double insertionGain = 1.0;        // output-stage insertion gain before noise sum
     BbdBucketNoise::Coefficients bucketNoise {};
 
+    // Strictly O(1) audio-thread-safe reset via bucket-ring horizon tracking
+    // (bit-exact vs freshly constructed/cleared instance; zero array fills).
     void Reset(std::uint32_t seed = 0x12345678u) noexcept
     {
-        cells_.fill(0.0);
         writeIndex_ = 0;
+        cellsWritten_ = 0;
         clockPhase_ = 0.0;
         transferState_ = 0.0;
         held_ = 0.0;
         previousInput_ = 0.0;
         previousInput2_ = 0.0;
         previousInput3_ = 0.0;
-        pastBlepEvents_.fill({});
         pastBlepEventCount_ = 0;
         const std::uint32_t s = seed != 0u ? seed : 1u;
         noiseState_ = math::Mix32(s ^ 0xA5A55A5Au);
@@ -199,6 +200,14 @@ public:
         previousTransferNoise_ = 0.0;
     }
 
+    // Setup-time full zeroing of bucket ring and BLEP history.
+    void Clear(std::uint32_t seed = 0x12345678u) noexcept
+    {
+        cells_.fill(0.0);
+        pastBlepEvents_.fill({});
+        Reset(seed);
+    }
+
     // Retain physical bucket charges, clock phase, CTI state, and noise state
     // across a host sample-rate change; clear grid-dependent BLEP and input histories.
     void Retime() noexcept
@@ -206,7 +215,6 @@ public:
         previousInput_ = 0.0;
         previousInput2_ = 0.0;
         previousInput3_ = 0.0;
-        pastBlepEvents_.fill({});
         pastBlepEventCount_ = 0;
     }
 
@@ -255,13 +263,15 @@ public:
                 writeIndex_ = (writeIndex_ + 1 < kCellPairs) ? (writeIndex_ + 1) : 0;
                 const double written = transfer(atEdge);
                 cells_[static_cast<std::size_t>(writeIndex_)] = math::IsFinite(written) ? written : 0.0;
+                if (cellsWritten_ < kCellPairs)
+                    ++cellsWritten_;
                 continue;
             }
 
             // Slot about to be overwritten on the next integer input edge emerges now,
             // placing input n at output phase n + (kCellPairs - 0.5).
             const int readIndex = (writeIndex_ + 1 < kCellPairs) ? (writeIndex_ + 1) : 0;
-            const double emerging = cells_[static_cast<std::size_t>(readIndex)];
+            const double emerging = ReadCell(readIndex);
             const double heldBefore = held_;
 
             // Clock-tracking aggregate CTI pole (one update per BBD shift period).
@@ -376,7 +386,7 @@ private:
         {
             futureIndex = (futureIndex + 1 < kCellPairs) ? (futureIndex + 1) : 0;
             const double before = predHeld;
-            predTransfer += smear * (cells_[static_cast<std::size_t>(futureIndex)] - predTransfer);
+            predTransfer += smear * (ReadCell(futureIndex) - predTransfer);
             double draw = 0.0;
             if (noiseAmplitude != 0.0)
             {
@@ -394,8 +404,16 @@ private:
         return correction;
     }
 
+    double ReadCell(int idx) const noexcept
+    {
+        if (cellsWritten_ >= kCellPairs || (idx >= 1 && idx <= cellsWritten_))
+            return cells_[static_cast<std::size_t>(idx)];
+        return 0.0;
+    }
+
     std::array<double, static_cast<std::size_t>(kCellPairs)> cells_ {};
     int writeIndex_ = 0;
+    int cellsWritten_ = 0;
     double clockPhase_ = 0.0;
     double transferState_ = 0.0;
     double held_ = 0.0;
