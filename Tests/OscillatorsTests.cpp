@@ -810,6 +810,30 @@ void ContactGesturesChecks()
                     peaks[p] = std::max(peaks[p], trace[k]);
                 CHECK(peaks[p] > 0.05f);
             }
+
+            // Rebound + equalPulses: secondGain must be scaled by primaryGain (1 / (1 + extraContacts)).
+            constexpr ContactGestureProfile kReboundOne {
+                0.002f, 1000.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.5f, false, 0, 0.0f, 0.0f, 0.098f, 1.0f, true
+            };
+            constexpr ContactGestureProfile kReboundFour {
+                0.002f, 1000.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.5f, false, 3, 0.0f, 0.0f, 0.098f, 1.0f, true
+            };
+            ContactGestures<8> gReb1, gReb4;
+            CHECK(gReb1.Trigger(kReboundOne, 1.0f, 0, 48000.0));
+            CHECK(gReb4.Trigger(kReboundFour, 1.0f, 0, 48000.0));
+            float rebPeak1 = 0.0f, rebPeak4 = 0.0f;
+            for (int n = 0; (gReb1.Active() || gReb4.Active()) && n < 2000; ++n)
+            {
+                const float f1 = gReb1.Active() ? gReb1.Render().force : 0.0f;
+                const float f4 = gReb4.Active() ? gReb4.Render().force : 0.0f;
+                if (n >= 130)
+                {
+                    rebPeak1 = std::max(rebPeak1, f1);
+                    rebPeak4 = std::max(rebPeak4, f4);
+                }
+            }
+            CHECK(rebPeak1 > 0.25f && rebPeak4 > 0.05f);
+            CHECK(rebPeak4 < 0.45f * rebPeak1);
         }
 
         // O(1) Clear() & Reset() equivalence and post-Clear() re-trigger safety.

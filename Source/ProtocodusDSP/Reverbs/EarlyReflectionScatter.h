@@ -22,6 +22,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 
 namespace protocodus::dsp::reverbs {
 
@@ -36,16 +37,17 @@ public:
         0.00045, 0.0014137, 0.0044413, 0.0139529};
 
     static constexpr double kMaxBaseTotalSeconds = 0.021;    // [estimate] > sum(kBaseSeconds) (~0.02026 s)
-    static constexpr double kDefaultMeanDelaySeconds = 0.0202579; // [reported] sum(kBaseSeconds)
-    static constexpr double kMaxMeanDelaySeconds = 10.0;     // [estimate] upper budget cap preventing int overflow
+    static constexpr double kDefaultMeanDelaySeconds =       // [estimate] derived sum of kBaseSeconds
+        kBaseSeconds[0] + kBaseSeconds[1] + kBaseSeconds[2] + kBaseSeconds[3];
+    static constexpr double kMaxMeanDelaySeconds = 1.0;      // [estimate] upper budget cap preventing int overflow
     static constexpr float kDefaultGain = 0.55f;             // [estimate] Maremba default allpass diffusion gain
-    // [estimate] Maremba RoomCapture descending per-stage allpass gains.
-    static constexpr std::array<float, kStages> kDefaultDescendingGains{
-        0.7071067811865475f, 0.7071067811865475f, 0.5f, 0.3535533905932738f};
     static constexpr double kMinSampleRate = 1.0;            // [estimate] positive lower bound for delay sizing
     static constexpr double kMaxSampleRate = 1536000.0;      // [estimate] 32x 48 kHz upper bound preventing int overflow
     static constexpr double kMinScale = 0.1;                 // [estimate] matches SetScale lower bound
     static constexpr double kMaxScale = 1000.0;              // [estimate] upper bound preventing float-cast-overflow
+
+    static_assert(kMaxMeanDelaySeconds * kMaxScale * kMaxSampleRate < 2.0e9,
+                  "Max stage delay samples must fit within signed 32-bit int");
 
     // Compute 4 unequal pi-ratio stage delays (1/pi^3 : 1/pi^2 : 1/pi : 1)
     // normalized so their sum equals `meanDelaySeconds`.
@@ -87,7 +89,7 @@ public:
         return total;
     }
 
-    // Minimum float buffer size required for Prepare(sampleRate, meanDelaySeconds, gains, maxScale).
+    // Minimum float buffer size required for PrepareForBudget(sampleRate, meanDelaySeconds, gains, maxScale).
     static std::size_t RequiredSamplesForBudget(double sampleRate,
                                                 double meanDelaySeconds,
                                                 double maxScale = 1.0) noexcept
@@ -135,11 +137,11 @@ public:
     }
 
     // Setup overload accepting a per-wall meanDelaySeconds budget and per-stage
-    // allpass gains (clamped to [-0.95, 0.95], NaN -> 0).
-    void Prepare(double sampleRate,
-                 double meanDelaySeconds,
-                 const std::array<float, kStages>& gains,
-                 double maxScale = 1.0) noexcept
+    // allpass gains (clamped to [-0.95, 0.95], NaN -> 0; nullptr gains -> kDefaultGain).
+    void PrepareForBudget(double sampleRate,
+                          double meanDelaySeconds,
+                          const std::array<float, kStages>& gains,
+                          double maxScale = 1.0) noexcept
     {
         sampleRate_ = (math::IsFinite(sampleRate) && sampleRate > 0.0)
             ? math::Clamp(sampleRate, kMinSampleRate, kMaxSampleRate)
@@ -165,22 +167,26 @@ public:
         Reset();
     }
 
-    void Prepare(double sampleRate,
-                 double meanDelaySeconds,
-                 const float* gains,
-                 double maxScale = 1.0) noexcept
+    void PrepareForBudget(double sampleRate,
+                          double meanDelaySeconds,
+                          const float* gains,
+                          double maxScale = 1.0) noexcept
     {
-        std::array<float, kStages> arr{};
+        std::array<float, kStages> arr;
+        arr.fill(kDefaultGain);
         if (gains != nullptr)
         {
             for (int i = 0; i < kStages; ++i)
                 arr[static_cast<std::size_t>(i)] = gains[i];
         }
-        Prepare(sampleRate, meanDelaySeconds, arr, maxScale);
+        PrepareForBudget(sampleRate, meanDelaySeconds, arr, maxScale);
     }
 
     // Reconfigure sample rate, per-wall delay budget, and/or per-stage gains
-    // within capacities already established by Prepare(). Safe before Prepare()
+    // within capacities already established by Prepare()/PrepareForBudget().
+    // Each stage length is clipped to its allocated capacity (`capacities_[i]`)
+    // if the new budget/rate exceeds what was prepared, and Reset() is called
+    // so stale samples beyond prior lengths are never read. Safe before Prepare()
     // and O(1) audio-thread-safe (resets validity horizons without scanning memory).
     void Configure(double sampleRate, double meanDelaySeconds) noexcept
     {
@@ -229,7 +235,7 @@ public:
     {
         if (gains == nullptr)
         {
-            gains_.fill(0.0f);
+            gains_.fill(kDefaultGain);
             return;
         }
         for (int i = 0; i < kStages; ++i)
@@ -239,9 +245,10 @@ public:
         }
     }
 
-    // Update delay-time scale without reallocating (clamped to [0.1, maxScale_]).
-    // Changing delay lengths resets the per-stage validity horizon in O(1) so
-    // uninitialized slots beyond the previous length are never read.
+    // Update delay-time scale without reallocating (clamped to [0.1, maxScale_],
+    // clipped to capacities_). Whenever any stage length changes, that stage's
+    // write pointer and validity horizon (`write_[i]`, `filled_[i]`) are reset
+    // to 0 in O(1) so uninitialized slots beyond the previous length are never read.
     void SetScale(double scale) noexcept
     {
         const double hi = math::Max(kMinScale, maxScale_);
@@ -315,11 +322,11 @@ public:
     {
         return (stage >= 0 && stage < kStages) ? baseSeconds_[static_cast<std::size_t>(stage)] : 0.0;
     }
-    int MeanGroupDelaySamples() const noexcept
+    std::int64_t MeanGroupDelaySamples() const noexcept
     {
-        int n = 0;
+        std::int64_t n = 0;
         for (int d : lengths_)
-            n += d;
+            n += static_cast<std::int64_t>(d);
         return n;
     }
 

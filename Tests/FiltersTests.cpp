@@ -8779,6 +8779,25 @@ int main()
             CHECK(cpZeroNan.a1[0] == 0.0 && cpZeroNan.a1[1] == 0.0);
             CHECK(std::isfinite(cpZeroNan.damping[0]) && std::isfinite(cpZeroNan.damping[1]));
 
+            // Nominal and sub-1e-6*fs accuracy against std::tan(pi * fc / fs).
+            for (const double fc : { 0.01, 1000.0, 12000.0 })
+            {
+                const double testFs = (fc < 1.0) ? 192000.0 : fs;
+                const double gRef = std::tan(kPi * fc / testFs);
+                const auto cdRef = filters::TptSvfCoefficients<double>::FromPrewarped(gRef, damp);
+                const auto cdGot = filters::TptSvfCoefficients<double>::FromFrequency(fc, damp, testFs);
+                CHECK(std::fabs(cdGot.a1 - cdRef.a1) < 1.0e-15);
+                CHECK(std::fabs(cdGot.a2 - cdRef.a2) < 1.0e-15);
+                CHECK(std::fabs(cdGot.a3 - cdRef.a3) < 1.0e-15);
+
+                const auto cfRef = filters::TptSvfCoefficients<float>::FromPrewarped(
+                    static_cast<float>(gRef), static_cast<float>(damp));
+                const auto cfGot = filters::TptSvfCoefficients<float>::FromFrequency(fc, damp, testFs);
+                CHECK(std::fabs(cfGot.a1 - cfRef.a1) < 1.0e-7f);
+                CHECK(std::fabs(cfGot.a2 - cfRef.a2) < 1.0e-7f);
+                CHECK(std::fabs(cfGot.a3 - cfRef.a3) < 1.0e-7f);
+            }
+
             // TptSvfSection<float/double/Double2>::Design matching Nyquist clamps.
             const auto sfHalf = filters::TptSvfSection<float>::Design(filters::TptSvfMode::LowPass, 0.5 * fs, 0.707, 0.0, fs);
             const auto sfOver = filters::TptSvfSection<float>::Design(filters::TptSvfMode::LowPass, 2.0 * fs, 0.707, 0.0, fs);

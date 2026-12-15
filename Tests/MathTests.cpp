@@ -3973,16 +3973,90 @@ int main()
             CHECK(m::SolveLinearSystem<8>(nearSingSys, rhs8, x8, 1.0e-18));
             CHECK(std::fabs(x8[7] - rhs8[7] / 2.0e-18) <= 1.0e-12 * std::fabs(x8[7]));
 
-            // Non-finite matrix elements return false cleanly.
+            // Non-finite matrix elements and NaN/negative minPivot return false cleanly without modifying out.
+            const auto savedBeforeEdge = invOut;
             auto nanA = valid8;
             nanA[3][4] = dNan;
+            auto infA = valid8;
+            infA[1][6] = dInf;
+            auto ninfA = valid8;
+            ninfA[5][2] = -dInf;
             double infSys[8][8] {};
             for (std::size_t i = 0; i < 8; ++i)
                 for (std::size_t j = 0; j < 8; ++j)
                     infSys[i][j] = valid8[i][j];
             infSys[2][5] = dInf;
             CHECK(!(m::Inverse<double, 8>(nanA, invOut, 1.0e-18)));
+            CHECK(!(m::Inverse<double, 8>(infA, invOut, 1.0e-18)));
+            CHECK(!(m::Inverse<double, 8>(ninfA, invOut, 1.0e-18)));
+            CHECK(!(m::Inverse<double, 8>(valid8, invOut, dNan)));
+            CHECK(!(m::Inverse<double, 8>(valid8, invOut, -1.0e-18)));
+            CHECK(!(m::Inverse<double, 8>(valid8, invOut, -dInf)));
             CHECK(!m::SolveLinearSystem<8>(infSys, rhs8, x8, 1.0e-18));
+            for (std::size_t i = 0; i < 8; ++i)
+                for (std::size_t j = 0; j < 8; ++j)
+                    CHECK(m::BitsOf(invOut[i][j]) == m::BitsOf(savedBeforeEdge[i][j]));
+
+            // Inverse(m, m) aliasing: succeeds on invertible matrix, leaves m untouched on failure.
+            auto aliasValid = valid8;
+            CHECK((m::Inverse<double, 8>(aliasValid, aliasValid, 1.0e-18)));
+            for (std::size_t i = 0; i < 8; ++i)
+                for (std::size_t j = 0; j < 8; ++j)
+                    CHECK(m::BitsOf(aliasValid[i][j]) == m::BitsOf(invRef[i][j]));
+            auto aliasSing = singularA;
+            CHECK(!(m::Inverse<double, 8>(aliasSing, aliasSing, 1.0e-18)));
+            for (std::size_t i = 0; i < 8; ++i)
+                for (std::size_t j = 0; j < 8; ++j)
+                    CHECK(m::BitsOf(aliasSing[i][j]) == m::BitsOf(singularA[i][j]));
+
+            // float and Complex bool Inverse instantiations (valid, singular, NaN/Inf).
+            std::array<std::array<float, 4>, 4> matF {};
+            std::array<std::array<m::Complex, 4>, 4> matC {};
+            for (std::size_t i = 0; i < 4; ++i)
+            {
+                matF[i][i] = 3.0f;
+                matC[i][i] = m::Complex(3.0, -0.5);
+                if (i + 1 < 4)
+                {
+                    matF[i][i + 1] = -0.5f;
+                    matF[i + 1][i] = -0.5f;
+                    matC[i][i + 1] = m::Complex(-0.4, 0.2);
+                    matC[i + 1][i] = m::Complex(-0.4, -0.2);
+                }
+            }
+            std::array<std::array<float, 4>, 4> outF {};
+            std::array<std::array<m::Complex, 4>, 4> outC {};
+            CHECK((m::Inverse<float, 4>(matF, outF, 1.0e-6)));
+            CHECK((m::Inverse<m::Complex, 4>(matC, outC, 1.0e-12)));
+            for (std::size_t i = 0; i < 4; ++i)
+            {
+                for (std::size_t j = 0; j < 4; ++j)
+                {
+                    float pf = 0.0f;
+                    m::Complex pc(0.0, 0.0);
+                    for (std::size_t k = 0; k < 4; ++k)
+                    {
+                        pf += matF[i][k] * outF[k][j];
+                        pc += matC[i][k] * outC[k][j];
+                    }
+                    CHECK(std::fabs(pf - (i == j ? 1.0f : 0.0f)) < 1.0e-5f);
+                    CHECK(m::Abs(pc - m::Complex(i == j ? 1.0 : 0.0, 0.0)) < 1.0e-12);
+                }
+            }
+            auto badF = matF;
+            badF[1][2] = std::numeric_limits<float>::quiet_NaN();
+            auto badC = matC;
+            badC[2][1] = m::Complex(0.0, dInf);
+            const auto savedF = outF;
+            const auto savedC = outC;
+            CHECK(!(m::Inverse<float, 4>(badF, outF, 1.0e-6)));
+            CHECK(!(m::Inverse<m::Complex, 4>(badC, outC, 1.0e-12)));
+            for (std::size_t i = 0; i < 4; ++i)
+                for (std::size_t j = 0; j < 4; ++j)
+                {
+                    CHECK(m::BitsOf(outF[i][j]) == m::BitsOf(savedF[i][j]));
+                    CHECK(outC[i][j].re == savedC[i][j].re && outC[i][j].im == savedC[i][j].im);
+                }
         }
 
         // 4. Double2 CosTurns/SinTurns/SinCosTurns edge phases & Hadamard8Unscaled scalar parity.

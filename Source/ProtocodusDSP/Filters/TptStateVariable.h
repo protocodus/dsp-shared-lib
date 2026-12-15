@@ -118,8 +118,10 @@ struct TptSvfCoefficients
         return FromPrewarped(math::Double2::Splat(g), math::Double2::Splat(damping));
     }
 
-    // Design directly from cutoffHz / sampleRate with Nyquist clamping [1e-6, 0.49]
-    // and non-finite / non-positive guards (returns zeroed pass-through state).
+    // Design directly from cutoffHz / sampleRate, clamping only to the upper
+    // numerical stability bound (<= 0.49 * sampleRate). Non-positive or
+    // non-finite cutoffHz/sampleRate returns a zeroed pass-through state;
+    // callers should call Reset() on fallback after non-finite input.
     static TptSvfCoefficients FromFrequency(double cutoffHz, double damping, double sampleRate) noexcept
     {
         const double safeD = (math::IsFinite(damping) && damping > 0.0)
@@ -135,7 +137,7 @@ struct TptSvfCoefficients
                 math::detail::Splat<T>(0.0)
             };
         }
-        const double ratio = math::Clamp(cutoffHz / sampleRate, 1.0e-6, 0.49);
+        const double ratio = math::Min(cutoffHz / sampleRate, 0.49);
         const double g = math::Tan(math::kPi * ratio);
         if constexpr (std::is_same<T, math::Double2>::value)
             return FromPrewarped(math::Double2::Splat(g), math::Double2::Splat(safeD));

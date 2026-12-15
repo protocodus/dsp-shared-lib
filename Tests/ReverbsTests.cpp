@@ -2104,18 +2104,28 @@ void EarlyReflectionScatterAllpassAndReset()
         CHECK(std::fabs(d[2] / d[1] - kPi) < 1.0e-12);
         CHECK(std::fabs(d[3] / d[2] - kPi) < 1.0e-12);
 
-        // 4. Prepare with custom budget + descending gains (std::array & C-array overloads).
+        // 4. PrepareForBudget with custom budget + descending gains (std::array, C-array, & nullptr default fallback).
         reverbs::EarlyReflectionScatter customScat;
         const std::size_t req = reverbs::EarlyReflectionScatter::RequiredSamplesForBudget(48000.0, customBudget);
-        customScat.Prepare(48000.0, customBudget, descGains);
+        customScat.PrepareForBudget(48000.0, customBudget, descGains);
         CHECK(customScat.TotalSamples() == req);
         for (int s = 0; s < 4; ++s)
             CHECK(std::fabs(customScat.StageGain(s) - descGains[static_cast<std::size_t>(s)]) < 1.0e-7f);
 
         const float rawGains[4] = { 0.7071f, 0.7071f, 0.5f, 0.35355f };
         reverbs::EarlyReflectionScatter cArrScat;
-        cArrScat.Prepare(48000.0, customBudget, rawGains);
+        cArrScat.PrepareForBudget(48000.0, customBudget, rawGains);
         CHECK(cArrScat.TotalSamples() == req);
+
+        // nullptr gains in PrepareForBudget and SetGains must fall back to kDefaultGain (0.55f), not 0.0f.
+        reverbs::EarlyReflectionScatter nullGainScat;
+        nullGainScat.PrepareForBudget(48000.0, customBudget, nullptr);
+        for (int s = 0; s < 4; ++s)
+            CHECK(nullGainScat.StageGain(s) == reverbs::EarlyReflectionScatter::kDefaultGain);
+        nullGainScat.SetGains(descGains);
+        nullGainScat.SetGains(nullptr);
+        for (int s = 0; s < 4; ++s)
+            CHECK(nullGainScat.StageGain(s) == reverbs::EarlyReflectionScatter::kDefaultGain);
 
         // Dirty-memory O(1) Reset() vs Clear() bit-exact equivalence, closed-form first tap, & Parseval energy.
         std::vector<float> dirtyMem(customScat.TotalSamples(), -9876.5f);
@@ -2176,9 +2186,9 @@ void EarlyReflectionScatterAllpassAndReset()
             CHECK(std::fabs(mag - 1.0) < 2.0e-3);
         }
 
-        // 6. Configure() post-Prepare within capacity (including dirty memory O(1) Reset & capacity clamp).
+        // 6. Configure() post-PrepareForBudget within capacity (including dirty memory O(1) Reset & capacity clamp).
         reverbs::EarlyReflectionScatter cfgScat;
-        cfgScat.Prepare(96000.0, 0.025, descGains);
+        cfgScat.PrepareForBudget(96000.0, 0.025, descGains);
         std::vector<float> cfgMem(cfgScat.TotalSamples(), -4321.0f);
         cfgScat.Configure(48000.0, 0.008, rawGains);
         for (int n = 0; n < 2048; ++n)
@@ -2213,6 +2223,20 @@ void EarlyReflectionScatterAllpassAndReset()
             recEnergy += static_cast<double>(y) * y;
         }
         CHECK(std::fabs(recEnergy - 1.0) < 1.0e-4);
+
+        // 8. Adversarial max-budget / max-rate / max-scale sanitizer overflow check (M2).
+        const std::size_t maxReq = reverbs::EarlyReflectionScatter::RequiredSamplesForBudget(
+            1536000.0, 10.0, 1000.0);
+        CHECK(maxReq > 0u && maxReq < 2000000000u);
+        reverbs::EarlyReflectionScatter maxScat;
+        maxScat.PrepareForBudget(1536000.0, 10.0, nullptr, 1000.0);
+        CHECK(maxScat.TotalSamples() == maxReq);
+        for (int s = 0; s < 4; ++s)
+            CHECK(maxScat.StageGain(s) == reverbs::EarlyReflectionScatter::kDefaultGain);
+        maxScat.SetScale(reverbs::EarlyReflectionScatter::kMaxScale);
+        const std::int64_t meanDelay = maxScat.MeanGroupDelaySamples();
+        CHECK(meanDelay > 0 && meanDelay < 2000000000LL);
+        CHECK(maxScat.Process(0.25f, nullptr) == 0.25f);
     }
 }
 

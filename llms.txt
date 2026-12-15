@@ -176,7 +176,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Microphones/ProximityMotion.h`: `ProximityMotion` (Zadvitskiy DAGA 2024 exact relative first-order/cardioid proximity shelf with zero-delta bypass at reference).
 - **`Reverbs/`** (`protocodus::dsp::reverbs`)
   - `Reverbs/AirAbsorption.h`: `AirAbsorptionDbPerMetre` (ISO 9613-1:1993), `AirAbsorptionSections`, `AirAbsorptionFit`, `AirAbsorption`, `AirAbsorption::Filter` (3-section `TptSvfSection<float>` fit across `44.1..192` kHz, `0..28` m).
-  - `Reverbs/EarlyReflectionScatter.h`: `EarlyReflectionScatter` (4-stage pi-ratio allpass diffuser over caller-owned memory with `Delays`, `RequiredSamplesForBudget`, custom `meanDelaySeconds`/`SetGains` `Prepare`/`Configure`/`Process` overloads, and O(1) dirty-memory-safe `Reset()`).
+  - `Reverbs/EarlyReflectionScatter.h`: `EarlyReflectionScatter` (4-stage pi-ratio allpass diffuser over caller-owned memory with `Delays`, `RequiredSamplesForBudget`, custom `meanDelaySeconds`/`SetGains` `PrepareForBudget`/`Configure`/`Process` overloads, and O(1) dirty-memory-safe `Reset()`).
   - `Reverbs/StudioRoom.h`: `Point`, `Room`, `DiffuseField`, `kLivingRoom`, `kAirLossAt8k`, `Image`, `Turn`, `Reflection`.
   - `Reverbs/HouseholderRoom.h`: `HouseholderRoom`.
   - `Reverbs/AcousticCaptureRoom.h`: `AcousticCaptureRoomDesign`, `AcousticCaptureRoomCore`, `AcousticCaptureRoom`, `MultirateCaptureRoom`.
@@ -217,8 +217,8 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Oscillators/Quadrature.h`: `RotateQuadrature` turns a unit phasor and corrects its length. `Double2` uses scalar order by default. Choose `RotationOrder::SeparateProducts` for the established paired capture-room trajectory.
   - `Oscillators/StringRub.h`: `StringRub` follows a moving fingertip with a faded PolyBLEP ridge and 96 kHz interpolated texture. Supply string rate, speed, winding spacing and the two model gains.
 - **`Modal/`** (`protocodus::dsp::modal`)
-  - `Modal/ModalBank.h`: `ResonatorDenominatorAt`, `RateInvariantResonatorGain`, `RetuneDirectResonatorState`, `DirectResonatorEnergy`, `ModalResonatorPoles`, `GroupKind`, `ModalBank<MaxModes, Lanes, MaxCoordinates, Outputs>` (including 3-partition even/odd coordinate parity grouping via `SetParityPartitions`, `Preload`, `ComputePull`, and optional `outStrikeVelocity`).
-  - `Modal/FretboardAdmittance.h`: `NeckResonanceSpec`, `NeckPhaseDelay`, `FretboardAdmittance<ModeCount, StringSlots>` (cached-inverse `(I + B M)^-1` `Float4` path + double-precision prewarped TPT SVF continuous `BeginContinuous`/`Arrive`/`MoveContinuous` + `ModeVelocity`).
+  - `Modal/ModalBank.h`: `ResonatorDenominatorAt`, `RateInvariantResonatorGain`, `RetuneDirectResonatorState`, `DirectResonatorEnergy`, `ModalResonatorPoles`, `GroupKind`, `ModalBank<MaxModes, Lanes, MaxCoordinates, Outputs>` (including 3-partition even/odd coordinate parity grouping via `SetParityPartitions`, `Preload`, `ComputePull`, `ComputePullFloat`, and optional `outStrikeVelocity`).
+  - `Modal/FretboardAdmittance.h`: `NeckResonanceSpec`, `NeckPhaseDelay`, `FretboardAdmittance<ModeCount, StringSlots>` (prewarped double-precision TPT SVF resonators with cached-inverse `(I + B M)^-1` `Float4` bearing readout, continuous `BeginContinuous`/`Arrive`/`MoveContinuous`, and `double ModeVelocity(std::ptrdiff_t)`).
   - `Modal/SympatheticBank.h`: `ComputeComplexPoleLag`, `SympatheticBank<MaxGroups, SlotsPerGroup>` (4-lane `Float4` SoA complex-phasor bank with coast/active/duplex paths and live `RetuneSlot`).
   - `Modal/SurfaceRadiation.h`: `kSurfaceRadiationTable`, `PrepareModalRadiationPaths`, `ProjectModalSurface`, `BarDirectRadiationScale`, `UniformBarShape`, `FootprintAverage`, `FootprintMeanSquare`.
   - `Modal/ResonatorBlock.h`: `AdvanceModePair`, `AdvanceModes4` use FP64 modal state and caller-scaled drive, with selectable product grouping and an FP32 pull copy for four modes.

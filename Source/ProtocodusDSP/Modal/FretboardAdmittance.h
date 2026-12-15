@@ -127,7 +127,7 @@ public:
             m.band = 0.0;
             m.low = 0.0;
         }
-        velocities_.fill(0.0f);
+        velocities_.fill(0.0);
         peakVelocity_ = 0.0f;
         BeginContinuous();
     }
@@ -230,14 +230,17 @@ public:
             const double nextLow = mode.low + mode.lowStep * uk;
             mode.band = math::IsFinite(nextBand) ? math::FlushDenormal(nextBand) : 0.0;
             mode.low = math::IsFinite(nextLow) ? math::FlushDenormal(nextLow) : 0.0;
-            velocities_[k] = static_cast<float>(math::Clamp(uk, -1.0e18, 1.0e18));
+            velocities_[k] = uk;
         }
 
         if constexpr (StringSlots == 4)
         {
             math::Float4 vel = math::Float4::Splat(0.0f);
             for (std::size_t k = 0; k < ModeCount; ++k)
-                vel = math::MulAdd(vel, math::Float4::Load(coupling_[k].data()), math::Float4::Splat(velocities_[k]));
+            {
+                const float ukf = static_cast<float>(math::Clamp(velocities_[k], -1.0e18, 1.0e18));
+                vel = math::MulAdd(vel, math::Float4::Load(coupling_[k].data()), math::Float4::Splat(ukf));
+            }
             vel.Store(velocity);
             const math::Float4 absVel = math::Abs(vel);
             float peak = 0.0f;
@@ -252,7 +255,7 @@ public:
             {
                 float v = 0.0f;
                 for (std::size_t k = 0; k < ModeCount; ++k)
-                    v += coupling_[k][s] * velocities_[k];
+                    v += coupling_[k][s] * static_cast<float>(math::Clamp(velocities_[k], -1.0e18, 1.0e18));
                 velocity[s] = v;
                 const float av = math::Abs(v);
                 if (av > peak)
@@ -315,8 +318,8 @@ public:
             const double nextLow = mode.low + mode.lowStep * uk;
             mode.band = math::IsFinite(nextBand) ? math::FlushDenormal(nextBand) : 0.0;
             mode.low = math::IsFinite(nextLow) ? math::FlushDenormal(nextLow) : 0.0;
-            velocities_[k] = static_cast<float>(math::Clamp(uk, -1.0e18, 1.0e18));
-            const float av = math::Abs(velocities_[k]);
+            velocities_[k] = uk;
+            const float av = math::Abs(static_cast<float>(math::Clamp(uk, -1.0e18, 1.0e18)));
             if (av > peak)
                 peak = av;
         }
@@ -327,20 +330,15 @@ public:
     {
         float v = 0.0f;
         for (std::size_t k = 0; k < ModeCount; ++k)
-            v += at[k] * velocities_[k];
+            v += at[k] * static_cast<float>(math::Clamp(velocities_[k], -1.0e18, 1.0e18));
         return v;
     }
 
-    float ModeVelocity(std::size_t mode) const noexcept
+    double ModeVelocity(std::ptrdiff_t mode) const noexcept
     {
-        return (mode < ModeCount) ? velocities_[mode] : 0.0f;
-    }
-
-    float ModeVelocity(int mode) const noexcept
-    {
-        return (mode >= 0 && static_cast<std::size_t>(mode) < ModeCount)
+        return (mode >= 0 && mode < static_cast<std::ptrdiff_t>(ModeCount))
             ? velocities_[static_cast<std::size_t>(mode)]
-            : 0.0f;
+            : 0.0;
     }
 
     float PeakVelocity() const noexcept { return peakVelocity_; }
@@ -357,7 +355,7 @@ private:
     };
 
     std::array<ModeState, ModeCount> modes_ {};
-    std::array<float, ModeCount> velocities_ {};
+    std::array<double, ModeCount> velocities_ {};
     std::array<float, StringSlots> impedance_ {};
     std::array<std::array<float, StringSlots>, ModeCount> coupling_ {};
     std::array<std::array<double, ModeCount>, ModeCount> history_ {};

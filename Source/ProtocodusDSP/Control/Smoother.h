@@ -168,11 +168,12 @@ struct OnePoleSmoother
 
 // One-pole step that snaps to exact target once the step stalls or falls
 // inside `tolerance`, preventing float followers from stopping one ULP short.
-// Non-finite targets recover to 0; non-finite values or steps snap to target.
+// Non-finite targets hold a finite `value` (or recover to 0); non-finite values
+// or steps snap to target.
 inline float SettlingGlide(float value, float target, float smoothing, float tolerance = 1.0e-4f) noexcept
 {
     if (!math::IsFinite(target))
-        return 0.0f;
+        return math::IsFinite(value) ? value : 0.0f;
     if (!math::IsFinite(value) || !math::IsFinite(smoothing))
         return target;
     if (value == target)
@@ -185,7 +186,7 @@ inline float SettlingGlide(float value, float target, float smoothing, float tol
 inline double SettlingGlide(double value, double target, double smoothing, double tolerance = 1.0e-12) noexcept
 {
     if (!math::IsFinite(target))
-        return 0.0;
+        return math::IsFinite(value) ? value : 0.0;
     if (!math::IsFinite(value) || !math::IsFinite(smoothing))
         return target;
     if (value == target)

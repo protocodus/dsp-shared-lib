@@ -578,9 +578,12 @@ double ProbeReverbs(double sampleRate, float inL, float inR,
         reverbs::EarlyReflectionScatter scatter;
         float scatterMem[512] {};
         const std::array<float, 4> gains { 0.7071f, 0.7071f, 0.5f, 0.35355f };
-        scatter.Prepare(sampleRate, 0.002, gains, 1.0);
+        scatter.PrepareForBudget(sampleRate, 0.002, gains, 1.0);
         scatter.Configure(sampleRate, 0.002, gains);
-        acc += static_cast<double>(scatter.Process(inL, scatterMem, gains));
+        scatter.SetScale(1.0);
+        acc += static_cast<double>(scatter.Process(inL, scatterMem, gains))
+             + static_cast<double>(scatter.MeanGroupDelaySamples())
+             + static_cast<double>(reverbs::EarlyReflectionScatter::RequiredSamplesForBudget(sampleRate, 0.002, 1.0));
     }
     return acc;
 }
@@ -748,6 +751,8 @@ double ProbeModalPhysicsSpatial(double sampleRate, double x, float fx,
         modalBank64q->Preload(forces, 2u);
         modalBank64q->ComputePull(pull);
         modalBank64q->ComputePull(pull, 2u);
+        modalBank64q->ComputePullFloat(pull);
+        modalBank64q->ComputePullFloat(pull, 2u);
         float strikeShape[64] {};
         strikeShape[0] = 0.5f;
         double outL = 0.0, outR = 0.0, outLQ = 0.0, outRQ = 0.0, strikeVel = 0.0;
@@ -805,8 +810,8 @@ double ProbeModalPhysicsSpatial(double sampleRate, double x, float fx,
         fretAdm->BeginContinuous();
         fretAdm->Arrive(port, 0.8f, fx);
         fretAdm->MoveContinuous();
-        acc += static_cast<double>(vel[0] + fretAdm->VelocityAt(port)
-                                   + fretAdm->ModeVelocity(0) + fretAdm->ModeVelocity(std::size_t { 1 }));
+        acc += static_cast<double>(vel[0] + fretAdm->VelocityAt(port))
+             + fretAdm->ModeVelocity(0) + fretAdm->ModeVelocity(std::ptrdiff_t { 1 });
     }
     if (symp != nullptr)
     {

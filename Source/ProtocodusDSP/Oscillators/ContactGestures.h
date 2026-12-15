@@ -215,6 +215,7 @@ public:
         if (profile.equalPulses)
         {
             voice.primaryGain = 1.0f / static_cast<float>(1 + extras);
+            voice.secondGain *= voice.primaryGain;
             if (extras > 0)
             {
                 const double spacingPos = sampleRate * static_cast<double>(spread)
@@ -335,6 +336,7 @@ public:
             }
             else if (voice.useImpactBlend)
             {
+                // [sibling] Aculele HandGestures.h: friction attenuation under impact blend.
                 force = voice.impact * contact + (1.0f - 0.8f * voice.impact) * air;
             }
             else

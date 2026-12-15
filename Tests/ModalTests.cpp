@@ -2082,16 +2082,26 @@ void ModalBankPreloadComputePullAndStrikeVelocity()
 
         // ComputePull immediately after Preload must match RunModesPrecise4(preload) pull and zero radiation.
         double pullBefore[kCoords] {};
+        double pullBeforeF[kCoords] {};
         bank->ComputePull(pullBefore);
+        bank->ComputePullFloat(pullBeforeF);
         double oL = 0, oR = 0, oLQ = 0, oRQ = 0;
+        double fL = 0, fR = 0, fLQ = 0, fRQ = 0;
         double pullHeld[kCoords] {};
+        double fPullHeld[kCoords] {};
         bank->RunModesPrecise4(preload, oL, oR, oLQ, oRQ, pullHeld);
+        fresh->RunModesPrecise4(preload, fL, fR, fLQ, fRQ, fPullHeld);
+        CHECK(oL == fL && oR == fR && oLQ == fLQ && oRQ == fRQ);
         CHECK(std::fabs(oL) < 1.0e-13 && std::fabs(oR) < 1.0e-13);
         CHECK(std::fabs(oLQ) < 1.0e-13 && std::fabs(oRQ) < 1.0e-13);
         for (std::size_t c = 0; c < kCoords; ++c)
+        {
+            CHECK(pullHeld[c] == fPullHeld[c]);
             CHECK(std::fabs(pullBefore[c] - pullHeld[c]) < 1.0e-12);
+            CHECK(std::fabs(pullBeforeF[c] - pullHeld[c]) < 1.0e-5);
+        }
 
-        // Release preload (force = 0): bank must ring, and ComputePull must match RunModesPrecise4 pull.
+        // Release preload (force = 0): bank must ring, stay bit-equal with fresh, and ComputePull must match.
         const double zeroF[kCoords] {};
         for (int n = 0; n < 16; ++n)
         {
@@ -2099,27 +2109,42 @@ void ModalBankPreloadComputePullAndStrikeVelocity()
             double lB = 0, rB = 0, lqB = 0, rqB = 0, pB[kCoords] {};
             bank->RunModesPrecise4(zeroF, lA, rA, lqA, rqA, pA);
             fresh->RunModesPrecise4(zeroF, lB, rB, lqB, rqB, pB);
+            CHECK(lA == lB && rA == rB && lqA == lqB && rqA == rqB);
             if (n == 0)
-            {
-                // RunModesPrecise4 on `fresh` saw 1 step of `preload` skipped vs `bank`, so re-align:
-                // actually test fresh with Preload -> RunModesPrecise4(preload) -> RunModesPrecise4(0).
                 CHECK(std::fabs(lA) > 1.0e-4);
-            }
             double recomputed[kCoords] {};
             bank->ComputePull(recomputed);
             for (std::size_t c = 0; c < kCoords; ++c)
+            {
+                CHECK(pA[c] == pB[c]);
                 CHECK(std::fabs(recomputed[c] - pA[c]) < 1.0e-12);
+            }
         }
 
-        // Verify Preload(NaN/Inf) after Reset does not poison or wake, and ComputePull returns 0 when silent.
+        // ComputePullFloat matches Process4's fast single-precision pull bit-for-bit.
+        bank->Reset();
+        bank->Preload(preload);
+        for (int n = 0; n < 8; ++n)
+        {
+            double l = 0, r = 0, lq = 0, rq = 0, pFast[kCoords] {};
+            bank->Process4(n == 0 ? preload : zeroF, l, r, lq, rq, pFast);
+            double recomputedF[kCoords] {};
+            bank->ComputePullFloat(recomputedF);
+            for (std::size_t c = 0; c < kCoords; ++c)
+                CHECK(recomputedF[c] == pFast[c]);
+        }
+
+        // Verify Preload(NaN/Inf) after Reset does not poison or wake, and ComputePull/Float return 0 when silent.
         bank->Reset();
         const double badPre[kCoords] { dNan, dInf, -dInf, 0.0 };
         bank->Preload(badPre);
         CHECK(bank->IsSilent());
         double zeroPull[kCoords] { 1.0, 2.0, 3.0, 4.0 };
+        double zeroPullF[kCoords] { 1.0, 2.0, 3.0, 4.0 };
         bank->ComputePull(zeroPull);
-        for (double v : zeroPull)
-            CHECK(v == 0.0);
+        bank->ComputePullFloat(zeroPullF);
+        for (std::size_t c = 0; c < kCoords; ++c)
+            CHECK(zeroPull[c] == 0.0 && zeroPullF[c] == 0.0);
     };
     checkPreload(ModalBank<24, 4, 4, 4> {});
     checkPreload(ModalBank<24, 8, 4, 4> {});
@@ -2233,6 +2258,80 @@ void ModalBankPreloadComputePullAndStrikeVelocity()
         double oL = 0, oR = 0, oLQ = 0, oRQ = 0, svNull = 42.0;
         bankP->Process4(imp, oL, oR, oLQ, oRQ, nullptr, nullptr, 1.0, &svNull);
         CHECK(svNull == 0.0);
+
+        // Resting-group outStrikeVelocity: group 1 (modes 8..12) is unheard for radiation
+        // but kept Resting via FinalizeGroups(keepResting), so it MUST still contribute
+        // to outStrikeVelocity (matching all-modes scalar reference) in both Process4 and
+        // RunModesPrecise4 across portable and AVX2 paths, while radiation stays Sounding-only.
+        for (std::size_t m = 8; m < kModes; ++m)
+        {
+            const double part[2] { 0.4 * std::sin(0.5 * static_cast<double>(m + 1)),
+                                   -0.3 * std::cos(0.3 * static_cast<double>(m + 1)) };
+            const double hz = 160.0 + 110.0 * static_cast<double>(m);
+            const double t60 = 1.0 + 0.08 * static_cast<double>(m);
+            const double b0 = 0.03 / (1.0 + 0.1 * static_cast<double>(m));
+            for (Bank* b : { bankP.get(), bankA.get() })
+                b->ConfigureMode(m, hz, t60, fs, b0, part, 2, 0.6, 0.5, false);
+        }
+        const bool keepResting[3] { false, true, false };
+        bankP->FinalizeGroups(keepResting);
+        bankA->FinalizeGroups(keepResting);
+        CHECK(bankP->GetGroupKind(0) == GroupKind::Sounding);
+        CHECK(bankP->GetGroupKind(1) == GroupKind::Resting);
+
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            bankP->Reset();
+            bankA->Reset();
+            for (auto& rm : ref)
+                rm.s1 = rm.s2 = 0.0;
+
+            for (int n = 0; n < 32; ++n)
+            {
+                const double force[2] {
+                    n == 0 ? 0.5 : 0.02 * std::sin(0.2 * n),
+                    -0.01 * std::cos(0.35 * n)
+                };
+                const double sf = (n < 8) ? (0.8 - 0.1 * n) : 0.0;
+                double pL = 0, pR = 0, pLQ = 0, pRQ = 0, pSV = 0;
+                double aL = 0, aR = 0, aLQ = 0, aRQ = 0, aSV = 0;
+                if (pass == 0)
+                {
+                    bankP->RunModesPrecise4(force, pL, pR, pLQ, pRQ, nullptr, strikeShape.data(), sf, &pSV);
+                    bankA->RunModesPrecise4(force, aL, aR, aLQ, aRQ, nullptr, strikeShape.data(), sf, &aSV);
+                }
+                else
+                {
+                    bankP->Process4(force, pL, pR, pLQ, pRQ, nullptr, strikeShape.data(), sf, &pSV);
+                    bankA->Process4(force, aL, aR, aLQ, aRQ, nullptr, strikeShape.data(), sf, &aSV);
+                }
+
+                double wantSV = 0.0;
+                for (std::size_t m = 0; m < kModes; ++m)
+                {
+                    double sum = 0.0;
+                    if (pass == 0)
+                    {
+                        sum = ref[m].shape[0] * force[0] + ref[m].shape[1] * force[1]
+                            + static_cast<double>(ref[m].strike) * sf;
+                    }
+                    else
+                    {
+                        const float fSum = static_cast<float>(ref[m].shape[0]) * static_cast<float>(force[0])
+                            + static_cast<float>(ref[m].shape[1]) * static_cast<float>(force[1])
+                            + ref[m].strike * static_cast<float>(sf);
+                        sum = static_cast<double>(fSum);
+                    }
+                    const double y = sum + ref[m].s1;
+                    const double next = ref[m].s2 - ref[m].a1 * y;
+                    ref[m].s2 = -sum - ref[m].a2 * y;
+                    ref[m].s1 = next;
+                    wantSV += static_cast<double>(ref[m].strike) * y;
+                }
+                CHECK(std::fabs(pSV - wantSV) < (pass == 0 ? 1.0e-13 : 1.0e-7));
+                CHECK(std::fabs(aSV - pSV) < 1.0e-7);
+            }
+        }
     }
 }
 
@@ -2241,7 +2340,7 @@ void FretboardAdmittanceLowMode384kAndAdversarial()
     const float fNan = std::numeric_limits<float>::quiet_NaN();
     const float fInf = std::numeric_limits<float>::infinity();
 
-    // 1. Pre-Prepare safety across all methods and ModeVelocity(int) bounds.
+    // 1. Pre-Prepare safety across all methods and ModeVelocity(std::ptrdiff_t) bounds.
     {
         FretboardAdmittance<4, 4> uninit;
         const FretboardAdmittance<4, 4>::PortVector port { 0.1f, 0.2f, 0.3f, 0.4f };
@@ -2255,9 +2354,9 @@ void FretboardAdmittanceLowMode384kAndAdversarial()
         uninit.Arrive(port, 0.8f, 1.0f);
         uninit.MoveContinuous();
         CHECK(uninit.VelocityAt(port) == 0.0f);
-        CHECK(uninit.ModeVelocity(-1) == 0.0f);
-        CHECK(uninit.ModeVelocity(0) == 0.0f);
-        CHECK(uninit.ModeVelocity(4) == 0.0f);
+        CHECK(uninit.ModeVelocity(-1) == 0.0);
+        CHECK(uninit.ModeVelocity(0) == 0.0);
+        CHECK(uninit.ModeVelocity(4) == 0.0);
     }
 
     // 2. 39 Hz @ 384 kHz low bending mode accuracy (Basstra BassNeck regime) vs exact bilinear Y(jw).
@@ -2296,7 +2395,7 @@ void FretboardAdmittanceLowMode384kAndAdversarial()
             const float push[4] { drive / 0.18f, 0.0f, 0.0f, 0.0f }; // force on mode 0 = 0.18 * (drive / 0.18) = drive
             float vel[4] {};
             cached.Move(push, vel);
-            const double u0 = static_cast<double>(cached.ModeVelocity(0));
+            const double u0 = cached.ModeVelocity(0);
             CHECK(std::isfinite(u0));
             if (n >= settle)
             {
@@ -2334,14 +2433,14 @@ void FretboardAdmittanceLowMode384kAndAdversarial()
 
             CHECK(std::fabs(vel[0] - cont.VelocityAt(port0)) < 2.0e-6f);
             CHECK(std::fabs(vel[1] - cont.VelocityAt(port1)) < 2.0e-6f);
-            for (int m = 0; m < 4; ++m)
-                CHECK(std::fabs(cached.ModeVelocity(m) - cont.ModeVelocity(m)) < 2.0e-5f);
-            // Body velocity sum using ModeVelocity(int) matches VelocityAt(bodyPort).
+            for (std::ptrdiff_t m = 0; m < 4; ++m)
+                CHECK(std::fabs(cached.ModeVelocity(m) - cont.ModeVelocity(m)) < 2.0e-5);
+            // Body velocity sum using double ModeVelocity(std::ptrdiff_t) matches VelocityAt(bodyPort).
             const FretboardAdmittance<4, 4>::PortVector bodyPort { 0.1f, -0.2f, 0.05f, 0.0f };
-            float bodySum = 0.0f;
-            for (int m = 0; m < 4; ++m)
-                bodySum += bodyPort[static_cast<std::size_t>(m)] * cached.ModeVelocity(m);
-            CHECK(std::fabs(bodySum - cached.VelocityAt(bodyPort)) < 1.0e-6f);
+            double bodySum = 0.0;
+            for (std::ptrdiff_t m = 0; m < 4; ++m)
+                bodySum += static_cast<double>(bodyPort[static_cast<std::size_t>(m)]) * cached.ModeVelocity(m);
+            CHECK(std::fabs(bodySum - static_cast<double>(cached.VelocityAt(bodyPort))) < 1.0e-6);
         }
     }
 

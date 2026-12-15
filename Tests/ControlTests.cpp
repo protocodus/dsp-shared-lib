@@ -1487,11 +1487,15 @@ void CheckPassAHardeningRegressions()
         CHECK(math::BitsOf(subZeroTol) == 0ull);
 
         // Non-finite value, target, smoothing, and tolerance never propagate NaN/Inf.
+        // Non-finite target holds a finite value (recovering to 0 only if value is also non-finite).
         CHECK(SettlingGlide(fNan, 0.5f, 0.1f) == 0.5f);
         CHECK(SettlingGlide(fInf, 0.5f, 0.1f) == 0.5f);
         CHECK(SettlingGlide(-fInf, 0.5f, 0.1f) == 0.5f);
-        CHECK(SettlingGlide(0.25f, fNan, 0.1f) == 0.0f);
-        CHECK(SettlingGlide(0.25f, fInf, 0.1f) == 0.0f);
+        CHECK(SettlingGlide(0.25f, fNan, 0.1f) == 0.25f);
+        CHECK(SettlingGlide(0.25f, fInf, 0.1f) == 0.25f);
+        CHECK(SettlingGlide(0.25f, -fInf, 0.1f) == 0.25f);
+        CHECK(SettlingGlide(fNan, fNan, 0.1f) == 0.0f);
+        CHECK(SettlingGlide(fInf, -fInf, 0.1f) == 0.0f);
         CHECK(SettlingGlide(0.25f, 0.5f, fNan) == 0.5f);
         CHECK(SettlingGlide(0.25f, 0.5f, fInf) == 0.5f);
         CHECK(std::isfinite(SettlingGlide(0.25f, 0.5f, 0.1f, fNan)));
@@ -1499,8 +1503,11 @@ void CheckPassAHardeningRegressions()
         CHECK(SettlingGlide(dNan, 0.5, 0.1) == 0.5);
         CHECK(SettlingGlide(dInf, 0.5, 0.1) == 0.5);
         CHECK(SettlingGlide(-dInf, 0.5, 0.1) == 0.5);
-        CHECK(SettlingGlide(0.25, dNan, 0.1) == 0.0);
-        CHECK(SettlingGlide(0.25, dInf, 0.1) == 0.0);
+        CHECK(SettlingGlide(0.25, dNan, 0.1) == 0.25);
+        CHECK(SettlingGlide(0.25, dInf, 0.1) == 0.25);
+        CHECK(SettlingGlide(0.25, -dInf, 0.1) == 0.25);
+        CHECK(SettlingGlide(dNan, dNan, 0.1) == 0.0);
+        CHECK(SettlingGlide(dInf, -dInf, 0.1) == 0.0);
         CHECK(SettlingGlide(0.25, 0.5, dNan) == 0.5);
         CHECK(SettlingGlide(0.25, 0.5, dInf) == 0.5);
         CHECK(std::isfinite(SettlingGlide(0.25, 0.5, 0.1, dNan)));
