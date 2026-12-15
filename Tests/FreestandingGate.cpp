@@ -373,6 +373,14 @@ double ProbeFilters(double sampleRate, double x,
         median->Prepare(7u);
         acc += median->Process(x);
     }
+    {
+        filters::SecondOrderAllpass<math::Double2> ap2;
+        acc += math::Sum(ap2.Process(math::Double2::Splat(x), math::Double2::Of(-0.3, -0.4), math::Double2::Of(0.5, 0.6)));
+        filters::UnitDcSection<math::Double2> udc2;
+        const auto loss = filters::DesignConstantLoss(2.5e-4, 0.012, 3.0e-4, 220.0, sampleRate);
+        udc2.Design(loss);
+        acc += math::Sum(udc2.Process(math::Double2::Splat(x)));
+    }
     return acc;
 }
 
@@ -839,6 +847,9 @@ double ProbeModalPhysicsSpatial(double sampleRate, double x, float fx,
         physics::UnilateralFretObstacle::Setup setup {};
         setup.sampleRate = sampleRate;
         fretObs->Prepare(setup);
+        setup.stiffness *= 2.0;
+        setup.characteristicImpedance = 1.5;
+        fretObs->UpdateParameters(setup);
         acc += fretObs->Step(x, 0.0, 1.0) + fretObs->LastTouchSeconds();
     }
     if (nearField != nullptr)

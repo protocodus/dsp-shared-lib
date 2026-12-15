@@ -104,6 +104,15 @@ inline double SecondOrderAllpassPhase(double a1, double a2, double omega) noexce
     return SecondOrderAllpassBasis(omega).Phase(a1, a2);
 }
 
+template <typename Coeff>
+inline math::Double2 AllpassCoeffDouble2(const Coeff& c) noexcept
+{
+    if constexpr (std::is_same<Coeff, math::Double2>::value)
+        return c;
+    else
+        return math::Double2::Splat(static_cast<double>(c));
+}
+
 template <typename T = float>
 struct SecondOrderAllpass
 {
@@ -131,7 +140,17 @@ struct SecondOrderAllpass
     template <typename Coeff = T>
     T Process(T input, Coeff a1, Coeff a2) noexcept
     {
-        const T output = x2 + a1 * (x1 - y1) + a2 * (input - y2);
+        T output {};
+        if constexpr (std::is_same<T, math::Double2>::value)
+        {
+            const math::Double2 k1 = AllpassCoeffDouble2(a1);
+            const math::Double2 k2 = AllpassCoeffDouble2(a2);
+            output = math::MulAdd(math::MulAdd(x2, k1, x1 - y1), k2, input - y2);
+        }
+        else
+        {
+            output = x2 + a1 * (x1 - y1) + a2 * (input - y2);
+        }
         x2 = x1;
         x1 = input;
         y2 = y1;

@@ -696,7 +696,8 @@ void ContactGesturesChecks()
             0.0082f, 620.0f, 0.0110f, 0.0038f, 0.0015f, 0.036f, 0.00f, false, 0, 0.0f, 0.18f, 0.098f
         };
         constexpr ContactGestureProfile kExplicitDefault {
-            0.0082f, 620.0f, 0.0110f, 0.0038f, 0.0015f, 0.036f, 0.00f, false, 0, 0.0f, 0.18f, 0.098f, -1.0f, false
+            0.0082f, 620.0f, 0.0110f, 0.0038f, 0.0015f, 0.036f, 0.00f, false, 0, 0.0f, 0.18f, 0.098f, -1.0f, false,
+            1.27f, 0.42f, 0.56f, 0.65f, 0.08f, 0.16f, 0.008f, true
         };
         ContactGestures<8> defA, defB;
         CHECK(defA.Trigger(kAggregate12, 0.75f, 0, 48000.0));
@@ -707,6 +708,124 @@ void ContactGesturesChecks()
             const ContactGestureDrive b = defB.Render();
             CHECK(a.force == b.force && a.moment == b.moment && a.pickup == b.pickup
                   && a.air == b.air && a.airSide == b.airSide);
+        }
+
+        // Custom Aculele trigger-law fields: durationBase/durationVelScale, colourBase/colourVelScale,
+        // levelJitter, airJitter (0.0 disables independent air jitter), armJitter, roundContactLength=false.
+        {
+            ContactGestureProfile aculeleBase {};
+            aculeleBase.seconds = 0.010f;
+            aculeleBase.colourHz = 1200.0f;
+            aculeleBase.body = 1.0f;
+            aculeleBase.pickup = 1.0f;
+            aculeleBase.air = 1.0f;
+            aculeleBase.arm = 0.0f;
+            aculeleBase.impact = 0.0f;
+            aculeleBase.equalPulses = true;
+            aculeleBase.durationBase = 1.15f;
+            aculeleBase.durationVelScale = 0.25f;
+            aculeleBase.colourBase = 0.65f;
+            aculeleBase.colourVelScale = 0.50f;
+            aculeleBase.levelJitter = 0.15f;
+            aculeleBase.airJitter = 0.0f;
+            aculeleBase.armJitter = 0.0f;
+            aculeleBase.roundContactLength = false;
+
+            ContactGestures<4> gZeroJitter;
+            CHECK(gZeroJitter.Trigger(aculeleBase, 0.8f, 0, 48000.0));
+            bool anyAirEqualsForce = false;
+            while (gZeroJitter.Active())
+            {
+                const ContactGestureDrive d = gZeroJitter.Render();
+                CHECK(d.force == d.air);
+                CHECK(d.moment == 0.0f && d.airSide == 0.0f);
+                if (d.force != 0.0f)
+                    anyAirEqualsForce = true;
+            }
+            CHECK(anyAirEqualsForce);
+
+            // Non-zero Acustra airJitter & Aculele armJitter decouple air from force and produce nonzero moment/side.
+            ContactGestureProfile withJitters = aculeleBase;
+            withJitters.airJitter = 0.16f;
+            withJitters.armJitter = 0.014f;
+            ContactGestures<4> gWithJitter;
+            CHECK(gWithJitter.Trigger(withJitters, 0.8f, 0, 48000.0));
+            bool sawAirDiff = false, sawMoment = false;
+            while (gWithJitter.Active())
+            {
+                const ContactGestureDrive d = gWithJitter.Render();
+                if (d.air != d.force)
+                    sawAirDiff = true;
+                if (d.moment != 0.0f && d.airSide != 0.0f)
+                    sawMoment = true;
+            }
+            CHECK(sawAirDiff && sawMoment);
+
+            // Duration law & rounding vs truncation: shorter durationBase produces fewer samples,
+            // and roundContactLength=true is >= roundContactLength=false (diff <= 1).
+            ContactGestureProfile shortDur = aculeleBase;
+            shortDur.durationBase = 0.5f;
+            shortDur.durationVelScale = 0.0f;
+            ContactGestureProfile longDur = aculeleBase;
+            longDur.durationBase = 2.0f;
+            longDur.durationVelScale = 0.0f;
+            ContactGestures<4> gShort, gLong;
+            CHECK(gShort.Trigger(shortDur, 0.5f, 0, 48000.0));
+            CHECK(gLong.Trigger(longDur, 0.5f, 0, 48000.0));
+            int lenShort = 0, lenLong = 0;
+            while (gShort.Active()) { (void)gShort.Render(); ++lenShort; }
+            while (gLong.Active()) { (void)gLong.Render(); ++lenLong; }
+            CHECK(lenLong > 2 * lenShort);
+
+            ContactGestureProfile truncProf = aculeleBase;
+            truncProf.seconds = 0.002f;
+            truncProf.durationBase = 1.0f;
+            truncProf.durationVelScale = 0.0f;
+            truncProf.roundContactLength = false;
+            ContactGestureProfile roundProf = truncProf;
+            roundProf.roundContactLength = true;
+            bool sawOneSampleDiff = false;
+            for (int trial = 0; trial < 16; ++trial)
+            {
+                ContactGestures<4> gT, gR;
+                gT.Restart(0x100ULL + static_cast<std::uint64_t>(trial));
+                gR.Restart(0x100ULL + static_cast<std::uint64_t>(trial));
+                CHECK(gT.Trigger(truncProf, 1.0f, 0, 48000.0));
+                CHECK(gR.Trigger(roundProf, 1.0f, 0, 48000.0));
+                int lenT = 0, lenR = 0;
+                while (gT.Active()) { (void)gT.Render(); ++lenT; }
+                while (gR.Active()) { (void)gR.Render(); ++lenR; }
+                CHECK(lenR >= lenT && (lenR - lenT) <= 1);
+                if (lenR == lenT + 1)
+                    sawOneSampleDiff = true;
+            }
+            CHECK(sawOneSampleDiff);
+
+            // Colour law: higher colourBase increases bandpass zero-crossing rate.
+            ContactGestureProfile lowCol = aculeleBase;
+            lowCol.seconds = 0.040f;
+            lowCol.colourHz = 1000.0f;
+            lowCol.colourBase = 0.4f;
+            lowCol.colourVelScale = 0.0f;
+            ContactGestureProfile highCol = lowCol;
+            highCol.colourBase = 3.0f;
+            ContactGestures<4> gLowC, gHighC;
+            CHECK(gLowC.Trigger(lowCol, 0.5f, 0, 48000.0));
+            CHECK(gHighC.Trigger(highCol, 0.5f, 0, 48000.0));
+            auto countZcr = [](ContactGestures<4>& g) {
+                int zc = 0;
+                float prev = 0.0f;
+                while (g.Active())
+                {
+                    const float a = g.Render().air;
+                    if ((prev < 0.0f && a > 0.0f) || (prev > 0.0f && a < 0.0f))
+                        ++zc;
+                    if (a != 0.0f)
+                        prev = a;
+                }
+                return zc;
+            };
+            CHECK(countZcr(gHighC) > countZcr(gLowC));
         }
 
         // Impact blend mode: impact=0.0f yields pure friction (force == pickup when body==pickup),
@@ -898,6 +1017,13 @@ void ContactGesturesChecks()
             badOptional.referenceSlideSeconds = fNan;
             badOptional.impact = fNan;
             badOptional.equalPulses = true;
+            badOptional.durationBase = fNan;
+            badOptional.durationVelScale = fInf;
+            badOptional.colourBase = -1.0f;
+            badOptional.colourVelScale = fNan;
+            badOptional.levelJitter = 1.0e20f;
+            badOptional.airJitter = fNan;
+            badOptional.armJitter = fInf;
             CHECK(g.Trigger(badOptional, 1.0e20f, 0, 48000.0));
             int steps = 0;
             while (g.Active() && steps < 2000)

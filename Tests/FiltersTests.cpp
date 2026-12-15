@@ -4829,36 +4829,57 @@ void Wave1FilterExtensions()
         }
     }
 
-    // 3. Bit-exact ProcessPair for SecondOrderAllpass<double> / UnitDcSection<double> and Thiran1/2<Double2>.
+    // 3. Bit-exact ProcessPair and Double2::Process parity for SecondOrderAllpass / UnitDcSection and Thiran1/2<Double2>.
     {
         double a1 = 0.0, a2 = 0.0, b1 = 0.0, b2 = 0.0;
         filters::SecondOrderAllpassCoefficients(0.08, 0.4, 1.05, a1, a2);
         filters::SecondOrderAllpassCoefficients(0.14, 0.25, 1.03, b1, b2);
         filters::SecondOrderAllpass<double> sA, sB, rA, rB;
+        filters::SecondOrderAllpass<math::Double2> apD2;
+        filters::SecondOrderAllpass<math::Double2> apD2ScalarCoeff;
+        filters::SecondOrderAllpass<double> rScalarA, rScalarB;
         for (int n = 0; n < 64; ++n)
         {
             const double xl = std::sin(0.21 * n);
             const double xr = std::cos(0.37 * n);
             const math::Double2 yp = filters::ProcessPair(sA, sB, math::Double2::Of(xl, xr),
                                                           math::Double2::Of(a1, b1), math::Double2::Of(a2, b2));
-            CHECK(math::BitsOf(yp[0]) == math::BitsOf(rA.Process(xl, a1, a2)));
-            CHECK(math::BitsOf(yp[1]) == math::BitsOf(rB.Process(xr, b1, b2)));
+            const math::Double2 yD2 = apD2.Process(math::Double2::Of(xl, xr),
+                                                   math::Double2::Of(a1, b1), math::Double2::Of(a2, b2));
+            const double refL = rA.Process(xl, a1, a2);
+            const double refR = rB.Process(xr, b1, b2);
+            CHECK(math::BitsOf(yp[0]) == math::BitsOf(refL));
+            CHECK(math::BitsOf(yp[1]) == math::BitsOf(refR));
+            CHECK(math::BitsOf(yD2[0]) == math::BitsOf(refL));
+            CHECK(math::BitsOf(yD2[1]) == math::BitsOf(refR));
+
+            // Scalar-coefficient broadcast overload on SecondOrderAllpass<Double2> is also bit-exact.
+            const math::Double2 yD2Sc = apD2ScalarCoeff.Process(math::Double2::Of(xl, xr), a1, a2);
+            CHECK(math::BitsOf(yD2Sc[0]) == math::BitsOf(rScalarA.Process(xl, a1, a2)));
+            CHECK(math::BitsOf(yD2Sc[1]) == math::BitsOf(rScalarB.Process(xr, a1, a2)));
         }
 
         const auto cl0 = filters::DesignConstantLoss(2.5e-4, 0.012, 3.0e-4, 220.0, kRate);
         const auto cl1 = filters::DesignConstantLoss(1.2e-4, 0.005, 1.5e-4, 330.0, kRate);
         filters::UnitDcSection<double> uA, uB, refA, refB;
+        filters::UnitDcSection<math::Double2> uD2;
         uA.Design(cl0);
         uB.Design(cl1);
         refA.Design(cl0);
         refB.Design(cl1);
+        uD2.DesignPair(cl0, cl1);
         for (int n = 0; n < 64; ++n)
         {
             const double xl = std::sin(0.13 * n);
             const double xr = std::cos(0.29 * n);
             const math::Double2 yp = filters::ProcessPair(uA, uB, math::Double2::Of(xl, xr));
-            CHECK(math::BitsOf(yp[0]) == math::BitsOf(refA.Process(xl)));
-            CHECK(math::BitsOf(yp[1]) == math::BitsOf(refB.Process(xr)));
+            const math::Double2 yD2 = uD2.Process(math::Double2::Of(xl, xr));
+            const double refL = refA.Process(xl);
+            const double refR = refB.Process(xr);
+            CHECK(math::BitsOf(yp[0]) == math::BitsOf(refL));
+            CHECK(math::BitsOf(yp[1]) == math::BitsOf(refR));
+            CHECK(math::BitsOf(yD2[0]) == math::BitsOf(refL));
+            CHECK(math::BitsOf(yD2[1]) == math::BitsOf(refR));
         }
         // Mixed active/inactive UnitDcSection leaves inactive lane untouched.
         uB.Reset();

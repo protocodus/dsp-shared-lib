@@ -417,8 +417,18 @@ template<typename State, typename T>
 inline T TakeUnitDc(State& s, T x, T c0, T c1, T a1, T a2) noexcept
 {
     const T difference = x - s.previousInput;
-    const T w = c0 * difference + c1 * s.previousDifference;
-    const T u = w - a1 * s.u1 - a2 * s.u2;
+    T w {};
+    T u {};
+    if constexpr (std::is_same<T, math::Double2>::value)
+    {
+        w = math::MulAdd(c1 * s.previousDifference, c0, difference);
+        u = math::MulSub(math::MulSub(w, a1, s.u1), a2, s.u2);
+    }
+    else
+    {
+        w = c0 * difference + c1 * s.previousDifference;
+        u = w - a1 * s.u1 - a2 * s.u2;
+    }
     s.previousInput = x;
     s.previousDifference = difference;
     s.u2 = s.u1;

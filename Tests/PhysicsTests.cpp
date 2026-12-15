@@ -683,6 +683,102 @@ void CheckUnilateralFretObstacle()
         CHECK(dvGraze <= 0.0);
         CHECK(std::isfinite(obs.Displacement()));
     }
+
+    // 7. Non-resetting UpdateParameters() preserves live contact state while updating stiffness & impedance.
+    {
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        const double pinf = std::numeric_limits<double>::infinity();
+        const double ninf = -pinf;
+
+        // Safe before Prepare() (with valid and non-finite inputs).
+        physics::UnilateralFretObstacle pre;
+        physics::UnilateralFretObstacle::Setup preSetup {};
+        preSetup.sampleRate = 96000.0;
+        preSetup.characteristicImpedance = 1.25;
+        preSetup.clearanceMeters = 1.0e-3;
+        preSetup.stiffness = 2.0e6;
+        preSetup.huntCrossley = 0.8;
+        preSetup.grazeMeters = 5.0e-6;
+        preSetup.leakHz = 4.0;
+        pre.UpdateParameters(preSetup);
+        CHECK(pre.Enabled());
+        CHECK(!pre.InContact());
+        CHECK(pre.Displacement() == 0.0);
+        CHECK(pre.Echo() == 0.0);
+        CHECK(pre.LastTouchSeconds() == 0.0);
+        CHECK(std::fabs(pre.SamplePeriod() - 1.0 / 96000.0) < 1.0e-15);
+
+        physics::UnilateralFretObstacle::Setup badSetup {};
+        badSetup.sampleRate = qnan;
+        badSetup.characteristicImpedance = ninf;
+        badSetup.clearanceMeters = qnan;
+        badSetup.stiffness = pinf;
+        badSetup.huntCrossley = qnan;
+        badSetup.grazeMeters = -1.0;
+        badSetup.leakHz = qnan;
+        pre.UpdateParameters(badSetup);
+        CHECK(std::isfinite(pre.SamplePeriod()) && pre.SamplePeriod() > 0.0);
+        CHECK(std::isfinite(pre.LeakCoefficient()));
+        CHECK(pre.Step(10.0) == 0.0); // clearanceMeters = NaN -> disabled safely
+
+        // Live contact preservation across stiffness & impedance updates.
+        physics::UnilateralFretObstacle obsA;
+        physics::UnilateralFretObstacle obsB;
+        physics::UnilateralFretObstacle::Setup s {};
+        s.sampleRate = 48000.0;
+        s.characteristicImpedance = 0.85;
+        s.clearanceMeters = 1.0e-3;
+        s.stiffness = 1.6e6;
+        s.huntCrossley = 1.0;
+        s.grazeMeters = 9.0e-6;
+        s.leakHz = 5.0;
+        obsA.Prepare(s);
+        obsB.Prepare(s);
+
+        // Drive both identically into sustained fret contact (mid-sample onset on sample 3 at v=20 m/s).
+        for (int i = 0; i < 4; ++i)
+        {
+            const double dvA = obsA.Step(20.0);
+            const double dvB = obsB.Step(20.0);
+            CHECK(dvA == dvB);
+        }
+        CHECK(obsA.InContact());
+        const double dispBefore = obsA.Displacement();
+        const double echoBefore = obsA.Echo();
+        const double touchBefore = obsA.LastTouchSeconds();
+        CHECK(dispBefore > s.clearanceMeters);
+        CHECK(echoBefore < 0.0);
+        CHECK(touchBefore > 0.0);
+
+        // Update stiffness (8x), characteristic impedance (2.5x), graze, and damping without resetting.
+        physics::UnilateralFretObstacle::Setup updated = s;
+        updated.stiffness = 1.28e7;
+        updated.characteristicImpedance = 2.125;
+        updated.huntCrossley = 1.5;
+        updated.grazeMeters = 1.5e-5;
+        obsA.UpdateParameters(updated);
+
+        CHECK(obsA.InContact());
+        CHECK(obsA.Displacement() == dispBefore);
+        CHECK(obsA.Echo() == echoBefore);
+        CHECK(obsA.LastTouchSeconds() == touchBefore);
+
+        // Next sample reflects updated stiffness & impedance cleanly without losing contact state.
+        const double dvUpdated = obsA.Step(0.5);
+        const double dvBaseline = obsB.Step(0.5);
+        CHECK(std::isfinite(dvUpdated) && dvUpdated < 0.0);
+        CHECK(std::fabs(dvUpdated - dvBaseline) > 1.0e-2);
+        CHECK(obsA.InContact());
+        CHECK(obsA.LastTouchSeconds() == touchBefore);
+
+        // Non-finite UpdateParameters during live contact keeps state finite and recovers cleanly.
+        obsA.UpdateParameters(badSetup);
+        CHECK(obsA.InContact());
+        CHECK(std::isfinite(obsA.Displacement()) && std::isfinite(obsA.Echo()) && std::isfinite(obsA.LastTouchSeconds()));
+        obsA.UpdateParameters(updated);
+        const double dvAfterRecover = obsA.Step(0.5);
+        CHECK(std::isfinite(dvAfterRecover) && dvAfterRecover <= 0.0);
+    }
 }
 
 } // namespace

@@ -49,6 +49,14 @@ struct ContactGestureProfile
     float referenceSlideSeconds = 0.098f; // Reference slide duration for travelSpeed = ref / duration [estimate]
     float impact = -1.0f;                 // If >= 0: blend [0, 1] for impact * envelope + (1 - 0.8 * impact) * friction; < 0 keeps roughness mode
     bool equalPulses = false;             // True for equally spaced, equal-gain pulses normalized by 1 / (1 + extraContacts)
+    float durationBase = 1.27f;           // Non-slide velocity-law duration intercept (Acustra 1.27, Aculele 1.15) [estimate]
+    float durationVelScale = 0.42f;       // Non-slide velocity-law duration slope (Acustra 0.42, Aculele 0.25) [estimate]
+    float colourBase = 0.56f;             // Non-slide velocity-law colourHz intercept (Acustra 0.56, Aculele 0.65) [estimate]
+    float colourVelScale = 0.65f;         // Non-slide velocity-law colourHz slope (Acustra 0.65, Aculele 0.50) [estimate]
+    float levelJitter = 0.08f;            // Hit-to-hit level jitter depth (Acustra 0.08, Aculele 0.15) [estimate]
+    float airJitter = 0.16f;              // Hit-to-hit direct-air jitter depth (Acustra 0.16, Aculele 0.0) [estimate]
+    float armJitter = 0.008f;             // Hit-to-hit lever-arm jitter in m (Acustra 0.008, Aculele 0.014) [estimate]
+    bool roundContactLength = true;       // True rounds duration*fs (+0.5) for contact length (Acustra); false truncates (Aculele)
 };
 
 struct ContactGestureDrive
@@ -188,14 +196,34 @@ public:
         voice.useImpactBlend = math::IsFinite(profile.impact) && profile.impact >= 0.0f;
         voice.impact = voice.useImpactBlend ? math::Clamp(profile.impact, 0.0f, 1.0f) : 0.0f;
 
+        const float profDurationBase = (math::IsFinite(profile.durationBase) && profile.durationBase > 0.0f)
+            ? math::Min(profile.durationBase, 100.0f) : 1.27f;
+        const float profDurationVelScale = (math::IsFinite(profile.durationVelScale) && profile.durationVelScale >= 0.0f)
+            ? math::Min(profile.durationVelScale, 100.0f) : 0.42f;
+        const float profColourBase = (math::IsFinite(profile.colourBase) && profile.colourBase > 0.0f)
+            ? math::Min(profile.colourBase, 100.0f) : 0.56f;
+        const float profColourVelScale = (math::IsFinite(profile.colourVelScale) && profile.colourVelScale >= 0.0f)
+            ? math::Min(profile.colourVelScale, 100.0f) : 0.65f;
+        const float profLevelJitter = (math::IsFinite(profile.levelJitter) && profile.levelJitter >= 0.0f)
+            ? math::Min(profile.levelJitter, 0.99f) : 0.08f;
+        const float profAirJitter = (math::IsFinite(profile.airJitter) && profile.airJitter >= 0.0f)
+            ? math::Min(profile.airJitter, 0.99f) : 0.16f;
+        const float profArmJitter = (math::IsFinite(profile.armJitter) && profile.armJitter >= 0.0f)
+            ? math::Min(profile.armJitter, 10.0f) : 0.008f;
+
+        const float durScale = voice.slide
+            ? (1.15f - 0.80f * strength)
+            : math::Max(1.0e-4f, profDurationBase - profDurationVelScale * strength);
         const float duration = math::Max(1.0e-5f, profile.seconds
-            * (voice.slide ? (1.15f - 0.80f * strength) : (1.27f - 0.42f * strength))
+            * durScale
             * (1.0f + 0.12f * Draw(voice.random)));
         const float refSlide = (math::IsFinite(profile.referenceSlideSeconds) && profile.referenceSlideSeconds > 0.0f)
             ? profile.referenceSlideSeconds : 0.098f;
         const float travelSpeed = voice.slide ? (refSlide / duration) : 1.0f;
 
-        const double contactSamples = math::Clamp(static_cast<double>(duration) * sampleRate + 0.5, 3.0, 1.0e8);
+        const double rawContactSamples = static_cast<double>(duration) * sampleRate
+            + (profile.roundContactLength ? 0.5 : 0.0);
+        const double contactSamples = math::Clamp(rawContactSamples, 3.0, 1.0e8);
         voice.contact = static_cast<int>(contactSamples);
         voice.end = voice.contact;
 
@@ -248,7 +276,7 @@ public:
             }
         }
 
-        const float pressure = level * travelSpeed * (1.0f + 0.08f * Draw(voice.random));
+        const float pressure = level * travelSpeed * (1.0f + profLevelJitter * Draw(voice.random));
         const float profBody = math::IsFinite(profile.body) ? profile.body : 0.0f;
         const float profPickup = math::IsFinite(profile.pickup) ? profile.pickup : 0.0f;
         const float profAir = math::IsFinite(profile.air) ? profile.air : 0.0f;
@@ -256,11 +284,11 @@ public:
 
         voice.body = pressure * profBody;
         voice.pickup = pressure * profPickup;
-        voice.air = pressure * profAir * (1.0f + 0.16f * Draw(voice.random));
-        voice.arm = profArm + 0.008f * Draw(voice.random);
+        voice.air = pressure * profAir * (1.0f + profAirJitter * Draw(voice.random));
+        voice.arm = profArm + profArmJitter * Draw(voice.random);
 
         const float centre = math::Clamp(profile.colourHz
-            * (voice.slide ? travelSpeed : (0.56f + 0.65f * strength))
+            * (voice.slide ? travelSpeed : (profColourBase + profColourVelScale * strength))
             * (1.0f + 0.13f * Draw(voice.random)), 10.0f, 0.17f * rateHz);
 
         // Difference of two first-order lowpasses, normalized by Sqrt(3 / energy)

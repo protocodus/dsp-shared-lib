@@ -2042,7 +2042,7 @@ void ModalBankPreloadComputePullAndStrikeVelocity()
                     for (std::size_t c = 0; c < kCoords; ++c)
                         part[c] = 0.4 * std::sin(0.3 * static_cast<double>(m + 1) * static_cast<double>(c + 1));
                 }
-                // Group 1 is Resting (kept alive for state, muted for readout/pull),
+                // Group 1 is Resting (kept alive for state and pull, muted for readout),
                 // Group 2 is Unheard (skipped), others are Sounding.
                 const std::size_t g = m / kLanes;
                 const bool heard = (g != 1u && g != 2u);
@@ -2494,6 +2494,200 @@ void FretboardAdmittanceLowMode384kAndAdversarial()
     }
 }
 
+void ModalBankRestingPullAndAvx2OverridePersistence()
+{
+    // 1. SetUseAvx2Fma(false) override persists across SetActiveDimensions() and ClearAll().
+    {
+        auto bank = std::make_unique<ModalBank<16, 8, 2, 2>>();
+        bank->SetUseAvx2Fma(false);
+        CHECK(!bank->UsingAvx2Fma());
+        bank->SetActiveDimensions(12, 2);
+        CHECK(!bank->UsingAvx2Fma());
+        bank->ClearAll();
+        CHECK(!bank->UsingAvx2Fma());
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUSDSP_SCALAR_LANES)
+        if (protocodus::dsp::math::HasAvx2Fma())
+        {
+            bank->SetUseAvx2Fma(true);
+            CHECK(bank->UsingAvx2Fma());
+            bank->SetActiveDimensions(12, 2);
+            CHECK(bank->UsingAvx2Fma());
+            bank->ClearAll();
+            CHECK(bank->UsingAvx2Fma());
+        }
+#endif
+    }
+
+    // 2. Resting group contributes to outPull, ComputePull, and ComputePullFloat across all 4 step paths
+    //    (Process, Process4, RunModesPrecise, RunModesPrecise4), both portable and AVX2, while
+    //    radiation outputs stay Sounding-only and Unheard stays excluded from both.
+    auto checkRestingPull = [](auto bankTag, bool useAvx2) {
+        using Bank = decltype(bankTag);
+        constexpr std::size_t kLanes = Bank::kLanes;
+        constexpr std::size_t kModes = 3 * kLanes;
+        constexpr std::size_t kCoords = 3;
+        constexpr double fs = 48000.0;
+
+        auto bank = std::make_unique<Bank>();
+        bank->SetUseAvx2Fma(useAvx2);
+        bank->SetActiveDimensions(kModes, kCoords);
+
+        struct ScalarRef
+        {
+            double a1 = 0.0, a2 = 0.0, s1 = 0.0, s2 = 0.0;
+            double l = 0.0, r = 0.0, lq = 0.0, rq = 0.0;
+            std::array<float, kCoords> shape {};
+            int kind = 0; // 0 = Sounding, 1 = Resting, 2 = Unheard
+        };
+        std::array<ScalarRef, kModes> ref {};
+
+        for (std::size_t m = 0; m < kModes; ++m)
+        {
+            const std::size_t g = m / kLanes;
+            const int kind = static_cast<int>(g); // Group 0 Sounding, Group 1 Resting, Group 2 Unheard
+            const double hz = 190.0 + 135.0 * static_cast<double>(m);
+            const double t60 = 1.1 + 0.07 * static_cast<double>(m);
+            const double b0 = 0.025 / (1.0 + 0.1 * static_cast<double>(m));
+            const double part[kCoords] {
+                0.55 * std::sin(0.45 * static_cast<double>(m + 1)),
+                -0.40 * std::cos(0.35 * static_cast<double>(m + 2)),
+                0.30 * std::sin(0.75 * static_cast<double>(m + 1))
+            };
+            const bool sounding = (kind == 0);
+            const double radL = sounding ? (0.6 + 0.03 * static_cast<double>(m)) : 0.0;
+            const double radR = sounding ? (-0.35 + 0.04 * static_cast<double>(m)) : 0.0;
+            const double quadL = sounding ? (0.25 - 0.02 * static_cast<double>(m)) : 0.0;
+            const double quadR = sounding ? (0.45 + 0.01 * static_cast<double>(m)) : 0.0;
+
+            bank->ConfigureMode(m, hz, t60, fs, b0, part, kCoords, radL, radR, sounding);
+            bank->SetModeQuadrature(m, quadL, quadR, sounding);
+
+            double r = 0.0, w = 0.0, a1 = 0.0, a2 = 0.0;
+            ModalResonatorPoles(hz, t60, fs, r, w, a1, a2);
+            const double root = std::sqrt(b0);
+            ref[m].a1 = a1;
+            ref[m].a2 = a2;
+            ref[m].l = root * radL;
+            ref[m].r = root * radR;
+            ref[m].lq = root * quadL;
+            ref[m].rq = root * quadR;
+            ref[m].kind = kind;
+            for (std::size_t c = 0; c < kCoords; ++c)
+                ref[m].shape[c] = static_cast<float>(root * part[c]);
+        }
+
+        const bool keepResting[3] { false, true, false };
+        bank->FinalizeGroups(keepResting);
+        CHECK(bank->GetGroupKind(0) == GroupKind::Sounding);
+        CHECK(bank->GetGroupKind(1) == GroupKind::Resting);
+        CHECK(bank->GetGroupKind(2) == GroupKind::Unheard);
+        CHECK(bank->UsingAvx2Fma() == (useAvx2 && kLanes == 8 && protocodus::dsp::math::HasAvx2Fma()
+#if defined(PROTOCODUSDSP_SCALAR_LANES)
+            && false
+#endif
+        ));
+
+        const bool fused = bank->UsingAvx2Fma();
+        for (int modeIdx = 0; modeIdx < 4; ++modeIdx)
+        {
+            const bool precise = (modeIdx >= 2);
+            const bool quad = (modeIdx % 2 == 1);
+            bank->Reset();
+            for (auto& rm : ref)
+                rm.s1 = rm.s2 = 0.0;
+
+            for (int n = 0; n < 32; ++n)
+            {
+                const double force[kCoords] {
+                    n == 0 ? 1.0 : 0.03 * std::sin(0.21 * n),
+                    n < 4 ? -0.4 : 0.02 * std::cos(0.39 * n),
+                    0.025 * std::sin(0.57 * n)
+                };
+                double gotL = 0.0, gotR = 0.0, gotLQ = 0.0, gotRQ = 0.0;
+                double gotPull[kCoords] {};
+                if (modeIdx == 0)
+                    bank->Process(force, gotL, gotR, gotPull);
+                else if (modeIdx == 1)
+                    bank->Process4(force, gotL, gotR, gotLQ, gotRQ, gotPull);
+                else if (modeIdx == 2)
+                    bank->RunModesPrecise(force, gotL, gotR, gotPull);
+                else
+                    bank->RunModesPrecise4(force, gotL, gotR, gotLQ, gotRQ, gotPull);
+
+                double wantL = 0.0, wantR = 0.0, wantLQ = 0.0, wantRQ = 0.0;
+                double wantPullAll[kCoords] {};
+                double wantPullSoundingOnly[kCoords] {};
+                for (std::size_t m = 0; m < kModes; ++m)
+                {
+                    if (ref[m].kind == 2)
+                        continue; // Unheard
+                    double sum = 0.0;
+                    if (precise)
+                    {
+                        for (std::size_t c = 0; c < kCoords; ++c)
+                        {
+                            const double prod = static_cast<double>(ref[m].shape[c]) * force[c];
+                            sum = fused ? std::fma(static_cast<double>(ref[m].shape[c]), force[c], sum) : (sum + prod);
+                        }
+                    }
+                    else
+                    {
+                        sum = static_cast<double>(Excitation(ref[m].shape, force, fused));
+                    }
+                    const double y = sum + ref[m].s1;
+                    const double next = ref[m].s2 - ref[m].a1 * y;
+                    ref[m].s2 = -sum - ref[m].a2 * y;
+                    ref[m].s1 = next;
+                    if (ref[m].kind == 0)
+                    {
+                        wantL += ref[m].l * y;
+                        wantR += ref[m].r * y;
+                        wantLQ += ref[m].lq * y;
+                        wantRQ += ref[m].rq * y;
+                    }
+                    const double stateForPull = precise ? next : static_cast<double>(static_cast<float>(next));
+                    for (std::size_t c = 0; c < kCoords; ++c)
+                    {
+                        const double term = static_cast<double>(ref[m].shape[c]) * stateForPull;
+                        wantPullAll[c] += term;
+                        if (ref[m].kind == 0)
+                            wantPullSoundingOnly[c] += term;
+                    }
+                }
+
+                CHECK(std::fabs(gotL - wantL) < 1.0e-13);
+                CHECK(std::fabs(gotR - wantR) < 1.0e-13);
+                if (quad)
+                {
+                    CHECK(std::fabs(gotLQ - wantLQ) < 1.0e-13);
+                    CHECK(std::fabs(gotRQ - wantRQ) < 1.0e-13);
+                }
+                double recomputedPull[kCoords] {};
+                if (precise)
+                    bank->ComputePull(recomputedPull);
+                else
+                    bank->ComputePullFloat(recomputedPull);
+
+                bool anyRestingDelta = false;
+                for (std::size_t c = 0; c < kCoords; ++c)
+                {
+                    const double tol = precise ? 1.0e-12 : 1.0e-6;
+                    CHECK(std::fabs(gotPull[c] - wantPullAll[c]) < tol);
+                    CHECK(std::fabs(recomputedPull[c] - wantPullAll[c]) < tol);
+                    if (std::fabs(wantPullAll[c] - wantPullSoundingOnly[c]) > 1.0e-5)
+                        anyRestingDelta = true;
+                }
+                if (n == 0)
+                    CHECK(anyRestingDelta);
+            }
+        }
+    };
+    checkRestingPull(ModalBank<24, 4, 3, 4> {}, false);
+    checkRestingPull(ModalBank<24, 8, 3, 4> {}, false);
+    checkRestingPull(ModalBank<24, 8, 3, 4> {}, true);
+}
+
 } // namespace
 
 int main()
@@ -2533,6 +2727,7 @@ int main()
     ModalBankAndForceMomentNanRecovery();
     PassBModalAndSurfaceRadiationRegressions();
     ModalBankPreloadComputePullAndStrikeVelocity();
+    ModalBankRestingPullAndAvx2OverridePersistence();
     FretboardAdmittanceLowMode384kAndAdversarial();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Modal");
 }

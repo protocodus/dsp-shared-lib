@@ -174,7 +174,8 @@ public:
         for (std::size_t c = 0; c < MaxCoordinates; ++c)
             identityCoords_[c] = c;
         silent_ = true;
-        useAvx2Fma_ = Avx2Supported();
+        if (!avx2OverrideSet_)
+            useAvx2Fma_ = Avx2Supported();
     }
 
     // O(1) audio-thread-safe reset: enters silence immediately and defers
@@ -218,11 +219,13 @@ public:
                 RebuildParityCoords();
         }
         RebuildRuns();
-        useAvx2Fma_ = Avx2Supported();
+        if (!avx2OverrideSet_)
+            useAvx2Fma_ = Avx2Supported();
     }
 
     void SetUseAvx2Fma(bool enable) noexcept
     {
+        avx2OverrideSet_ = true;
         useAvx2Fma_ = enable && Avx2Supported();
     }
 
@@ -510,7 +513,7 @@ public:
     }
 
     // Recomputes the past modal pull vector from current s1 (double) states:
-    // outPull[c] = sum_{m in Sounding} shape[c][m] * s1[m].
+    // outPull[c] = sum_{m in Sounding|Resting} shape[c][m] * s1[m].
     void ComputePull(double* outPull) const noexcept
     {
         ComputePull(outPull, activeCoordinates_);
@@ -523,7 +526,7 @@ public:
 
     // Recomputes the past modal pull vector from current s1Float (single-precision)
     // states used by fast Process()/Process4():
-    // outPull[c] = sum_{m in Sounding} shape[c][m] * s1Float[m].
+    // outPull[c] = sum_{m in Sounding|Resting} shape[c][m] * s1Float[m].
     void ComputePullFloat(double* outPull) const noexcept
     {
         ComputePullFloat(outPull, activeCoordinates_);
@@ -661,7 +664,7 @@ private:
 
         for (std::size_t g = 0; g < activeGroups_; ++g)
         {
-            if (groupKind_[g] != GroupKind::Sounding)
+            if (groupKind_[g] == GroupKind::Unheard)
                 continue;
             const std::size_t base = g * Lanes;
             const Group& grp = groups_[g];
@@ -939,7 +942,7 @@ private:
                         }
                     }
 
-                    if (sounding && outPull != nullptr)
+                    if (outPull != nullptr)
                     {
                         for (std::size_t ci = 0; ci < coordCount; ++ci)
                         {
@@ -1023,7 +1026,7 @@ private:
                         }
                     }
 
-                    if (sounding && outPull != nullptr)
+                    if (outPull != nullptr)
                     {
                         for (std::size_t ci = 0; ci < coordCount; ++ci)
                         {
@@ -1214,7 +1217,7 @@ private:
                             accStrike[v] += __builtin_convertvector(sRow[v], Double4) * y;
                         }
                     }
-                    if (sounding && outPull != nullptr)
+                    if (outPull != nullptr)
                     {
                         for (std::size_t ci = 0; ci < coordCount; ++ci)
                         {
@@ -1271,7 +1274,7 @@ private:
                             accStrike[v] += __builtin_convertvector(sRow[v], Double4) * y;
                         }
                     }
-                    if (sounding && outPull != nullptr)
+                    if (outPull != nullptr)
                     {
                         for (std::size_t ci = 0; ci < coordCount; ++ci)
                         {
@@ -1430,6 +1433,7 @@ private:
     bool pendingReset_ = false;
     bool silent_ = true;
     bool useAvx2Fma_ = false;
+    bool avx2OverrideSet_ = false;
 };
 
 } // namespace protocodus::dsp::modal

@@ -791,6 +791,16 @@ public:
 
     void Prepare(const Setup& setup) noexcept
     {
+        UpdateParameters(setup);
+        Reset();
+    }
+
+    // Non-resetting parameter update: updates sample-rate/leak, impedance (2Z),
+    // clearance, stiffness, Hunt-Crossley damping, and graze depth without
+    // clearing live contact/displacement state (inContact_, displacement_,
+    // echo_, lastTouchSeconds_). Safe to call before Prepare().
+    void UpdateParameters(const Setup& setup) noexcept
+    {
         const double fs = (math::IsFinite(setup.sampleRate) && setup.sampleRate > 1.0)
             ? setup.sampleRate
             : 48000.0;
@@ -814,7 +824,6 @@ public:
             ? setup.leakHz
             : kDefaultLeakHz;
         leak_ = (leakHz > 0.0) ? math::Exp(-math::kTwoPi * leakHz * dt_) : 1.0;
-        Reset();
     }
 
     // O(1) audio-thread-safe reset.
