@@ -44,7 +44,10 @@ public:
                 bool resetState = true, double maxNormalizedHz = 0.45) noexcept
     {
         order_ = math::Clamp<std::size_t>(order, 1, MaxOrder);
-        if (!(sampleRate > 0.0) || !math::IsFinite(sampleRate) || (matchHz != matchHz))
+        bool inputsValid = math::IsFinite(sampleRate) && (sampleRate > 0.0) && !(matchHz != matchHz);
+        for (std::size_t i = 0; inputsValid && i <= order_; ++i)
+            inputsValid = math::IsFinite(b[i]) && math::IsFinite(a[i]);
+        if (!inputsValid)
         {
             SetUnity();
             if (resetState)
@@ -91,10 +94,25 @@ public:
         const double invDen0 = 1.0 / den[0];
         b_.fill(0.0);
         a_.fill(0.0);
+        bool coeffsFinite = math::IsFinite(invDen0);
         for (std::size_t m = 0; m <= order_; ++m)
+        {
             b_[m] = num[m] * invDen0;
+            coeffsFinite = coeffsFinite && math::IsFinite(b_[m]);
+        }
         for (std::size_t m = 1; m <= order_; ++m)
+        {
             a_[m - 1] = den[m] * invDen0;
+            coeffsFinite = coeffsFinite && math::IsFinite(a_[m - 1]);
+        }
+
+        if (!coeffsFinite || !IsDenominatorStable())
+        {
+            SetUnity();
+            if (resetState)
+                Reset();
+            return;
+        }
 
         if (resetState)
             Reset();
@@ -105,10 +123,7 @@ public:
     void Flush(double threshold = 1.0e-100) noexcept
     {
         for (double& s : state_)
-        {
-            if (math::Abs(s) < threshold)
-                s = 0.0;
-        }
+            s = math::IsFinite(s) ? math::FlushTiny(s, threshold) : 0.0;
     }
 
     bool Settled(double threshold = kDefaultSettledThreshold) const noexcept
@@ -155,6 +170,11 @@ public:
             return 0.0;
         }
         const double y = b_[0] * x + state_[0];
+        if (!math::IsFinite(y))
+        {
+            Reset();
+            return 0.0;
+        }
         for (std::size_t m = 1; m < order_; ++m)
             state_[m - 1] = math::FlushDenormal(b_[m] * x - a_[m - 1] * y + state_[m]);
         state_[order_ - 1] = math::FlushDenormal(b_[order_] * x - a_[order_ - 1] * y);
@@ -166,6 +186,53 @@ public:
     const std::array<double, MaxOrder>& Denominator() const noexcept { return a_; }
 
 private:
+    static double TwoSumAdd(double a, double b, double& err) noexcept
+    {
+        const double s = a + b;
+        const double v = s - a;
+        err = (a - (s - v)) + (b - v);
+        return s;
+    }
+
+    bool IsDenominatorStable() const noexcept
+    {
+        constexpr double kMargin = 1.0e-14;
+        if (order_ == 1)
+            return math::Abs(a_[0]) < 1.0 - kMargin;
+        if (order_ == 2)
+        {
+            const double a1 = a_[0];
+            const double a2 = a_[1];
+            if (!(math::Abs(a2) < 1.0 - kMargin))
+                return false;
+            double e1 = 0.0;
+            const double s1 = TwoSumAdd(1.0, a2, e1);
+            double e2 = 0.0;
+            const double d1 = TwoSumAdd(s1, a1, e2) + (e1 + e2);
+            double e3 = 0.0;
+            const double dm1 = TwoSumAdd(s1, -a1, e3) + (e1 + e3);
+            return d1 > kMargin && dm1 > kMargin;
+        }
+        if constexpr (MaxOrder >= 3)
+        {
+            const double a1 = a_[0];
+            const double a2 = a_[1];
+            const double a3 = a_[2];
+            if (!(math::Abs(a3) < 1.0 - kMargin))
+                return false;
+            double e1 = 0.0, e2 = 0.0, e3 = 0.0, e4 = 0.0;
+            const double even = TwoSumAdd(1.0, a2, e1);
+            const double odd = TwoSumAdd(a1, a3, e2);
+            const double d1 = TwoSumAdd(even, odd, e3) + (e1 + e2 + e3);
+            const double dm1 = TwoSumAdd(even, -odd, e4) + (e1 - e2 + e4);
+            if (!(d1 > kMargin && dm1 > kMargin))
+                return false;
+            const double lhs = (1.0 - a3) * (1.0 + a3);
+            const double rhs = a3 * a1 - a2;
+            return (lhs - math::Abs(rhs)) > kMargin;
+        }
+        return false;
+    }
     void SetUnity() noexcept
     {
         b_.fill(0.0);

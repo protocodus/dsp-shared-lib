@@ -24,16 +24,28 @@ struct FixedDerivative
     static_assert(historyMask + 1 > MaxDelaySamples, "Delay history length overflows unsigned");
     std::array<float, historyMask + 1> history {};
     int index = 0;
+    float fillValue = 0.0f;
+    unsigned filled = 0;
     std::uint32_t geometryRateBits = 0;
     int geometryWhole = 0;
     float geometryFraction = 0.0f;
     bool geometryValid = false;
 
+    // O(1) audio-thread-safe reset: logically fills history with `value` via a
+    // horizon counter, bit-equivalent to physically filling the ring.
     void Reset(float value = 0.0f) noexcept
     {
         // Only the signal history changes. The delay geometry is still valid.
-        history.fill(value);
+        fillValue = value;
+        filled = 0;
         index = 0;
+    }
+
+    // Setup-time O(N) physical fill.
+    void Clear(float value = 0.0f) noexcept
+    {
+        history.fill(value);
+        Reset(value);
     }
 
 #if defined(_MSC_VER)
@@ -57,6 +69,8 @@ struct FixedDerivative
         const float delayed = InterpolateLinear(Past(geometryWhole), Past(geometryWhole + 1),
                                                 geometryFraction);
         index = static_cast<int>((static_cast<unsigned>(index) + 1) & historyMask);
+        if (filled <= historyMask)
+            ++filled;
         return input - delayed;
     }
 
@@ -80,13 +94,16 @@ struct FixedDerivative
 private:
     float Past(int samplesAgo) const noexcept
     {
+        if (static_cast<unsigned>(samplesAgo) > filled)
+            return fillValue;
         return history[(static_cast<unsigned>(index) - static_cast<unsigned>(samplesAgo)) & historyMask];
     }
 
     void ShiftHistory(float shift) noexcept
     {
-        for (auto& value : history)
-            value += shift;
+        fillValue += shift;
+        for (unsigned k = 1; k <= filled; ++k)
+            history[(static_cast<unsigned>(index) - k) & historyMask] += shift;
     }
 };
 

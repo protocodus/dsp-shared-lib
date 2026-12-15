@@ -17,14 +17,18 @@ namespace protocodus::dsp::filters {
 // (canonical stable operating band: [0.5, 1.5)).
 inline double Thiran1Coefficient(double fractionalDelay) noexcept
 {
-    const double d = fractionalDelay > 1.0e-6 ? fractionalDelay : 1.0e-6;
+    const double d = (math::IsFinite(fractionalDelay) && fractionalDelay > 1.0e-6)
+        ? math::Min(fractionalDelay, 1.0e12) : 1.0e-6;
     return (1.0 - d) / (1.0 + d);
 }
 
 // Canonical integer tap offset placing residual delay in [0.5, 1.5).
 inline int Thiran1DelayAnchor(double samples) noexcept
 {
-    return math::FloorToInt(samples - 0.5);
+    if (!math::IsFinite(samples))
+        return 0;
+    const double shifted = math::Clamp(samples - 0.5, -2147483520.0, 2147483520.0);
+    return math::FloorToInt(shifted);
 }
 
 // Second-order Thiran allpass coefficients (Laakso et al., 1996, Eq. 86) for
@@ -32,7 +36,8 @@ inline int Thiran1DelayAnchor(double samples) noexcept
 // H(z) = (a2 + a1 z^-1 + z^-2) / (1 + a1 z^-1 + a2 z^-2).
 inline void Thiran2Coefficients(double fractionalDelay, double& a1, double& a2) noexcept
 {
-    const double d = fractionalDelay > 1.0001 ? fractionalDelay : 1.0001;
+    const double d = (math::IsFinite(fractionalDelay) && fractionalDelay > 1.0001)
+        ? math::Min(fractionalDelay, 1.0e12) : 1.0001;
     a1 = -2.0 * (d - 2.0) / (d + 1.0);
     a2 = (d - 2.0) * (d - 1.0) / ((d + 1.0) * (d + 2.0));
 }
@@ -40,7 +45,10 @@ inline void Thiran2Coefficients(double fractionalDelay, double& a1, double& a2) 
 // Canonical integer tap offset placing residual delay in [minFraction, minFraction + 1).
 inline int Thiran2DelayAnchor(double samples, double minFraction = 1.1) noexcept
 {
-    return math::FloorToInt(samples - minFraction);
+    if (!math::IsFinite(samples) || !math::IsFinite(minFraction))
+        return 0;
+    const double shifted = math::Clamp(samples - minFraction, -2147483520.0, 2147483520.0);
+    return math::FloorToInt(shifted);
 }
 
 // Exact phase lag (in radians, wrapped to [0, 2*pi)) of a 2nd-order allpass
@@ -70,6 +78,33 @@ inline math::Double2 ThiranCoeffDouble2(const Coeff& c) noexcept
         return math::Double2::Splat(static_cast<double>(c));
 }
 
+namespace detail {
+
+template <typename T>
+inline T FlushFiniteThiran(T v) noexcept
+{
+    if constexpr (std::is_same_v<T, double>)
+        return math::IsFinite(v) ? math::FlushTiny(v, 1.0e-100) : 0.0;
+    else if constexpr (std::is_same_v<T, float>)
+        return math::IsFinite(v) ? math::FlushTiny(v, 1.0e-20f) : 0.0f;
+    else if constexpr (std::is_same_v<T, math::Double2>)
+        return math::Double2::Of(math::IsFinite(v[0]) ? math::FlushTiny(v[0], 1.0e-100) : 0.0,
+                                 math::IsFinite(v[1]) ? math::FlushTiny(v[1], 1.0e-100) : 0.0);
+    else if constexpr (std::is_same_v<T, math::Float2>)
+        return math::Float2::Of(math::IsFinite(v[0]) ? math::FlushTiny(v[0], 1.0e-20f) : 0.0f,
+                                math::IsFinite(v[1]) ? math::FlushTiny(v[1], 1.0e-20f) : 0.0f);
+    else if constexpr (std::is_same_v<T, math::Float2Fast>)
+        return math::Float2Fast::Of(math::IsFinite(v[0]) ? math::FlushTiny(v[0], 1.0e-20f) : 0.0f,
+                                    math::IsFinite(v[1]) ? math::FlushTiny(v[1], 1.0e-20f) : 0.0f);
+    else
+        return math::Float4::Of(math::IsFinite(v[0]) ? math::FlushTiny(v[0], 1.0e-20f) : 0.0f,
+                                math::IsFinite(v[1]) ? math::FlushTiny(v[1], 1.0e-20f) : 0.0f,
+                                math::IsFinite(v[2]) ? math::FlushTiny(v[2], 1.0e-20f) : 0.0f,
+                                math::IsFinite(v[3]) ? math::FlushTiny(v[3], 1.0e-20f) : 0.0f);
+}
+
+} // namespace detail
+
 // First-order Thiran allpass in difference form:
 //   y = x_{n-1} + eta * (x_n - y_{n-1})
 // Exact H(1) = 1 in float, double, Float2, and Double2.
@@ -87,8 +122,8 @@ struct Thiran1
 
     void Flush() noexcept
     {
-        x1 = math::FlushDenormal(x1);
-        y1 = math::FlushDenormal(y1);
+        x1 = detail::FlushFiniteThiran(x1);
+        y1 = detail::FlushFiniteThiran(y1);
     }
 
     // Delay-line reader form: `x0` is tap(whole), `x1Tap` is tap(whole + 1).
@@ -105,9 +140,9 @@ struct Thiran1
         {
             y = x1Tap + eta * (x0 - y1);
         }
-        x1 = x0;
-        y1 = math::FlushDenormal(y);
-        return y;
+        x1 = detail::FlushFiniteThiran(x0);
+        y1 = detail::FlushFiniteThiran(y);
+        return y1;
     }
 
     // Self-contained standalone form using stored previous input.
@@ -124,9 +159,9 @@ struct Thiran1
         {
             y = x1 + eta * (x - y1);
         }
-        x1 = x;
-        y1 = math::FlushDenormal(y);
-        return y;
+        x1 = detail::FlushFiniteThiran(x);
+        y1 = detail::FlushFiniteThiran(y);
+        return y1;
     }
 };
 
@@ -152,10 +187,10 @@ struct Thiran2
 
     void Flush() noexcept
     {
-        x1 = math::FlushDenormal(x1);
-        x2 = math::FlushDenormal(x2);
-        y1 = math::FlushDenormal(y1);
-        y2 = math::FlushDenormal(y2);
+        x1 = detail::FlushFiniteThiran(x1);
+        x2 = detail::FlushFiniteThiran(x2);
+        y1 = detail::FlushFiniteThiran(y1);
+        y2 = detail::FlushFiniteThiran(y2);
     }
 
     // Delay-line reader form: `s0` = tap(whole), `s1` = tap(whole + 1), `s2` = tap(whole + 2).
@@ -174,8 +209,8 @@ struct Thiran2
             y = s2 + a1 * (s1 - y1) + a2 * (s0 - y2);
         }
         y2 = y1;
-        y1 = math::FlushDenormal(y);
-        return y;
+        y1 = detail::FlushFiniteThiran(y);
+        return y1;
     }
 
     // Self-contained standalone form using stored input history.
@@ -194,10 +229,10 @@ struct Thiran2
             y = x2 + a1 * (x1 - y1) + a2 * (x - y2);
         }
         x2 = x1;
-        x1 = x;
+        x1 = detail::FlushFiniteThiran(x);
         y2 = y1;
-        y1 = math::FlushDenormal(y);
-        return y;
+        y1 = detail::FlushFiniteThiran(y);
+        return y1;
     }
 };
 
@@ -213,7 +248,7 @@ struct ThiranDelayTap
     void Reset(double delay, int capacity) noexcept
     {
         *this = {};
-        if (capacity <= 3 || !(delay > 1.0e-8))
+        if (capacity <= 3 || !math::IsFinite(delay) || !(delay > 1.0e-8))
             return;
         delay = math::Min(delay, static_cast<double>(capacity - 3));
         if (delay >= 1.1)
@@ -233,11 +268,27 @@ struct ThiranDelayTap
     // queueing the returned sample. Preserve the direct-form rounding.
     float Process(double x0, double x1, double x2) noexcept
     {
+        if (!math::IsFinite(x0))
+            x0 = 0.0;
+        if (!math::IsFinite(x1))
+            x1 = 0.0;
+        if (!math::IsFinite(x2))
+            x2 = 0.0;
+        if (!math::IsFinite(y1))
+            y1 = 0.0;
+        if (!math::IsFinite(y2))
+            y2 = 0.0;
         double value = x0;
         if (order == 2)
             value = a2 * value + a1 * x1 + x2 - a1 * y1 - a2 * y2;
         else if (order == 1)
             value = a1 * value + x1 - a1 * y1;
+        if (!math::IsFinite(value))
+        {
+            y2 = 0.0;
+            y1 = 0.0;
+            return 0.0f;
+        }
         y2 = y1;
         y1 = value;
         return static_cast<float>(value);
@@ -284,6 +335,8 @@ struct ThiranFractionalPair
     // both paths at that floor, without a second pass over their histories.
     std::array<float, 2> ProcessUntilQuiet(float source, double bound) noexcept
     {
+        if (!math::IsFinite(source))
+            source = 0.0f;
         if (source != 0.0f)
         {
             active = true;

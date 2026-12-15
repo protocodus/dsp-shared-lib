@@ -144,10 +144,10 @@ inline Complex Sqrt(Complex z) noexcept
     const double mag = math::Hypot(z.re, z.im);
     if (z.re >= 0.0)
     {
-        const double realPart = math::Sqrt(0.5 * (mag + z.re));
+        const double realPart = math::Sqrt(0.5 * mag + 0.5 * z.re);
         return {realPart, (0.5 * z.im) / realPart};
     }
-    const double imagMag = math::Sqrt(0.5 * (mag - z.re));
+    const double imagMag = math::Sqrt(0.5 * mag - 0.5 * z.re);
     const double imagPart = z.im < 0.0 ? -imagMag : imagMag;
     return {(0.5 * z.im) / imagPart, imagPart};
 }

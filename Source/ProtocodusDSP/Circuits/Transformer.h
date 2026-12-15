@@ -759,6 +759,12 @@ struct IronPair
 
     inline math::Double2 Process(math::Double2 x) noexcept
     {
+        if (!math::IsFinite(x[0]) || !math::IsFinite(x[1]))
+            x = math::Double2::Of(math::IsFinite(x[0]) ? x[0] : 0.0,
+                                  math::IsFinite(x[1]) ? x[1] : 0.0);
+        if (!math::IsFinite(xPrev_[0]) || !math::IsFinite(xPrev_[1]))
+            xPrev_ = math::Double2::Of(math::IsFinite(xPrev_[0]) ? xPrev_[0] : 0.0,
+                                       math::IsFinite(xPrev_[1]) ? xPrev_[1] : 0.0);
         const math::Double2 xMid = (xPrev_ + x) * 0.5;
         xPrev_ = x;
         (void)Step(xMid);
@@ -770,8 +776,10 @@ struct IronPair
         if (!present_)
             return;
         math::Double2 peakU = math::Double2::Splat(0.0);
-        math::Double2 xPrev = xPrev_;
-        math::Double2 s = s_;
+        math::Double2 xPrev = math::Double2::Of(math::IsFinite(xPrev_[0]) ? xPrev_[0] : 0.0,
+                                                math::IsFinite(xPrev_[1]) ? xPrev_[1] : 0.0);
+        math::Double2 s = math::Double2::Of(math::IsFinite(s_[0]) ? s_[0] : 0.0,
+                                            math::IsFinite(s_[1]) ? s_[1] : 0.0);
         const int iters = iterations_;
         const double invPhi = invPhi_;
         const double h = h_;
@@ -807,29 +815,49 @@ struct IronPair
                 if (i == 0 && math::Abs(f[0]) <= 1.0e-12 && math::Abs(f[1]) <= 1.0e-12)
                     break;
             }
-            const math::Double2 y = math::MulSub(x, math::Double2::Splat(wcPhi), evalMag(u));
-            s = math::MulAdd(u, math::Double2::Splat(hInvPhi), y);
-            peakU = math::Max(peakU, math::Abs(u));
+            math::Double2 y = math::MulSub(x, math::Double2::Splat(wcPhi), evalMag(u));
+            math::Double2 nextS = math::MulAdd(u, math::Double2::Splat(hInvPhi), y);
+            if (!math::IsFinite(u[0]) || !math::IsFinite(u[1])
+                || !math::IsFinite(y[0]) || !math::IsFinite(y[1])
+                || !math::IsFinite(nextS[0]) || !math::IsFinite(nextS[1]))
+            {
+                const bool ok0 = math::IsFinite(u[0]) && math::IsFinite(y[0]) && math::IsFinite(nextS[0]);
+                const bool ok1 = math::IsFinite(u[1]) && math::IsFinite(y[1]) && math::IsFinite(nextS[1]);
+                u = math::Double2::Of(ok0 ? u[0] : 0.0, ok1 ? u[1] : 0.0);
+                y = math::Double2::Of(ok0 ? y[0] : 0.0, ok1 ? y[1] : 0.0);
+                nextS = math::Double2::Of(ok0 ? nextS[0] : 0.0, ok1 ? nextS[1] : 0.0);
+            }
+            s = nextS;
+            peakU = math::Max(math::Abs(u), peakU);
             return y;
         };
 
         for (int i = 0; i < count; ++i)
         {
-            const math::Double2 x = io[i];
+            math::Double2 x = io[i];
+            if (!math::IsFinite(x[0]) || !math::IsFinite(x[1]))
+                x = math::Double2::Of(math::IsFinite(x[0]) ? x[0] : 0.0,
+                                      math::IsFinite(x[1]) ? x[1] : 0.0);
             const math::Double2 xMid = (xPrev + x) * 0.5;
             xPrev = x;
             (void)substep(xMid);
             io[i] = substep(x);
         }
         xPrev_ = xPrev;
-        s_ = math::FlushTiny(s, kSignalFloor);
+        s_ = math::Double2::Of(math::IsFinite(s[0]) ? math::FlushTiny(s[0], kSignalFloor) : 0.0,
+                               math::IsFinite(s[1]) ? math::FlushTiny(s[1], kSignalFloor) : 0.0);
         fluxNorm_ = math::Max(peakU[0], peakU[1]);
-        peakFlux = math::Max(peakFlux, fluxNorm_);
+        if (!math::IsFinite(fluxNorm_))
+            fluxNorm_ = 0.0;
+        peakFlux = math::IsFinite(peakFlux) ? math::Max(fluxNorm_, peakFlux) : fluxNorm_;
     }
 
 private:
     inline math::Double2 Step(math::Double2 x) noexcept
     {
+        if (!math::IsFinite(s_[0]) || !math::IsFinite(s_[1]))
+            s_ = math::Double2::Of(math::IsFinite(s_[0]) ? s_[0] : 0.0,
+                                   math::IsFinite(s_[1]) ? s_[1] : 0.0);
         const math::Double2 xn = x * invPhi_;
         const math::Double2 drive = math::MulAdd(s_, math::Double2::Splat(h_), xn);
         math::Double2 u = drive * invLinear_;
@@ -845,8 +873,19 @@ private:
                 inverse = math::SelectGreater(math::Double2::Splat(0.1), e, inverse, one / (one + e));
             u = math::MulSub(u, f, inverse);
         }
-        const math::Double2 y = math::MulSub(x, math::Double2::Splat(wc_ * phi_), Magnetising(u));
-        s_ = math::FlushTiny(math::MulAdd(u, math::Double2::Splat(h_ * invPhi_), y), kSignalFloor);
+        math::Double2 y = math::MulSub(x, math::Double2::Splat(wc_ * phi_), Magnetising(u));
+        math::Double2 nextS = math::MulAdd(u, math::Double2::Splat(h_ * invPhi_), y);
+        if (!math::IsFinite(u[0]) || !math::IsFinite(u[1])
+            || !math::IsFinite(y[0]) || !math::IsFinite(y[1])
+            || !math::IsFinite(nextS[0]) || !math::IsFinite(nextS[1]))
+        {
+            const bool ok0 = math::IsFinite(u[0]) && math::IsFinite(y[0]) && math::IsFinite(nextS[0]);
+            const bool ok1 = math::IsFinite(u[1]) && math::IsFinite(y[1]) && math::IsFinite(nextS[1]);
+            u = math::Double2::Of(ok0 ? u[0] : 0.0, ok1 ? u[1] : 0.0);
+            y = math::Double2::Of(ok0 ? y[0] : 0.0, ok1 ? y[1] : 0.0);
+            nextS = math::Double2::Of(ok0 ? nextS[0] : 0.0, ok1 ? nextS[1] : 0.0);
+        }
+        s_ = math::FlushTiny(nextS, kSignalFloor);
         fluxNorm_ = math::Max(math::Abs(u[0]), math::Abs(u[1]));
         return y;
     }

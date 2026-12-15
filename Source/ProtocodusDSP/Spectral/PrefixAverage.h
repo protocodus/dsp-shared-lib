@@ -107,9 +107,9 @@ inline void BuildFlatnessPrefixes(const double* power, double* cumArith, double*
     for (std::size_t k = 0; k < bins; ++k)
     {
         const double raw = power[k];
-        const double v = (math::IsFinite(raw) && raw > 0.0 ? raw : 0.0) + eps;
-        aAcc += v;
-        lAcc += math::Log2(v);
+        const double p = (math::IsFinite(raw) && raw > 0.0) ? raw : 0.0;
+        aAcc += p;
+        lAcc += math::Log2(p + eps);
         cumArith[k + 1] = aAcc;
         cumLog2[k + 1] = lAcc;
     }
@@ -117,7 +117,8 @@ inline void BuildFlatnessPrefixes(const double* power, double* cumArith, double*
 
 // Evaluate Wiener spectral flatness (geometric mean / arithmetic mean, in [0, 1])
 // over half-open bin range `[lo, hi)` using prefixes from `BuildFlatnessPrefixes`.
-// White noise / flat spectrum -> ~1.0; single tonal spike -> approaches 0.0.
+// White noise / flat spectrum -> ~1.0; single tonal spike -> approaches 0.0;
+// silence -> 0.0.
 inline double EvaluateSpectralFlatness(const double* cumArith, const double* cumLog2,
                                        std::size_t lo, std::size_t hi,
                                        double floorVal = 1.0e-24) noexcept
@@ -125,10 +126,14 @@ inline double EvaluateSpectralFlatness(const double* cumArith, const double* cum
     if (cumArith == nullptr || cumLog2 == nullptr || hi <= lo)
         return 0.0;
     const double invSpan = 1.0 / static_cast<double>(hi - lo);
-    const double arith = (cumArith[hi] - cumArith[lo]) * invSpan;
+    const double rawMean = (cumArith[hi] - cumArith[lo]) * invSpan;
+    if (!(rawMean > 0.0) || !math::IsFinite(rawMean))
+        return 0.0;
     const double log2Mean = (cumLog2[hi] - cumLog2[lo]) * invSpan;
+    if (!math::IsFinite(log2Mean))
+        return 0.0;
     const double eps = (math::IsFinite(floorVal) && floorVal > 0.0) ? floorVal : 1.0e-24;
-    return math::Clamp(math::Exp2(log2Mean) / (arith + eps), 0.0, 1.0);
+    return math::Clamp(math::Exp2(log2Mean) / (rawMean + eps), 0.0, 1.0);
 }
 
 // Stereo `Double2` paired flatness prefix builder.
@@ -146,17 +151,18 @@ inline void BuildFlatnessPrefixesPair(const math::Double2* power, math::Double2*
         return;
 
     const double eps = (math::IsFinite(floorVal) && floorVal > 0.0) ? floorVal : 1.0e-24;
+    const math::Double2 vEps = math::Double2::Splat(eps);
     math::Double2 aAcc = zero;
     math::Double2 lAcc = zero;
     for (std::size_t k = 0; k < bins; ++k)
     {
         const double r0 = power[k][0];
         const double r1 = power[k][1];
-        const math::Double2 v = math::Double2::Of(
-            (math::IsFinite(r0) && r0 > 0.0 ? r0 : 0.0) + eps,
-            (math::IsFinite(r1) && r1 > 0.0 ? r1 : 0.0) + eps);
-        aAcc += v;
-        lAcc += math::Log2(v);
+        const math::Double2 p = math::Double2::Of(
+            (math::IsFinite(r0) && r0 > 0.0) ? r0 : 0.0,
+            (math::IsFinite(r1) && r1 > 0.0) ? r1 : 0.0);
+        aAcc += p;
+        lAcc += math::Log2(p + vEps);
         cumArith[k + 1] = aAcc;
         cumLog2[k + 1] = lAcc;
     }
@@ -172,11 +178,15 @@ inline math::Double2 EvaluateSpectralFlatnessPair(const math::Double2* cumArith,
     if (cumArith == nullptr || cumLog2 == nullptr || hi <= lo)
         return zero;
     const math::Double2 invSpan = math::Double2::Splat(1.0 / static_cast<double>(hi - lo));
-    const math::Double2 arith = (cumArith[hi] - cumArith[lo]) * invSpan;
+    const math::Double2 rawMean = (cumArith[hi] - cumArith[lo]) * invSpan;
     const math::Double2 log2Mean = (cumLog2[hi] - cumLog2[lo]) * invSpan;
     const double eps = (math::IsFinite(floorVal) && floorVal > 0.0) ? floorVal : 1.0e-24;
-    const math::Double2 ratio = math::Exp2(log2Mean) / (arith + math::Double2::Splat(eps));
-    return math::Clamp(ratio, zero, math::Double2::Splat(1.0));
+    const math::Double2 geom = math::Exp2(log2Mean);
+    const double s0 = (rawMean[0] > 0.0 && math::IsFinite(rawMean[0]) && math::IsFinite(log2Mean[0]))
+        ? math::Clamp(geom[0] / (rawMean[0] + eps), 0.0, 1.0) : 0.0;
+    const double s1 = (rawMean[1] > 0.0 && math::IsFinite(rawMean[1]) && math::IsFinite(log2Mean[1]))
+        ? math::Clamp(geom[1] / (rawMean[1] + eps), 0.0, 1.0) : 0.0;
+    return math::Double2::Of(s0, s1);
 }
 
 // Precomputed O(1)/bin plan for a 1/k-weighted log-frequency running mean

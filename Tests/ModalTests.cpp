@@ -1699,6 +1699,165 @@ void ModalBankAndForceMomentNanRecovery()
     }
 }
 
+void PassBModalAndSurfaceRadiationRegressions()
+{
+    // 1. SurfaceRadiation Double2 SIMD parity vs independent std::sqrt/sin/cos scalar reference.
+    {
+        double shape[kSurfaceRadiationNodes] {};
+        for (int i = 0; i < kSurfaceRadiationNodes; ++i)
+            shape[i] = UniformBarShape(2, kSurfaceRadiationTable[i].x);
+        const ModalRadiationPoint mic { 0.11, -0.07, 0.28 };
+        const double length = 0.37;
+        const double width = 0.058;
+        const ModalRadiationPaths paths = PrepareModalRadiationPaths(length, width, mic);
+
+        const double dxC = mic.x - 0.5 * length;
+        const double cDist = std::sqrt(dxC * dxC + mic.y * mic.y + mic.z * mic.z);
+        constexpr double kHalfInvSqrt3 = 0.28867513459481288;
+        for (int p = 0; p < kSurfaceRadiationNodes; ++p)
+        {
+            const double dx = mic.x - kSurfaceRadiationTable[p].x * length;
+            for (int side = 0; side < 2; ++side)
+            {
+                const double dy = mic.y - (side != 0 ? 1.0 : -1.0) * width * kHalfInvSqrt3;
+                const double dist = std::sqrt(dx * dx + dy * dy + mic.z * mic.z);
+                CHECK(std::fabs(paths.weight[p][side] - kSurfaceRadiationTable[p].weight / dist) < 1.0e-14);
+                CHECK(std::fabs(paths.delta[p][side] - (dist - cDist)) < 1.0e-14);
+            }
+        }
+
+        for (double freq : { 110.0, 880.0, 4200.0, 14500.0 })
+        {
+            const auto got = ProjectModalSurface(shape, freq, paths);
+            const double k = 2.0 * std::acos(-1.0) * freq / kDefaultSoundSpeedMps;
+            double sumR = 0.0, sumI = 0.0, sumW = 0.0;
+            for (int p = 0; p < kSurfaceRadiationNodes; ++p)
+            {
+                for (int side = 0; side < 2; ++side)
+                {
+                    const double w = shape[p] * paths.weight[p][side];
+                    sumR += w * std::cos(k * paths.delta[p][side]);
+                    sumI -= w * std::sin(k * paths.delta[p][side]);
+                    sumW += std::fabs(w);
+                }
+            }
+            const double refR = sumR / sumW;
+            const double refI = sumI / sumW;
+            CHECK(std::fabs(got.real - refR) < 1.0e-13);
+            CHECK(std::fabs(got.imag - refI) < 1.0e-13);
+        }
+    }
+
+    // 2. ModalBank: scalar-lanes UsingAvx2Fma() guard (#366), stale runEnd_ & parity list refresh (W5),
+    //    and O(1) Reset() bit-exact equivalence vs fresh bank (W8).
+    {
+        auto bank = std::make_unique<ModalBank<24, 8, 4>>();
+#ifdef PROTOCODUSDSP_SCALAR_LANES
+        CHECK(!bank->UsingAvx2Fma());
+        bank->SetUseAvx2Fma(true);
+        CHECK(!bank->UsingAvx2Fma());
+#endif
+        const double pEven[4] { 1.0, 0.0, 0.0, 0.0 };
+        const double pOdd[4]  { 0.0, 1.0, 0.0, 0.0 };
+        const double pNew[4]  { 1.0, 0.0, 0.8, 0.0 };
+        for (std::size_t m = 0; m < 8; ++m)
+            bank->ConfigureMode(m, 220.0 + 40.0 * m, 1.5, 48000.0, 0.05, pEven, 4, 1.0, 0.5, true);
+        for (std::size_t m = 8; m < 16; ++m)
+            bank->ConfigureMode(m, 600.0 + 50.0 * m, 1.5, 48000.0, 0.05, pOdd, 4, 0.5, 1.0, true);
+        CHECK(bank->SetParityPartitions(8, 16, true));
+        CHECK(bank->PartitionCoordinateCount(0) == 1);
+
+        // Mutate mode 0 to add participation on coord 2 without re-calling SetParityPartitions:
+        // partition 0 must pick up coord 2 immediately (no stale parity list).
+        bank->ConfigureMode(0, 220.0, 1.5, 48000.0, 0.05, pNew, 4, 1.0, 0.5, true);
+        CHECK(bank->PartitionCoordinateCount(0) == 2);
+        const double fCoord2[4] { 0.0, 0.0, 1.0, 0.0 };
+        double outL = 0.0, outR = 0.0;
+        bank->Process(fCoord2, outL, outR);
+        CHECK(std::fabs(outL) > 1.0e-3);
+
+        // Shrink active dimensions from 16 modes to 8 without calling FinalizeGroups:
+        // runEnd_ must stay <= activeGroups_ (group 1 must not execute).
+        bank->Reset();
+        bank->SetActiveDimensions(8, 4);
+        CHECK(!bank->ParityPartitioned());
+        const double fCoord1[4] { 0.0, 1.0, 0.0, 0.0 };
+        outL = outR = 0.0;
+        bank->Process(fCoord1, outL, outR);
+        CHECK(outL == 0.0 && outR == 0.0);
+
+        // O(1) Reset() bit-exact parity vs fresh bank across Process, silence, RetuneMode, FlushDenormals.
+        auto fresh = std::make_unique<ModalBank<24, 8, 4>>();
+        auto reused = std::make_unique<ModalBank<24, 8, 4>>();
+        for (std::size_t m = 0; m < 8; ++m)
+        {
+            fresh->ConfigureMode(m, 300.0 + 55.0 * m, 1.2, 48000.0, 0.04, pNew, 4, 0.9, 0.6, true);
+            reused->ConfigureMode(m, 300.0 + 55.0 * m, 1.2, 48000.0, 0.04, pNew, 4, 0.9, 0.6, true);
+        }
+        fresh->FinalizeGroups();
+        reused->FinalizeGroups();
+        for (int n = 0; n < 128; ++n)
+        {
+            const double f[4] { n == 0 ? 1.0 : 0.01 * std::sin(0.2 * n), 0.0, -0.02, 0.0 };
+            reused->Process(f, outL, outR);
+        }
+        reused->Reset();
+        CHECK(reused->IsSilent() && reused->FlushDenormals());
+        // Zero-force step right after Reset stays silent and returns 0.
+        const double fZero[4] { 0.0, 0.0, 0.0, 0.0 };
+        reused->Process(fZero, outL, outR);
+        CHECK(outL == 0.0 && outR == 0.0 && reused->IsSilent());
+        // RetuneMode after Reset must not corrupt deferred-zero state.
+        fresh->RetuneMode(0, 0.999, 0.05);
+        reused->RetuneMode(0, 0.999, 0.05);
+        for (int n = 0; n < 64; ++n)
+        {
+            const double f[4] { n == 0 ? 0.75 : 0.01 * std::cos(0.3 * n), 0.0, 0.02 * std::sin(0.1 * n), 0.0 };
+            double fL = 0.0, fR = 0.0, rL = 0.0, rR = 0.0;
+            fresh->Process(f, fL, fR);
+            reused->Process(f, rL, rR);
+            CHECK(fL == rL && fR == rR);
+        }
+    }
+
+    // 3. FretboardAdmittance stability at low-frequency / high-Q (1.5 Hz, Q = 8 @ 192 kHz).
+    {
+        const std::array<NeckResonanceSpec, 4> lowSpecs {{
+            { 1.5, 8.0 },
+            { 2.0, 12.0 },
+            { 5.0, 20.0 },
+            { 120.0, 8.0 },
+        }};
+        FretboardAdmittance<4, 4> cached, cont;
+        cached.Prepare(192000.0, lowSpecs);
+        cont.Prepare(192000.0, lowSpecs);
+        const FretboardAdmittance<4, 4>::PortVector port { 0.1f, 0.1f, 0.1f, 0.1f };
+        for (std::size_t s = 0; s < 4; ++s)
+            cached.SetStringPort(s, port, 0.8);
+        float maxCached = 0.0f;
+        float maxCont = 0.0f;
+        for (int n = 0; n < 20000; ++n)
+        {
+            const float imp = (n == 0) ? 1.0f : 0.0f;
+            const float push[4] { imp, 0.0f, 0.0f, 0.0f };
+            float vel[4] {};
+            cached.Move(push, vel);
+            for (float v : vel)
+            {
+                CHECK(std::isfinite(v));
+                maxCached = std::max(maxCached, std::fabs(v));
+            }
+            cont.BeginContinuous();
+            cont.Arrive(port, 0.8f, imp);
+            cont.MoveContinuous();
+            const float vc = cont.VelocityAt(port);
+            CHECK(std::isfinite(vc));
+            maxCont = std::max(maxCont, std::fabs(vc));
+        }
+        CHECK(maxCached < 1.0f && maxCont < 1.0f);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1736,5 +1895,6 @@ int main()
     SurfaceRadiationAndUniformBarChecks();
     BridgeMobilitySilenceReentryAndAdversarial();
     ModalBankAndForceMomentNanRecovery();
+    PassBModalAndSurfaceRadiationRegressions();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Modal");
 }

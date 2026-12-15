@@ -225,7 +225,8 @@ public:
 
     void Prepare(double beta = 5.0) noexcept
     {
-        const double besselBeta = math::BesselI0(beta);
+        const double safeBeta = math::IsFinite(beta) ? math::Clamp(beta, 0.0, 700.0) : 5.0;
+        const double besselBeta = math::BesselI0(safeBeta);
         const double halfSpan = static_cast<double>(Taps / 2);
         for (std::size_t p = 0; p <= Phases; ++p)
         {
@@ -237,13 +238,13 @@ public:
                                - fraction;
                 const double r = x / halfSpan;
                 const double r2 = r * r;
-                const double window = r2 >= 1.0 ? 0.0 : math::BesselI0(beta * math::Sqrt(1.0 - r2)) / besselBeta;
+                const double window = r2 >= 1.0 ? 0.0 : math::BesselI0(safeBeta * math::Sqrt(1.0 - r2)) / besselBeta;
                 const double sinc = math::Abs(x) < 1.0e-12 ? 1.0 : math::SinTurns(0.5 * x) / (math::kPi * x);
                 const double coeff = sinc * window;
                 rows_[p][t] = coeff;
                 total += coeff;
             }
-            const double invTotal = total != 0.0 ? (1.0 / total) : 1.0;
+            const double invTotal = (math::IsFinite(total) && total != 0.0) ? (1.0 / total) : 1.0;
             for (std::size_t t = 0; t < Taps; ++t)
                 rows_[p][t] *= invTotal;
         }
@@ -259,7 +260,7 @@ public:
     {
         if (out == nullptr)
             return;
-        const double f = math::Clamp(fraction, 0.0, 1.0);
+        const double f = math::IsFinite(fraction) ? math::Clamp(fraction, 0.0, 1.0) : 0.0;
         const double p = f * static_cast<double>(Phases);
         const std::size_t i = math::Min(static_cast<std::size_t>(p), Phases);
         const double t = p - static_cast<double>(i);
@@ -273,7 +274,7 @@ public:
     // at fractional offset `fraction` in [0, 1].
     double Read(double fraction, const double* samples) const noexcept
     {
-        const double f = math::Clamp(fraction, 0.0, 1.0);
+        const double f = math::IsFinite(fraction) ? math::Clamp(fraction, 0.0, 1.0) : 0.0;
         const double p = f * static_cast<double>(Phases);
         const std::size_t i = math::Min(static_cast<std::size_t>(p), Phases);
         const math::Double2 t = math::Double2::Splat(p - static_cast<double>(i));
@@ -293,8 +294,8 @@ public:
     math::Double2 ReadPair(double fractionLeft, const double* left,
                            double fractionRight, const double* right) const noexcept
     {
-        const double fl = math::Clamp(fractionLeft, 0.0, 1.0);
-        const double fr = math::Clamp(fractionRight, 0.0, 1.0);
+        const double fl = math::IsFinite(fractionLeft) ? math::Clamp(fractionLeft, 0.0, 1.0) : 0.0;
+        const double fr = math::IsFinite(fractionRight) ? math::Clamp(fractionRight, 0.0, 1.0) : 0.0;
         const double p = fl * static_cast<double>(Phases);
         const double q = fr * static_cast<double>(Phases);
         const std::size_t i = math::Min(static_cast<std::size_t>(p), Phases);
@@ -321,7 +322,7 @@ public:
     // Two channels read at the same fractional offset: interpolates taps once.
     math::Double2 ReadBoth(double fraction, const double* left, const double* right) const noexcept
     {
-        const double f = math::Clamp(fraction, 0.0, 1.0);
+        const double f = math::IsFinite(fraction) ? math::Clamp(fraction, 0.0, 1.0) : 0.0;
         const double p = f * static_cast<double>(Phases);
         const std::size_t i = math::Min(static_cast<std::size_t>(p), Phases);
         const math::Double2 t = math::Double2::Splat(p - static_cast<double>(i));
@@ -767,8 +768,11 @@ public:
 
     void Prepare(double fs) noexcept
     {
-        // Reserve >2 ms headroom so negative excursion never hits zero delay.
-        base_ = static_cast<int>(math::Ceil(0.002 * math::Max(1.0, fs))) + 4;
+        // Reserve >2 ms headroom so negative excursion never hits zero delay,
+        // clamped inside kCapacity so extreme sample rates never wrap or mute.
+        const double safeFs = math::IsFinite(fs) ? math::Clamp(fs, 1.0, 1.0e8) : 48000.0;
+        const double rawBase = math::Ceil(0.002 * safeFs) + 4.0;
+        base_ = static_cast<int>(math::Clamp(rawBase, 4.0, static_cast<double>(kCapacity - 40)));
         Reset();
     }
 
@@ -807,7 +811,8 @@ public:
 private:
     static double Held(double delay, double low) noexcept
     {
-        return delay > low ? math::Min(delay, static_cast<double>(kCapacity - 40)) : low;
+        return (math::IsFinite(delay) && delay > low)
+            ? math::Min(delay, static_cast<double>(kCapacity - 40)) : low;
     }
 
     math::Double2 ReadHermite(math::Double2 delay) const noexcept

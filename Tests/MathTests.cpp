@@ -2322,6 +2322,16 @@ void BesselI0AndComplex()
         CHECK(std::fabs(sq.re - w.re) < 1.0e-13 && std::fabs(sq.im - w.im) < 1.0e-13);
         CHECK(s.re >= 0.0);
     }
+
+    // W4 regression: Complex::Sqrt must not overflow for |z| > DBL_MAX / 2.
+    {
+        const m::Complex sPos = m::Sqrt(m::Complex(1.0e308, 0.0));
+        CHECK(m::IsFinite(sPos) && std::fabs(sPos.re / 1.0e154 - 1.0) < 1.0e-14 && sPos.im == 0.0);
+        const m::Complex sNeg = m::Sqrt(m::Complex(-1.0e308, 0.0));
+        CHECK(m::IsFinite(sNeg) && sNeg.re == 0.0 && std::fabs(sNeg.im / 1.0e154 - 1.0) < 1.0e-14);
+        const m::Complex sDiag = m::Sqrt(m::Complex(1.0e308, -1.0e307));
+        CHECK(m::IsFinite(sDiag) && sDiag.re > 0.9e154 && sDiag.im < 0.0);
+    }
 }
 
 // A row permutation forces successive pivots. Before permutation the matrix

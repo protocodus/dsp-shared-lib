@@ -167,14 +167,25 @@ public:
         evenEnd_ = 0;
         oddEnd_ = 0;
         parityPartitioned_ = false;
+        runsDirty_ = false;
+        pendingReset_ = false;
         partitionCoordCount_.fill(0);
         for (std::size_t c = 0; c < MaxCoordinates; ++c)
             identityCoords_[c] = c;
         silent_ = true;
-        useAvx2Fma_ = math::HasAvx2Fma();
+        useAvx2Fma_ = Avx2Supported();
     }
 
+    // O(1) audio-thread-safe reset: enters silence immediately and defers
+    // active-group state zeroing to the next active step (bit-exact vs fresh).
     void Reset() noexcept
+    {
+        silent_ = true;
+        pendingReset_ = true;
+    }
+
+    // Setup-time O(N) physical clear of all mode states.
+    void Clear() noexcept
     {
         for (Group& g : groups_)
         {
@@ -183,6 +194,7 @@ public:
             g.s1Float.fill(0.0f);
         }
         silent_ = true;
+        pendingReset_ = false;
     }
 
     void SetActiveDimensions(std::size_t numModes, std::size_t numCoordinates) noexcept
@@ -190,12 +202,22 @@ public:
         modeCount_ = math::Min(numModes, MaxModes);
         activeCoordinates_ = math::Min(numCoordinates, MaxCoordinates);
         activeGroups_ = (modeCount_ + Lanes - 1) / Lanes;
-        useAvx2Fma_ = math::HasAvx2Fma();
+        for (std::size_t g = activeGroups_; g < kGroups; ++g)
+            groupKind_[g] = GroupKind::Unheard;
+        if (parityPartitioned_)
+        {
+            if (oddEnd_ > activeGroups_ * Lanes)
+                ClearParityPartitions();
+            else
+                RebuildParityCoords();
+        }
+        RebuildRuns();
+        useAvx2Fma_ = Avx2Supported();
     }
 
     void SetUseAvx2Fma(bool enable) noexcept
     {
-        useAvx2Fma_ = enable && math::HasAvx2Fma();
+        useAvx2Fma_ = enable && Avx2Supported();
     }
 
     bool UsingAvx2Fma() const noexcept { return useAvx2Fma_; }
@@ -255,6 +277,7 @@ public:
             g.omega[lane] = 0.0;
         }
         heard_[index] = heard && (g.left[lane] != 0.0 || g.right[lane] != 0.0);
+        RefreshGroupAfterModeEdit(index / Lanes);
     }
 
     // Installs quadrature radiation weights for Outputs == 4 (scaled by sqrt(b0) from SetMode/ConfigureMode).
@@ -271,6 +294,7 @@ public:
         g.quad.rightQuad[lane] = root * radiatesRightQuad;
         if (heard && (g.quad.leftQuad[lane] != 0.0 || g.quad.rightQuad[lane] != 0.0))
             heard_[index] = true;
+        RefreshGroupAfterModeEdit(index / Lanes);
     }
 
     // Convenience setup from frequency (Hz), T60 (s), and sampleRate (Hz).
@@ -323,17 +347,9 @@ public:
         for (std::size_t g = activeGroups_; g < kGroups; ++g)
             groupKind_[g] = GroupKind::Unheard;
 
-        const std::size_t evenGroupEnd = parityPartitioned_ ? (evenEnd_ / Lanes) : 0;
-        const std::size_t oddGroupEnd = parityPartitioned_ ? (oddEnd_ / Lanes) : 0;
-        for (std::size_t gi = activeGroups_; gi > 0; --gi)
-        {
-            const std::size_t g = gi - 1;
-            const bool crossesPartition = parityPartitioned_
-                && ((g + 1 == evenGroupEnd) || (g + 1 == oddGroupEnd));
-            const bool mergeNext = !crossesPartition && (g + 1 < activeGroups_)
-                && (groupKind_[g + 1] == groupKind_[g]);
-            runEnd_[g] = mergeNext ? runEnd_[g + 1] : static_cast<std::uint16_t>(g + 1);
-        }
+        if (parityPartitioned_)
+            RebuildParityCoords();
+        RebuildRuns();
     }
 
     // Enables 3-partition coordinate parity grouping (even-only modes [0, evenEnd),
@@ -352,31 +368,12 @@ public:
         }
         evenEnd_ = evenEnd;
         oddEnd_ = oddEnd;
-        const std::size_t bounds[4] = { 0, evenEnd_, oddEnd_, activeGroups_ * Lanes };
-        for (std::size_t p = 0; p < 3; ++p)
-        {
-            std::size_t count = 0;
-            const std::size_t lo = bounds[p];
-            const std::size_t hi = math::Min(bounds[p + 1], kCapacity);
-            for (std::size_t c = 0; c < activeCoordinates_; ++c)
-            {
-                bool nonZero = false;
-                for (std::size_t k = lo; k < hi; ++k)
-                {
-                    if (shape_[c][k] != 0.0f)
-                    {
-                        nonZero = true;
-                        break;
-                    }
-                }
-                if (nonZero)
-                    partitionCoords_[p][count++] = c;
-            }
-            partitionCoordCount_[p] = count;
-        }
         parityPartitioned_ = true;
+        RebuildParityCoords();
         if (finalize)
             FinalizeGroups();
+        else
+            RebuildRuns();
         return true;
     }
 
@@ -386,6 +383,7 @@ public:
         evenEnd_ = 0;
         oddEnd_ = 0;
         partitionCoordCount_.fill(0);
+        RebuildRuns();
     }
 
     bool ParityPartitioned() const noexcept { return parityPartitioned_; }
@@ -418,7 +416,7 @@ public:
         g.omega[lane] = wNew;
 
         const double sinOld = s[0];
-        if (rOld > 0.0 && rNew > 0.0 && math::Abs(sinOld) >= 1.0e-12)
+        if (!pendingReset_ && rOld > 0.0 && rNew > 0.0 && math::Abs(sinOld) >= 1.0e-12)
         {
             const double s1 = g.s1[lane];
             const double s2Old = g.s2[lane];
@@ -472,6 +470,11 @@ public:
     // Flushes sub-threshold states and sets silent_ if all active groups reach zero.
     bool FlushDenormals(double threshold = 1.0e-30) noexcept
     {
+        if (pendingReset_)
+        {
+            silent_ = true;
+            return true;
+        }
         const double t = (math::IsFinite(threshold) && threshold > 0.0) ? threshold : 1.0e-30;
         const float tf = static_cast<float>(t);
         bool anyAlive = false;
@@ -543,6 +546,19 @@ private:
                 return;
             silent_ = false;
         }
+
+        if (pendingReset_)
+        {
+            for (std::size_t g = 0; g < activeGroups_; ++g)
+            {
+                groups_[g].s1.fill(0.0);
+                groups_[g].s2.fill(0.0);
+                groups_[g].s1Float.fill(0.0f);
+            }
+            pendingReset_ = false;
+        }
+        if (runsDirty_)
+            RebuildRuns();
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUSDSP_SCALAR_LANES)
         if constexpr (Lanes == 8)
@@ -1049,6 +1065,89 @@ private:
     }
 #endif
 
+    static bool Avx2Supported() noexcept
+    {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUSDSP_SCALAR_LANES)
+        return (Lanes == 8) && math::HasAvx2Fma();
+#else
+        return false;
+#endif
+    }
+
+    void RebuildRuns() noexcept
+    {
+        const std::size_t evenGroupEnd = parityPartitioned_ ? (evenEnd_ / Lanes) : 0;
+        const std::size_t oddGroupEnd = parityPartitioned_ ? (oddEnd_ / Lanes) : 0;
+        for (std::size_t gi = activeGroups_; gi > 0; --gi)
+        {
+            const std::size_t g = gi - 1;
+            const bool crossesPartition = parityPartitioned_
+                && ((g + 1 == evenGroupEnd) || (g + 1 == oddGroupEnd));
+            const bool mergeNext = !crossesPartition && (g + 1 < activeGroups_)
+                && (groupKind_[g + 1] == groupKind_[g]);
+            runEnd_[g] = mergeNext ? runEnd_[g + 1] : static_cast<std::uint16_t>(g + 1);
+        }
+        for (std::size_t g = activeGroups_; g < kGroups; ++g)
+            runEnd_[g] = static_cast<std::uint16_t>(kGroups);
+        runsDirty_ = false;
+    }
+
+    void RebuildParityCoords() noexcept
+    {
+        const std::size_t bounds[4] = { 0, evenEnd_, oddEnd_, activeGroups_ * Lanes };
+        for (std::size_t p = 0; p < 3; ++p)
+        {
+            std::size_t count = 0;
+            const std::size_t lo = bounds[p];
+            const std::size_t hi = math::Min(bounds[p + 1], kCapacity);
+            for (std::size_t c = 0; c < activeCoordinates_; ++c)
+            {
+                bool nonZero = false;
+                for (std::size_t k = lo; k < hi; ++k)
+                {
+                    if (shape_[c][k] != 0.0f)
+                    {
+                        nonZero = true;
+                        break;
+                    }
+                }
+                if (nonZero)
+                    partitionCoords_[p][count++] = c;
+            }
+            partitionCoordCount_[p] = count;
+        }
+    }
+
+    void RefreshGroupAfterModeEdit(std::size_t g) noexcept
+    {
+        if (g >= activeGroups_)
+            return;
+        bool anySounding = false;
+        for (std::size_t l = 0; l < Lanes; ++l)
+        {
+            const std::size_t idx = g * Lanes + l;
+            if (idx < modeCount_ && heard_[idx])
+            {
+                anySounding = true;
+                break;
+            }
+        }
+        if (anySounding)
+        {
+            groupKind_[g] = GroupKind::Sounding;
+        }
+        else if (groupKind_[g] == GroupKind::Sounding)
+        {
+            groupKind_[g] = GroupKind::Unheard;
+            groups_[g].s1.fill(0.0);
+            groups_[g].s2.fill(0.0);
+            groups_[g].s1Float.fill(0.0f);
+        }
+        runsDirty_ = true;
+        if (parityPartitioned_)
+            RebuildParityCoords();
+    }
+
     std::array<Group, kGroups> groups_ {};
     std::array<std::array<float, kCapacity>, MaxCoordinates> shape_ {};
     std::conditional_t<Outputs == 4, std::array<double, kCapacity>, EmptyQuad> root_ {};
@@ -1064,6 +1163,8 @@ private:
     std::size_t evenEnd_ = 0;
     std::size_t oddEnd_ = 0;
     bool parityPartitioned_ = false;
+    bool runsDirty_ = false;
+    bool pendingReset_ = false;
     bool silent_ = true;
     bool useAvx2Fma_ = false;
 };

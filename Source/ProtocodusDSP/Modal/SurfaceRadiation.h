@@ -2,6 +2,7 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/Simd.h"
 
 namespace protocodus::dsp::modal {
 
@@ -139,16 +140,19 @@ inline ModalRadiationPaths PrepareModalRadiationPaths(double lengthMeters,
     const double centreDistance = math::Sqrt(dxCentre * dxCentre + my * my + mz * mz);
     // 2-point Gauss-Legendre abscissae across [-width/2, +width/2]: +/- width / (2 * sqrt(3)).
     constexpr double kHalfInvSqrt3 = 0.28867513459481288;
+    const double dy0 = my + width * kHalfInvSqrt3;
+    const double dy1 = my - width * kHalfInvSqrt3;
+    const math::Double2 dy2 = math::Double2::Of(dy0 * dy0, dy1 * dy1);
+    const math::Double2 mz2 = math::Double2::Splat(mz * mz);
+    const math::Double2 centreDist2 = math::Double2::Splat(centreDistance);
     for (int point = 0; point < kSurfaceRadiationNodes; ++point)
     {
         const double dx = mx - kSurfaceRadiationTable[point].x * length;
-        for (int side = 0; side < 2; ++side)
-        {
-            const double dy = my - (side != 0 ? 1.0 : -1.0) * width * kHalfInvSqrt3;
-            const double distance = math::Sqrt(dx * dx + dy * dy + mz * mz);
-            paths.weight[point][side] = kSurfaceRadiationTable[point].weight / distance;
-            paths.delta[point][side] = distance - centreDistance;
-        }
+        const math::Double2 distance = math::Sqrt((math::Double2::Splat(dx * dx) + dy2) + mz2);
+        const math::Double2 w = math::Double2::Splat(kSurfaceRadiationTable[point].weight) / distance;
+        const math::Double2 d = distance - centreDist2;
+        w.Store(paths.weight[point]);
+        d.Store(paths.delta[point]);
     }
     return paths;
 }
@@ -168,35 +172,32 @@ inline ModalRadiationCoefficient ProjectModalSurface(const double* shapeAtNodes,
     const double f = (math::IsFinite(frequencyHz) && frequencyHz > 0.0) ? frequencyHz : 0.0;
     const double k = math::kTwoPi * f / c;
 
-    double sine[kSurfaceRadiationNodes][2];
-    double cosine[kSurfaceRadiationNodes][2];
-    for (int point = 0; point < kSurfaceRadiationNodes; ++point)
-    {
-        for (int side = 0; side < 2; ++side)
-            math::SinCos(k * paths.delta[point][side], sine[point][side], cosine[point][side]);
-    }
-
-    double sumReal[2] = { 0.0, 0.0 };
-    double sumImag[2] = { 0.0, 0.0 };
-    double sumWeight[2] = { 0.0, 0.0 };
+    const math::Double2 kVec = math::Double2::Splat(k);
+    math::Double2 sumReal = math::Double2::Splat(0.0);
+    math::Double2 sumImag = math::Double2::Splat(0.0);
+    math::Double2 sumWeight = math::Double2::Splat(0.0);
     for (int point = 0; point < kSurfaceRadiationNodes; ++point)
     {
         const double shape = math::IsFinite(shapeAtNodes[point]) ? shapeAtNodes[point] : 0.0;
-        for (int side = 0; side < 2; ++side)
-        {
-            const double weight = shape * paths.weight[point][side];
-            sumReal[side] += weight * cosine[point][side];
-            sumImag[side] -= weight * sine[point][side];
-            sumWeight[side] += math::Abs(weight);
-        }
+        const math::Double2 delta = math::Double2::Load(paths.delta[point]);
+        const math::Double2 pathWeight = math::Double2::Load(paths.weight[point]);
+        math::Double2 sine = math::Double2::Splat(0.0);
+        math::Double2 cosine = math::Double2::Splat(0.0);
+        math::SinCos(kVec * delta, sine, cosine);
+        const math::Double2 weight = math::Double2::Splat(shape) * pathWeight;
+        sumReal = math::MulAdd(sumReal, weight, cosine);
+        sumImag = math::MulSub(sumImag, weight, sine);
+        sumWeight += math::Abs(weight);
     }
 
     const double normalization = sumWeight[0] + sumWeight[1];
-    if (normalization < 1.0e-20)
+    if (!(normalization >= 1.0e-20) || !math::IsFinite(normalization))
         return { 0.0, 0.0 };
 
     double real = (sumReal[0] + sumReal[1]) / normalization;
     double imag = (sumImag[0] + sumImag[1]) / normalization;
+    if (!math::IsFinite(real) || !math::IsFinite(imag))
+        return { 0.0, 0.0 };
     const double magnitude = math::Sqrt(real * real + imag * imag);
     if (magnitude > 1.0)
     {

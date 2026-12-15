@@ -20,7 +20,8 @@ inline void SecondOrderAllpassCoefficients(double omega, double decayRatio,
                                            double poleRatio,
                                            double& a1, double& a2) noexcept
 {
-    if (!(decayRatio > 0.0) || !(omega >= 0.0))
+    if (!math::IsFinite(omega) || !math::IsFinite(decayRatio) || !math::IsFinite(poleRatio)
+        || !(decayRatio > 0.0) || !(omega >= 0.0))
     {
         a1 = 0.0;
         a2 = 0.0;
@@ -38,6 +39,14 @@ class SecondOrderAllpassBasis
 public:
     explicit SecondOrderAllpassBasis(double omega) noexcept
     {
+        if (!math::IsFinite(omega))
+        {
+            s1 = 0.0;
+            c1 = 1.0;
+            s2 = 0.0;
+            c2 = 1.0;
+            return;
+        }
         math::SinCos(omega, s1, c1);
         math::SinCos(2.0 * omega, s2, c2);
     }
@@ -45,9 +54,13 @@ public:
     // Phase lag in radians in [0, 2*pi).
     double Phase(double a1, double a2) const noexcept
     {
+        if (!math::IsFinite(a1) || !math::IsFinite(a2))
+            return 0.0;
         const double numeratorPhase = math::Atan2(-a1 * s1 - s2, a2 + a1 * c1 + c2);
         const double denominatorPhase = math::Atan2(-a1 * s1 - a2 * s2, 1.0 + a1 * c1 + a2 * c2);
         double lag = denominatorPhase - numeratorPhase;
+        if (!math::IsFinite(lag))
+            return 0.0;
         while (lag < 0.0)
             lag += math::kTwoPi;
         while (lag >= math::kTwoPi)
@@ -58,6 +71,33 @@ public:
 private:
     double s1, c1, s2, c2;
 };
+
+namespace detail {
+
+template <typename T>
+inline T FlushFiniteAllpass(T v) noexcept
+{
+    if constexpr (std::is_same_v<T, double>)
+        return math::IsFinite(v) ? math::FlushTiny(v, 1.0e-100) : 0.0;
+    else if constexpr (std::is_same_v<T, float>)
+        return math::IsFinite(v) ? math::FlushTiny(v, 1.0e-20f) : 0.0f;
+    else if constexpr (std::is_same_v<T, math::Double2>)
+        return math::Double2::Of(math::IsFinite(v[0]) ? math::FlushTiny(v[0], 1.0e-100) : 0.0,
+                                 math::IsFinite(v[1]) ? math::FlushTiny(v[1], 1.0e-100) : 0.0);
+    else if constexpr (std::is_same_v<T, math::Float2>)
+        return math::Float2::Of(math::IsFinite(v[0]) ? math::FlushTiny(v[0], 1.0e-20f) : 0.0f,
+                                math::IsFinite(v[1]) ? math::FlushTiny(v[1], 1.0e-20f) : 0.0f);
+    else if constexpr (std::is_same_v<T, math::Float2Fast>)
+        return math::Float2Fast::Of(math::IsFinite(v[0]) ? math::FlushTiny(v[0], 1.0e-20f) : 0.0f,
+                                    math::IsFinite(v[1]) ? math::FlushTiny(v[1], 1.0e-20f) : 0.0f);
+    else
+        return math::Float4::Of(math::IsFinite(v[0]) ? math::FlushTiny(v[0], 1.0e-20f) : 0.0f,
+                                math::IsFinite(v[1]) ? math::FlushTiny(v[1], 1.0e-20f) : 0.0f,
+                                math::IsFinite(v[2]) ? math::FlushTiny(v[2], 1.0e-20f) : 0.0f,
+                                math::IsFinite(v[3]) ? math::FlushTiny(v[3], 1.0e-20f) : 0.0f);
+}
+
+} // namespace detail
 
 inline double SecondOrderAllpassPhase(double a1, double a2, double omega) noexcept
 {
@@ -82,10 +122,10 @@ struct SecondOrderAllpass
 
     void Flush() noexcept
     {
-        x1 = math::FlushDenormal(x1);
-        x2 = math::FlushDenormal(x2);
-        y1 = math::FlushDenormal(y1);
-        y2 = math::FlushDenormal(y2);
+        x1 = detail::FlushFiniteAllpass(x1);
+        x2 = detail::FlushFiniteAllpass(x2);
+        y1 = detail::FlushFiniteAllpass(y1);
+        y2 = detail::FlushFiniteAllpass(y2);
     }
 
     template <typename Coeff = T>
@@ -93,10 +133,10 @@ struct SecondOrderAllpass
     {
         const T output = x2 + a1 * (x1 - y1) + a2 * (input - y2);
         x2 = x1;
-        x1 = input;
+        x1 = detail::FlushFiniteAllpass(input);
         y2 = y1;
-        y1 = math::FlushDenormal(output);
-        return output;
+        y1 = detail::FlushFiniteAllpass(output);
+        return y1;
     }
 };
 

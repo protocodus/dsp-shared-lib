@@ -645,6 +645,11 @@ public:
         {
             if (!math::IsFinite(taps[i]))
                 return false;
+            if constexpr (std::is_same_v<Sample, float>)
+            {
+                if (math::Abs(taps[i]) > 3.4028234663852886e+38)
+                    return false;
+            }
         }
 
         numTaps_ = numTaps;

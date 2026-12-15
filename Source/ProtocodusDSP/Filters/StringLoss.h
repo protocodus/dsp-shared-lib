@@ -46,10 +46,10 @@ inline LossComplex LossSqrt(double re, double im) noexcept
     const double r = math::Hypot(re, im);
     if (re >= 0.0)
     {
-        const double realPart = math::Sqrt(0.5 * (r + re));
+        const double realPart = math::Sqrt(0.5 * r + 0.5 * re);
         return { realPart, im / (2.0 * realPart) };
     }
-    const double imagPart = math::Copysign(math::Sqrt(0.5 * (r - re)), im);
+    const double imagPart = math::Copysign(math::Sqrt(0.5 * r - 0.5 * re), im);
     return { im / (2.0 * imagPart), imagPart };
 }
 

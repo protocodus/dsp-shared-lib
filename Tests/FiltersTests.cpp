@@ -7292,5 +7292,271 @@ int main()
         }
     }
 
+    // Pass B adversarial regressions (W1/W3/W5/W6/W8 across Filters/).
+    {
+        const double dNan = std::numeric_limits<double>::quiet_NaN();
+        const double dInf = std::numeric_limits<double>::infinity();
+        const float fNan = std::numeric_limits<float>::quiet_NaN();
+        const float fInf = std::numeric_limits<float>::infinity();
+
+        // 1. OnePole: ComputeGain(NaN), rate < 0.02, NaN recovery, MatchedPole sub-1 Hz, Vicanek, DcBlocker bypass.
+        CHECK(filters::OnePole::ComputeGain(dNan, 48000.0) == 0.0);
+        const double tinyRateGain = filters::OnePole::ComputeGain(0.004, 0.01);
+        CHECK(std::isfinite(tinyRateGain) && tinyRateGain > 0.0 && tinyRateGain < 1.0);
+        {
+            filters::OnePole op;
+            op.Set(1000.0, 48000.0);
+            CHECK(std::isfinite(op.Low(dNan)));
+            CHECK(std::isfinite(op.High(dInf)));
+            CHECK(std::isfinite(op.Allpass(dNan)));
+            op.Flush();
+            for (int n = 0; n < 32; ++n)
+                CHECK(std::isfinite(op.Low(0.5)));
+
+            filters::OnePolePair opp;
+            opp.Set(500.0, 2000.0, 48000.0);
+            const auto badP = opp.Low(math::Double2::Of(dNan, dInf));
+            CHECK(std::isfinite(badP[0]) && std::isfinite(badP[1]));
+            opp.Flush();
+            const auto recP = opp.Low(math::Double2::Of(0.25, -0.25));
+            CHECK(std::isfinite(recP[0]) && std::isfinite(recP[1]));
+
+            // MatchedPole allows sub-1 Hz corners (down to 0.05 Hz) without clamping at 1 Hz.
+            filters::MatchedPole mpLow, mpOne;
+            mpLow.Set(0.2, 48000.0);
+            mpOne.Set(1.0, 48000.0);
+            CHECK(std::isfinite(mpLow.a1) && std::fabs(mpLow.a1) < 1.0);
+            CHECK(std::fabs(mpLow.a1 - mpOne.a1) > 1.0e-5);
+            CHECK(std::isfinite(mpLow.Low(dNan)));
+            mpLow.Flush();
+            CHECK(std::isfinite(mpLow.Low(0.5)));
+
+            filters::MatchedPolePair mpp;
+            mpp.Set(0.2, 1000.0, 48000.0);
+            const auto mBad = mpp.Low(math::Double2::Of(dNan, -dInf));
+            CHECK(std::isfinite(mBad[0]) && std::isfinite(mBad[1]));
+            mpp.Flush();
+            CHECK(std::isfinite(mpp.Low(math::Double2::Splat(0.5))[0]));
+
+            filters::VicanekOnePole vic;
+            vic.Set(4000.0, 48000.0);
+            CHECK(std::isfinite(vic.Process(dNan)));
+            vic.Flush();
+            CHECK(std::isfinite(vic.Process(0.5)));
+            filters::VicanekOnePolePair vicP;
+            vicP.Set(filters::VicanekOnePole::DesignLowPass(4000.0, 48000.0));
+            const auto vBad = vicP.Process(math::Double2::Of(dNan, dInf));
+            CHECK(std::isfinite(vBad[0]) && std::isfinite(vBad[1]));
+            vicP.Flush();
+            CHECK(std::isfinite(vicP.Process(math::Double2::Splat(0.5))[0]));
+
+            // Default/unprepared and invalidly set DcBlocker act as unity bypass (not Nyquist gain 2).
+            filters::DcBlocker dcDefault;
+            for (int n = 0; n < 16; ++n)
+            {
+                const double nyq = (n & 1) ? -0.75 : 0.75;
+                CHECK(dcDefault.Process(nyq) == nyq);
+            }
+            dcDefault.Set(dNan, 5.0);
+            CHECK(dcDefault.Process(-0.5) == -0.5);
+            CHECK(dcDefault.Process(0.5) == 0.5);
+        }
+
+        // 2. Biquad & BiquadPair Retune reject non-finite b0/b1/b2.
+        {
+            filters::Biquad bq;
+            bq.z1 = dNan;
+            filters::Biquad badNum { dNan, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+            bq.Retune(badNum);
+            CHECK(bq.b0 == 1.0 && bq.b1 == 0.0 && bq.b2 == 0.0 && bq.a1 == 0.0 && bq.a2 == 0.0);
+            CHECK(bq.z1 == 0.0 && bq.z2 == 0.0);
+
+            filters::BiquadPair bp;
+            bp.z1 = math::Double2::Of(dNan, dInf);
+            bp.Retune(0, badNum);
+            CHECK(bp.b0[0] == 1.0 && bp.z1[0] == 0.0 && bp.z2[0] == 0.0);
+            bp.RetuneBoth({ 1.0, dInf, 0.0, 0.0, 0.0, 0.0, 0.0 });
+            CHECK(bp.b0[0] == 1.0 && bp.b0[1] == 1.0 && bp.b1[0] == 0.0 && bp.b1[1] == 0.0);
+            CHECK(bp.z1[1] == 0.0 && bp.z2[1] == 0.0);
+        }
+
+        // 3. SecondOrderAllpass NaN-safe coefficients, Process, and Flush.
+        {
+            double a1 = 1.0, a2 = 1.0;
+            filters::SecondOrderAllpassCoefficients(dNan, 0.1, 1.0, a1, a2);
+            CHECK(a1 == 0.0 && a2 == 0.0);
+            filters::SecondOrderAllpass<double> ap;
+            CHECK(std::isfinite(ap.Process(dNan, -0.5, 0.25)));
+            ap.Flush();
+            for (int n = 0; n < 16; ++n)
+                CHECK(std::isfinite(ap.Process(0.5, -0.5, 0.25)));
+        }
+
+        // 4. HilbertTransformer Reset(), Hypot Envelope (>1e154), and NaN recovery.
+        {
+            filters::HilbertTransformer ht;
+            CHECK(std::isfinite(ht.Process(dNan).inPhase));
+            ht.Flush();
+            CHECK(std::isfinite(ht.Process(0.5).inPhase));
+            ht.Reset();
+            const double hugeEnv = ht.Envelope(1.0e200);
+            CHECK(std::isfinite(hugeEnv) && hugeEnv > 1.0e190);
+            ht.Reset();
+            const auto z0 = ht.Process(0.0);
+            CHECK(z0.inPhase == 0.0 && z0.quadrature == 0.0);
+        }
+
+        // 5. Thiran finite casts + ThiranFractionalPair Quiet() re-entry after NaN.
+        {
+            CHECK(filters::Thiran1DelayAnchor(dNan) == 0);
+            CHECK(filters::Thiran2DelayAnchor(dNan) == 0);
+            CHECK(filters::Thiran1DelayAnchor(1.0e20) > 0);
+            CHECK(filters::Thiran2DelayAnchor(1.0e20) > 0);
+            CHECK(std::isfinite(filters::Thiran1Coefficient(dInf)));
+            double ta1 = 0.0, ta2 = 0.0;
+            filters::Thiran2Coefficients(dInf, ta1, ta2);
+            CHECK(std::isfinite(ta1) && std::isfinite(ta2));
+
+            filters::ThiranFractionalPair tfp;
+            tfp.Reset(4.3f, 7.6f, 64);
+            (void)tfp.Process(1.0f);
+            const auto badOut = tfp.Process(fNan);
+            CHECK(std::isfinite(badOut[0]) && std::isfinite(badOut[1]));
+            const auto infOut = tfp.Process(fInf);
+            CHECK(std::isfinite(infOut[0]) && std::isfinite(infOut[1]));
+            for (int n = 0; n < 4000 && tfp.active; ++n)
+            {
+                const auto out = tfp.Process(0.0f);
+                CHECK(std::isfinite(out[0]) && std::isfinite(out[1]));
+            }
+            CHECK(!tfp.active && tfp.Quiet(1.0e-30));
+        }
+
+        // 6. AnalogFilter<3> at extreme low fc/fs = 1e-6 @ 192 kHz never blows up.
+        {
+            const double fs = 192000.0;
+            const double fc = 1.0e-6 * fs;
+            const double wc = 2.0 * kPi * fc;
+            const std::array<double, 4> b { wc * wc * wc, 0.0, 0.0, 0.0 };
+            const std::array<double, 4> a { wc * wc * wc, 2.0 * wc * wc, 2.0 * wc, 1.0 };
+            filters::AnalogFilter<3> af;
+            af.Design(b, a, fs, fc);
+            double peak = 0.0;
+            for (int n = 0; n < 40000; ++n)
+            {
+                const double y = af.Process(1.0);
+                CHECK(std::isfinite(y));
+                peak = std::max(peak, std::fabs(y));
+            }
+            CHECK(peak <= 1.5);
+        }
+
+        // 7. DelayLine: KaiserSincTable(beta > 700, NaN) & TransportDelay::Prepare(NaN / 1e7).
+        {
+            auto table = std::make_unique<filters::KaiserSincTable<16, 64>>(1000.0);
+            double taps[16] {};
+            table->TapsOut(0.5, taps);
+            for (double v : taps)
+                CHECK(std::isfinite(v));
+            table->TapsOut(dNan, taps);
+            for (double v : taps)
+                CHECK(std::isfinite(v));
+            table->Prepare(dNan);
+            CHECK(std::isfinite(table->Read(dNan, taps)));
+
+            auto td = std::make_unique<filters::TransportDelay>();
+            td->Prepare(dNan);
+            CHECK(td->LatencySamples() >= 4 && td->LatencySamples() < filters::TransportDelay::kCapacity);
+            td->Prepare(1.0e7);
+            const int lat = td->LatencySamples();
+            CHECK(lat >= 4 && lat < filters::TransportDelay::kCapacity);
+            double energy = 0.0;
+            for (int n = 0; n < lat + 8; ++n)
+            {
+                const auto y = td->ProcessInteger(math::Double2::Splat(n == 0 ? 1.0 : 0.0));
+                CHECK(std::isfinite(y[0]) && std::isfinite(y[1]));
+                energy += y[0] * y[0];
+            }
+            CHECK(std::fabs(energy - 1.0) < 1.0e-12);
+            const auto nanDel = td->Process(math::Double2::Splat(0.5), math::Double2::Of(dNan, dInf));
+            CHECK(std::isfinite(nanDel[0]) && std::isfinite(nanDel[1]));
+        }
+
+        // 8. FirDesign SetTaps(1e300) rejected cleanly for float SymmetricFir.
+        {
+            filters::SymmetricFir<float, 16> firF;
+            const double hugeTaps[3] { 1.0e300, 1.0, 1.0e300 };
+            CHECK(!firF.SetTaps(hugeTaps, 3u));
+        }
+
+        // 9. IirDesign rejects out-of-range Chebyshev ripple/stopband instead of silently clamping.
+        {
+            const auto c1Bad = filters::DesignChebyshevI(filters::IirResponse::LowPass, 4, 48000.0, 1000.0, 1.0e-6);
+            CHECK(!c1Bad.valid);
+            const auto c2Bad = filters::DesignChebyshevII(filters::IirResponse::LowPass, 4, 48000.0, 1000.0, 0.1);
+            CHECK(!c2Bad.valid);
+        }
+
+        // 10. FixedDerivative O(1) Reset(value) is bit-exact vs freshly cleared instance.
+        {
+            filters::FixedDerivative<32> a, b;
+            for (int n = 0; n < 100; ++n)
+                (void)a.Process(static_cast<float>(n) * 0.37f, 5.25f);
+            a.Reset(2.5f);
+            b.Clear(2.5f);
+            for (float delay : { 0.5f, 1.25f, 7.75f })
+            {
+                a.Reset(2.5f);
+                b.Clear(2.5f);
+                for (int n = 0; n < 80; ++n)
+                {
+                    const float x = 2.5f + 0.1f * static_cast<float>(n);
+                    const float ya = (n == 3) ? a.ProcessAcrossRelease(x, delay)
+                                   : (n == 6) ? a.ProcessAcrossStep(x + 4.0f, delay)
+                                              : a.Process(x, delay);
+                    const float yb = (n == 3) ? b.ProcessAcrossRelease(x, delay)
+                                   : (n == 6) ? b.ProcessAcrossStep(x + 4.0f, delay)
+                                              : b.Process(x, delay);
+                    CHECK(ya == yb);
+                }
+            }
+        }
+
+        // 11. WaveguideLineTap, WaveguideTap::Lagrange3, WaveguideFret::Flush, Repluck near ring size, StringLoss LossSqrt.
+        {
+            CHECK(filters::WaveguideLineTap(dNan, 2.0) == 1);
+            CHECK(filters::WaveguideLineTap(1.0e20, 2.0) > 0);
+            const auto badTap = filters::WaveguideTap<4>::Lagrange3(dNan);
+            CHECK(std::isfinite(badTap.weight[0]) && badTap.weight[1] == 1.0f);
+            const auto bigTap = filters::WaveguideTap<4>::Lagrange3(1.0e20);
+            CHECK(std::isfinite(bigTap.weight[0]));
+
+            filters::WaveguideFret<2, filters::WrapBypass::Track> fret;
+            const filters::WaveguideLoss loss { 0.99f, 0.1f, 0.0f, 0.2f };
+            (void)fret.Process(math::Float2Fast::Of(1.0e-38f, fNan), loss, 0.3f);
+            fret.Flush();
+            const auto afterFlush = fret.Process(math::Float2Fast::Of(0.0f, 0.0f), loss, 0.3f);
+            CHECK(afterFlush[0] == 0.0f && afterFlush[1] == 0.0f);
+
+            std::array<float, 64> ring {};
+            for (std::size_t i = 0; i < ring.size(); ++i)
+                ring[i] = static_cast<float>(std::sin(0.2 * static_cast<double>(i)));
+            for (float nearSize : { 62.5f, 63.5f, 64.0f })
+            {
+                auto copy = ring;
+                filters::RepluckCycle cycle(copy, 0, nearSize);
+                CHECK(cycle.Length() == 62);
+                CHECK(cycle.Condition(0.01f, true));
+                for (float v : copy)
+                    CHECK(std::isfinite(v));
+            }
+
+            const auto sPos = filters::detail::LossSqrt(1.0e308, 1.0e307);
+            const auto sNeg = filters::detail::LossSqrt(-1.0e308, -1.0e307);
+            CHECK(std::isfinite(sPos.re) && std::isfinite(sPos.im) && sPos.re > 0.9e154);
+            CHECK(std::isfinite(sNeg.re) && std::isfinite(sNeg.im) && sNeg.im < -0.9e154);
+        }
+    }
+
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");
 }

@@ -15,8 +15,14 @@ namespace protocodus::dsp::filters {
 // samples is a positive, finite delay within the line's integer range.
 inline int WaveguideLineTap(double samples, double firstOrderLimit) noexcept
 {
-    return samples < 8.0 ? std::max(1, math::CeilToInt(samples - firstOrderLimit))
-                         : Thiran2DelayAnchor(samples, 1.3);
+    if (!math::IsFinite(samples) || !math::IsFinite(firstOrderLimit))
+        return 1;
+    if (samples < 8.0)
+    {
+        const double shifted = math::Clamp(samples - firstOrderLimit, 0.0, 2147483520.0);
+        return std::max(1, math::CeilToInt(shifted));
+    }
+    return Thiran2DelayAnchor(samples, 1.3);
 }
 
 // Phase terms for one frequency, all in radians. A change of line length

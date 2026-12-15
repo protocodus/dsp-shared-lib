@@ -5876,5 +5876,104 @@ int main()
         for (int n = 0; n < 256; ++n)
             CHECK(std::isfinite(wf->Process(0.25, 0.2, 0.2)));
     }
+
+    // Pass B regressions: LossFir non-pow2 taps, TapeSpecs FlushDenormal(NaN),
+    // PolyAtanClip(1e200), DryPath @ 768 kHz, TapeMachine::Prepare(NaN/1e12), IronPair NaN safety.
+    {
+        const double dNan = std::numeric_limits<double>::quiet_NaN();
+        const double dInf = std::numeric_limits<double>::infinity();
+
+        // 1. LossFir non-power-of-two lengths (21, 25, 49 taps) achieve sub-dB accuracy.
+        LossGeometry g = MachineGeometry(MachineModel::Swiss24, TapeFormulation::Flux250, TapeSpeed::Ips15, false);
+        g.spacingM[0] += 1.0e-6;
+        g.coatingM = 17.0e-6;
+        for (int taps : { 21, 25, 49 })
+        {
+            const double errDb = LossFirError(g, 48000.0, taps);
+            CHECK(std::isfinite(errDb) && errDb < 0.5);
+        }
+
+        // 2. Scalar TapeSpecs FlushDenormal zeroes NaN and Inf (matching Double2).
+        CHECK(protocodus::dsp::tape::detail::FlushDenormal(dNan) == 0.0);
+        CHECK(protocodus::dsp::tape::detail::FlushDenormal(dInf) == 0.0);
+        CHECK(protocodus::dsp::tape::detail::FlushDenormal(1.0e-20) == 0.0);
+        CHECK(protocodus::dsp::tape::detail::FlushDenormal(0.5) == 0.5);
+
+        // 3. PolyAtanClip(1e200, ..., c5=0) must not produce 0 * Inf = NaN; BehavioralSaturator stays finite.
+        const double clipScalar = PolyAtanClip(1.0e200, 1.0, 0.12, 0.0);
+        CHECK(std::isfinite(clipScalar) && std::fabs(clipScalar - 0.5 * kPi) < 1.0e-12);
+        const Double2 clipPair = PolyAtanClip(Double2::Of(1.0e200, -1.0e200), 1.0, 0.12, 0.0);
+        CHECK(std::isfinite(clipPair[0]) && std::isfinite(clipPair[1]));
+        CHECK(std::fabs(clipPair[0] - 0.5 * kPi) < 1.0e-12 && std::fabs(clipPair[1] + 0.5 * kPi) < 1.0e-12);
+        CHECK(PolyAtanClip(dNan, 1.0, 0.12, 0.0) == 0.0);
+
+        BehavioralSaturator sat;
+        sat.Configure(96000.0, GetFormulationSpec(TapeFormulation::Flux250), 0.0, TapeSpeed::Ips15);
+        sat.Reset();
+        const Double2 sHot = sat.Process(Double2::Of(1.0e200, dNan));
+        CHECK(std::isfinite(sHot[0]) && std::isfinite(sHot[1]));
+        for (int n = 0; n < 64; ++n)
+        {
+            const Double2 sRec = sat.Process(Double2::Splat(0.1));
+            CHECK(std::isfinite(sRec[0]) && std::isfinite(sRec[1]));
+        }
+
+        // 4. DryPath at 768 kHz (delay = 1604 samples) delays accurately without wrapping/combing.
+        {
+            auto dry = std::make_unique<DryPath>();
+            constexpr int kDelay768 = 1604;
+            CHECK(DryPath::kCapacity > kDelay768);
+            dry->Configure(kDelay768, 1);
+            dry->Reset();
+            int peakIdx = -1;
+            for (int n = 0; n < kDelay768 + 8; ++n)
+            {
+                dry->Write(Double2::Splat(n == 0 ? 1.0 : 0.0));
+                const Double2 out = dry->Read();
+                if (out[0] > 0.5)
+                    peakIdx = n;
+            }
+            CHECK(peakIdx == kDelay768);
+        }
+
+        // 5. TapeMachine::Prepare(NaN / 1e12) no float-cast-overflow UB and produces finite audio.
+        {
+            auto tm = std::make_unique<TapeMachine>();
+            tm->Prepare(dNan);
+            float l[32] {}, r[32] {};
+            l[0] = 0.2f;
+            r[0] = -0.2f;
+            tm->ProcessStereo(l, r, 32);
+            for (int n = 0; n < 32; ++n)
+                CHECK(std::isfinite(l[n]) && std::isfinite(r[n]));
+
+            tm->Prepare(1.0e12);
+            l[0] = 0.2f;
+            r[0] = -0.2f;
+            tm->ProcessStereo(l, r, 32);
+            for (int n = 0; n < 32; ++n)
+                CHECK(std::isfinite(l[n]) && std::isfinite(r[n]));
+        }
+
+        // 6. Circuits/Transformer.h IronPair NaN safety (Process & ProcessBlock).
+        {
+            IronPair iron;
+            const auto machine = GetMachineSpec(MachineModel::Swiss24);
+            iron.Configure(machine.inputIron, 48000.0, 0.0);
+            iron.Reset();
+            const Double2 pBad = iron.Process(Double2::Of(dNan, dInf));
+            CHECK(std::isfinite(pBad[0]) && std::isfinite(pBad[1]));
+            CHECK(std::isfinite(iron.FluxMagnitude()));
+            Double2 blk[8];
+            blk[0] = Double2::Of(dNan, -dInf);
+            for (int i = 1; i < 8; ++i)
+                blk[i] = Double2::Splat(0.2);
+            double peakFlux = 0.0;
+            iron.ProcessBlock(blk, 8, peakFlux);
+            CHECK(std::isfinite(peakFlux) && std::isfinite(iron.FluxMagnitude()));
+            for (int i = 0; i < 8; ++i)
+                CHECK(std::isfinite(blk[i][0]) && std::isfinite(blk[i][1]));
+        }
+    }
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Tape");
 }

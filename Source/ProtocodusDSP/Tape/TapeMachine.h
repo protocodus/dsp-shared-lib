@@ -599,7 +599,8 @@ using VuMeter = dynamics::VuMeter;
 // corners, self-erasure, the head bump), as it is beside a real machine.
 struct DryPath
 {
-    static constexpr int kCapacity = 1024;
+    // Large enough for Master latency at 768 kHz (~1604 samples) within the 1.5 MB TapeMachine budget.
+    static constexpr int kCapacity = 2048;
 
     detail::LazyRing<math::Double2, kCapacity> ring;
     PairOversampler twin;
@@ -661,7 +662,9 @@ struct GainGlide
 
     void Prepare(double fs, double timeMs) noexcept
     {
-        coeff = math::Exp(-1.0 / math::Max(1.0, timeMs * 0.001 * math::Max(1.0, fs)));
+        const double safeFs = math::IsFinite(fs) ? math::Max(1.0, fs) : 48000.0;
+        const double safeMs = math::IsFinite(timeMs) ? math::Max(0.0, timeMs) : 0.0;
+        coeff = math::Exp(-1.0 / math::Max(1.0, safeMs * 0.001 * safeFs));
     }
 
     void SetTarget(math::Double2 t) noexcept
@@ -697,7 +700,9 @@ struct ValueGlide
 
     void Prepare(double fs, double timeMs) noexcept
     {
-        coeff = math::Exp(-1.0 / math::Max(1.0, timeMs * 0.001 * math::Max(1.0, fs)));
+        const double safeFs = math::IsFinite(fs) ? math::Max(1.0, fs) : 48000.0;
+        const double safeMs = math::IsFinite(timeMs) ? math::Max(0.0, timeMs) : 0.0;
+        coeff = math::Exp(-1.0 / math::Max(1.0, safeMs * 0.001 * safeFs));
     }
 
     void Snap() noexcept { current = target; }
@@ -745,7 +750,7 @@ public:
     // Setup thread: fills tables and resolves the quality plan.
     void Prepare(double hostSampleRate) noexcept
     {
-        fs_ = math::Max(8000.0, hostSampleRate);
+        fs_ = math::IsFinite(hostSampleRate) ? math::Clamp(hostSampleRate, 8000.0, 960000.0) : 48000.0;
         prepared_ = true;
 
         loss_.Prepare(fs_, ResolveQualityPlan(EngineMode::Physical, QualityMode::Studio,

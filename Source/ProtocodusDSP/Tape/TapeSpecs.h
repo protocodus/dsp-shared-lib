@@ -774,14 +774,15 @@ constexpr double kZeroVuPeak = 0.12589254117941673; // 10^(-18 / 20)
 
 inline double FlushDenormal(double x) noexcept
 {
-    return (math::Abs(x) < kDenormalFloor) ? 0.0 : x;
+    return math::IsFinite(x) ? math::FlushTiny(x, kDenormalFloor) : 0.0;
 }
 
 inline float NarrowToFloat(double x) noexcept
 {
     // The conversion must read the flushed double. Narrowing x before the
     // selection would raise underflow even for a sample that returns zero.
-    const volatile double flushed = math::Abs(x) < 1.0e-20 ? 0.0 : x;
+    const volatile double flushed = (math::IsFinite(x) && math::Abs(x) >= 1.0e-20)
+        ? math::Clamp(x, -3.4028234663852886e+38, 3.4028234663852886e+38) : 0.0;
     return static_cast<float>(flushed);
 }
 

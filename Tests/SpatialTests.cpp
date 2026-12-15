@@ -360,6 +360,15 @@ void RoomGeometryImagesEyringAndMicPair()
         }
     }
 
+    // Verify NearFieldData tables are inline constexpr and carry valid finite entries.
+    {
+        const auto* hzPtr = &spatial::detail::kNearFieldHz[0];
+        const auto* paramPtr = &spatial::detail::kNearFieldParameters[0][0][0][0];
+        CHECK(hzPtr[0] == 300.0 && hzPtr[1] == 3000.0);
+        CHECK(std::isfinite(paramPtr[0]) && std::isfinite(spatial::detail::kNearFieldLogDistances[0]));
+        CHECK(spatial::detail::kNearFieldScales[1] == 1.0 && spatial::detail::kNearFieldAngles[0] == 0.0);
+    }
+
     std::printf("Spatial: HeadModel, NearField, RoomGeometry, Plane & FirstOrderMicPair verified\n");
 }
 

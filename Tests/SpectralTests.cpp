@@ -674,6 +674,22 @@ void PrefixAverageAndFlatnessMatchDirectReference()
     const math::Double2 fl2 = spectral::EvaluateSpectralFlatnessPair(aPair.data(), lPair.data(), 20, 60);
     CHECK(std::fabs(fl2[0] - 1.0) < 1.0e-12);
     CHECK(fl2[1] < 0.01);
+
+    // W6 regression: silence (64 zero bins, negative bins, or all-NaN bins) must report 0.0, not 0.5.
+    {
+        std::array<double, 64> zeroPow {};
+        std::array<double, 65> zA {}, zL {};
+        spectral::BuildFlatnessPrefixes(zeroPow.data(), zA.data(), zL.data(), 64);
+        CHECK(spectral::EvaluateSpectralFlatness(zA.data(), zL.data(), 0, 64) == 0.0);
+
+        std::array<math::Double2, 64> zeroPair {};
+        for (std::size_t k = 0; k < 64; ++k)
+            zeroPair[k] = math::Double2::Of(0.0, std::numeric_limits<double>::quiet_NaN());
+        std::array<math::Double2, 65> zpA {}, zpL {};
+        spectral::BuildFlatnessPrefixesPair(zeroPair.data(), zpA.data(), zpL.data(), 64);
+        const math::Double2 zFl = spectral::EvaluateSpectralFlatnessPair(zpA.data(), zpL.data(), 0, 64);
+        CHECK(zFl[0] == 0.0 && zFl[1] == 0.0);
+    }
 }
 
 void MinPhaseCepstrumMatchesMagnitudeAndBeatsLinearPhaseGroupDelay()

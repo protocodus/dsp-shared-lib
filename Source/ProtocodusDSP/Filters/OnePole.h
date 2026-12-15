@@ -37,7 +37,9 @@ struct OnePoleT
     {
         if (!(rate > 0.0) || !math::IsFinite(rate) || !math::IsFinite(hz))
             return T(0);
-        const double hiHz = rate * maxRateFraction;
+        const double maxFrac = math::IsFinite(maxRateFraction)
+            ? math::Clamp(maxRateFraction, 1.0e-6, 0.495) : 0.49;
+        const double hiHz = rate * maxFrac;
         if (!(hiHz > 0.0) || !math::IsFinite(hiHz))
             return T(0);
         const double loHz = (math::IsFinite(minHz) && minHz > 0.0) ? math::Min(minHz, hiHz) : 0.0;
@@ -53,12 +55,12 @@ struct OnePoleT
 
     void SetPrewarped(T g) noexcept
     {
-        G = g / (T(1) + g);
+        G = (math::IsFinite(g) && g >= T(0)) ? (g / (T(1) + g)) : T(0);
     }
 
     void SetStep(T bigG) noexcept
     {
-        G = bigG;
+        G = math::IsFinite(bigG) ? math::Clamp(bigG, T(0), T(1)) : T(0);
     }
 
     void Reset() noexcept { s = T(0); }
@@ -66,25 +68,33 @@ struct OnePoleT
     void Flush(T threshold = std::is_same_v<T, float> ? static_cast<T>(1.0e-20f)
                                                       : static_cast<T>(1.0e-100)) noexcept
     {
-        if (math::Abs(s) < threshold)
-            s = T(0);
+        s = math::IsFinite(s) ? math::FlushTiny(s, threshold) : T(0);
     }
 
     static T StepLow(T x, T bigG, T& state) noexcept
     {
+        if (!math::IsFinite(x))
+            x = T(0);
+        if (!math::IsFinite(state))
+            state = T(0);
         const T v = (x - state) * bigG;
         const T y = v + state;
-        state = math::FlushDenormal(y + v);
-        return y;
+        const T next = y + v;
+        state = math::IsFinite(next) ? math::FlushDenormal(next) : T(0);
+        return math::IsFinite(y) ? y : T(0);
     }
 
     static T StepHigh(T x, T bigG, T& state) noexcept
     {
+        if (!math::IsFinite(x))
+            x = T(0);
         return x - StepLow(x, bigG, state);
     }
 
     static T StepShelf(T x, T bigG, T& state, T lowGain, T highGain) noexcept
     {
+        if (!math::IsFinite(x))
+            x = T(0);
         const T low = StepLow(x, bigG, state);
         const T high = x - low;
         return highGain * high + lowGain * low;
@@ -110,9 +120,14 @@ struct OnePoleT
 
     T Low(T x) noexcept { return StepLow(x, G, s); }
     T Low(T x, T bigG) noexcept { return StepLow(x, bigG, s); }
-    T High(T x) noexcept { return x - Low(x); }
+    T High(T x) noexcept { return StepHigh(x, G, s); }
     T High(T x, T bigG) noexcept { return StepHigh(x, bigG, s); }
-    T Allpass(T x) noexcept { return T(2) * Low(x) - x; }
+    T Allpass(T x) noexcept
+    {
+        if (!math::IsFinite(x))
+            x = T(0);
+        return T(2) * Low(x) - x;
+    }
     T Shelf(T x, T lowGain, T highGain) noexcept
     {
         return StepShelf(x, G, s, lowGain, highGain);
@@ -145,35 +160,69 @@ struct OnePolePair
 
     void SetPrewarped(math::Double2 g) noexcept
     {
-        G = g / (math::Double2::Splat(1.0) + g);
+        const double g0 = (math::IsFinite(g[0]) && g[0] >= 0.0) ? (g[0] / (1.0 + g[0])) : 0.0;
+        const double g1 = (math::IsFinite(g[1]) && g[1] >= 0.0) ? (g[1] / (1.0 + g[1])) : 0.0;
+        G = math::Double2::Of(g0, g1);
     }
 
-    void SetStep(math::Double2 bigG) noexcept { G = bigG; }
+    void SetStep(math::Double2 bigG) noexcept
+    {
+        const double g0 = math::IsFinite(bigG[0]) ? math::Clamp(bigG[0], 0.0, 1.0) : 0.0;
+        const double g1 = math::IsFinite(bigG[1]) ? math::Clamp(bigG[1], 0.0, 1.0) : 0.0;
+        G = math::Double2::Of(g0, g1);
+    }
 
     void Reset() noexcept { s = math::Double2::Splat(0.0); }
 
     void Flush(double threshold = 1.0e-100) noexcept
     {
-        s = math::FlushTiny(s, threshold);
+        s = math::Double2::Of(math::IsFinite(s[0]) ? math::FlushTiny(s[0], threshold) : 0.0,
+                              math::IsFinite(s[1]) ? math::FlushTiny(s[1], threshold) : 0.0);
     }
 
     math::Double2 Low(math::Double2 x) noexcept
     {
+        if (!math::IsFinite(x[0]) || !math::IsFinite(x[1]))
+            x = math::Double2::Of(math::IsFinite(x[0]) ? x[0] : 0.0,
+                                  math::IsFinite(x[1]) ? x[1] : 0.0);
+        if (!math::IsFinite(s[0]) || !math::IsFinite(s[1]))
+            s = math::Double2::Of(math::IsFinite(s[0]) ? s[0] : 0.0,
+                                  math::IsFinite(s[1]) ? s[1] : 0.0);
         const math::Double2 v = (x - s) * G;
         const math::Double2 y = v + s;
-        s = math::FlushDenormal(y + v);
+        const math::Double2 next = y + v;
+        if (!math::IsFinite(next[0]) || !math::IsFinite(next[1]))
+        {
+            s = math::Double2::Of(math::IsFinite(next[0]) ? math::FlushDenormal(next[0]) : 0.0,
+                                  math::IsFinite(next[1]) ? math::FlushDenormal(next[1]) : 0.0);
+            return math::Double2::Of(math::IsFinite(y[0]) ? y[0] : 0.0,
+                                     math::IsFinite(y[1]) ? y[1] : 0.0);
+        }
+        s = math::FlushDenormal(next);
         return y;
     }
 
-    math::Double2 High(math::Double2 x) noexcept { return x - Low(x); }
+    math::Double2 High(math::Double2 x) noexcept
+    {
+        if (!math::IsFinite(x[0]) || !math::IsFinite(x[1]))
+            x = math::Double2::Of(math::IsFinite(x[0]) ? x[0] : 0.0,
+                                  math::IsFinite(x[1]) ? x[1] : 0.0);
+        return x - Low(x);
+    }
 
     math::Double2 Allpass(math::Double2 x) noexcept
     {
+        if (!math::IsFinite(x[0]) || !math::IsFinite(x[1]))
+            x = math::Double2::Of(math::IsFinite(x[0]) ? x[0] : 0.0,
+                                  math::IsFinite(x[1]) ? x[1] : 0.0);
         return Low(x) * 2.0 - x;
     }
 
     math::Double2 Shelf(math::Double2 x, math::Double2 lowGain, math::Double2 highGain) noexcept
     {
+        if (!math::IsFinite(x[0]) || !math::IsFinite(x[1]))
+            x = math::Double2::Of(math::IsFinite(x[0]) ? x[0] : 0.0,
+                                  math::IsFinite(x[1]) ? x[1] : 0.0);
         const math::Double2 low = Low(x);
         const math::Double2 high = x - low;
         return highGain * high + lowGain * low;
@@ -193,8 +242,7 @@ struct OnePoleSection
 
     void Flush(double threshold = 1.0e-100) noexcept
     {
-        if (math::Abs(z1) < threshold)
-            z1 = 0.0;
+        z1 = math::IsFinite(z1) ? math::FlushTiny(z1, threshold) : 0.0;
     }
 
     void SetUnity() noexcept
@@ -493,14 +541,15 @@ struct MatchedPole
 
     void Set(double hz, double rate) noexcept
     {
-        if (!(rate > 0.0) || !math::IsFinite(hz))
+        if (!(rate > 0.0) || !math::IsFinite(rate) || !math::IsFinite(hz))
         {
             b0 = 1.0;
             b1 = 0.0;
             a1 = 0.0;
             return;
         }
-        hz = hz < 1.0 ? 1.0 : hz;
+        const double minHz = math::Min(0.05, 0.25 * rate);
+        hz = hz < minHz ? minHz : hz;
         if (hz >= 100.0 * rate)
         {
             b0 = 1.0;
@@ -531,16 +580,21 @@ struct MatchedPole
 
     void Flush(double threshold = 1.0e-100) noexcept
     {
-        if (math::Abs(x1) < threshold)
-            x1 = 0.0;
-        if (math::Abs(y1) < threshold)
-            y1 = 0.0;
+        x1 = math::IsFinite(x1) ? math::FlushTiny(x1, threshold) : 0.0;
+        y1 = math::IsFinite(y1) ? math::FlushTiny(y1, threshold) : 0.0;
     }
 
     double Low(double x) noexcept
     {
-        y1 = math::FlushDenormal(b0 * x + b1 * x1 - a1 * y1);
+        if (!math::IsFinite(x))
+            x = 0.0;
+        if (!math::IsFinite(x1))
+            x1 = 0.0;
+        if (!math::IsFinite(y1))
+            y1 = 0.0;
+        const double y = b0 * x + b1 * x1 - a1 * y1;
         x1 = x;
+        y1 = math::IsFinite(y) ? math::FlushDenormal(y) : 0.0;
         return y1;
     }
 
@@ -577,14 +631,32 @@ struct MatchedPolePair
 
     void Flush(double threshold = 1.0e-100) noexcept
     {
-        x1 = math::FlushTiny(x1, threshold);
-        y1 = math::FlushTiny(y1, threshold);
+        x1 = math::Double2::Of(math::IsFinite(x1[0]) ? math::FlushTiny(x1[0], threshold) : 0.0,
+                               math::IsFinite(x1[1]) ? math::FlushTiny(x1[1], threshold) : 0.0);
+        y1 = math::Double2::Of(math::IsFinite(y1[0]) ? math::FlushTiny(y1[0], threshold) : 0.0,
+                               math::IsFinite(y1[1]) ? math::FlushTiny(y1[1], threshold) : 0.0);
     }
 
     math::Double2 Low(math::Double2 x) noexcept
     {
-        y1 = math::FlushDenormal(math::MulSub(math::MulAdd(b1 * x1, b0, x), a1, y1));
+        if (!math::IsFinite(x[0]) || !math::IsFinite(x[1]))
+            x = math::Double2::Of(math::IsFinite(x[0]) ? x[0] : 0.0,
+                                  math::IsFinite(x[1]) ? x[1] : 0.0);
+        if (!math::IsFinite(x1[0]) || !math::IsFinite(x1[1]))
+            x1 = math::Double2::Of(math::IsFinite(x1[0]) ? x1[0] : 0.0,
+                                   math::IsFinite(x1[1]) ? x1[1] : 0.0);
+        if (!math::IsFinite(y1[0]) || !math::IsFinite(y1[1]))
+            y1 = math::Double2::Of(math::IsFinite(y1[0]) ? y1[0] : 0.0,
+                                   math::IsFinite(y1[1]) ? y1[1] : 0.0);
+        const math::Double2 y = math::MulSub(math::MulAdd(b1 * x1, b0, x), a1, y1);
         x1 = x;
+        if (!math::IsFinite(y[0]) || !math::IsFinite(y[1]))
+        {
+            y1 = math::Double2::Of(math::IsFinite(y[0]) ? math::FlushDenormal(y[0]) : 0.0,
+                                   math::IsFinite(y[1]) ? math::FlushDenormal(y[1]) : 0.0);
+            return y1;
+        }
+        y1 = math::FlushDenormal(y);
         return y1;
     }
 
@@ -751,7 +823,8 @@ struct VicanekOnePole
     static Coefficients DesignLowPass(double cornerHz, double sampleRate,
                                       double maxMatchHz = 20000.0) noexcept
     {
-        if (!(cornerHz > 0.0) || !(sampleRate > 0.0) || !(maxMatchHz > 0.0))
+        if (!math::IsFinite(cornerHz) || !math::IsFinite(sampleRate) || !math::IsFinite(maxMatchHz)
+            || !(cornerHz > 0.0) || !(sampleRate > 0.0) || !(maxMatchHz > 0.0))
             return {};
         const double wm = math::Min(0.9 * math::kPi, math::kTwoPi * maxMatchHz / sampleRate);
         const double oneMinusCos = 1.0 - math::Cos(wm);
@@ -760,12 +833,17 @@ struct VicanekOnePole
         const double beta = 2.0 / (wm * wm) - 1.0 / oneMinusCos;
         const double wc = math::kTwoPi * cornerHz / sampleRate;
         const double alpha = beta + 2.0 / (wc * wc);
+        if (!math::IsFinite(beta) || !math::IsFinite(alpha) || !(1.0 + 2.0 * alpha >= 0.0) || !(1.0 + 2.0 * beta >= 0.0))
+            return {};
         const auto root = [](double value) noexcept {
             return -value / (1.0 + value + math::Sqrt(1.0 + 2.0 * value));
         };
         const double a1 = root(alpha);
         const double b = root(beta);
-        return { a1, (a1 - b) / (1.0 + b) };
+        const double corr = (a1 - b) / (1.0 + b);
+        if (!math::IsFinite(a1) || !math::IsFinite(corr))
+            return {};
+        return { a1, corr };
     }
 
     void SetLowPass(double cornerHz, double sampleRate, double maxMatchHz = 20000.0) noexcept
@@ -786,17 +864,23 @@ struct VicanekOnePole
 
     void Flush(double threshold = 1.0e-100) noexcept
     {
-        if (math::Abs(previousInput) < threshold)
-            previousInput = 0.0;
-        if (math::Abs(difference) < threshold)
-            difference = 0.0;
+        previousInput = math::IsFinite(previousInput) ? math::FlushTiny(previousInput, threshold) : 0.0;
+        difference = math::IsFinite(difference) ? math::FlushTiny(difference, threshold) : 0.0;
     }
 
     double Process(double input, const Coefficients& c) noexcept
     {
-        difference = math::FlushDenormal(c.correction * (input - previousInput) - c.a1 * difference);
+        if (!math::IsFinite(input))
+            input = 0.0;
+        if (!math::IsFinite(previousInput))
+            previousInput = 0.0;
+        if (!math::IsFinite(difference))
+            difference = 0.0;
+        const double nextDiff = c.correction * (input - previousInput) - c.a1 * difference;
+        difference = math::IsFinite(nextDiff) ? math::FlushDenormal(nextDiff) : 0.0;
         previousInput = input;
-        return input + difference;
+        const double out = input + difference;
+        return math::IsFinite(out) ? out : 0.0;
     }
 
     double Process(double input) noexcept { return Process(input, coeffs); }
@@ -804,10 +888,11 @@ struct VicanekOnePole
 
 // Symmetric DC-blocking high-pass filter: H(z) = ((1 + r) / 2) * (1 - z^-1) / (1 - r * z^-1).
 // Zero gain at DC, exact unity magnitude at Nyquist.
+// Default-constructed or invalidly configured instances pass audio through at unity gain.
 struct DcBlocker
 {
     double r = 0.0;
-    double gain = 1.0;
+    double gain = 0.0;
     double x1 = 0.0;
     double y1 = 0.0;
 
@@ -816,7 +901,7 @@ struct DcBlocker
         if (!(sampleRate > 0.0) || !(cutoffHz > 0.0) || !math::IsFinite(sampleRate) || !math::IsFinite(cutoffHz))
         {
             r = 0.0;
-            gain = 1.0;
+            gain = 0.0;
             return;
         }
         const double maxHz = sampleRate * 0.45;
@@ -847,6 +932,12 @@ struct DcBlocker
     {
         if (!math::IsFinite(x))
             x = 0.0;
+        if (gain == 0.0)
+        {
+            x1 = x;
+            y1 = x;
+            return x;
+        }
         const double y = gain * (x - x1) + r * y1;
         x1 = x;
         y1 = math::IsFinite(y) ? math::FlushTiny(y, 1.0e-100) : 0.0;
@@ -916,15 +1007,37 @@ struct VicanekOnePolePair
 
     void Flush(double threshold = 1.0e-100) noexcept
     {
-        previousInput = math::FlushTiny(previousInput, threshold);
-        difference = math::FlushTiny(difference, threshold);
+        previousInput = math::Double2::Of(
+            math::IsFinite(previousInput[0]) ? math::FlushTiny(previousInput[0], threshold) : 0.0,
+            math::IsFinite(previousInput[1]) ? math::FlushTiny(previousInput[1], threshold) : 0.0);
+        difference = math::Double2::Of(
+            math::IsFinite(difference[0]) ? math::FlushTiny(difference[0], threshold) : 0.0,
+            math::IsFinite(difference[1]) ? math::FlushTiny(difference[1], threshold) : 0.0);
     }
 
     math::Double2 Process(math::Double2 x) noexcept
     {
-        difference = math::FlushDenormal(math::MulAdd(-(a1 * difference), correction, x - previousInput));
+        if (!math::IsFinite(x[0]) || !math::IsFinite(x[1]))
+            x = math::Double2::Of(math::IsFinite(x[0]) ? x[0] : 0.0,
+                                  math::IsFinite(x[1]) ? x[1] : 0.0);
+        if (!math::IsFinite(previousInput[0]) || !math::IsFinite(previousInput[1]))
+            previousInput = math::Double2::Of(math::IsFinite(previousInput[0]) ? previousInput[0] : 0.0,
+                                              math::IsFinite(previousInput[1]) ? previousInput[1] : 0.0);
+        if (!math::IsFinite(difference[0]) || !math::IsFinite(difference[1]))
+            difference = math::Double2::Of(math::IsFinite(difference[0]) ? difference[0] : 0.0,
+                                           math::IsFinite(difference[1]) ? difference[1] : 0.0);
+        const math::Double2 nextDiff = math::MulAdd(-(a1 * difference), correction, x - previousInput);
+        if (!math::IsFinite(nextDiff[0]) || !math::IsFinite(nextDiff[1]))
+            difference = math::Double2::Of(math::IsFinite(nextDiff[0]) ? math::FlushDenormal(nextDiff[0]) : 0.0,
+                                           math::IsFinite(nextDiff[1]) ? math::FlushDenormal(nextDiff[1]) : 0.0);
+        else
+            difference = math::FlushDenormal(nextDiff);
         previousInput = x;
-        return x + difference;
+        const math::Double2 out = x + difference;
+        if (!math::IsFinite(out[0]) || !math::IsFinite(out[1]))
+            return math::Double2::Of(math::IsFinite(out[0]) ? out[0] : 0.0,
+                                     math::IsFinite(out[1]) ? out[1] : 0.0);
+        return out;
     }
 };
 

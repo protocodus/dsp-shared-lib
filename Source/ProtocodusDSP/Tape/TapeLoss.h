@@ -559,7 +559,7 @@ public:
     // Setup time: the designer's cosine table, an identity filter, cleared history.
     void Prepare(double fs, int taps) noexcept
     {
-        fs_ = math::Max(1.0, fs);
+        fs_ = math::IsFinite(fs) ? math::Max(1.0, fs) : 48000.0;
         half_ = math::Clamp((taps - 1) / 2, 4, kMaxHalf);
         half_ &= ~1; // the runner sums the taps in pairs
         grid_ = 8 * half_;
@@ -749,7 +749,7 @@ private:
             response_[static_cast<std::size_t>(j)] = low + high;
             response_[static_cast<std::size_t>(grid - j)] = low - high;
         }
-        const int mask = 2 * grid - 1;
+        const int period = 2 * grid;
         const double invGrid = 1.0 / static_cast<double>(grid);
         const double quarter[4] = { 1.0, 0.0, -1.0, 0.0 }; // cos(m pi / 2)
         math::Double2 dc = math::Double2::Splat(0.0);
@@ -761,7 +761,9 @@ private:
             int index = 0;
             for (int j = 1; j < mid; ++j)
             {
-                index = (index + m) & mask;
+                index += m;
+                if (index >= period)
+                    index -= period;
                 acc = math::MulAdd(acc, response_[static_cast<std::size_t>(odd ? grid - j : j)],
                                    math::Double2::Splat(cos_[static_cast<std::size_t>(index)]));
             }

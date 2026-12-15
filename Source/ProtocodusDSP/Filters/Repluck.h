@@ -33,7 +33,10 @@ public:
         // The cyclic contact taps add two sample ages in an int.
         if (size >= 8 && size <= std::numeric_limits<int>::max() / 2 && (size & mask_) == 0
             && math::IsFinite(samples) && samples >= 3.0f && samples <= static_cast<float>(size))
+        {
             length_ = std::clamp(static_cast<int>(math::Ceil(samples)) + 1, 4, static_cast<int>(size) - 2);
+            period_ = math::Min(samples, static_cast<float>(length_ - 1));
+        }
     }
 
     int Length() const noexcept { return length_; }
@@ -56,10 +59,20 @@ private:
         // Observe both sides of the contact at fractional positions.
         const float travel = 0.5f * period * position;
         const float reflected = period - travel;
-        const int directAge = static_cast<int>(travel);
-        const int reflectedAge = static_cast<int>(reflected);
-        const double directFraction = travel - directAge;
-        const double reflectedFraction = reflected - reflectedAge;
+        int directAge = static_cast<int>(travel);
+        int reflectedAge = static_cast<int>(reflected);
+        double directFraction = travel - directAge;
+        double reflectedFraction = reflected - reflectedAge;
+        if (directAge >= length - 1)
+        {
+            directAge = length - 2;
+            directFraction = 1.0;
+        }
+        if (reflectedAge >= length - 1)
+        {
+            reflectedAge = length - 2;
+            reflectedFraction = 1.0;
+        }
         std::array<std::array<int, 8>, 2> ages {};
         std::array<std::array<double, 8>, 2> weights {};
         ages[0] = { reflectedAge, reflectedAge + 1, directAge, directAge + 1 };
@@ -229,7 +242,11 @@ private:
 
     float Aligned(int age, float previousPeriod) const noexcept
     {
-        const float sourceAge = static_cast<float>(age) * period_ / previousPeriod;
+        if (!(previousPeriod > 0.0f) || !math::IsFinite(previousPeriod))
+            return 0.0f;
+        const float rawAge = static_cast<float>(age) * period_ / previousPeriod;
+        const float sourceAge = math::IsFinite(rawAge)
+            ? math::Clamp(rawAge, 0.0f, static_cast<float>(length_)) : 0.0f;
         const int whole = static_cast<int>(sourceAge);
         const float part = sourceAge - whole;
         return At(whole) + part * (At(whole + 1) - At(whole));

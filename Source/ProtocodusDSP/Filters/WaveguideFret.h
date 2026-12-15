@@ -25,6 +25,19 @@ class WaveguideFret
 public:
     void Reset() noexcept { *this = WaveguideFret {}; }
 
+    void Flush(float threshold = 1.0e-20f) noexcept
+    {
+        const auto clean = [threshold](Pair v) noexcept {
+            return Pair::Of(math::IsFinite(v[0]) ? math::FlushTiny(v[0], threshold) : 0.0f,
+                            math::IsFinite(v[1]) ? math::FlushTiny(v[1], threshold) : 0.0f);
+        };
+        input_ = clean(input_);
+        loss_ = clean(loss_);
+        wrap_ = clean(wrap_);
+        for (auto& state : dispersion_)
+            state = clean(state);
+    }
+
     void Scale(float gain) noexcept
     {
         const auto g = Pair::Splat(gain);

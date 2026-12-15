@@ -28,10 +28,13 @@ struct WaveguideTap
     {
         static_assert(Width == 4, "a cubic point contact spans four samples");
         WaveguideTap tap;
-        const int whole = math::FloorToInt(position);
+        if (!math::IsFinite(position))
+            return tap;
+        const double clamped = math::Clamp(position, -2147483500.0, 2147483500.0);
+        const int whole = math::FloorToInt(clamped);
         tap.base = whole - 1;
         double w[4] {};
-        Lagrange3Weights(position - static_cast<double>(whole), w);
+        Lagrange3Weights(clamped - static_cast<double>(whole), w);
         for (int i = 0; i < 4; ++i)
             tap.weight[i] = static_cast<float>(w[i]);
         return tap;

@@ -104,12 +104,16 @@ struct Biquad
     // stability by installing a pole-free unity bypass section.
     void Retune(const Biquad& coeffs) noexcept
     {
-        if (math::Abs(z1) < 1.0e-80)
+        if (!math::IsFinite(z1) || math::Abs(z1) < 1.0e-80)
         {
             z1 = 0.0;
             z2 = 0.0;
         }
-        if ((coeffs.a1 != 0.0 || coeffs.a2 != 0.0) && !detail::IsJuryStable(coeffs.a1, coeffs.a2))
+        const bool finite = math::IsFinite(coeffs.b0) && math::IsFinite(coeffs.b1) && math::IsFinite(coeffs.b2)
+                            && math::IsFinite(coeffs.a1) && math::IsFinite(coeffs.a2);
+        const bool stable = (coeffs.a1 == 0.0 && coeffs.a2 == 0.0)
+                            || detail::IsJuryStable(coeffs.a1, coeffs.a2);
+        if (!finite || !stable)
         {
             SetCoefficients({});
             z2 = 0.0;
@@ -174,12 +178,17 @@ struct BiquadPair
 
     void Retune(int lane, const Biquad& f) noexcept
     {
-        if (math::Abs(z1.v[lane]) < 1.0e-80)
+        if (lane < 0 || lane > 1)
+            return;
+        if (!math::IsFinite(z1.v[lane]) || math::Abs(z1.v[lane]) < 1.0e-80)
         {
             z1.v[lane] = 0.0;
             z2.v[lane] = 0.0;
         }
-        if ((f.a1 != 0.0 || f.a2 != 0.0) && !detail::IsJuryStable(f.a1, f.a2))
+        const bool finite = math::IsFinite(f.b0) && math::IsFinite(f.b1) && math::IsFinite(f.b2)
+                            && math::IsFinite(f.a1) && math::IsFinite(f.a2);
+        const bool stable = (f.a1 == 0.0 && f.a2 == 0.0) || detail::IsJuryStable(f.a1, f.a2);
+        if (!finite || !stable)
         {
             Set(lane, {});
             z2.v[lane] = 0.0;
@@ -191,17 +200,20 @@ struct BiquadPair
 
     void RetuneBoth(const Biquad& f) noexcept
     {
-        if (math::Abs(z1.v[0]) < 1.0e-80)
+        if (!math::IsFinite(z1.v[0]) || math::Abs(z1.v[0]) < 1.0e-80)
         {
             z1.v[0] = 0.0;
             z2.v[0] = 0.0;
         }
-        if (math::Abs(z1.v[1]) < 1.0e-80)
+        if (!math::IsFinite(z1.v[1]) || math::Abs(z1.v[1]) < 1.0e-80)
         {
             z1.v[1] = 0.0;
             z2.v[1] = 0.0;
         }
-        if ((f.a1 != 0.0 || f.a2 != 0.0) && !detail::IsJuryStable(f.a1, f.a2))
+        const bool finite = math::IsFinite(f.b0) && math::IsFinite(f.b1) && math::IsFinite(f.b2)
+                            && math::IsFinite(f.a1) && math::IsFinite(f.a2);
+        const bool stable = (f.a1 == 0.0 && f.a2 == 0.0) || detail::IsJuryStable(f.a1, f.a2);
+        if (!finite || !stable)
         {
             SetBoth({});
             z2 = math::Double2::Splat(0.0);

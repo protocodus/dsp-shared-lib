@@ -922,7 +922,9 @@ inline bool DesignButterworthLowShelf(int order, double gainDb, PoleZeroLayout<k
 inline bool DesignChebyshevILowPass(int order, double rippleDb, PoleZeroLayout<kIirMaxOrder>& out) noexcept
 {
     out.Reset();
-    const double rDb = math::Clamp(rippleDb, 1.0e-4, 40.0);
+    if (!math::IsFinite(rippleDb) || rippleDb < 1.0e-4 || rippleDb > 40.0)
+        return false;
+    const double rDb = rippleDb;
     const double eps = math::Sqrt(math::Max(1.0e-16, math::DecibelsToPower(rDb) - 1.0));
     const double v0 = math::Asinh(1.0 / eps) / static_cast<double>(order);
     const double sinhV0 = -math::Sinh(v0);
@@ -995,7 +997,9 @@ inline bool DesignChebyshevILowShelf(int order, double gainDb, double rippleDb,
 inline bool DesignChebyshevIILowPass(int order, double stopbandDb, PoleZeroLayout<kIirMaxOrder>& out) noexcept
 {
     out.Reset();
-    const double sDb = math::Clamp(stopbandDb, 0.5, 160.0);
+    if (!math::IsFinite(stopbandDb) || stopbandDb < 0.5 || stopbandDb > 160.0)
+        return false;
+    const double sDb = stopbandDb;
     const double eps = 1.0 / math::Sqrt(math::Max(1.0e-16, math::DecibelsToPower(sDb) - 1.0));
     const double v0 = math::Asinh(1.0 / eps) / static_cast<double>(order);
     const double sinhV0 = -math::Sinh(v0);
