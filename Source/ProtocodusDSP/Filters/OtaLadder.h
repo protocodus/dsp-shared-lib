@@ -18,7 +18,8 @@
 //   - MersonHalf (10 RHS evals): unconditional fallback (Merson stability radius ~3.55 real-axis, ~3.46 along dominant closed-loop root)
 //
 // Includes Double2 pair and Float4 quad settled SIMD solvers sharing the same
-// adaptive tableaux, control trajectories, and Math/Simd.h TanhFast kernels.
+// adaptive tableaux, control trajectories, and LTO-proof always-inline < 1.0
+// Estrin TanhFast cores delegating |x| >= 1.0 to Math/Simd.h.
 //
 // Extracted from virtual-instrument-youknow (YouKnowEngine::OtaCascade).
 
@@ -31,6 +32,17 @@
 #include <cstdint>
 #include <type_traits>
 
+#if defined(_MSC_VER)
+#define PROTOCODUSDSP_OTA_ALWAYS_INLINE __forceinline
+#define PROTOCODUSDSP_OTA_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define PROTOCODUSDSP_OTA_ALWAYS_INLINE __attribute__((always_inline)) inline
+#define PROTOCODUSDSP_OTA_NOINLINE __attribute__((noinline))
+#else
+#define PROTOCODUSDSP_OTA_ALWAYS_INLINE inline
+#define PROTOCODUSDSP_OTA_NOINLINE
+#endif
+
 namespace protocodus::dsp::filters {
 
 enum class OtaLadderSolverMode : std::uint8_t
@@ -42,7 +54,7 @@ enum class OtaLadderSolverMode : std::uint8_t
 
 enum class OtaLadderTanhMode : std::uint8_t
 {
-    Fast = 0,  // Double2-batched math::TanhFast across the 4 stages
+    Fast = 0,  // Double2-batched TanhFast across the 4 stages
     Exact      // Scalar math::Tanh (within 2 ulp)
 };
 
@@ -152,12 +164,13 @@ public:
     static constexpr double kSingleStepRk4Limit = 1.25;
     static constexpr double kHalfStepRk4Limit = 4.0;
     // Merson stability radius is ~3.55 real-axis / ~3.46 along dominant closed-loop
-    // root. When Early effect pushes |h * lambda| past 2 half-steps' safe limit
-    // (6.5 total, 3.25 per half-step), ProcessImpl subdivides into enough Merson
-    // steps to keep each substep <= kMersonSubstepLimit.
+    // root. When strong Early effect (> 0.1) pushes |h * lambda| past 2 half-steps'
+    // safe limit (6.5 total, 3.25 per half-step), ProcessImpl subdivides into enough
+    // Merson steps to keep each substep <= kMersonSubstepLimit.
     static constexpr double kMersonHalfStepLimit = 6.5;
     static constexpr double kMersonSubstepLimit = 2.75;
     static constexpr double kMaximumEarlyAmount = 0.99;
+    static constexpr double kStateRecoveryLimit = 64.0;
 
     // Closed-loop spectral factor at the sanitized feedback ceiling of 8.0:
     // sqrt((1 + 2^(1/4))^2 + sqrt(2)), where q = 8^(1/4) / sqrt(2) = 2^(1/4).
@@ -187,6 +200,34 @@ public:
             case Tableau::Rk4Full:    return 4;
         }
         return 10;
+    }
+
+    // Clamp angular step to the finite admissible grid range [0, 0.9 * pi].
+    static double ClampOmegaStep(double omegaStep) noexcept
+    {
+        if (!math::IsFinite(omegaStep))
+            return 0.0;
+        return math::Clamp(omegaStep, 0.0, kMaximumOmegaStep);
+    }
+
+    // Causal cubic Lagrange interpolation through
+    // { current@1, history[0]@0, history[1]@-1, history[2]@-2 } at intervalPosition in [0, 1].
+    static double ReconstructInput(double current,
+                                   const std::array<double, 3>& history,
+                                   double intervalPosition) noexcept
+    {
+        constexpr std::array<double, 4> nodes { 1.0, 0.0, -1.0, -2.0 };
+        const std::array<double, 4> samples { current, history[0], history[1], history[2] };
+        double result = 0.0;
+        for (std::size_t point = 0; point < nodes.size(); ++point)
+        {
+            double weight = 1.0;
+            for (std::size_t other = 0; other < nodes.size(); ++other)
+                if (other != point)
+                    weight *= (intervalPosition - nodes[other]) / (nodes[point] - nodes[other]);
+            result += weight * samples[point];
+        }
+        return result;
     }
 
     // Bound on the 4-pole cascade's fastest closed-loop eigenvalue in units of
@@ -240,8 +281,21 @@ public:
         return value * (1.0 - (4.0 / 27.0) * value * value);
     }
 
+    // -----------------------------------------------------------------------
+    // Packed data layout: 448 B doubles + 48 B floats + 8 B flags = 504 B,
+    // alignof == 8, zero wasted padding across Clang / GCC / MSVC.
+    // -----------------------------------------------------------------------
+
     // Capacitor voltages (the complete physical filter state).
     std::array<double, 4> state {};
+    // Loop headroom scaling:
+    // - When fixedLoopHeadroom > 0 and nominalStageHeadroom > 0:
+    //     loopHeadroomFollowsStage == true  -> fixedLoopHeadroom * (headroom / nominalStageHeadroom)
+    //     loopHeadroomFollowsStage == false -> fixedLoopHeadroom
+    // - Otherwise when fixedLoopHeadroom > 0: pinned to fixedLoopHeadroom.
+    // - Otherwise: loopHeadroomRatio * headroom.
+    double loopHeadroomRatio = 1.0;
+    double fixedLoopHeadroom = 0.0;
     // Per-stage capacitor / transconductance spread (unity = matched poles).
     std::array<float, 4> gScale { 1.0f, 1.0f, 1.0f, 1.0f };
     // Per-stage input offset voltages (volts).
@@ -250,24 +304,21 @@ public:
     float resonanceOffsetVolts = 0.0f;
     // Optional resonance OTA drive compensation coefficient (0 = standard feedback).
     float inputCompensationCoefficient = 0.0f;
-    // Loop headroom scaling: if fixedLoopHeadroom > 0, loop headroom is pinned
-    // to fixedLoopHeadroom; otherwise loopHeadroom = loopHeadroomRatio * headroom.
-    float loopHeadroomRatio = 1.0f;
-    float fixedLoopHeadroom = 0.0f;
     // Optional Early-effect coefficient (>= 0; 0 disables Early-effect term).
     float earlyEffectAmount = 0.0f;
+    // Optional nominal stage headroom for exact fixedLoopHeadroom * (H / H_nom)
+    // temperature tracking (0 = use loopHeadroomRatio / fixedLoopHeadroom directly).
+    float nominalStageHeadroom = 0.0f;
 
-private:
-    // Packed after 84 bytes of public state/floats so all doubles stay 8-byte
-    // aligned with zero wasted padding (total sizeof(OtaCascade) == 496 B <= 504 B).
-    int inputHistoryCount_ = 0;
+protected:
     std::array<double, 3> inputHistory_ {};
     std::array<std::array<double, 4>, kControlNodePositions.size()> stageNoiseAt_ {};
     std::array<std::array<double, 4>, 4> stageNoiseHistory_ {};
     double previousOmegaStep_ = 0.0;
     double previousFeedback_ = 0.0;
     double previousHeadroom_ = 0.0;
-    int stageNoiseHistoryCount_ = 0;
+    std::uint8_t inputHistoryCount_ = 0;
+    std::uint8_t stageNoiseHistoryCount_ = 0;
     bool stageNoiseActive_ = false;
     bool parameterHistoryPrimed_ = false;
     Tableau lastTableau_ = Tableau::MersonHalf;
@@ -275,6 +326,15 @@ private:
 public:
     // When true and earlyEffectAmount > 0, uses CubicEarlyTanh for the Early term.
     bool useCubicEarly = false;
+    // When true (default), clamps per-stage omega * gScale[s] to kMaximumOmegaStep
+    // for safety with arbitrary user gScale; set false when caller bounds gScale
+    // around unity (e.g., component tolerance) and preserves per-stage pole spread
+    // at top cutoff.
+    bool clampStageOmega = true;
+    // When both fixedLoopHeadroom > 0 and nominalStageHeadroom > 0, selects
+    // whether resonance loop headroom scales proportionally with stage headroom
+    // (true) or remains pinned at fixedLoopHeadroom (false).
+    bool loopHeadroomFollowsStage = true;
 
     void Reset() noexcept
     {
@@ -302,6 +362,11 @@ public:
         for (auto& history : stageNoiseHistory_)
             history.fill(history[0]);
         stageNoiseHistoryCount_ = 0;
+        if (stageNoiseActive_ && !AnyStageNoiseHistoryNonZero())
+        {
+            stageNoiseAt_ = {};
+            stageNoiseActive_ = false;
+        }
         if (parameterHistoryPrimed_)
         {
             const double previous = math::Max(math::IsFinite(previousStep) ? previousStep : 0.0, 0.0);
@@ -314,22 +379,175 @@ public:
 
     // Supply equivalent per-stage input noise voltages for the current sample.
     // Reconstructed at active solver nodes with the same causal degree-1/2/3 grid.
+    // All-zero inputs keep the zero-noise fast path active without latching, and
+    // automatically clear stageNoiseActive_ back to false once history drains to zero.
     void SetStageNoise(const std::array<double, 4>& volts) noexcept
     {
-        stageNoiseActive_ = true;
+        const double v0 = math::IsFinite(volts[0]) ? volts[0] : 0.0;
+        const double v1 = math::IsFinite(volts[1]) ? volts[1] : 0.0;
+        const double v2 = math::IsFinite(volts[2]) ? volts[2] : 0.0;
+        const double v3 = math::IsFinite(volts[3]) ? volts[3] : 0.0;
+        const bool incomingNonZero = (v0 != 0.0) || (v1 != 0.0) || (v2 != 0.0) || (v3 != 0.0);
+
+        const int nextCount = math::Min(static_cast<int>(stageNoiseHistoryCount_) + 1, 3);
+        stageNoiseHistoryCount_ = static_cast<std::uint8_t>(nextCount);
+
+        if (!stageNoiseActive_ && !incomingNonZero)
+            return;
+
+        const double v[4] { v0, v1, v2, v3 };
+        if (incomingNonZero)
+        {
+            for (std::size_t stage = 0; stage < 4; ++stage)
+            {
+                auto& history = stageNoiseHistory_[stage];
+                history[3] = history[2];
+                history[2] = history[1];
+                history[1] = history[0];
+                history[0] = v[stage];
+            }
+            stageNoiseActive_ = true;
+            return;
+        }
+
+        bool anyRemaining = false;
         for (std::size_t stage = 0; stage < 4; ++stage)
         {
             auto& history = stageNoiseHistory_[stage];
             history[3] = history[2];
             history[2] = history[1];
             history[1] = history[0];
-            history[0] = math::IsFinite(volts[stage]) ? volts[stage] : 0.0;
+            history[0] = 0.0;
+            anyRemaining = anyRemaining || (history[1] != 0.0) || (history[2] != 0.0) || (history[3] != 0.0);
         }
-        stageNoiseHistoryCount_ = math::Min(stageNoiseHistoryCount_ + 1, 3);
+        if (!anyRemaining)
+        {
+            stageNoiseAt_ = {};
+            stageNoiseActive_ = false;
+        }
     }
 
+    // Reconstruct active stage-noise endpoints across the masked solver nodes
+    // using Double2 lanes (with clean PROTOCODUSDSP_SCALAR_LANES fallback).
+    void PrepareStageNoise(unsigned int nodeMask = 0b1111111u) noexcept
+    {
+        if (!stageNoiseActive_ || !AnyStageNoiseHistoryNonZero())
+        {
+            stageNoiseAt_.front().fill(0.0);
+            stageNoiseAt_.back().fill(0.0);
+            for (std::size_t point = 1; point + 1 < stageNoiseAt_.size(); ++point)
+                if (((nodeMask >> point) & 1u) != 0u)
+                    stageNoiseAt_[point].fill(0.0);
+            stageNoiseActive_ = false;
+            return;
+        }
+
+        constexpr std::array<IntegrationNode, 7> nodes = MakeNodes();
+        const Pair h0Lo = Pair::Of(stageNoiseHistory_[0][0], stageNoiseHistory_[1][0]);
+        const Pair h0Hi = Pair::Of(stageNoiseHistory_[2][0], stageNoiseHistory_[3][0]);
+        const Pair h1Lo = Pair::Of(stageNoiseHistory_[0][1], stageNoiseHistory_[1][1]);
+        const Pair h1Hi = Pair::Of(stageNoiseHistory_[2][1], stageNoiseHistory_[3][1]);
+        h1Lo.Store(stageNoiseAt_.front().data());
+        h1Hi.Store(stageNoiseAt_.front().data() + 2);
+        h0Lo.Store(stageNoiseAt_.back().data());
+        h0Hi.Store(stageNoiseAt_.back().data() + 2);
+
+        const int degree = stageNoiseHistoryCount_ <= 1 ? 1
+                         : (stageNoiseHistoryCount_ == 2 ? 2 : 3);
+        const Pair h2Lo = Pair::Of(stageNoiseHistory_[0][2], stageNoiseHistory_[1][2]);
+        const Pair h2Hi = Pair::Of(stageNoiseHistory_[2][2], stageNoiseHistory_[3][2]);
+        const Pair h3Lo = Pair::Of(stageNoiseHistory_[0][3], stageNoiseHistory_[1][3]);
+        const Pair h3Hi = Pair::Of(stageNoiseHistory_[2][3], stageNoiseHistory_[3][3]);
+
+        for (std::size_t point = 1; point + 1 < stageNoiseAt_.size(); ++point)
+        {
+            if (((nodeMask >> point) & 1u) == 0u)
+                continue;
+            if (degree == 1)
+            {
+                const Pair w0 = Pair::Splat(nodes[point].linear[0]);
+                const Pair w1 = Pair::Splat(nodes[point].linear[1]);
+                math::MulAdd(w0 * h0Lo, w1, h1Lo).Store(stageNoiseAt_[point].data());
+                math::MulAdd(w0 * h0Hi, w1, h1Hi).Store(stageNoiseAt_[point].data() + 2);
+            }
+            else if (degree == 2)
+            {
+                const Pair w0 = Pair::Splat(nodes[point].quadratic[0]);
+                const Pair w1 = Pair::Splat(nodes[point].quadratic[1]);
+                const Pair w2 = Pair::Splat(nodes[point].quadratic[2]);
+                math::MulAdd(math::MulAdd(w0 * h0Lo, w1, h1Lo), w2, h2Lo).Store(stageNoiseAt_[point].data());
+                math::MulAdd(math::MulAdd(w0 * h0Hi, w1, h1Hi), w2, h2Hi).Store(stageNoiseAt_[point].data() + 2);
+            }
+            else
+            {
+                const Pair w0 = Pair::Splat(nodes[point].cubic[0]);
+                const Pair w1 = Pair::Splat(nodes[point].cubic[1]);
+                const Pair w2 = Pair::Splat(nodes[point].cubic[2]);
+                const Pair w3 = Pair::Splat(nodes[point].cubic[3]);
+                math::MulAdd(math::MulAdd(math::MulAdd(w0 * h0Lo, w1, h1Lo), w2, h2Lo), w3, h3Lo)
+                    .Store(stageNoiseAt_[point].data());
+                math::MulAdd(math::MulAdd(math::MulAdd(w0 * h0Hi, w1, h1Hi), w2, h2Hi), w3, h3Hi)
+                    .Store(stageNoiseAt_[point].data() + 2);
+            }
+        }
+    }
+
+    // Read-only state / history / parameter-history / stage-noise accessors.
     double Output() const noexcept { return state[3]; }
     Tableau LastTableau() const noexcept { return lastTableau_; }
+    const std::array<double, 3>& InputHistory() const noexcept { return inputHistory_; }
+    double LastInput() const noexcept { return inputHistory_[0]; }
+    int InputHistoryCount() const noexcept { return static_cast<int>(inputHistoryCount_); }
+    double PreviousOmegaStep() const noexcept { return previousOmegaStep_; }
+    double PreviousFeedback() const noexcept { return previousFeedback_; }
+    double PreviousHeadroom() const noexcept { return previousHeadroom_; }
+    bool ParameterHistoryPrimed() const noexcept { return parameterHistoryPrimed_; }
+    const std::array<std::array<double, 4>, 4>& StageNoiseHistory() const noexcept { return stageNoiseHistory_; }
+    int StageNoiseHistoryCount() const noexcept { return static_cast<int>(stageNoiseHistoryCount_); }
+    bool StageNoiseActive() const noexcept { return stageNoiseActive_; }
+    const std::array<std::array<double, 4>, kControlNodePositions.size()>& StageNoiseAt() const noexcept
+    {
+        return stageNoiseAt_;
+    }
+    double LoopHeadroomFor(double headroom) const noexcept
+    {
+        return LoopHeadroomFor(*this, math::Max(math::IsFinite(headroom) ? headroom : 0.0, 1.0e-5));
+    }
+
+    // Sanitized seeders for warm-starting, rate-island transitions, and unit/audit fixtures.
+    void SeedHistory(const std::array<double, 3>& history, int historyCount = 2) noexcept
+    {
+        for (std::size_t i = 0; i < inputHistory_.size(); ++i)
+            inputHistory_[i] = math::IsFinite(history[i]) ? history[i] : 0.0;
+        inputHistoryCount_ = static_cast<std::uint8_t>(math::Clamp(historyCount, 0, 2));
+    }
+
+    void SeedParameterHistory(double omegaStep, double feedback, double headroom, bool primed = true) noexcept
+    {
+        previousOmegaStep_ = ClampOmegaStep(omegaStep);
+        previousFeedback_ = math::Clamp(math::IsFinite(feedback) ? feedback : 0.0, 0.0, kMaximumFeedback);
+        const double h = math::IsFinite(headroom) ? headroom : 0.0;
+        previousHeadroom_ = primed ? math::Max(h, 1.0e-5) : math::Max(h, 0.0);
+        parameterHistoryPrimed_ = primed;
+    }
+
+    void SeedStageNoiseHistory(const std::array<std::array<double, 4>, 4>& history, int historyCount = 3) noexcept
+    {
+        bool anyNonZero = false;
+        for (std::size_t s = 0; s < 4; ++s)
+        {
+            for (std::size_t k = 0; k < 4; ++k)
+            {
+                const double v = math::IsFinite(history[s][k]) ? history[s][k] : 0.0;
+                stageNoiseHistory_[s][k] = v;
+                anyNonZero = anyNonZero || (v != 0.0);
+            }
+        }
+        stageNoiseHistoryCount_ = static_cast<std::uint8_t>(math::Clamp(historyCount, 0, 3));
+        stageNoiseActive_ = anyNonZero;
+        if (!anyNonZero)
+            stageNoiseAt_ = {};
+    }
 
     // Advance one sample interval and return the 4-pole low-pass output (state[3]).
     // `omegaStep` is normalized angular frequency 2 * pi * cutoffHz / sampleRate
@@ -346,6 +564,23 @@ public:
         const double earlyAmt = SanitizeEarlyAmount(static_cast<double>(earlyEffectAmount));
         return ProcessImpl(input, omegaStep, feedback, headroom, trajectory,
                            tanhMode, solverMode, earlyAmt, useCubicEarly);
+    }
+
+    // Overload supplying an exact double Early-effect override without mutating stored fields.
+    double Process(double input,
+                   double omegaStep,
+                   double feedback,
+                   double headroom,
+                   const ControlTrajectory* trajectory,
+                   OtaLadderTanhMode tanhMode,
+                   OtaLadderSolverMode solverMode,
+                   double earlyAmountOverride,
+                   bool useCubicEarlyOverride) noexcept
+    {
+        return ProcessImpl(input, omegaStep, feedback, headroom, trajectory,
+                           tanhMode, solverMode,
+                           SanitizeEarlyAmount(earlyAmountOverride),
+                           useCubicEarlyOverride);
     }
 
     // Advance two settled cascades together in Double2 SIMD across any matched
@@ -619,12 +854,55 @@ private:
         double omega = 0.0;
         double feedback = 0.0;
         double headroom = 1.0;
-        bool constantTrajectoryOmega = false;
-        bool constantTrajectoryFeedback = false;
-        bool constantTrajectoryHeadroom = false;
+        bool constantOmega = false;
+        bool constantFeedback = false;
+        bool constantHeadroom = false;
         bool constantControls = false;
         Tableau tableau = Tableau::MersonHalf;
     };
+
+    // LTO-proof always-inline < 1.0 Estrin TanhFast cores. Out-of-zone lanes
+    // delegate to Math/Simd.h::TanhFast so LTO cannot outline the hot inner zone.
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static Pair TanhFastPairHot(Pair value) noexcept
+    {
+        if (math::AnyMagBitsExceed(value, 0x3fefffffffffffffull))
+            return math::TanhFast(value);
+
+        const Pair u = value * value;
+        const Pair u2 = u * u;
+        const Pair top = math::MulAdd(Pair::Splat(0.016720855179576926), u, Pair::Splat(-0.00305822903759879));
+        const Pair high = math::MulAdd(Pair::Splat(0.1328072064598552), u, Pair::Splat(-0.051585988404218436));
+        const Pair low = math::MulAdd(Pair::Splat(0.9999993948006496), u, Pair::Splat(-0.3332895137021704));
+        const Pair upper = math::MulAdd(high, top, u2);
+        const Pair factor = math::MulAdd(low, upper, u2);
+        return value * factor;
+    }
+
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static Quad TanhFastQuadHot(Quad value) noexcept
+    {
+        if (math::AnyMagBitsExceed(value, 0x3f7fffffu))
+            return math::TanhFast(value);
+
+        const Quad u = value * value;
+        const Quad u2 = u * u;
+        const Quad top = math::MulAdd(Quad::Splat(0.016720855179576926f), u, Quad::Splat(-0.00305822903759879f));
+        const Quad high = math::MulAdd(Quad::Splat(0.1328072064598552f), u, Quad::Splat(-0.051585988404218436f));
+        const Quad low = math::MulAdd(Quad::Splat(0.9999993948006496f), u, Quad::Splat(-0.3332895137021704f));
+        const Quad upper = math::MulAdd(high, top, u2);
+        const Quad factor = math::MulAdd(low, upper, u2);
+        return value * factor;
+    }
+
+    bool AnyStageNoiseHistoryNonZero() const noexcept
+    {
+        for (std::size_t s = 0; s < 4; ++s)
+        {
+            const auto& h = stageNoiseHistory_[s];
+            if ((h[0] != 0.0) || (h[1] != 0.0) || (h[2] != 0.0) || (h[3] != 0.0))
+                return true;
+        }
+        return false;
+    }
 
     static double SanitizeEarlyAmount(double value) noexcept
     {
@@ -670,13 +948,6 @@ private:
         return true;
     }
 
-    static double ClampOmegaStep(double omegaStep) noexcept
-    {
-        if (!math::IsFinite(omegaStep))
-            return 0.0;
-        return math::Clamp(omegaStep, 0.0, kMaximumOmegaStep);
-    }
-
     static double SafeStageScale(float scale) noexcept
     {
         const double s = static_cast<double>(scale);
@@ -691,10 +962,19 @@ private:
 
     static double LoopHeadroomFor(const OtaCascade& cascade, double headroom) noexcept
     {
-        const double fixed = static_cast<double>(cascade.fixedLoopHeadroom);
-        if (math::IsFinite(fixed) && fixed > 0.0)
+        const double fixed = cascade.fixedLoopHeadroom;
+        const bool hasFixed = math::IsFinite(fixed) && fixed > 0.0;
+        const double nomStage = static_cast<double>(cascade.nominalStageHeadroom);
+        const bool hasNominalStage = math::IsFinite(nomStage) && nomStage > 0.0;
+        if (hasFixed && hasNominalStage)
+        {
+            if (cascade.loopHeadroomFollowsStage)
+                return math::Max(fixed * (headroom / nomStage), 1.0e-5);
             return math::Max(fixed, 1.0e-5);
-        const double ratio = static_cast<double>(cascade.loopHeadroomRatio);
+        }
+        if (hasFixed)
+            return math::Max(fixed, 1.0e-5);
+        const double ratio = cascade.loopHeadroomRatio;
         const double safeRatio = (math::IsFinite(ratio) && ratio > 0.0) ? ratio : 1.0;
         return math::Max(safeRatio * headroom, 1.0e-5);
     }
@@ -708,10 +988,10 @@ private:
         return true;
     }
 
-    bool StateWithinBounds(double limit) const noexcept
+    bool StateWithinBounds(double limit = kStateRecoveryLimit) const noexcept
     {
         for (double s : state)
-            if (!math::IsFinite(s) || math::Abs(s) > limit)
+            if (!(math::Abs(s) <= limit))
                 return false;
         return true;
     }
@@ -774,12 +1054,12 @@ private:
     {
         if (!cascade.parameterHistoryPrimed_ || cascade.inputHistoryCount_ != 2)
             return false;
+        if (!cascade.StateWithinBounds(kStateRecoveryLimit))
+            return false;
 
         const double currentOmega = ClampOmegaStep(omegaStep);
         const double currentFeedback = math::Clamp(math::IsFinite(feedback) ? feedback : 0.0, 0.0, kMaximumFeedback);
         const double currentHeadroom = math::Max(math::IsFinite(headroom) ? headroom : 0.0, 1.0e-5);
-        if (!cascade.StateWithinBounds(64.0 * math::Max(1.0, currentHeadroom)))
-            return false;
 
         const bool constTrajOm = trajectory != nullptr
             && (trajectory->uniformOmega || AllSameBits(trajectory->omegaStep));
@@ -787,13 +1067,10 @@ private:
             && (trajectory->uniformFeedback || AllSameBits(trajectory->feedback));
         const bool constTrajHd = trajectory != nullptr
             && (trajectory->uniformHeadroom || AllSameBits(trajectory->headroom));
-        meta.constantTrajectoryOmega = constTrajOm;
-        meta.constantTrajectoryFeedback = constTrajFb;
-        meta.constantTrajectoryHeadroom = constTrajHd;
 
-        const bool applyEarly = earlyCeiling > 1.0;
+        const bool allowExtraMersonSubsteps = (earlyCeiling - 1.0) > 0.1;
         Tableau plannedTableau = Tableau::MersonHalf;
-        if (solverMode != OtaLadderSolverMode::MersonHalfSteps || applyEarly)
+        if (solverMode != OtaLadderSolverMode::MersonHalfSteps || allowExtraMersonSubsteps)
         {
             double planOmega = math::Max(cascade.previousOmegaStep_, currentOmega);
             double planFeedback = math::Max(cascade.previousFeedback_, currentFeedback);
@@ -818,11 +1095,14 @@ private:
             double largestScale = 0.0;
             for (float s : cascade.gScale)
                 largestScale = math::Max(largestScale, SafeStageScale(s));
-            const double cappedPoleStep = math::Min(planOmega * largestScale, kMaximumOmegaStep);
-            const double effectivePoleStep = cappedPoleStep * earlyCeiling;
+            const double scaledPoleStep = cascade.clampStageOmega
+                ? math::Min(planOmega * largestScale, kMaximumOmegaStep)
+                : (planOmega * largestScale);
+            const double effectivePoleStep = scaledPoleStep * earlyCeiling;
             plannedTableau = PlanTableau(solverMode, effectivePoleStep, planFeedback);
             if (plannedTableau == Tableau::MersonHalf
-                && PlanMersonSubsteps(effectivePoleStep, planFeedback, applyEarly) > kIntegrationSubsteps)
+                && allowExtraMersonSubsteps
+                && PlanMersonSubsteps(effectivePoleStep, planFeedback, true) > kIntegrationSubsteps)
             {
                 return false;
             }
@@ -833,33 +1113,41 @@ private:
         meta.omega = currentOmega;
         meta.feedback = currentFeedback;
         meta.headroom = currentHeadroom;
-        const bool settledEndpointControls = trajectory == nullptr
-            && cascade.previousOmegaStep_ == currentOmega
-            && cascade.previousFeedback_ == currentFeedback
-            && cascade.previousHeadroom_ == currentHeadroom;
-        meta.constantControls = settledEndpointControls
-            || (constTrajOm && constTrajFb && constTrajHd);
+        if (trajectory != nullptr)
+        {
+            meta.constantOmega = constTrajOm;
+            meta.constantFeedback = constTrajFb;
+            meta.constantHeadroom = constTrajHd;
+        }
+        else
+        {
+            meta.constantOmega = (cascade.previousOmegaStep_ == currentOmega);
+            meta.constantFeedback = (cascade.previousFeedback_ == currentFeedback);
+            meta.constantHeadroom = (cascade.previousHeadroom_ == currentHeadroom);
+        }
+        meta.constantControls = meta.constantOmega && meta.constantFeedback && meta.constantHeadroom;
         return true;
     }
 
-    static void ResolveSettledControlAtNode(const OtaCascade& cascade,
-                                            const SettledLaneMeta& meta,
-                                            const ControlTrajectory* trajectory,
-                                            std::size_t point,
-                                            double& outOmega,
-                                            double& outFeedback,
-                                            double& outHeadroom,
-                                            double& outLoopHeadroom) noexcept
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static void ResolveSettledControlAtNode(
+        const OtaCascade& cascade,
+        const SettledLaneMeta& meta,
+        const ControlTrajectory* trajectory,
+        std::size_t point,
+        double& outOmega,
+        double& outFeedback,
+        double& outHeadroom,
+        double& outLoopHeadroom) noexcept
     {
         if (trajectory != nullptr)
         {
-            outOmega = meta.constantTrajectoryOmega
+            outOmega = meta.constantOmega
                 ? ClampOmegaStep(trajectory->omegaStep[0])
                 : ClampOmegaStep(trajectory->omegaStep[point]);
-            const double rawFb = meta.constantTrajectoryFeedback
+            const double rawFb = meta.constantFeedback
                 ? trajectory->feedback[0] : trajectory->feedback[point];
             outFeedback = math::Clamp(math::IsFinite(rawFb) ? rawFb : 0.0, 0.0, kMaximumFeedback);
-            const double rawHd = meta.constantTrajectoryHeadroom
+            const double rawHd = meta.constantHeadroom
                 ? trajectory->headroom[0] : trajectory->headroom[point];
             outHeadroom = math::Max(math::IsFinite(rawHd) ? rawHd : 0.0, 1.0e-5);
         }
@@ -872,30 +1160,70 @@ private:
         else
         {
             const double pos = kControlNodePositions[point];
-            outOmega = cascade.previousOmegaStep_ + pos * (meta.omega - cascade.previousOmegaStep_);
-            outFeedback = cascade.previousFeedback_ + pos * (meta.feedback - cascade.previousFeedback_);
-            outHeadroom = math::Max(
-                cascade.previousHeadroom_ + pos * (meta.headroom - cascade.previousHeadroom_),
-                1.0e-5);
+            outOmega = meta.constantOmega
+                ? meta.omega
+                : (cascade.previousOmegaStep_ + pos * (meta.omega - cascade.previousOmegaStep_));
+            outFeedback = meta.constantFeedback
+                ? meta.feedback
+                : (cascade.previousFeedback_ + pos * (meta.feedback - cascade.previousFeedback_));
+            outHeadroom = meta.constantHeadroom
+                ? meta.headroom
+                : math::Max(cascade.previousHeadroom_ + pos * (meta.headroom - cascade.previousHeadroom_), 1.0e-5);
         }
         outLoopHeadroom = LoopHeadroomFor(cascade, outHeadroom);
     }
 
-    static void FinishSettledLane(OtaCascade& cascade, const SettledLaneMeta& meta, double& output) noexcept
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static double ResolveSettledOmegaAtNode(
+        const OtaCascade& cascade,
+        const SettledLaneMeta& meta,
+        const ControlTrajectory* trajectory,
+        std::size_t point) noexcept
+    {
+        if (trajectory != nullptr)
+            return meta.constantOmega
+                ? ClampOmegaStep(trajectory->omegaStep[0])
+                : ClampOmegaStep(trajectory->omegaStep[point]);
+        if (meta.constantOmega)
+            return meta.omega;
+        const double pos = kControlNodePositions[point];
+        return cascade.previousOmegaStep_ + pos * (meta.omega - cascade.previousOmegaStep_);
+    }
+
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static double ResolveSettledHeadroomAtNode(
+        const OtaCascade& cascade,
+        const SettledLaneMeta& meta,
+        const ControlTrajectory* trajectory,
+        std::size_t point) noexcept
+    {
+        if (trajectory != nullptr)
+        {
+            const double raw = meta.constantHeadroom ? trajectory->headroom[0] : trajectory->headroom[point];
+            return math::Max(math::IsFinite(raw) ? raw : 0.0, 1.0e-5);
+        }
+        if (meta.constantHeadroom)
+            return meta.headroom;
+        const double pos = kControlNodePositions[point];
+        return math::Max(cascade.previousHeadroom_ + pos * (meta.headroom - cascade.previousHeadroom_), 1.0e-5);
+    }
+
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static void FinishSettledLane(
+        OtaCascade& cascade, const SettledLaneMeta& meta, double& output) noexcept
     {
         for (std::size_t i = cascade.inputHistory_.size() - 1u; i > 0u; --i)
             cascade.inputHistory_[i] = cascade.inputHistory_[i - 1u];
         cascade.inputHistory_[0] = meta.input;
-        cascade.inputHistoryCount_ = math::Min(cascade.inputHistoryCount_ + 1, 2);
+        cascade.inputHistoryCount_ = static_cast<std::uint8_t>(
+            math::Min(static_cast<int>(cascade.inputHistoryCount_) + 1, 2));
         cascade.previousOmegaStep_ = meta.omega;
         cascade.previousFeedback_ = meta.feedback;
         cascade.previousHeadroom_ = meta.headroom;
         cascade.lastTableau_ = meta.tableau;
 
-        if (!cascade.StateWithinBounds(64.0 * math::Max(1.0, meta.headroom)))
+        if (!cascade.StateWithinBounds(kStateRecoveryLimit))
         {
+            const double safeHist = (math::Abs(meta.input) <= kStateRecoveryLimit) ? meta.input : 0.0;
             cascade.state.fill(0.0);
-            cascade.inputHistory_.fill(meta.input);
+            cascade.inputHistory_.fill(safeHist);
             cascade.inputHistoryCount_ = 2;
             output = 0.0;
             return;
@@ -905,7 +1233,7 @@ private:
         output = cascade.state[3];
     }
 
-    static Pair CubicEarlyPair(Pair value) noexcept
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static Pair CubicEarlyPair(Pair value) noexcept
     {
         const Pair scaled = value * Pair::Splat(-(4.0 / 27.0));
         const Pair factor = math::MulAdd(Pair::Splat(1.0), scaled, value);
@@ -917,7 +1245,7 @@ private:
             poly);
     }
 
-    static Quad CubicEarlyQuad(Quad value) noexcept
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static Quad CubicEarlyQuad(Quad value) noexcept
     {
         const Quad scaled = value * Quad::Splat(-(4.0f / 27.0f));
         const Quad factor = math::MulAdd(Quad::Splat(1.0f), scaled, value);
@@ -928,7 +1256,7 @@ private:
             poly);
     }
 
-    static PairState EvalPairDerivative(
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static PairState EvalPairDerivative(
         const PairState& value, Pair drive,
         bool hasFeedback, Pair fbGain,
         Pair invLoopH, Pair invH, Pair runH,
@@ -940,7 +1268,7 @@ private:
         if (hasFeedback)
         {
             const Pair fbArg = (math::MulSub(value[3], resonanceCompensation, drive) + resonanceOffset) * invLoopH;
-            loopReturn = math::MulSub(drive, fbGain, math::TanhFast(fbArg));
+            loopReturn = math::MulSub(drive, fbGain, TanhFastPairHot(fbArg));
         }
 
         const PairState stageArg {
@@ -957,20 +1285,21 @@ private:
             for (std::size_t s = 0; s < 4; ++s)
             {
                 const Pair normV = value[s] * invH;
-                const Pair earlyTanh = cubicEarly ? CubicEarlyPair(normV) : math::TanhFast(normV);
+                const Pair earlyTanh = cubicEarly ? CubicEarlyPair(normV) : TanhFastPairHot(normV);
                 const Pair early = math::MulAdd(one, earlyTanh, earlyAmount);
-                result[s] = (stageOm[s] * early * runH) * math::TanhFast(stageArg[s]);
+                result[s] = (stageOm[s] * early * runH) * TanhFastPairHot(stageArg[s]);
             }
         }
         else
         {
             for (std::size_t s = 0; s < 4; ++s)
-                result[s] = (stageOm[s] * runH) * math::TanhFast(stageArg[s]);
+                result[s] = (stageOm[s] * runH) * TanhFastPairHot(stageArg[s]);
         }
         return result;
     }
 
-    static PairState AdvancePairOne(const PairState& origin, const PairState& slope, double distance) noexcept
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static PairState AdvancePairOne(
+        const PairState& origin, const PairState& slope, double distance) noexcept
     {
         const Pair d = Pair::Splat(distance);
         PairState result {};
@@ -979,9 +1308,10 @@ private:
         return result;
     }
 
-    static PairState AdvancePairTwo(const PairState& origin, double stepSize,
-                                    const PairState& a, double wa,
-                                    const PairState& b, double wb) noexcept
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static PairState AdvancePairTwo(
+        const PairState& origin, double stepSize,
+        const PairState& a, double wa,
+        const PairState& b, double wb) noexcept
     {
         const Pair step = Pair::Splat(stepSize);
         const Pair w1 = Pair::Splat(wa);
@@ -995,10 +1325,11 @@ private:
         return result;
     }
 
-    static PairState AdvancePairThree(const PairState& origin, double stepSize,
-                                      const PairState& a, double wa,
-                                      const PairState& b, double wb,
-                                      const PairState& c, double wc) noexcept
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static PairState AdvancePairThree(
+        const PairState& origin, double stepSize,
+        const PairState& a, double wa,
+        const PairState& b, double wb,
+        const PairState& c, double wc) noexcept
     {
         const Pair step = Pair::Splat(stepSize);
         const Pair w1 = Pair::Splat(wa);
@@ -1015,10 +1346,11 @@ private:
         return result;
     }
 
-    static PairState FinishPairRk4(const PairState& origin,
-                                   const PairState& k1, const PairState& k2,
-                                   const PairState& k3, const PairState& k4,
-                                   double stepSize) noexcept
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static PairState FinishPairRk4(
+        const PairState& origin,
+        const PairState& k1, const PairState& k2,
+        const PairState& k3, const PairState& k4,
+        double stepSize) noexcept
     {
         const Pair step = Pair::Splat(stepSize);
         const Pair wSixth = Pair::Splat(1.0 / 6.0);
@@ -1035,15 +1367,37 @@ private:
         return result;
     }
 
-    static PairState MakePairStageOmega(Pair omPair, const PairState& stageScale) noexcept
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static PairState MakePairStageOmega(
+        Pair omPair, const PairState& stageScale, bool clamp0, bool clamp1) noexcept
     {
-        const Pair maxOm = Pair::Splat(kMaximumOmegaStep);
-        return {
-            math::Min(omPair * stageScale[0], maxOm),
-            math::Min(omPair * stageScale[1], maxOm),
-            math::Min(omPair * stageScale[2], maxOm),
-            math::Min(omPair * stageScale[3], maxOm)
-        };
+        if (!clamp0 && !clamp1)
+        {
+            return {
+                omPair * stageScale[0],
+                omPair * stageScale[1],
+                omPair * stageScale[2],
+                omPair * stageScale[3]
+            };
+        }
+        if (clamp0 && clamp1)
+        {
+            const Pair maxOm = Pair::Splat(kMaximumOmegaStep);
+            return {
+                math::Min(omPair * stageScale[0], maxOm),
+                math::Min(omPair * stageScale[1], maxOm),
+                math::Min(omPair * stageScale[2], maxOm),
+                math::Min(omPair * stageScale[3], maxOm)
+            };
+        }
+        PairState out {};
+        for (std::size_t s = 0; s < 4; ++s)
+        {
+            const Pair raw = omPair * stageScale[s];
+            out[s] = Pair::Of(
+                clamp0 ? math::Min(raw[0], kMaximumOmegaStep) : raw[0],
+                clamp1 ? math::Min(raw[1], kMaximumOmegaStep) : raw[1]);
+        }
+        return out;
     }
 
     static bool RunSettledRk4Pair(
@@ -1062,6 +1416,9 @@ private:
             first.PrepareStageNoise(nodeMask);
         if (second.stageNoiseActive_)
             second.PrepareStageNoise(nodeMask);
+
+        const bool clamp0 = first.clampStageOmega;
+        const bool clamp1 = second.clampStageOmega;
 
         PairState state {
             Pair::Of(first.state[0], second.state[0]),
@@ -1111,31 +1468,108 @@ private:
             return out;
         };
 
-        auto evalAtNode = [&](std::size_t pt, bool& hasFbOut, Pair& fbGainOut,
-                              Pair& invLoopHOut, Pair& invHOut, Pair& runHOut,
-                              PairState& stageOmOut) noexcept {
-            double om0 {}, fb0 {}, h0 {}, lh0 {};
-            double om1 {}, fb1 {}, h1 {}, lh1 {};
-            ResolveSettledControlAtNode(first, meta0, firstTrajectory, pt, om0, fb0, h0, lh0);
-            ResolveSettledControlAtNode(second, meta1, secondTrajectory, pt, om1, fb1, h1, lh1);
-            hasFbOut = (fb0 != 0.0 || fb1 != 0.0);
-            runHOut = Pair::Of(h0, h1);
-            invHOut = Pair::Of(1.0 / h0, 1.0 / h1);
-            invLoopHOut = hasFbOut ? Pair::Of(1.0 / lh0, 1.0 / lh1) : Pair::Splat(0.0);
-            fbGainOut = hasFbOut
-                ? Pair::Of(fb0 == 0.0 ? 0.0 : fb0 * lh0, fb1 == 0.0 ? 0.0 : fb1 * lh1)
+        const bool bothConstOmega = meta0.constantOmega && meta1.constantOmega;
+        const bool bothConstHeadroom = meta0.constantHeadroom && meta1.constantHeadroom;
+        const bool bothConstFeedback = meta0.constantFeedback && meta1.constantFeedback;
+
+        const auto stageOmAt = [&](std::size_t pt) noexcept {
+            const Pair omPair = Pair::Of(
+                ResolveSettledOmegaAtNode(first, meta0, firstTrajectory, pt),
+                ResolveSettledOmegaAtNode(second, meta1, secondTrajectory, pt));
+            return MakePairStageOmega(omPair, stageScale, clamp0, clamp1);
+        };
+
+        const auto resolveNodes = [&](const auto& nodeIndices, auto& hasFbOut, auto& fbGainOut,
+                                      auto& invLoopHOut, auto& invHOut, auto& runHOut,
+                                      auto& stageOmOut) noexcept {
+            double cOm0 {}, cFb0 {}, cH0 {}, cLh0 {}, cOm1 {}, cFb1 {}, cH1 {}, cLh1 {};
+            if (bothConstOmega || bothConstHeadroom || bothConstFeedback)
+            {
+                ResolveSettledControlAtNode(first, meta0, firstTrajectory, 0u, cOm0, cFb0, cH0, cLh0);
+                ResolveSettledControlAtNode(second, meta1, secondTrajectory, 0u, cOm1, cFb1, cH1, cLh1);
+            }
+            const Pair cRunH = bothConstHeadroom ? Pair::Of(cH0, cH1) : Pair::Splat(0.0);
+            const Pair cInvH = bothConstHeadroom ? Pair::Of(1.0 / cH0, 1.0 / cH1) : Pair::Splat(0.0);
+            const bool cHasFb = bothConstFeedback && (cFb0 != 0.0 || cFb1 != 0.0);
+            const Pair cInvLoopH = (bothConstHeadroom && (!bothConstFeedback || cHasFb))
+                ? Pair::Of(1.0 / cLh0, 1.0 / cLh1) : Pair::Splat(0.0);
+            const Pair cFbGain = (bothConstHeadroom && cHasFb)
+                ? Pair::Of(cFb0 == 0.0 ? 0.0 : cFb0 * cLh0, cFb1 == 0.0 ? 0.0 : cFb1 * cLh1)
                 : Pair::Splat(0.0);
-            stageOmOut = MakePairStageOmega(Pair::Of(om0, om1), stageScale);
+            const PairState cStageOm = bothConstOmega
+                ? MakePairStageOmega(Pair::Of(cOm0, cOm1), stageScale, clamp0, clamp1)
+                : PairState {};
+
+            for (std::size_t slot = 0; slot < nodeIndices.size(); ++slot)
+            {
+                const std::size_t pt = nodeIndices[slot];
+                if (bothConstOmega && bothConstFeedback)
+                {
+                    hasFbOut[slot] = cHasFb;
+                    if (bothConstHeadroom)
+                    {
+                        runHOut[slot] = cRunH;
+                        invHOut[slot] = cInvH;
+                        invLoopHOut[slot] = cInvLoopH;
+                        fbGainOut[slot] = cFbGain;
+                    }
+                    else
+                    {
+                        const double h0 = ResolveSettledHeadroomAtNode(first, meta0, firstTrajectory, pt);
+                        const double h1 = ResolveSettledHeadroomAtNode(second, meta1, secondTrajectory, pt);
+                        runHOut[slot] = Pair::Of(h0, h1);
+                        invHOut[slot] = Pair::Splat(1.0) / runHOut[slot];
+                        if (cHasFb)
+                        {
+                            const double lh0 = LoopHeadroomFor(first, h0);
+                            const double lh1 = LoopHeadroomFor(second, h1);
+                            invLoopHOut[slot] = Pair::Of(1.0 / lh0, 1.0 / lh1);
+                            fbGainOut[slot] = Pair::Of(cFb0 == 0.0 ? 0.0 : cFb0 * lh0,
+                                                       cFb1 == 0.0 ? 0.0 : cFb1 * lh1);
+                        }
+                    }
+                    stageOmOut[slot] = cStageOm;
+                    continue;
+                }
+                double om0 {}, fb0 {}, h0 {}, lh0 {}, om1 {}, fb1 {}, h1 {}, lh1 {};
+                ResolveSettledControlAtNode(first, meta0, firstTrajectory, pt, om0, fb0, h0, lh0);
+                ResolveSettledControlAtNode(second, meta1, secondTrajectory, pt, om1, fb1, h1, lh1);
+                const bool activeFb = bothConstFeedback ? cHasFb : (fb0 != 0.0 || fb1 != 0.0);
+                hasFbOut[slot] = activeFb;
+                runHOut[slot] = bothConstHeadroom ? cRunH : Pair::Of(h0, h1);
+                invHOut[slot] = bothConstHeadroom ? cInvH : (Pair::Splat(1.0) / runHOut[slot]);
+                if (activeFb)
+                {
+                    const double f0 = bothConstFeedback ? cFb0 : fb0;
+                    const double f1 = bothConstFeedback ? cFb1 : fb1;
+                    const double l0 = bothConstHeadroom ? cLh0 : lh0;
+                    const double l1 = bothConstHeadroom ? cLh1 : lh1;
+                    fbGainOut[slot] = (bothConstHeadroom && bothConstFeedback)
+                        ? cFbGain
+                        : Pair::Of(f0 == 0.0 ? 0.0 : f0 * l0, f1 == 0.0 ? 0.0 : f1 * l1);
+                    invLoopHOut[slot] = bothConstHeadroom ? cInvLoopH : Pair::Of(1.0 / lh0, 1.0 / lh1);
+                }
+                stageOmOut[slot] = bothConstOmega
+                    ? cStageOm
+                    : MakePairStageOmega(Pair::Of(om0, om1), stageScale, clamp0, clamp1);
+            }
         };
 
         if (sharedTableau == Tableau::Rk4Full)
         {
             if (meta0.constantControls && meta1.constantControls)
             {
-                bool hasFb = false;
-                Pair fbGain {}, invLoopH {}, invH {}, runH {};
-                PairState stageOm {};
-                evalAtNode(0u, hasFb, fbGain, invLoopH, invH, runH, stageOm);
+                double om0 {}, fb0 {}, h0 {}, lh0 {}, om1 {}, fb1 {}, h1 {}, lh1 {};
+                ResolveSettledControlAtNode(first, meta0, firstTrajectory, 0u, om0, fb0, h0, lh0);
+                ResolveSettledControlAtNode(second, meta1, secondTrajectory, 0u, om1, fb1, h1, lh1);
+                const Pair runH = Pair::Of(h0, h1);
+                const Pair invH = Pair::Of(1.0 / h0, 1.0 / h1);
+                const bool hasFb = (fb0 != 0.0 || fb1 != 0.0);
+                const Pair invLoopH = hasFb ? Pair::Of(1.0 / lh0, 1.0 / lh1) : Pair::Splat(0.0);
+                const Pair fbGain = hasFb
+                    ? Pair::Of(fb0 == 0.0 ? 0.0 : fb0 * lh0, fb1 == 0.0 ? 0.0 : fb1 * lh1)
+                    : Pair::Splat(0.0);
+                const PairState stageOm = MakePairStageOmega(Pair::Of(om0, om1), stageScale, clamp0, clamp1);
                 const PairState origin = state;
                 const PairState k1 = EvalPairDerivative(
                     origin, h0Pair, hasFb, fbGain, invLoopH, invH, runH,
@@ -1152,15 +1586,42 @@ private:
                     stageOm, offsetAtNode(6u), resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
                 state = FinishPairRk4(origin, k1, k2, k3, k4, 1.0);
             }
+            else if (bothConstHeadroom && bothConstFeedback)
+            {
+                double cOm0 {}, cFb0 {}, cH0 {}, cLh0 {}, cOm1 {}, cFb1 {}, cH1 {}, cLh1 {};
+                ResolveSettledControlAtNode(first, meta0, firstTrajectory, 0u, cOm0, cFb0, cH0, cLh0);
+                ResolveSettledControlAtNode(second, meta1, secondTrajectory, 0u, cOm1, cFb1, cH1, cLh1);
+                const Pair runH = Pair::Of(cH0, cH1);
+                const Pair invH = Pair::Of(1.0 / cH0, 1.0 / cH1);
+                const bool hasFb = (cFb0 != 0.0 || cFb1 != 0.0);
+                const Pair invLoopH = hasFb ? Pair::Of(1.0 / cLh0, 1.0 / cLh1) : Pair::Splat(0.0);
+                const Pair fbGain = hasFb
+                    ? Pair::Of(cFb0 == 0.0 ? 0.0 : cFb0 * cLh0, cFb1 == 0.0 ? 0.0 : cFb1 * cLh1)
+                    : Pair::Splat(0.0);
+                const PairState origin = state;
+                const PairState k1 = EvalPairDerivative(
+                    origin, h0Pair, hasFb, fbGain, invLoopH, invH, runH,
+                    stageOmAt(0u), offsetAtNode(0u), resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                const PairState midOm = stageOmAt(3u);
+                const PairState midOff = offsetAtNode(3u);
+                const PairState k2 = EvalPairDerivative(
+                    AdvancePairOne(origin, k1, 0.5), midDrive, hasFb, fbGain, invLoopH, invH, runH,
+                    midOm, midOff, resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                const PairState k3 = EvalPairDerivative(
+                    AdvancePairOne(origin, k2, 0.5), midDrive, hasFb, fbGain, invLoopH, invH, runH,
+                    midOm, midOff, resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                const PairState k4 = EvalPairDerivative(
+                    AdvancePairOne(origin, k3, 1.0), inPair, hasFb, fbGain, invLoopH, invH, runH,
+                    stageOmAt(6u), offsetAtNode(6u), resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                state = FinishPairRk4(origin, k1, k2, k3, k4, 1.0);
+            }
             else
             {
                 constexpr std::array<std::size_t, 3> fullNodes { 0u, 3u, 6u };
                 std::array<bool, 3> hasFb {};
                 std::array<Pair, 3> fbGain {}, invLoopH {}, invH {}, runH {};
                 std::array<PairState, 3> stageOm {};
-                for (std::size_t slot = 0; slot < 3; ++slot)
-                    evalAtNode(fullNodes[slot], hasFb[slot], fbGain[slot], invLoopH[slot],
-                               invH[slot], runH[slot], stageOm[slot]);
+                resolveNodes(fullNodes, hasFb, fbGain, invLoopH, invH, runH, stageOm);
                 const PairState origin = state;
                 const PairState k1 = EvalPairDerivative(
                     origin, h0Pair, hasFb[0], fbGain[0], invLoopH[0], invH[0], runH[0],
@@ -1186,10 +1647,17 @@ private:
             };
             if (meta0.constantControls && meta1.constantControls)
             {
-                bool hasFb = false;
-                Pair fbGain {}, invLoopH {}, invH {}, runH {};
-                PairState stageOm {};
-                evalAtNode(0u, hasFb, fbGain, invLoopH, invH, runH, stageOm);
+                double om0 {}, fb0 {}, h0 {}, lh0 {}, om1 {}, fb1 {}, h1 {}, lh1 {};
+                ResolveSettledControlAtNode(first, meta0, firstTrajectory, 0u, om0, fb0, h0, lh0);
+                ResolveSettledControlAtNode(second, meta1, secondTrajectory, 0u, om1, fb1, h1, lh1);
+                const Pair runH = Pair::Of(h0, h1);
+                const Pair invH = Pair::Of(1.0 / h0, 1.0 / h1);
+                const bool hasFb = (fb0 != 0.0 || fb1 != 0.0);
+                const Pair invLoopH = hasFb ? Pair::Of(1.0 / lh0, 1.0 / lh1) : Pair::Splat(0.0);
+                const Pair fbGain = hasFb
+                    ? Pair::Of(fb0 == 0.0 ? 0.0 : fb0 * lh0, fb1 == 0.0 ? 0.0 : fb1 * lh1)
+                    : Pair::Splat(0.0);
+                const PairState stageOm = MakePairStageOmega(Pair::Of(om0, om1), stageScale, clamp0, clamp1);
                 auto advanceHalf = [&](std::size_t start, std::size_t mid, std::size_t end) noexcept {
                     const PairState origin = state;
                     const PairState k1 = EvalPairDerivative(
@@ -1212,14 +1680,47 @@ private:
                 advanceHalf(0u, 1u, 2u);
                 advanceHalf(2u, 3u, 4u);
             }
+            else if (bothConstHeadroom && bothConstFeedback)
+            {
+                double cOm0 {}, cFb0 {}, cH0 {}, cLh0 {}, cOm1 {}, cFb1 {}, cH1 {}, cLh1 {};
+                ResolveSettledControlAtNode(first, meta0, firstTrajectory, 0u, cOm0, cFb0, cH0, cLh0);
+                ResolveSettledControlAtNode(second, meta1, secondTrajectory, 0u, cOm1, cFb1, cH1, cLh1);
+                const Pair runH = Pair::Of(cH0, cH1);
+                const Pair invH = Pair::Of(1.0 / cH0, 1.0 / cH1);
+                const bool hasFb = (cFb0 != 0.0 || cFb1 != 0.0);
+                const Pair invLoopH = hasFb ? Pair::Of(1.0 / cLh0, 1.0 / cLh1) : Pair::Splat(0.0);
+                const Pair fbGain = hasFb
+                    ? Pair::Of(cFb0 == 0.0 ? 0.0 : cFb0 * cLh0, cFb1 == 0.0 ? 0.0 : cFb1 * cLh1)
+                    : Pair::Splat(0.0);
+                auto advanceHalf = [&](std::size_t start, std::size_t mid, std::size_t end) noexcept {
+                    const PairState origin = state;
+                    const PairState k1 = EvalPairDerivative(
+                        origin, drives[start], hasFb, fbGain, invLoopH, invH, runH,
+                        stageOmAt(halfNodes[start]), offsetAtNode(halfNodes[start]), resComp, resOff,
+                        applyEarlyEffect, cubicEarly, earlyAmount);
+                    const PairState midOm = stageOmAt(halfNodes[mid]);
+                    const PairState midOff = offsetAtNode(halfNodes[mid]);
+                    const PairState k2 = EvalPairDerivative(
+                        AdvancePairOne(origin, k1, 0.25), drives[mid], hasFb, fbGain, invLoopH, invH, runH,
+                        midOm, midOff, resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                    const PairState k3 = EvalPairDerivative(
+                        AdvancePairOne(origin, k2, 0.25), drives[mid], hasFb, fbGain, invLoopH, invH, runH,
+                        midOm, midOff, resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                    const PairState k4 = EvalPairDerivative(
+                        AdvancePairOne(origin, k3, 0.5), drives[end], hasFb, fbGain, invLoopH, invH, runH,
+                        stageOmAt(halfNodes[end]), offsetAtNode(halfNodes[end]), resComp, resOff,
+                        applyEarlyEffect, cubicEarly, earlyAmount);
+                    state = FinishPairRk4(origin, k1, k2, k3, k4, 0.5);
+                };
+                advanceHalf(0u, 1u, 2u);
+                advanceHalf(2u, 3u, 4u);
+            }
             else
             {
                 std::array<bool, 5> hasFb {};
                 std::array<Pair, 5> fbGain {}, invLoopH {}, invH {}, runH {};
                 std::array<PairState, 5> stageOm {};
-                for (std::size_t slot = 0; slot < 5; ++slot)
-                    evalAtNode(halfNodes[slot], hasFb[slot], fbGain[slot], invLoopH[slot],
-                               invH[slot], runH[slot], stageOm[slot]);
+                resolveNodes(halfNodes, hasFb, fbGain, invLoopH, invH, runH, stageOm);
                 auto advanceHalf = [&](std::size_t start, std::size_t mid, std::size_t end) noexcept {
                     const PairState origin = state;
                     const PairState k1 = EvalPairDerivative(
@@ -1254,7 +1755,7 @@ private:
         return true;
     }
 
-    static bool RunSettledMersonPair(
+    PROTOCODUSDSP_OTA_NOINLINE static bool RunSettledMersonPair(
         OtaCascade& first, const SettledLaneMeta& meta0,
         OtaCascade& second, const SettledLaneMeta& meta1,
         bool applyEarlyEffect, bool cubicEarly, Pair earlyAmount,
@@ -1269,6 +1770,9 @@ private:
             first.PrepareStageNoise(nodeMask);
         if (second.stageNoiseActive_)
             second.PrepareStageNoise(nodeMask);
+
+        const bool clamp0 = first.clampStageOmega;
+        const bool clamp1 = second.clampStageOmega;
 
         PairState state {
             Pair::Of(first.state[0], second.state[0]),
@@ -1324,29 +1828,30 @@ private:
             return out;
         };
 
-        auto evalAtNode = [&](std::size_t pt, bool& hasFbOut, Pair& fbGainOut,
-                              Pair& invLoopHOut, Pair& invHOut, Pair& runHOut,
-                              PairState& stageOmOut) noexcept {
-            double om0 {}, fb0 {}, h0 {}, lh0 {};
-            double om1 {}, fb1 {}, h1 {}, lh1 {};
-            ResolveSettledControlAtNode(first, meta0, firstTrajectory, pt, om0, fb0, h0, lh0);
-            ResolveSettledControlAtNode(second, meta1, secondTrajectory, pt, om1, fb1, h1, lh1);
-            hasFbOut = (fb0 != 0.0 || fb1 != 0.0);
-            runHOut = Pair::Of(h0, h1);
-            invHOut = Pair::Of(1.0 / h0, 1.0 / h1);
-            invLoopHOut = hasFbOut ? Pair::Of(1.0 / lh0, 1.0 / lh1) : Pair::Splat(0.0);
-            fbGainOut = hasFbOut
-                ? Pair::Of(fb0 == 0.0 ? 0.0 : fb0 * lh0, fb1 == 0.0 ? 0.0 : fb1 * lh1)
-                : Pair::Splat(0.0);
-            stageOmOut = MakePairStageOmega(Pair::Of(om0, om1), stageScale);
+        const bool bothConstOmega = meta0.constantOmega && meta1.constantOmega;
+        const bool bothConstHeadroom = meta0.constantHeadroom && meta1.constantHeadroom;
+        const bool bothConstFeedback = meta0.constantFeedback && meta1.constantFeedback;
+
+        const auto stageOmAt = [&](std::size_t pt) noexcept {
+            const Pair omPair = Pair::Of(
+                ResolveSettledOmegaAtNode(first, meta0, firstTrajectory, pt),
+                ResolveSettledOmegaAtNode(second, meta1, secondTrajectory, pt));
+            return MakePairStageOmega(omPair, stageScale, clamp0, clamp1);
         };
 
         if (meta0.constantControls && meta1.constantControls)
         {
-            bool hasFb = false;
-            Pair fbGain {}, invLoopH {}, invH {}, runH {};
-            PairState stageOm {};
-            evalAtNode(0u, hasFb, fbGain, invLoopH, invH, runH, stageOm);
+            double om0 {}, fb0 {}, h0 {}, lh0 {}, om1 {}, fb1 {}, h1 {}, lh1 {};
+            ResolveSettledControlAtNode(first, meta0, firstTrajectory, 0u, om0, fb0, h0, lh0);
+            ResolveSettledControlAtNode(second, meta1, secondTrajectory, 0u, om1, fb1, h1, lh1);
+            const Pair runH = Pair::Of(h0, h1);
+            const Pair invH = Pair::Of(1.0 / h0, 1.0 / h1);
+            const bool hasFb = (fb0 != 0.0 || fb1 != 0.0);
+            const Pair invLoopH = hasFb ? Pair::Of(1.0 / lh0, 1.0 / lh1) : Pair::Splat(0.0);
+            const Pair fbGain = hasFb
+                ? Pair::Of(fb0 == 0.0 ? 0.0 : fb0 * lh0, fb1 == 0.0 ? 0.0 : fb1 * lh1)
+                : Pair::Splat(0.0);
+            const PairState stageOm = MakePairStageOmega(Pair::Of(om0, om1), stageScale, clamp0, clamp1);
             for (const std::size_t start : { std::size_t(0), std::size_t(3) })
             {
                 const PairState origin = state;
@@ -1372,13 +1877,123 @@ private:
                 state = AdvancePairThree(origin, 0.5, k1, 1.0 / 6.0, k4, 2.0 / 3.0, k5, 1.0 / 6.0);
             }
         }
+        else if (bothConstHeadroom && bothConstFeedback)
+        {
+            double cOm0 {}, cFb0 {}, cH0 {}, cLh0 {}, cOm1 {}, cFb1 {}, cH1 {}, cLh1 {};
+            ResolveSettledControlAtNode(first, meta0, firstTrajectory, 0u, cOm0, cFb0, cH0, cLh0);
+            ResolveSettledControlAtNode(second, meta1, secondTrajectory, 0u, cOm1, cFb1, cH1, cLh1);
+            const Pair runH = Pair::Of(cH0, cH1);
+            const Pair invH = Pair::Of(1.0 / cH0, 1.0 / cH1);
+            const bool hasFb = (cFb0 != 0.0 || cFb1 != 0.0);
+            const Pair invLoopH = hasFb ? Pair::Of(1.0 / cLh0, 1.0 / cLh1) : Pair::Splat(0.0);
+            const Pair fbGain = hasFb
+                ? Pair::Of(cFb0 == 0.0 ? 0.0 : cFb0 * cLh0, cFb1 == 0.0 ? 0.0 : cFb1 * cLh1)
+                : Pair::Splat(0.0);
+            for (const std::size_t start : { std::size_t(0), std::size_t(3) })
+            {
+                const PairState origin = state;
+                const PairState k1 = EvalPairDerivative(
+                    origin, drives[start], hasFb, fbGain, invLoopH, invH, runH,
+                    stageOmAt(start), offsetAtNode(start), resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                const std::size_t midPt = start + 1u;
+                const PairState midOm = stageOmAt(midPt);
+                const PairState midOff = offsetAtNode(midPt);
+                const PairState k2 = EvalPairDerivative(
+                    AdvancePairOne(origin, k1, 1.0 / 6.0), drives[midPt], hasFb, fbGain, invLoopH, invH, runH,
+                    midOm, midOff, resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                const PairState k3 = EvalPairDerivative(
+                    AdvancePairTwo(origin, 0.5, k1, 1.0 / 6.0, k2, 1.0 / 6.0),
+                    drives[midPt], hasFb, fbGain, invLoopH, invH, runH,
+                    midOm, midOff, resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                const std::size_t pt2 = start + 2u;
+                const PairState k4 = EvalPairDerivative(
+                    AdvancePairTwo(origin, 0.5, k1, 1.0 / 8.0, k3, 3.0 / 8.0),
+                    drives[pt2], hasFb, fbGain, invLoopH, invH, runH,
+                    stageOmAt(pt2), offsetAtNode(pt2), resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                const std::size_t pt3 = start + 3u;
+                const PairState k5 = EvalPairDerivative(
+                    AdvancePairThree(origin, 0.5, k1, 0.5, k3, -1.5, k4, 2.0),
+                    drives[pt3], hasFb, fbGain, invLoopH, invH, runH,
+                    stageOmAt(pt3), offsetAtNode(pt3), resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                state = AdvancePairThree(origin, 0.5, k1, 1.0 / 6.0, k4, 2.0 / 3.0, k5, 1.0 / 6.0);
+            }
+        }
         else
         {
             std::array<bool, 7> hasFb {};
             std::array<Pair, 7> fbGain {}, invLoopH {}, invH {}, runH {};
             std::array<PairState, 7> stageOm {};
+            double cOm0 {}, cFb0 {}, cH0 {}, cLh0 {}, cOm1 {}, cFb1 {}, cH1 {}, cLh1 {};
+            if (bothConstOmega || bothConstHeadroom || bothConstFeedback)
+            {
+                ResolveSettledControlAtNode(first, meta0, firstTrajectory, 0u, cOm0, cFb0, cH0, cLh0);
+                ResolveSettledControlAtNode(second, meta1, secondTrajectory, 0u, cOm1, cFb1, cH1, cLh1);
+            }
+            const Pair cRunH = bothConstHeadroom ? Pair::Of(cH0, cH1) : Pair::Splat(0.0);
+            const Pair cInvH = bothConstHeadroom ? Pair::Of(1.0 / cH0, 1.0 / cH1) : Pair::Splat(0.0);
+            const bool cHasFb = bothConstFeedback && (cFb0 != 0.0 || cFb1 != 0.0);
+            const Pair cInvLoopH = (bothConstHeadroom && (!bothConstFeedback || cHasFb))
+                ? Pair::Of(1.0 / cLh0, 1.0 / cLh1) : Pair::Splat(0.0);
+            const Pair cFbGain = (bothConstHeadroom && cHasFb)
+                ? Pair::Of(cFb0 == 0.0 ? 0.0 : cFb0 * cLh0, cFb1 == 0.0 ? 0.0 : cFb1 * cLh1)
+                : Pair::Splat(0.0);
+            const PairState cStageOm = bothConstOmega
+                ? MakePairStageOmega(Pair::Of(cOm0, cOm1), stageScale, clamp0, clamp1)
+                : PairState {};
+
             for (std::size_t pt = 0; pt < 7; ++pt)
-                evalAtNode(pt, hasFb[pt], fbGain[pt], invLoopH[pt], invH[pt], runH[pt], stageOm[pt]);
+            {
+                if (bothConstOmega && bothConstFeedback)
+                {
+                    hasFb[pt] = cHasFb;
+                    if (bothConstHeadroom)
+                    {
+                        runH[pt] = cRunH;
+                        invH[pt] = cInvH;
+                        invLoopH[pt] = cInvLoopH;
+                        fbGain[pt] = cFbGain;
+                    }
+                    else
+                    {
+                        const double h0 = ResolveSettledHeadroomAtNode(first, meta0, firstTrajectory, pt);
+                        const double h1 = ResolveSettledHeadroomAtNode(second, meta1, secondTrajectory, pt);
+                        runH[pt] = Pair::Of(h0, h1);
+                        invH[pt] = Pair::Splat(1.0) / runH[pt];
+                        if (cHasFb)
+                        {
+                            const double lh0 = LoopHeadroomFor(first, h0);
+                            const double lh1 = LoopHeadroomFor(second, h1);
+                            invLoopH[pt] = Pair::Of(1.0 / lh0, 1.0 / lh1);
+                            fbGain[pt] = Pair::Of(cFb0 == 0.0 ? 0.0 : cFb0 * lh0,
+                                                  cFb1 == 0.0 ? 0.0 : cFb1 * lh1);
+                        }
+                    }
+                    stageOm[pt] = cStageOm;
+                    continue;
+                }
+                double om0 {}, fb0 {}, h0 {}, lh0 {}, om1 {}, fb1 {}, h1 {}, lh1 {};
+                ResolveSettledControlAtNode(first, meta0, firstTrajectory, pt, om0, fb0, h0, lh0);
+                ResolveSettledControlAtNode(second, meta1, secondTrajectory, pt, om1, fb1, h1, lh1);
+                const bool activeFb = bothConstFeedback ? cHasFb : (fb0 != 0.0 || fb1 != 0.0);
+                hasFb[pt] = activeFb;
+                runH[pt] = bothConstHeadroom ? cRunH : Pair::Of(h0, h1);
+                invH[pt] = bothConstHeadroom ? cInvH : (Pair::Splat(1.0) / runH[pt]);
+                if (activeFb)
+                {
+                    const double f0 = bothConstFeedback ? cFb0 : fb0;
+                    const double f1 = bothConstFeedback ? cFb1 : fb1;
+                    const double l0 = bothConstHeadroom ? cLh0 : lh0;
+                    const double l1 = bothConstHeadroom ? cLh1 : lh1;
+                    fbGain[pt] = (bothConstHeadroom && bothConstFeedback)
+                        ? cFbGain
+                        : Pair::Of(f0 == 0.0 ? 0.0 : f0 * l0, f1 == 0.0 ? 0.0 : f1 * l1);
+                    invLoopH[pt] = bothConstHeadroom ? cInvLoopH : Pair::Of(1.0 / lh0, 1.0 / lh1);
+                }
+                stageOm[pt] = bothConstOmega
+                    ? cStageOm
+                    : MakePairStageOmega(Pair::Of(om0, om1), stageScale, clamp0, clamp1);
+            }
+
             for (const std::size_t start : { std::size_t(0), std::size_t(3) })
             {
                 const PairState origin = state;
@@ -1423,7 +2038,7 @@ private:
         return true;
     }
 
-    static QuadState EvalQuadDerivative(
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static QuadState EvalQuadDerivative(
         const QuadState& value, Quad drive,
         bool hasFeedback, Quad fbGain,
         Quad invLoopH, Quad invH,
@@ -1435,7 +2050,7 @@ private:
         if (hasFeedback)
         {
             const Quad fbArg = (math::MulSub(value[3], resonanceCompensation, drive) + resonanceOffset) * invLoopH;
-            loopReturn = math::MulSub(drive, fbGain, math::TanhFast(fbArg));
+            loopReturn = math::MulSub(drive, fbGain, TanhFastQuadHot(fbArg));
         }
 
         const QuadState stageArg {
@@ -1452,20 +2067,63 @@ private:
             for (std::size_t s = 0; s < 4; ++s)
             {
                 const Quad normV = value[s] * invH;
-                const Quad earlyTanh = cubicEarly ? CubicEarlyQuad(normV) : math::TanhFast(normV);
+                const Quad earlyTanh = cubicEarly ? CubicEarlyQuad(normV) : TanhFastQuadHot(normV);
                 const Quad early = math::MulAdd(one, earlyTanh, earlyAmount);
-                result[s] = (stageGain[s] * early) * math::TanhFast(stageArg[s]);
+                result[s] = (stageGain[s] * early) * TanhFastQuadHot(stageArg[s]);
             }
         }
         else
         {
             for (std::size_t s = 0; s < 4; ++s)
-                result[s] = stageGain[s] * math::TanhFast(stageArg[s]);
+                result[s] = stageGain[s] * TanhFastQuadHot(stageArg[s]);
         }
         return result;
     }
 
-    static QuadState AdvanceQuadOne(const QuadState& origin, const QuadState& slope, float distance) noexcept
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static QuadState EvalQuadDerivativeBaseGain(
+        const QuadState& value, Quad drive,
+        bool hasFeedback, Quad fbGain,
+        Quad invLoopH, Quad invH,
+        const QuadState& baseGain, Quad omQuad, const QuadState& stageOff,
+        Quad resonanceCompensation, Quad resonanceOffset,
+        bool applyEarlyEffect, bool cubicEarly, Quad earlyAmount) noexcept
+    {
+        Quad loopReturn = drive;
+        if (hasFeedback)
+        {
+            const Quad fbArg = (math::MulSub(value[3], resonanceCompensation, drive) + resonanceOffset) * invLoopH;
+            loopReturn = math::MulSub(drive, fbGain, TanhFastQuadHot(fbArg));
+        }
+
+        const QuadState stageArg {
+            ((loopReturn - value[0]) + stageOff[0]) * invH,
+            ((value[0] - value[1]) + stageOff[1]) * invH,
+            ((value[1] - value[2]) + stageOff[2]) * invH,
+            ((value[2] - value[3]) + stageOff[3]) * invH
+        };
+
+        QuadState result {};
+        if (applyEarlyEffect)
+        {
+            const Quad one = Quad::Splat(1.0f);
+            for (std::size_t s = 0; s < 4; ++s)
+            {
+                const Quad normV = value[s] * invH;
+                const Quad earlyTanh = cubicEarly ? CubicEarlyQuad(normV) : TanhFastQuadHot(normV);
+                const Quad early = math::MulAdd(one, earlyTanh, earlyAmount);
+                result[s] = (baseGain[s] * omQuad * early) * TanhFastQuadHot(stageArg[s]);
+            }
+        }
+        else
+        {
+            for (std::size_t s = 0; s < 4; ++s)
+                result[s] = (baseGain[s] * omQuad) * TanhFastQuadHot(stageArg[s]);
+        }
+        return result;
+    }
+
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static QuadState AdvanceQuadOne(
+        const QuadState& origin, const QuadState& slope, float distance) noexcept
     {
         const Quad d = Quad::Splat(distance);
         QuadState result {};
@@ -1474,9 +2132,10 @@ private:
         return result;
     }
 
-    static QuadState AdvanceQuadTwo(const QuadState& origin, float stepSize,
-                                    const QuadState& a, float wa,
-                                    const QuadState& b, float wb) noexcept
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static QuadState AdvanceQuadTwo(
+        const QuadState& origin, float stepSize,
+        const QuadState& a, float wa,
+        const QuadState& b, float wb) noexcept
     {
         const Quad step = Quad::Splat(stepSize);
         const Quad w1 = Quad::Splat(wa);
@@ -1490,10 +2149,11 @@ private:
         return result;
     }
 
-    static QuadState AdvanceQuadThree(const QuadState& origin, float stepSize,
-                                      const QuadState& a, float wa,
-                                      const QuadState& b, float wb,
-                                      const QuadState& c, float wc) noexcept
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static QuadState AdvanceQuadThree(
+        const QuadState& origin, float stepSize,
+        const QuadState& a, float wa,
+        const QuadState& b, float wb,
+        const QuadState& c, float wc) noexcept
     {
         const Quad step = Quad::Splat(stepSize);
         const Quad w1 = Quad::Splat(wa);
@@ -1510,10 +2170,11 @@ private:
         return result;
     }
 
-    static QuadState FinishQuadRk4(const QuadState& origin,
-                                   const QuadState& k1, const QuadState& k2,
-                                   const QuadState& k3, const QuadState& k4,
-                                   float stepSize) noexcept
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static QuadState FinishQuadRk4(
+        const QuadState& origin,
+        const QuadState& k1, const QuadState& k2,
+        const QuadState& k3, const QuadState& k4,
+        float stepSize) noexcept
     {
         const Quad step = Quad::Splat(stepSize);
         const Quad wSixth = Quad::Splat(1.0f / 6.0f);
@@ -1661,43 +2322,64 @@ private:
             static_cast<float>(metas[3].input));
     }
 
-    static void EvalQuadControlNode(
-        const std::array<OtaCascade*, 4>& cascades,
-        const std::array<SettledLaneMeta, 4>& metas,
-        const std::array<const ControlTrajectory*, 4>* trajectories,
-        const QuadState& stageScale,
-        std::size_t pt,
-        bool& hasFbOut, Quad& fbGainOut, Quad& invLoopHOut, Quad& invHOut,
-        QuadState& stageGainOut) noexcept
+    static bool QuadSharesProportionalLoopRatio(const std::array<OtaCascade*, 4>& cascades,
+                                                float& resRatioOut, float& invResRatioOut) noexcept
     {
-        std::array<double, 4> om {}, fb {}, h {}, lh {};
-        bool anyFb = false;
-        for (std::size_t lane = 0; lane < 4; ++lane)
+        const OtaCascade* c0 = cascades[0];
+        const double fixed0 = c0->fixedLoopHeadroom;
+        const float nom0 = c0->nominalStageHeadroom;
+        if (math::IsFinite(fixed0) && fixed0 > 0.0
+            && math::IsFinite(nom0) && nom0 > 0.0f
+            && c0->loopHeadroomFollowsStage)
         {
-            const ControlTrajectory* traj = trajectories != nullptr ? (*trajectories)[lane] : nullptr;
-            ResolveSettledControlAtNode(*cascades[lane], metas[lane], traj, pt,
-                                        om[lane], fb[lane], h[lane], lh[lane]);
-            anyFb = anyFb || (fb[lane] != 0.0);
+            for (std::size_t lane = 1; lane < 4; ++lane)
+            {
+                if (!cascades[lane]->loopHeadroomFollowsStage
+                    || cascades[lane]->fixedLoopHeadroom != fixed0
+                    || cascades[lane]->nominalStageHeadroom != nom0)
+                    return false;
+            }
+            const float fixedF = static_cast<float>(fixed0);
+            resRatioOut = fixedF / nom0;
+            invResRatioOut = nom0 / fixedF;
+            return math::IsFinite(resRatioOut) && math::IsFinite(invResRatioOut)
+                && resRatioOut > 0.0f && invResRatioOut > 0.0f;
         }
-        hasFbOut = anyFb;
-        const Quad runH = Quad::Of(static_cast<float>(h[0]), static_cast<float>(h[1]),
-                                   static_cast<float>(h[2]), static_cast<float>(h[3]));
-        invHOut = Quad::Splat(1.0f) / runH;
-        invLoopHOut = anyFb
-            ? Quad::Of(static_cast<float>(1.0 / lh[0]), static_cast<float>(1.0 / lh[1]),
-                       static_cast<float>(1.0 / lh[2]), static_cast<float>(1.0 / lh[3]))
-            : Quad::Splat(0.0f);
-        fbGainOut = anyFb
-            ? Quad::Of(fb[0] == 0.0 ? 0.0f : static_cast<float>(fb[0] * lh[0]),
-                       fb[1] == 0.0 ? 0.0f : static_cast<float>(fb[1] * lh[1]),
-                       fb[2] == 0.0 ? 0.0f : static_cast<float>(fb[2] * lh[2]),
-                       fb[3] == 0.0 ? 0.0f : static_cast<float>(fb[3] * lh[3]))
-            : Quad::Splat(0.0f);
-        const Quad omQuad = Quad::Of(static_cast<float>(om[0]), static_cast<float>(om[1]),
-                                     static_cast<float>(om[2]), static_cast<float>(om[3]));
+        return false;
+    }
+
+    PROTOCODUSDSP_OTA_ALWAYS_INLINE static QuadState MakeQuadStageGain(
+        const std::array<OtaCascade*, 4>& cascades,
+        Quad omQuad, Quad runH, const QuadState& stageScale,
+        bool anyClampStage, bool allClampStage) noexcept
+    {
+        QuadState out {};
+        if (!anyClampStage)
+        {
+            const Quad omRunH = omQuad * runH;
+            for (std::size_t s = 0; s < 4; ++s)
+                out[s] = omRunH * stageScale[s];
+            return out;
+        }
         const Quad maxOm = Quad::Splat(static_cast<float>(kMaximumOmegaStep));
+        if (allClampStage)
+        {
+            for (std::size_t s = 0; s < 4; ++s)
+                out[s] = math::Min(omQuad * stageScale[s], maxOm) * runH;
+            return out;
+        }
+        constexpr float kMaxOmF = static_cast<float>(kMaximumOmegaStep);
         for (std::size_t s = 0; s < 4; ++s)
-            stageGainOut[s] = math::Min(omQuad * stageScale[s], maxOm) * runH;
+        {
+            const Quad raw = omQuad * stageScale[s];
+            const Quad clamped = Quad::Of(
+                cascades[0]->clampStageOmega ? math::Min(raw[0], kMaxOmF) : raw[0],
+                cascades[1]->clampStageOmega ? math::Min(raw[1], kMaxOmF) : raw[1],
+                cascades[2]->clampStageOmega ? math::Min(raw[2], kMaxOmF) : raw[2],
+                cascades[3]->clampStageOmega ? math::Min(raw[3], kMaxOmF) : raw[3]);
+            out[s] = clamped * runH;
+        }
+        return out;
     }
 
     static bool RunSettledRk4Quad(
@@ -1733,18 +2415,161 @@ private:
                     + w[2] * cascades[3]->inputHistory_[1] + w[3] * cascades[3]->inputHistory_[2]));
         };
         const Quad midDrive = reconstructDrive(3u);
+
+        const bool anyClampStage = cascades[0]->clampStageOmega || cascades[1]->clampStageOmega
+            || cascades[2]->clampStageOmega || cascades[3]->clampStageOmega;
+        const bool allClampStage = cascades[0]->clampStageOmega && cascades[1]->clampStageOmega
+            && cascades[2]->clampStageOmega && cascades[3]->clampStageOmega;
+        float resRatioF = 1.0f;
+        float invResRatioF = 1.0f;
+        const bool allFollowRatio = QuadSharesProportionalLoopRatio(cascades, resRatioF, invResRatioF);
+
         const bool allConst = metas[0].constantControls && metas[1].constantControls
             && metas[2].constantControls && metas[3].constantControls;
+        const bool allConstOmega = metas[0].constantOmega && metas[1].constantOmega
+            && metas[2].constantOmega && metas[3].constantOmega;
+        const bool allConstHeadroom = metas[0].constantHeadroom && metas[1].constantHeadroom
+            && metas[2].constantHeadroom && metas[3].constantHeadroom;
+        const bool allConstFeedback = metas[0].constantFeedback && metas[1].constantFeedback
+            && metas[2].constantFeedback && metas[3].constantFeedback;
+
+        const auto resolveQuadOmegaAt = [&](std::size_t pt) noexcept {
+            auto laneOm = [&](std::size_t lane) noexcept {
+                const ControlTrajectory* traj = trajectories != nullptr ? (*trajectories)[lane] : nullptr;
+                return static_cast<float>(ResolveSettledOmegaAtNode(*cascades[lane], metas[lane], traj, pt));
+            };
+            return Quad::Of(laneOm(0), laneOm(1), laneOm(2), laneOm(3));
+        };
+        const auto resolveQuadHeadroomAt = [&](std::size_t pt) noexcept {
+            auto laneH = [&](std::size_t lane) noexcept {
+                const ControlTrajectory* traj = trajectories != nullptr ? (*trajectories)[lane] : nullptr;
+                return static_cast<float>(ResolveSettledHeadroomAtNode(*cascades[lane], metas[lane], traj, pt));
+            };
+            return Quad::Of(laneH(0), laneH(1), laneH(2), laneH(3));
+        };
+        const auto resolveQuadFeedbackAt = [&](std::size_t pt, bool& anyFb) noexcept {
+            const double pos = kControlNodePositions[pt];
+            auto laneFb = [&](std::size_t lane) noexcept {
+                const ControlTrajectory* traj = trajectories != nullptr ? (*trajectories)[lane] : nullptr;
+                double v = 0.0;
+                if (traj != nullptr)
+                {
+                    const double raw = metas[lane].constantFeedback ? traj->feedback[0] : traj->feedback[pt];
+                    v = math::Clamp(math::IsFinite(raw) ? raw : 0.0, 0.0, kMaximumFeedback);
+                }
+                else if (metas[lane].constantFeedback)
+                {
+                    v = metas[lane].feedback;
+                }
+                else
+                {
+                    v = cascades[lane]->previousFeedback_ + pos * (metas[lane].feedback - cascades[lane]->previousFeedback_);
+                }
+                if (v != 0.0)
+                    anyFb = true;
+                return static_cast<float>(v);
+            };
+            anyFb = false;
+            return Quad::Of(laneFb(0), laneFb(1), laneFb(2), laneFb(3));
+        };
+        const auto computeLoopTerms = [&](Quad fbQuad, Quad runH, Quad curInvH,
+                                          Quad& invLoopHOut, Quad& fbGainOut) noexcept {
+            if (allFollowRatio)
+            {
+                invLoopHOut = curInvH * Quad::Splat(invResRatioF);
+                fbGainOut = fbQuad * (runH * Quad::Splat(resRatioF));
+            }
+            else
+            {
+                std::array<double, 4> lh {};
+                for (std::size_t lane = 0; lane < 4; ++lane)
+                    lh[lane] = LoopHeadroomFor(*cascades[lane], static_cast<double>(runH[static_cast<int>(lane)]));
+                invLoopHOut = Quad::Of(static_cast<float>(1.0 / lh[0]), static_cast<float>(1.0 / lh[1]),
+                                       static_cast<float>(1.0 / lh[2]), static_cast<float>(1.0 / lh[3]));
+                fbGainOut = fbQuad * Quad::Of(static_cast<float>(lh[0]), static_cast<float>(lh[1]),
+                                              static_cast<float>(lh[2]), static_cast<float>(lh[3]));
+            }
+        };
+
+        auto evalConstNode0 = [&](bool& hasFbOut, Quad& fbGainOut, Quad& invLoopHOut,
+                                  Quad& invHOut, Quad& runHOut, Quad& omQuadOut) noexcept {
+            std::array<double, 4> om {}, fb {}, h {}, lh {};
+            bool anyFb = false;
+            for (std::size_t lane = 0; lane < 4; ++lane)
+            {
+                const ControlTrajectory* traj = trajectories != nullptr ? (*trajectories)[lane] : nullptr;
+                ResolveSettledControlAtNode(*cascades[lane], metas[lane], traj, 0u,
+                                            om[lane], fb[lane], h[lane], lh[lane]);
+                anyFb = anyFb || (fb[lane] != 0.0);
+            }
+            hasFbOut = anyFb;
+            runHOut = Quad::Of(static_cast<float>(h[0]), static_cast<float>(h[1]),
+                               static_cast<float>(h[2]), static_cast<float>(h[3]));
+            invHOut = Quad::Splat(1.0f) / runHOut;
+            invLoopHOut = !anyFb ? Quad::Splat(0.0f)
+                : allFollowRatio ? (invHOut * Quad::Splat(invResRatioF))
+                : Quad::Of(static_cast<float>(1.0 / lh[0]), static_cast<float>(1.0 / lh[1]),
+                           static_cast<float>(1.0 / lh[2]), static_cast<float>(1.0 / lh[3]));
+            fbGainOut = !anyFb ? Quad::Splat(0.0f)
+                : Quad::Of(fb[0] == 0.0 ? 0.0f : static_cast<float>(fb[0] * lh[0]),
+                           fb[1] == 0.0 ? 0.0f : static_cast<float>(fb[1] * lh[1]),
+                           fb[2] == 0.0 ? 0.0f : static_cast<float>(fb[2] * lh[2]),
+                           fb[3] == 0.0 ? 0.0f : static_cast<float>(fb[3] * lh[3]));
+            omQuadOut = Quad::Of(static_cast<float>(om[0]), static_cast<float>(om[1]),
+                                 static_cast<float>(om[2]), static_cast<float>(om[3]));
+        };
+
+        auto evalGeneralNodes = [&](const auto& nodeIndices, auto& hasFbArr, auto& fbGainArr,
+                                    auto& invLoopHArr, auto& invHArr, auto& stageGainArr) noexcept {
+            Quad cRunH {}, cInvH {}, cInvLoopH {}, cFbGain {}, cOm {}, cFb {};
+            bool cHasFb = false;
+            if (allConstOmega)
+                cOm = resolveQuadOmegaAt(0u);
+            if (allConstFeedback)
+                cFb = resolveQuadFeedbackAt(0u, cHasFb);
+            if (allConstHeadroom)
+            {
+                cRunH = resolveQuadHeadroomAt(0u);
+                cInvH = Quad::Splat(1.0f) / cRunH;
+            }
+            if (allConstHeadroom && allConstFeedback && cHasFb)
+                computeLoopTerms(cFb, cRunH, cInvH, cInvLoopH, cFbGain);
+
+            for (std::size_t slot = 0; slot < nodeIndices.size(); ++slot)
+            {
+                const std::size_t pt = nodeIndices[slot];
+                const Quad omQuad = allConstOmega ? cOm : resolveQuadOmegaAt(pt);
+                bool anyFb = cHasFb;
+                const Quad fbQuad = allConstFeedback ? cFb : resolveQuadFeedbackAt(pt, anyFb);
+                const Quad runH = allConstHeadroom ? cRunH : resolveQuadHeadroomAt(pt);
+                const Quad curInvH = allConstHeadroom ? cInvH : (Quad::Splat(1.0f) / runH);
+                hasFbArr[slot] = anyFb;
+                invHArr[slot] = curInvH;
+                if (anyFb)
+                {
+                    if (allConstHeadroom && allConstFeedback)
+                    {
+                        invLoopHArr[slot] = cInvLoopH;
+                        fbGainArr[slot] = cFbGain;
+                    }
+                    else
+                    {
+                        computeLoopTerms(fbQuad, runH, curInvH, invLoopHArr[slot], fbGainArr[slot]);
+                    }
+                }
+                stageGainArr[slot] = MakeQuadStageGain(cascades, omQuad, runH, stageScale, anyClampStage, allClampStage);
+            }
+        };
 
         if (sharedTableau == Tableau::Rk4Full)
         {
             if (allConst)
             {
                 bool hasFb = false;
-                Quad fbGain {}, invLoopH {}, invH {};
-                QuadState stageGain {};
-                EvalQuadControlNode(cascades, metas, trajectories, stageScale, 0u,
-                                    hasFb, fbGain, invLoopH, invH, stageGain);
+                Quad fbGain {}, invLoopH {}, invH {}, runH {}, omQuad {};
+                evalConstNode0(hasFb, fbGain, invLoopH, invH, runH, omQuad);
+                const QuadState stageGain = MakeQuadStageGain(
+                    cascades, omQuad, runH, stageScale, anyClampStage, allClampStage);
                 const QuadState origin = state;
                 const QuadState k1 = EvalQuadDerivative(
                     origin, h0Quad, hasFb, fbGain, invLoopH, invH, stageGain, offsetAtNode(0u),
@@ -1761,15 +2586,72 @@ private:
                     resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
                 state = FinishQuadRk4(origin, k1, k2, k3, k4, 1.0f);
             }
+            else if (allConstHeadroom && allConstFeedback)
+            {
+                bool cHasFb = false;
+                const Quad cFb = resolveQuadFeedbackAt(0u, cHasFb);
+                const Quad cRunH = resolveQuadHeadroomAt(0u);
+                const Quad cInvH = Quad::Splat(1.0f) / cRunH;
+                Quad cInvLoopH {}, cFbGain {};
+                if (cHasFb)
+                    computeLoopTerms(cFb, cRunH, cInvH, cInvLoopH, cFbGain);
+
+                if (!anyClampStage)
+                {
+                    const QuadState baseGain {
+                        stageScale[0] * cRunH, stageScale[1] * cRunH,
+                        stageScale[2] * cRunH, stageScale[3] * cRunH
+                    };
+                    const QuadState origin = state;
+                    const QuadState k1 = EvalQuadDerivativeBaseGain(
+                        origin, h0Quad, cHasFb, cFbGain, cInvLoopH, cInvH, baseGain,
+                        resolveQuadOmegaAt(0u), offsetAtNode(0u),
+                        resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                    const Quad midOm = resolveQuadOmegaAt(3u);
+                    const QuadState& midOff = offsetAtNode(3u);
+                    const QuadState k2 = EvalQuadDerivativeBaseGain(
+                        AdvanceQuadOne(origin, k1, 0.5f), midDrive, cHasFb, cFbGain, cInvLoopH, cInvH, baseGain,
+                        midOm, midOff, resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                    const QuadState k3 = EvalQuadDerivativeBaseGain(
+                        AdvanceQuadOne(origin, k2, 0.5f), midDrive, cHasFb, cFbGain, cInvLoopH, cInvH, baseGain,
+                        midOm, midOff, resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                    const QuadState k4 = EvalQuadDerivativeBaseGain(
+                        AdvanceQuadOne(origin, k3, 1.0f), inQuad, cHasFb, cFbGain, cInvLoopH, cInvH, baseGain,
+                        resolveQuadOmegaAt(6u), offsetAtNode(6u),
+                        resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                    state = FinishQuadRk4(origin, k1, k2, k3, k4, 1.0f);
+                }
+                else
+                {
+                    const auto gainAt = [&](std::size_t pt) noexcept {
+                        return MakeQuadStageGain(cascades, resolveQuadOmegaAt(pt), cRunH, stageScale,
+                                                 anyClampStage, allClampStage);
+                    };
+                    const QuadState origin = state;
+                    const QuadState k1 = EvalQuadDerivative(
+                        origin, h0Quad, cHasFb, cFbGain, cInvLoopH, cInvH, gainAt(0u), offsetAtNode(0u),
+                        resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                    const QuadState midGain = gainAt(3u);
+                    const QuadState& midOff = offsetAtNode(3u);
+                    const QuadState k2 = EvalQuadDerivative(
+                        AdvanceQuadOne(origin, k1, 0.5f), midDrive, cHasFb, cFbGain, cInvLoopH, cInvH, midGain, midOff,
+                        resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                    const QuadState k3 = EvalQuadDerivative(
+                        AdvanceQuadOne(origin, k2, 0.5f), midDrive, cHasFb, cFbGain, cInvLoopH, cInvH, midGain, midOff,
+                        resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                    const QuadState k4 = EvalQuadDerivative(
+                        AdvanceQuadOne(origin, k3, 1.0f), inQuad, cHasFb, cFbGain, cInvLoopH, cInvH, gainAt(6u), offsetAtNode(6u),
+                        resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                    state = FinishQuadRk4(origin, k1, k2, k3, k4, 1.0f);
+                }
+            }
             else
             {
                 constexpr std::array<std::size_t, 3> fullNodes { 0u, 3u, 6u };
                 std::array<bool, 3> hasFb {};
                 std::array<Quad, 3> fbGain {}, invLoopH {}, invH {};
                 std::array<QuadState, 3> stageGain {};
-                for (std::size_t slot = 0; slot < 3; ++slot)
-                    EvalQuadControlNode(cascades, metas, trajectories, stageScale, fullNodes[slot],
-                                        hasFb[slot], fbGain[slot], invLoopH[slot], invH[slot], stageGain[slot]);
+                evalGeneralNodes(fullNodes, hasFb, fbGain, invLoopH, invH, stageGain);
                 const QuadState origin = state;
                 const QuadState k1 = EvalQuadDerivative(
                     origin, h0Quad, hasFb[0], fbGain[0], invLoopH[0], invH[0], stageGain[0], offsetAtNode(0u),
@@ -1796,10 +2678,10 @@ private:
             if (allConst)
             {
                 bool hasFb = false;
-                Quad fbGain {}, invLoopH {}, invH {};
-                QuadState stageGain {};
-                EvalQuadControlNode(cascades, metas, trajectories, stageScale, 0u,
-                                    hasFb, fbGain, invLoopH, invH, stageGain);
+                Quad fbGain {}, invLoopH {}, invH {}, runH {}, omQuad {};
+                evalConstNode0(hasFb, fbGain, invLoopH, invH, runH, omQuad);
+                const QuadState stageGain = MakeQuadStageGain(
+                    cascades, omQuad, runH, stageScale, anyClampStage, allClampStage);
                 auto advanceHalf = [&](std::size_t start, std::size_t mid, std::size_t end) noexcept {
                     const QuadState origin = state;
                     const QuadState k1 = EvalQuadDerivative(
@@ -1820,14 +2702,79 @@ private:
                 advanceHalf(0u, 1u, 2u);
                 advanceHalf(2u, 3u, 4u);
             }
+            else if (allConstHeadroom && allConstFeedback)
+            {
+                bool cHasFb = false;
+                const Quad cFb = resolveQuadFeedbackAt(0u, cHasFb);
+                const Quad cRunH = resolveQuadHeadroomAt(0u);
+                const Quad cInvH = Quad::Splat(1.0f) / cRunH;
+                Quad cInvLoopH {}, cFbGain {};
+                if (cHasFb)
+                    computeLoopTerms(cFb, cRunH, cInvH, cInvLoopH, cFbGain);
+
+                if (!anyClampStage)
+                {
+                    const QuadState baseGain {
+                        stageScale[0] * cRunH, stageScale[1] * cRunH,
+                        stageScale[2] * cRunH, stageScale[3] * cRunH
+                    };
+                    auto advanceHalf = [&](std::size_t start, std::size_t mid, std::size_t end) noexcept {
+                        const QuadState origin = state;
+                        const QuadState k1 = EvalQuadDerivativeBaseGain(
+                            origin, drives[start], cHasFb, cFbGain, cInvLoopH, cInvH, baseGain,
+                            resolveQuadOmegaAt(halfNodes[start]), offsetAtNode(halfNodes[start]),
+                            resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        const Quad midOm = resolveQuadOmegaAt(halfNodes[mid]);
+                        const QuadState& midOff = offsetAtNode(halfNodes[mid]);
+                        const QuadState k2 = EvalQuadDerivativeBaseGain(
+                            AdvanceQuadOne(origin, k1, 0.25f), drives[mid], cHasFb, cFbGain, cInvLoopH, cInvH, baseGain,
+                            midOm, midOff, resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        const QuadState k3 = EvalQuadDerivativeBaseGain(
+                            AdvanceQuadOne(origin, k2, 0.25f), drives[mid], cHasFb, cFbGain, cInvLoopH, cInvH, baseGain,
+                            midOm, midOff, resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        const QuadState k4 = EvalQuadDerivativeBaseGain(
+                            AdvanceQuadOne(origin, k3, 0.5f), drives[end], cHasFb, cFbGain, cInvLoopH, cInvH, baseGain,
+                            resolveQuadOmegaAt(halfNodes[end]), offsetAtNode(halfNodes[end]),
+                            resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        state = FinishQuadRk4(origin, k1, k2, k3, k4, 0.5f);
+                    };
+                    advanceHalf(0u, 1u, 2u);
+                    advanceHalf(2u, 3u, 4u);
+                }
+                else
+                {
+                    const auto gainAt = [&](std::size_t pt) noexcept {
+                        return MakeQuadStageGain(cascades, resolveQuadOmegaAt(pt), cRunH, stageScale,
+                                                 anyClampStage, allClampStage);
+                    };
+                    auto advanceHalf = [&](std::size_t start, std::size_t mid, std::size_t end) noexcept {
+                        const QuadState origin = state;
+                        const QuadState k1 = EvalQuadDerivative(
+                            origin, drives[start], cHasFb, cFbGain, cInvLoopH, cInvH, gainAt(halfNodes[start]),
+                            offsetAtNode(halfNodes[start]), resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        const QuadState midGain = gainAt(halfNodes[mid]);
+                        const QuadState& midOff = offsetAtNode(halfNodes[mid]);
+                        const QuadState k2 = EvalQuadDerivative(
+                            AdvanceQuadOne(origin, k1, 0.25f), drives[mid], cHasFb, cFbGain, cInvLoopH, cInvH, midGain, midOff,
+                            resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        const QuadState k3 = EvalQuadDerivative(
+                            AdvanceQuadOne(origin, k2, 0.25f), drives[mid], cHasFb, cFbGain, cInvLoopH, cInvH, midGain, midOff,
+                            resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        const QuadState k4 = EvalQuadDerivative(
+                            AdvanceQuadOne(origin, k3, 0.5f), drives[end], cHasFb, cFbGain, cInvLoopH, cInvH, gainAt(halfNodes[end]),
+                            offsetAtNode(halfNodes[end]), resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        state = FinishQuadRk4(origin, k1, k2, k3, k4, 0.5f);
+                    };
+                    advanceHalf(0u, 1u, 2u);
+                    advanceHalf(2u, 3u, 4u);
+                }
+            }
             else
             {
                 std::array<bool, 5> hasFb {};
                 std::array<Quad, 5> fbGain {}, invLoopH {}, invH {};
                 std::array<QuadState, 5> stageGain {};
-                for (std::size_t slot = 0; slot < 5; ++slot)
-                    EvalQuadControlNode(cascades, metas, trajectories, stageScale, halfNodes[slot],
-                                        hasFb[slot], fbGain[slot], invLoopH[slot], invH[slot], stageGain[slot]);
+                evalGeneralNodes(halfNodes, hasFb, fbGain, invLoopH, invH, stageGain);
                 auto advanceHalf = [&](std::size_t start, std::size_t mid, std::size_t end) noexcept {
                     const QuadState origin = state;
                     const QuadState k1 = EvalQuadDerivative(
@@ -1860,7 +2807,7 @@ private:
         return true;
     }
 
-    static bool RunSettledMersonQuad(
+    PROTOCODUSDSP_OTA_NOINLINE static bool RunSettledMersonQuad(
         const std::array<OtaCascade*, 4>& cascades,
         const std::array<SettledLaneMeta, 4>& metas,
         bool applyEarlyEffect, bool cubicEarly, Quad earlyAmount,
@@ -1901,16 +2848,44 @@ private:
             inQuad
         };
 
+        const bool anyClampStage = cascades[0]->clampStageOmega || cascades[1]->clampStageOmega
+            || cascades[2]->clampStageOmega || cascades[3]->clampStageOmega;
+        const bool allClampStage = cascades[0]->clampStageOmega && cascades[1]->clampStageOmega
+            && cascades[2]->clampStageOmega && cascades[3]->clampStageOmega;
+        float resRatioF = 1.0f;
+        float invResRatioF = 1.0f;
+        const bool allFollowRatio = QuadSharesProportionalLoopRatio(cascades, resRatioF, invResRatioF);
+
         const bool allConst = metas[0].constantControls && metas[1].constantControls
             && metas[2].constantControls && metas[3].constantControls;
 
         if (allConst)
         {
+            std::array<double, 4> om {}, fb {}, h {}, lh {};
             bool hasFb = false;
-            Quad fbGain {}, invLoopH {}, invH {};
-            QuadState stageGain {};
-            EvalQuadControlNode(cascades, metas, trajectories, stageScale, 0u,
-                                hasFb, fbGain, invLoopH, invH, stageGain);
+            for (std::size_t lane = 0; lane < 4; ++lane)
+            {
+                const ControlTrajectory* traj = trajectories != nullptr ? (*trajectories)[lane] : nullptr;
+                ResolveSettledControlAtNode(*cascades[lane], metas[lane], traj, 0u,
+                                            om[lane], fb[lane], h[lane], lh[lane]);
+                hasFb = hasFb || (fb[lane] != 0.0);
+            }
+            const Quad runH = Quad::Of(static_cast<float>(h[0]), static_cast<float>(h[1]),
+                                       static_cast<float>(h[2]), static_cast<float>(h[3]));
+            const Quad invH = Quad::Splat(1.0f) / runH;
+            const Quad invLoopH = !hasFb ? Quad::Splat(0.0f)
+                : allFollowRatio ? (invH * Quad::Splat(invResRatioF))
+                : Quad::Of(static_cast<float>(1.0 / lh[0]), static_cast<float>(1.0 / lh[1]),
+                           static_cast<float>(1.0 / lh[2]), static_cast<float>(1.0 / lh[3]));
+            const Quad fbGain = !hasFb ? Quad::Splat(0.0f)
+                : Quad::Of(fb[0] == 0.0 ? 0.0f : static_cast<float>(fb[0] * lh[0]),
+                           fb[1] == 0.0 ? 0.0f : static_cast<float>(fb[1] * lh[1]),
+                           fb[2] == 0.0 ? 0.0f : static_cast<float>(fb[2] * lh[2]),
+                           fb[3] == 0.0 ? 0.0f : static_cast<float>(fb[3] * lh[3]));
+            const Quad omQuad = Quad::Of(static_cast<float>(om[0]), static_cast<float>(om[1]),
+                                         static_cast<float>(om[2]), static_cast<float>(om[3]));
+            const QuadState stageGain = MakeQuadStageGain(
+                cascades, omQuad, runH, stageScale, anyClampStage, allClampStage);
             for (const std::size_t start : { std::size_t(0), std::size_t(3) })
             {
                 const QuadState origin = state;
@@ -1938,43 +2913,225 @@ private:
         }
         else
         {
-            std::array<bool, 7> hasFb {};
-            std::array<Quad, 7> fbGain {}, invLoopH {}, invH {};
-            std::array<QuadState, 7> stageGain {};
-            for (std::size_t pt = 0; pt < 7; ++pt)
-                EvalQuadControlNode(cascades, metas, trajectories, stageScale, pt,
-                                    hasFb[pt], fbGain[pt], invLoopH[pt], invH[pt], stageGain[pt]);
-            for (const std::size_t start : { std::size_t(0), std::size_t(3) })
+            const bool allConstHeadroom = metas[0].constantHeadroom && metas[1].constantHeadroom
+                && metas[2].constantHeadroom && metas[3].constantHeadroom;
+            const bool allConstFeedback = metas[0].constantFeedback && metas[1].constantFeedback
+                && metas[2].constantFeedback && metas[3].constantFeedback;
+            const bool allConstOmega = metas[0].constantOmega && metas[1].constantOmega
+                && metas[2].constantOmega && metas[3].constantOmega;
+
+            const auto resolveQuadOmegaAt = [&](std::size_t pt) noexcept {
+                auto laneOm = [&](std::size_t lane) noexcept {
+                    const ControlTrajectory* traj = trajectories != nullptr ? (*trajectories)[lane] : nullptr;
+                    return static_cast<float>(ResolveSettledOmegaAtNode(*cascades[lane], metas[lane], traj, pt));
+                };
+                return Quad::Of(laneOm(0), laneOm(1), laneOm(2), laneOm(3));
+            };
+            const auto resolveQuadHeadroomAt = [&](std::size_t pt) noexcept {
+                auto laneH = [&](std::size_t lane) noexcept {
+                    const ControlTrajectory* traj = trajectories != nullptr ? (*trajectories)[lane] : nullptr;
+                    return static_cast<float>(ResolveSettledHeadroomAtNode(*cascades[lane], metas[lane], traj, pt));
+                };
+                return Quad::Of(laneH(0), laneH(1), laneH(2), laneH(3));
+            };
+            const auto resolveQuadFeedbackAt = [&](std::size_t pt, bool& anyFb) noexcept {
+                const double pos = kControlNodePositions[pt];
+                auto laneFb = [&](std::size_t lane) noexcept {
+                    const ControlTrajectory* traj = trajectories != nullptr ? (*trajectories)[lane] : nullptr;
+                    double v = 0.0;
+                    if (traj != nullptr)
+                    {
+                        const double raw = metas[lane].constantFeedback ? traj->feedback[0] : traj->feedback[pt];
+                        v = math::Clamp(math::IsFinite(raw) ? raw : 0.0, 0.0, kMaximumFeedback);
+                    }
+                    else if (metas[lane].constantFeedback)
+                    {
+                        v = metas[lane].feedback;
+                    }
+                    else
+                    {
+                        v = cascades[lane]->previousFeedback_
+                            + pos * (metas[lane].feedback - cascades[lane]->previousFeedback_);
+                    }
+                    if (v != 0.0)
+                        anyFb = true;
+                    return static_cast<float>(v);
+                };
+                anyFb = false;
+                return Quad::Of(laneFb(0), laneFb(1), laneFb(2), laneFb(3));
+            };
+            const auto computeLoopTerms = [&](Quad fbQuad, Quad runH, Quad curInvH,
+                                              Quad& invLoopHOut, Quad& fbGainOut) noexcept {
+                if (allFollowRatio)
+                {
+                    invLoopHOut = curInvH * Quad::Splat(invResRatioF);
+                    fbGainOut = fbQuad * (runH * Quad::Splat(resRatioF));
+                }
+                else
+                {
+                    std::array<double, 4> lh {};
+                    for (std::size_t lane = 0; lane < 4; ++lane)
+                        lh[lane] = LoopHeadroomFor(*cascades[lane], static_cast<double>(runH[static_cast<int>(lane)]));
+                    invLoopHOut = Quad::Of(static_cast<float>(1.0 / lh[0]), static_cast<float>(1.0 / lh[1]),
+                                           static_cast<float>(1.0 / lh[2]), static_cast<float>(1.0 / lh[3]));
+                    fbGainOut = fbQuad * Quad::Of(static_cast<float>(lh[0]), static_cast<float>(lh[1]),
+                                                  static_cast<float>(lh[2]), static_cast<float>(lh[3]));
+                }
+            };
+
+            Quad cRunH {}, cInvH {}, cInvLoopH {}, cFbGain {}, cOm {}, cFb {};
+            bool cHasFb = false;
+            if (allConstOmega)
+                cOm = resolveQuadOmegaAt(0u);
+            if (allConstFeedback)
+                cFb = resolveQuadFeedbackAt(0u, cHasFb);
+            if (allConstHeadroom)
             {
-                const QuadState origin = state;
-                const QuadState k1 = EvalQuadDerivative(
-                    origin, drives[start], hasFb[start], fbGain[start],
-                    invLoopH[start], invH[start], stageGain[start], offsetAtNode(start),
-                    resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
-                const std::size_t midPt = start + 1u;
-                const QuadState& midOff = offsetAtNode(midPt);
-                const QuadState k2 = EvalQuadDerivative(
-                    AdvanceQuadOne(origin, k1, 1.0f / 6.0f), drives[midPt], hasFb[midPt], fbGain[midPt],
-                    invLoopH[midPt], invH[midPt], stageGain[midPt], midOff,
-                    resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
-                const QuadState k3 = EvalQuadDerivative(
-                    AdvanceQuadTwo(origin, 0.5f, k1, 1.0f / 6.0f, k2, 1.0f / 6.0f),
-                    drives[midPt], hasFb[midPt], fbGain[midPt],
-                    invLoopH[midPt], invH[midPt], stageGain[midPt], midOff,
-                    resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
-                const std::size_t pt2 = start + 2u;
-                const QuadState k4 = EvalQuadDerivative(
-                    AdvanceQuadTwo(origin, 0.5f, k1, 1.0f / 8.0f, k3, 3.0f / 8.0f),
-                    drives[pt2], hasFb[pt2], fbGain[pt2],
-                    invLoopH[pt2], invH[pt2], stageGain[pt2], offsetAtNode(pt2),
-                    resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
-                const std::size_t pt3 = start + 3u;
-                const QuadState k5 = EvalQuadDerivative(
-                    AdvanceQuadThree(origin, 0.5f, k1, 0.5f, k3, -1.5f, k4, 2.0f),
-                    drives[pt3], hasFb[pt3], fbGain[pt3],
-                    invLoopH[pt3], invH[pt3], stageGain[pt3], offsetAtNode(pt3),
-                    resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
-                state = AdvanceQuadThree(origin, 0.5f, k1, 1.0f / 6.0f, k4, 2.0f / 3.0f, k5, 1.0f / 6.0f);
+                cRunH = resolveQuadHeadroomAt(0u);
+                cInvH = Quad::Splat(1.0f) / cRunH;
+            }
+            if (allConstHeadroom && allConstFeedback && cHasFb)
+                computeLoopTerms(cFb, cRunH, cInvH, cInvLoopH, cFbGain);
+
+            if (allConstHeadroom && allConstFeedback)
+            {
+                if (!anyClampStage)
+                {
+                    const QuadState baseGain {
+                        stageScale[0] * cRunH, stageScale[1] * cRunH,
+                        stageScale[2] * cRunH, stageScale[3] * cRunH
+                    };
+                    for (const std::size_t start : { std::size_t(0), std::size_t(3) })
+                    {
+                        const QuadState origin = state;
+                        const QuadState k1 = EvalQuadDerivativeBaseGain(
+                            origin, drives[start], cHasFb, cFbGain, cInvLoopH, cInvH, baseGain,
+                            resolveQuadOmegaAt(start), offsetAtNode(start),
+                            resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        const std::size_t midPt = start + 1u;
+                        const Quad midOm = resolveQuadOmegaAt(midPt);
+                        const QuadState& midOff = offsetAtNode(midPt);
+                        const QuadState k2 = EvalQuadDerivativeBaseGain(
+                            AdvanceQuadOne(origin, k1, 1.0f / 6.0f), drives[midPt], cHasFb, cFbGain,
+                            cInvLoopH, cInvH, baseGain, midOm, midOff,
+                            resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        const QuadState k3 = EvalQuadDerivativeBaseGain(
+                            AdvanceQuadTwo(origin, 0.5f, k1, 1.0f / 6.0f, k2, 1.0f / 6.0f),
+                            drives[midPt], cHasFb, cFbGain, cInvLoopH, cInvH, baseGain, midOm, midOff,
+                            resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        const std::size_t pt2 = start + 2u;
+                        const QuadState k4 = EvalQuadDerivativeBaseGain(
+                            AdvanceQuadTwo(origin, 0.5f, k1, 1.0f / 8.0f, k3, 3.0f / 8.0f),
+                            drives[pt2], cHasFb, cFbGain, cInvLoopH, cInvH, baseGain,
+                            resolveQuadOmegaAt(pt2), offsetAtNode(pt2),
+                            resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        const std::size_t pt3 = start + 3u;
+                        const QuadState k5 = EvalQuadDerivativeBaseGain(
+                            AdvanceQuadThree(origin, 0.5f, k1, 0.5f, k3, -1.5f, k4, 2.0f),
+                            drives[pt3], cHasFb, cFbGain, cInvLoopH, cInvH, baseGain,
+                            resolveQuadOmegaAt(pt3), offsetAtNode(pt3),
+                            resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        state = AdvanceQuadThree(origin, 0.5f, k1, 1.0f / 6.0f, k4, 2.0f / 3.0f, k5, 1.0f / 6.0f);
+                    }
+                }
+                else
+                {
+                    const auto gainAt = [&](std::size_t pt) noexcept {
+                        return MakeQuadStageGain(cascades, resolveQuadOmegaAt(pt), cRunH, stageScale,
+                                                 anyClampStage, allClampStage);
+                    };
+                    for (const std::size_t start : { std::size_t(0), std::size_t(3) })
+                    {
+                        const QuadState origin = state;
+                        const QuadState k1 = EvalQuadDerivative(
+                            origin, drives[start], cHasFb, cFbGain, cInvLoopH, cInvH,
+                            gainAt(start), offsetAtNode(start),
+                            resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        const std::size_t midPt = start + 1u;
+                        const QuadState midGain = gainAt(midPt);
+                        const QuadState& midOff = offsetAtNode(midPt);
+                        const QuadState k2 = EvalQuadDerivative(
+                            AdvanceQuadOne(origin, k1, 1.0f / 6.0f), drives[midPt], cHasFb, cFbGain,
+                            cInvLoopH, cInvH, midGain, midOff,
+                            resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        const QuadState k3 = EvalQuadDerivative(
+                            AdvanceQuadTwo(origin, 0.5f, k1, 1.0f / 6.0f, k2, 1.0f / 6.0f),
+                            drives[midPt], cHasFb, cFbGain, cInvLoopH, cInvH, midGain, midOff,
+                            resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        const std::size_t pt2 = start + 2u;
+                        const QuadState k4 = EvalQuadDerivative(
+                            AdvanceQuadTwo(origin, 0.5f, k1, 1.0f / 8.0f, k3, 3.0f / 8.0f),
+                            drives[pt2], cHasFb, cFbGain, cInvLoopH, cInvH, gainAt(pt2), offsetAtNode(pt2),
+                            resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        const std::size_t pt3 = start + 3u;
+                        const QuadState k5 = EvalQuadDerivative(
+                            AdvanceQuadThree(origin, 0.5f, k1, 0.5f, k3, -1.5f, k4, 2.0f),
+                            drives[pt3], cHasFb, cFbGain, cInvLoopH, cInvH, gainAt(pt3), offsetAtNode(pt3),
+                            resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                        state = AdvanceQuadThree(origin, 0.5f, k1, 1.0f / 6.0f, k4, 2.0f / 3.0f, k5, 1.0f / 6.0f);
+                    }
+                }
+            }
+            else
+            {
+                std::array<bool, 7> hasFb {};
+                std::array<Quad, 7> fbGain {}, invLoopH {}, invH {};
+                std::array<QuadState, 7> stageGain {};
+                for (std::size_t pt = 0; pt < 7; ++pt)
+                {
+                    const Quad omQuad = allConstOmega ? cOm : resolveQuadOmegaAt(pt);
+                    bool anyFb = cHasFb;
+                    const Quad fbQuad = allConstFeedback ? cFb : resolveQuadFeedbackAt(pt, anyFb);
+                    const Quad runH = allConstHeadroom ? cRunH : resolveQuadHeadroomAt(pt);
+                    const Quad curInvH = allConstHeadroom ? cInvH : (Quad::Splat(1.0f) / runH);
+                    hasFb[pt] = anyFb;
+                    invH[pt] = curInvH;
+                    if (anyFb)
+                    {
+                        if (allConstHeadroom && allConstFeedback)
+                        {
+                            invLoopH[pt] = cInvLoopH;
+                            fbGain[pt] = cFbGain;
+                        }
+                        else
+                        {
+                            computeLoopTerms(fbQuad, runH, curInvH, invLoopH[pt], fbGain[pt]);
+                        }
+                    }
+                    stageGain[pt] = MakeQuadStageGain(cascades, omQuad, runH, stageScale, anyClampStage, allClampStage);
+                }
+                for (const std::size_t start : { std::size_t(0), std::size_t(3) })
+                {
+                    const QuadState origin = state;
+                    const QuadState k1 = EvalQuadDerivative(
+                        origin, drives[start], hasFb[start], fbGain[start],
+                        invLoopH[start], invH[start], stageGain[start], offsetAtNode(start),
+                        resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                    const std::size_t midPt = start + 1u;
+                    const QuadState& midOff = offsetAtNode(midPt);
+                    const QuadState k2 = EvalQuadDerivative(
+                        AdvanceQuadOne(origin, k1, 1.0f / 6.0f), drives[midPt], hasFb[midPt], fbGain[midPt],
+                        invLoopH[midPt], invH[midPt], stageGain[midPt], midOff,
+                        resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                    const QuadState k3 = EvalQuadDerivative(
+                        AdvanceQuadTwo(origin, 0.5f, k1, 1.0f / 6.0f, k2, 1.0f / 6.0f),
+                        drives[midPt], hasFb[midPt], fbGain[midPt],
+                        invLoopH[midPt], invH[midPt], stageGain[midPt], midOff,
+                        resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                    const std::size_t pt2 = start + 2u;
+                    const QuadState k4 = EvalQuadDerivative(
+                        AdvanceQuadTwo(origin, 0.5f, k1, 1.0f / 8.0f, k3, 3.0f / 8.0f),
+                        drives[pt2], hasFb[pt2], fbGain[pt2],
+                        invLoopH[pt2], invH[pt2], stageGain[pt2], offsetAtNode(pt2),
+                        resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                    const std::size_t pt3 = start + 3u;
+                    const QuadState k5 = EvalQuadDerivative(
+                        AdvanceQuadThree(origin, 0.5f, k1, 0.5f, k3, -1.5f, k4, 2.0f),
+                        drives[pt3], hasFb[pt3], fbGain[pt3],
+                        invLoopH[pt3], invH[pt3], stageGain[pt3], offsetAtNode(pt3),
+                        resComp, resOff, applyEarlyEffect, cubicEarly, earlyAmount);
+                    state = AdvanceQuadThree(origin, 0.5f, k1, 1.0f / 6.0f, k4, 2.0f / 3.0f, k5, 1.0f / 6.0f);
+                }
             }
         }
 
@@ -2011,10 +3168,11 @@ private:
         }
 
         // Recover hostile / non-finite standalone state once per sample.
-        if (!StateWithinBounds(64.0 * math::Max(1.0, currentHeadroom)))
+        if (!StateWithinBounds(kStateRecoveryLimit))
         {
+            const double safeHist = (math::Abs(currentInput) <= kStateRecoveryLimit) ? currentInput : 0.0;
             state.fill(0.0);
-            inputHistory_.fill(currentInput);
+            inputHistory_.fill(safeHist);
             inputHistoryCount_ = 2;
             previousOmegaStep_ = currentOmega;
             previousFeedback_ = currentFeedback;
@@ -2055,9 +3213,10 @@ private:
                                                 0.0, kMaximumFeedback);
         }
 
+        const bool allowExtraMersonSubsteps = earlyAmount > 0.1;
         Tableau plannedTableau = Tableau::MersonHalf;
         int mersonSubsteps = kIntegrationSubsteps;
-        if (solverMode != OtaLadderSolverMode::MersonHalfSteps || applyEarlyEffect)
+        if (solverMode != OtaLadderSolverMode::MersonHalfSteps || allowExtraMersonSubsteps)
         {
             double planOmega = math::Max(previousOmegaStep_, currentOmega);
             double planFeedback = math::Max(previousFeedback_, currentFeedback);
@@ -2079,11 +3238,13 @@ private:
             for (float s : gScale)
                 largestScale = math::Max(largestScale, SafeStageScale(s));
             const double earlyCeiling = applyEarlyEffect ? (1.0 + earlyAmount) : 1.0;
-            const double cappedPoleStep = math::Min(planOmega * largestScale, kMaximumOmegaStep);
-            const double effectivePoleStep = cappedPoleStep * earlyCeiling;
+            const double scaledPoleStep = clampStageOmega
+                ? math::Min(planOmega * largestScale, kMaximumOmegaStep)
+                : (planOmega * largestScale);
+            const double effectivePoleStep = scaledPoleStep * earlyCeiling;
             plannedTableau = PlanTableau(solverMode, effectivePoleStep, planFeedback);
-            if (plannedTableau == Tableau::MersonHalf)
-                mersonSubsteps = PlanMersonSubsteps(effectivePoleStep, planFeedback, applyEarlyEffect);
+            if (plannedTableau == Tableau::MersonHalf && allowExtraMersonSubsteps)
+                mersonSubsteps = PlanMersonSubsteps(effectivePoleStep, planFeedback, true);
         }
         lastTableau_ = plannedTableau;
 
@@ -2153,20 +3314,15 @@ private:
             }
         }
 
-        const double fixedLh = static_cast<double>(fixedLoopHeadroom);
-        const bool useFixedLoopHeadroom = math::IsFinite(fixedLh) && fixedLh > 0.0;
-        const double ratioLh = static_cast<double>(loopHeadroomRatio);
-        const double safeLoopRatio = (math::IsFinite(ratioLh) && ratioLh > 0.0) ? ratioLh : 1.0;
-        auto loopHeadroomForNode = [&](double h) noexcept -> double {
-            return useFixedLoopHeadroom ? math::Max(fixedLh, 1.0e-5)
-                                        : math::Max(safeLoopRatio * h, 1.0e-5);
-        };
+        const bool hasFixedLoop = math::IsFinite(fixedLoopHeadroom) && fixedLoopHeadroom > 0.0;
+        const bool hasNominalStage = math::IsFinite(nominalStageHeadroom) && nominalStageHeadroom > 0.0f;
+        const bool loopHeadroomFixedConstant = hasFixedLoop && (!hasNominalStage || !loopHeadroomFollowsStage);
 
         std::array<double, kPointCount> loopHeadroomAt {};
         std::array<double, kPointCount> inverseLoopHeadroomAt {};
-        if (constantHeadroom || useFixedLoopHeadroom)
+        if (constantHeadroom || loopHeadroomFixedConstant)
         {
-            const double lh = loopHeadroomForNode(uniformHeadroom);
+            const double lh = LoopHeadroomFor(*this, uniformHeadroom);
             loopHeadroomAt.fill(lh);
             inverseLoopHeadroomAt.fill(1.0 / lh);
         }
@@ -2176,7 +3332,7 @@ private:
             {
                 if (((nodeMask >> p) & 1u) == 0u)
                     continue;
-                loopHeadroomAt[p] = loopHeadroomForNode(headroomAt[p]);
+                loopHeadroomAt[p] = LoopHeadroomFor(*this, headroomAt[p]);
                 inverseLoopHeadroomAt[p] = 1.0 / loopHeadroomAt[p];
             }
         }
@@ -2207,7 +3363,8 @@ private:
         {
             std::array<double, 4> rates {};
             for (std::size_t s = 0; s < 4; ++s)
-                rates[s] = ClampOmegaStep(uniformOmega * safeScale[s]);
+                rates[s] = clampStageOmega ? ClampOmegaStep(uniformOmega * safeScale[s])
+                                           : (uniformOmega * safeScale[s]);
             stageOmegaAt.fill(rates);
         }
         else
@@ -2217,7 +3374,8 @@ private:
                 if (((nodeMask >> p) & 1u) == 0u)
                     continue;
                 for (std::size_t s = 0; s < 4; ++s)
-                    stageOmegaAt[p][s] = ClampOmegaStep(omegaAt[p] * safeScale[s]);
+                    stageOmegaAt[p][s] = clampStageOmega ? ClampOmegaStep(omegaAt[p] * safeScale[s])
+                                                         : (omegaAt[p] * safeScale[s]);
             }
         }
 
@@ -2272,14 +3430,14 @@ private:
                     : drive - feedbackAt[point] * loopHeadroomAt[point]
                         * math::TanhFast((fbDrive + resOff) * inverseLoopHeadroomAt[point]);
 
-                const math::Double2 arg01 = math::Double2::Of(
+                const Pair arg01 = Pair::Of(
                     (loopReturn - value[0] + stageOffset[point][0]) * invH,
                     (value[0] - value[1] + stageOffset[point][1]) * invH);
-                const math::Double2 arg23 = math::Double2::Of(
+                const Pair arg23 = Pair::Of(
                     (value[1] - value[2] + stageOffset[point][2]) * invH,
                     (value[2] - value[3] + stageOffset[point][3]) * invH);
-                const math::Double2 t01 = math::TanhFast(arg01);
-                const math::Double2 t23 = math::TanhFast(arg23);
+                const Pair t01 = TanhFastPairHot(arg01);
+                const Pair t23 = TanhFastPairHot(arg23);
 
                 std::array<double, 4> early { 1.0, 1.0, 1.0, 1.0 };
                 if (applyEarlyEffect)
@@ -2291,8 +3449,8 @@ private:
                     }
                     else
                     {
-                        const math::Double2 e01 = math::TanhFast(math::Double2::Of(value[0] * invH, value[1] * invH));
-                        const math::Double2 e23 = math::TanhFast(math::Double2::Of(value[2] * invH, value[3] * invH));
+                        const Pair e01 = TanhFastPairHot(Pair::Of(value[0] * invH, value[1] * invH));
+                        const Pair e23 = TanhFastPairHot(Pair::Of(value[2] * invH, value[3] * invH));
                         early[0] = 1.0 + earlyAmount * e01[0];
                         early[1] = 1.0 + earlyAmount * e01[1];
                         early[2] = 1.0 + earlyAmount * e23[0];
@@ -2373,7 +3531,7 @@ private:
                     : (trajectory != nullptr ? math::Max(sampleTrajectory(headroomAt, t), 1.0e-5)
                                              : math::Max(previousHeadroom_ + t * (currentHeadroom - previousHeadroom_), 1.0e-5));
                 const double invH = 1.0 / runH;
-                const double lh = loopHeadroomForNode(runH);
+                const double lh = LoopHeadroomFor(*this, runH);
                 const double fbDrive = (resComp == 0.0) ? value[3] : (value[3] - resComp * drive);
                 const double fbTanh = (tanhMode == OtaLadderTanhMode::Fast)
                     ? math::TanhFast((fbDrive + resOff) / lh)
@@ -2407,7 +3565,7 @@ private:
                 double previous = loopReturn;
                 for (std::size_t s = 0; s < 4; ++s)
                 {
-                    const double stageOm = ClampOmegaStep(om * safeScale[s]);
+                    const double stageOm = clampStageOmega ? ClampOmegaStep(om * safeScale[s]) : (om * safeScale[s]);
                     const double normV = value[s] * invH;
                     const double earlyTanh = cubicEarly
                         ? CubicEarlyTanh(normV)
@@ -2470,15 +3628,17 @@ private:
         for (std::size_t i = inputHistory_.size() - 1u; i > 0u; --i)
             inputHistory_[i] = inputHistory_[i - 1u];
         inputHistory_[0] = currentInput;
-        inputHistoryCount_ = math::Min(inputHistoryCount_ + 1, 2);
+        inputHistoryCount_ = static_cast<std::uint8_t>(
+            math::Min(static_cast<int>(inputHistoryCount_) + 1, 2));
         previousOmegaStep_ = currentOmega;
         previousFeedback_ = currentFeedback;
         previousHeadroom_ = currentHeadroom;
 
-        if (!StateWithinBounds(64.0 * math::Max(1.0, currentHeadroom)))
+        if (!StateWithinBounds(kStateRecoveryLimit))
         {
+            const double safeHist = (math::Abs(currentInput) <= kStateRecoveryLimit) ? currentInput : 0.0;
             state.fill(0.0);
-            inputHistory_.fill(0.0);
+            inputHistory_.fill(safeHist);
             inputHistoryCount_ = 2;
             return 0.0;
         }
@@ -2542,49 +3702,12 @@ private:
             origin[3] + step * (wa * a[3] + wb * b[3] + wc * c[3] + wd * d[3])
         };
     }
-
-    void PrepareStageNoise(unsigned int nodeMask) noexcept
-    {
-        constexpr std::array<IntegrationNode, 7> nodes = MakeNodes();
-        for (std::size_t stage = 0; stage < 4; ++stage)
-        {
-            const auto& h = stageNoiseHistory_[stage];
-            stageNoiseAt_.front()[stage] = h[1];
-            stageNoiseAt_.back()[stage] = h[0];
-        }
-        const int degree = stageNoiseHistoryCount_ <= 1 ? 1
-                         : (stageNoiseHistoryCount_ == 2 ? 2 : 3);
-        for (std::size_t point = 1; point + 1 < stageNoiseAt_.size(); ++point)
-        {
-            if (((nodeMask >> point) & 1u) == 0u)
-                continue;
-            for (std::size_t stage = 0; stage < 4; ++stage)
-            {
-                const auto& h = stageNoiseHistory_[stage];
-                if (degree == 1)
-                {
-                    stageNoiseAt_[point][stage] = nodes[point].linear[0] * h[0]
-                                                + nodes[point].linear[1] * h[1];
-                }
-                else if (degree == 2)
-                {
-                    stageNoiseAt_[point][stage] = nodes[point].quadratic[0] * h[0]
-                                                + nodes[point].quadratic[1] * h[1]
-                                                + nodes[point].quadratic[2] * h[2];
-                }
-                else
-                {
-                    stageNoiseAt_[point][stage] = nodes[point].cubic[0] * h[0]
-                                                + nodes[point].cubic[1] * h[1]
-                                                + nodes[point].cubic[2] * h[2]
-                                                + nodes[point].cubic[3] * h[3];
-                }
-            }
-        }
-    }
 };
 
 static_assert(sizeof(OtaCascade) <= 504 && alignof(OtaCascade) <= 8,
               "OtaCascade must remain <= 504 B and 8-byte aligned for Rack compatibility");
 
 } // namespace protocodus::dsp::filters
+
+#undef PROTOCODUSDSP_OTA_ALWAYS_INLINE
+#undef PROTOCODUSDSP_OTA_NOINLINE

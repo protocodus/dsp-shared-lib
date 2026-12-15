@@ -251,7 +251,29 @@ double ProbeFilters(double sampleRate, double x,
     if (otaSvf != nullptr)
         acc += otaSvf->Process(x, 1200.0, 0.5, sampleRate, false);
     if (otaLadder != nullptr)
+    {
+        otaLadder->SeedHistory({ 0.1 * x, -0.05 * x, 0.02 * x }, 2);
+        otaLadder->SeedParameterHistory(0.18, 1.5, 6.366286f, true);
+        otaLadder->SeedStageNoiseHistory({ { { 1.0e-5, 0.0, 0.0, 0.0 },
+                                             { -1.0e-5, 0.0, 0.0, 0.0 },
+                                             { 0.5e-5, 0.0, 0.0, 0.0 },
+                                             { -0.5e-5, 0.0, 0.0, 0.0 } } }, 3);
+        otaLadder->PrepareStageNoise();
+        otaLadder->SetStageNoise({ 0.0, 0.0, 0.0, 0.0 });
+        acc += filters::OtaCascade::ReconstructInput(x, otaLadder->InputHistory(), 0.5);
+        acc += filters::OtaCascade::ClampOmegaStep(x) + otaLadder->LoopHeadroomFor(6.366286);
+        acc += otaLadder->LastInput() + otaLadder->PreviousOmegaStep()
+             + otaLadder->PreviousFeedback() + otaLadder->PreviousHeadroom()
+             + otaLadder->StageNoiseAt()[3][0]
+             + static_cast<double>(otaLadder->InputHistoryCount() + otaLadder->StageNoiseHistoryCount())
+             + (otaLadder->ParameterHistoryPrimed() && otaLadder->StageNoiseActive() ? 1.0 : 0.0);
         acc += otaLadder->Process(x, 0.15, 0.5);
+        acc += otaLadder->Process(x, 0.15, 0.5, 6.366286, nullptr,
+                                  filters::OtaLadderTanhMode::Fast,
+                                  filters::OtaLadderSolverMode::Rk4Single,
+                                  0.0035, true);
+        otaLadder->Retime(0.15, 0.075);
+    }
     if (otaLadder != nullptr && otaLadder2 != nullptr)
     {
         double o0 = 0.0, o1 = 0.0;

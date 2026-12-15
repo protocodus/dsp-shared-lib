@@ -1,4 +1,4 @@
-# Protocodus DSP Catalog (`v0.98.3`)
+# Protocodus DSP Catalog (`v0.98.4`)
 
 Reference guide for choosing, placing, and integrating the 158 headers across 24 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
@@ -50,7 +50,7 @@ Reference guide for choosing, placing, and integrating the 158 headers across 24
 | FP64/FP32 TPT one-pole, FOH ramp-invariant low-pass, DF-II shelves/emphasis/reciprocal (scalar & `Double2`), Nyquist-matched poles, Vicanek difference-form LP, DC blocker, and rate scaling | `Filters/OnePole.h` | `OnePoleT<T>`, `OnePole`, `OnePolePair`, `OnePoleFoh`, `OnePoleSection`, `OnePoleSectionPair`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `VicanekOnePolePair`, `DcBlocker`, `BilinearPoleRemap`, `RestoreOnePoleState`, `DesignZeroFreeMatchedPole`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance` |
 | Zero-allocation sliding median filter (impulse/click rejection, `NaN`-immune, odd/even windows) | `Filters/MovingMedian.h` | `MovingMedian<T, MaxWindow>` |
 | Solve Bernoulli flow with a linear load | `Filters/OrificeFlow.h` | `OrificeFlow` |
-| Continuous-time 4-pole nonlinear OTA ladder ODE (`sizeof <= 504`, adaptive RK4/Merson, `ControlTrajectory` `uniform*`, `Double2` settled pair & `Float4` settled quad SIMD, Early effect, stage mismatch) | `Filters/OtaLadder.h` | `OtaCascade`, `OtaLadderSolverMode`, `OtaLadderTanhMode`, `OtaLadderSettledOptions`, `TryProcessSettledPair`, `ProcessSettledPair`, `TryProcessSettledQuad`, `ProcessSettledQuad` |
+| Continuous-time 4-pole nonlinear OTA ladder ODE (`sizeof == 504`, adaptive RK4/Merson, `ControlTrajectory` `uniform*`, `Double2` pair & `Float4` quad SIMD w/ sweep fast paths, history/noise getters & seeders, zero-noise early-out + `Double2` `PrepareStageNoise`, `double`/proportional loop headroom, Early effect, stage mismatch) | `Filters/OtaLadder.h` | `OtaCascade`, `OtaLadderSolverMode`, `OtaLadderTanhMode`, `OtaLadderSettledOptions`, `SeedHistory`, `SeedParameterHistory`, `SeedStageNoiseHistory`, `PrepareStageNoise`, `TryProcessSettledPair`, `ProcessSettledPair`, `TryProcessSettledQuad`, `ProcessSettledQuad` |
 | Nonlinear trapezoidal 2-integrator OTA SVF (`tanh` Newton + bracketed fallback, prewarp decramping, `Double2` `ProcessPair` & `TanhEstrin` `ProcessQuad`) | `Filters/OtaSvf.h` | `OtaSvfNetwork`, `OtaSvfOutputs`, `OtaSvf` (`Process`, `ProcessPair`, `ProcessQuad`) |
 | Finger lifts with persistent waveguide arrivals | `Filters/ReleaseTouch.h` | `ReleaseEnvelope`, `ReleaseTouch`, `ReleaseTravel` |
 | Condition a ringing string and add a new release at its current period | `Filters/Repluck.h` | `RepluckCycle`, `RepluckGain` |

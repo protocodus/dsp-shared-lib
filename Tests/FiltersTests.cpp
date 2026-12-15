@@ -7954,6 +7954,349 @@ int main()
                 CHECK(Cascade::PlanMersonSubsteps(-dInf, 0.5, true) == Cascade::kIntegrationSubsteps);
                 CHECK(Cascade::PlanMersonSubsteps(1.0e12, 0.5, false) == Cascade::kIntegrationSubsteps);
             }
+
+            // 13. OtaLadder v0.98.4: accessors/seeders, zero-noise re-entry & Double2 PrepareStageNoise,
+            //     bothConstHeadroom && bothConstFeedback fast paths, gScale + double/proportional headroom
+            //     parity, and 64.0 recovery bound + extreme/NaN/Inf safety.
+            {
+                static_assert(sizeof(Cascade) <= 504 && alignof(Cascade) <= 8,
+                              "OtaCascade v0.98.4 must remain <= 504 B and <= 8 B aligned");
+
+                // 13a. Const getters, seeders, ReconstructInput, ClampOmegaStep, and warm-start resume parity.
+                {
+                    Cascade ref, seeded;
+                    ref.Reset();
+                    seeded.Reset();
+                    for (int n = 0; n < 12; ++n)
+                    {
+                        const double x = 0.4 * std::sin(0.29 * static_cast<double>(n));
+                        (void)ref.Process(x, 0.28 + 0.01 * n, 1.8 + 0.05 * n, 6.366286277770996,
+                                          nullptr, TanhMode::Fast, Solver::Rk4Single, 0.0035, true);
+                    }
+                    seeded.state = ref.state;
+                    seeded.SeedHistory(ref.InputHistory(), ref.InputHistoryCount());
+                    seeded.SeedParameterHistory(ref.PreviousOmegaStep(), ref.PreviousFeedback(),
+                                                ref.PreviousHeadroom(), ref.ParameterHistoryPrimed());
+                    CHECK(seeded.LastInput() == ref.InputHistory()[0]);
+                    CHECK(seeded.InputHistoryCount() == 2);
+                    CHECK(seeded.ParameterHistoryPrimed());
+                    CHECK(seeded.PreviousOmegaStep() == ref.PreviousOmegaStep());
+                    CHECK(seeded.PreviousFeedback() == ref.PreviousFeedback());
+                    CHECK(seeded.PreviousHeadroom() == ref.PreviousHeadroom());
+                    for (int n = 12; n < 40; ++n)
+                    {
+                        const double x = 0.4 * std::sin(0.29 * static_cast<double>(n));
+                        const double yr = ref.Process(x, 0.40, 2.4, 6.366286277770996,
+                                                      nullptr, TanhMode::Fast, Solver::Rk4Single, 0.0035, true);
+                        const double ys = seeded.Process(x, 0.40, 2.4, 6.366286277770996,
+                                                         nullptr, TanhMode::Fast, Solver::Rk4Single, 0.0035, true);
+                        CHECK(math::BitsOf(yr) == math::BitsOf(ys));
+                    }
+
+                    // ReconstructInput matches exact Lagrange interpolation on cubic polynomials.
+                    const std::array<double, 3> hist { 0.0, -1.0, -8.0 }; // f(t) = t^3 at t = 0, -1, -2
+                    CHECK(std::fabs(Cascade::ReconstructInput(1.0, hist, 0.5) - 0.125) < 1.0e-15);
+                    CHECK(std::fabs(Cascade::ReconstructInput(1.0, hist, 0.25) - 0.015625) < 1.0e-15);
+                    CHECK(Cascade::ClampOmegaStep(dNan) == 0.0);
+                    CHECK(Cascade::ClampOmegaStep(-1.0) == 0.0);
+                    CHECK(Cascade::ClampOmegaStep(10.0) == Cascade::kMaximumOmegaStep);
+
+                    // Non-finite sanitization on seeders.
+                    seeded.SeedHistory({ dNan, dInf, -dInf }, 99);
+                    CHECK(seeded.InputHistory()[0] == 0.0 && seeded.InputHistory()[1] == 0.0
+                          && seeded.InputHistory()[2] == 0.0 && seeded.InputHistoryCount() == 2);
+                    seeded.SeedParameterHistory(dNan, dInf, dNan, true);
+                    CHECK(seeded.PreviousOmegaStep() == 0.0 && seeded.PreviousFeedback() == 0.0
+                          && seeded.PreviousHeadroom() == 1.0e-5 && seeded.ParameterHistoryPrimed());
+                    seeded.SeedStageNoiseHistory({ { { dNan, 0.0, 0.0, 0.0 },
+                                                     { dInf, 0.0, 0.0, 0.0 },
+                                                     { -dInf, 0.0, 0.0, 0.0 },
+                                                     { 0.0, 0.0, 0.0, 0.0 } } }, 5);
+                    CHECK(!seeded.StageNoiseActive() && seeded.StageNoiseHistoryCount() == 3);
+                }
+
+                // 13b. Zero-noise early-out, drain-back-to-false, and Double2 PrepareStageNoise accuracy.
+                {
+                    Cascade c;
+                    c.Reset();
+                    CHECK(!c.StageNoiseActive() && c.StageNoiseHistoryCount() == 0);
+                    // Repeated zero calls must NOT latch stageNoiseActive_ while still tracking count to 3.
+                    for (int n = 1; n <= 5; ++n)
+                    {
+                        c.SetStageNoise({ 0.0, 0.0, 0.0, 0.0 });
+                        CHECK(!c.StageNoiseActive());
+                        CHECK(c.StageNoiseHistoryCount() == std::min(n, 3));
+                    }
+                    // Non-zero pulse activates stageNoiseActive_ and PrepareStageNoise matches cubic Lagrange.
+                    c.Reset();
+                    const double samples[4][4] = {
+                        { 0.001, -0.002, 0.003, -0.004 },
+                        { 0.004, -0.001, 0.002, -0.003 },
+                        { -0.002, 0.005, -0.001, 0.002 },
+                        { 0.003, -0.003, 0.004, -0.001 }
+                    };
+                    for (int n = 0; n < 4; ++n)
+                    {
+                        c.SetStageNoise({ samples[n][0], samples[n][1], samples[n][2], samples[n][3] });
+                        CHECK(c.StageNoiseActive());
+                    }
+                    CHECK(c.StageNoiseHistoryCount() == 3);
+                    c.PrepareStageNoise(0b1111111u);
+                    for (std::size_t s = 0; s < 4; ++s)
+                    {
+                        const std::array<double, 3> h {
+                            c.StageNoiseHistory()[s][1], c.StageNoiseHistory()[s][2], c.StageNoiseHistory()[s][3]
+                        };
+                        for (std::size_t pt = 0; pt < 7; ++pt)
+                        {
+                            const double expected = Cascade::ReconstructInput(
+                                c.StageNoiseHistory()[s][0], h, Cascade::kControlNodePositions[pt]);
+                            CHECK(std::fabs(c.StageNoiseAt()[pt][s] - expected) < 1.0e-15);
+                        }
+                    }
+                    // Four consecutive zero calls drain history completely and clear stageNoiseActive_ & stageNoiseAt_.
+                    for (int n = 0; n < 3; ++n)
+                    {
+                        c.SetStageNoise({ 0.0, 0.0, 0.0, 0.0 });
+                        CHECK(c.StageNoiseActive());
+                    }
+                    c.SetStageNoise({ 0.0, 0.0, 0.0, 0.0 });
+                    CHECK(!c.StageNoiseActive());
+                    for (std::size_t pt = 0; pt < 7; ++pt)
+                        for (std::size_t s = 0; s < 4; ++s)
+                            CHECK(c.StageNoiseAt()[pt][s] == 0.0);
+
+                    // Retime when most recent noise endpoint is 0 clears stageNoiseActive_.
+                    c.SetStageNoise({ 0.01, -0.01, 0.02, -0.02 });
+                    c.SetStageNoise({ 0.0, 0.0, 0.0, 0.0 });
+                    CHECK(c.StageNoiseActive());
+                    c.Retime(0.2, 0.1);
+                    CHECK(!c.StageNoiseActive() && c.StageNoiseHistoryCount() == 0);
+                }
+
+                // 13c. bothConstHeadroom && bothConstFeedback fast path vs scalar & general path
+                //      across Rk4Full, Rk4Half, MersonHalf in Pair (Double2) and Quad (Float4).
+                for (bool clampStage : { true, false })
+                {
+                    const double baseOm[3] = { 0.18, 0.72, 1.95 };
+                    const double baseFb[3] = { 1.8,  2.6,  3.9  };
+                    const Cascade::Tableau expectedTab[3] = {
+                        Cascade::Tableau::Rk4Full, Cascade::Tableau::Rk4Half, Cascade::Tableau::MersonHalf
+                    };
+                    for (int ti = 0; ti < 3; ++ti)
+                    {
+                        // Pair: sweeping omega via trajectory with constant headroom & feedback.
+                        Cascade s0, s1, p0, p1, g0, g1;
+                        for (Cascade* c : { &s0, &p0, &g0 })
+                        {
+                            c->gScale = { 1.02f, 0.98f, 1.01f, 0.99f };
+                            c->clampStageOmega = clampStage;
+                            c->earlyEffectAmount = 0.0035f;
+                            c->useCubicEarly = true;
+                        }
+                        for (Cascade* c : { &s1, &p1, &g1 })
+                        {
+                            c->gScale = { 0.99f, 1.015f, 0.985f, 1.01f };
+                            c->clampStageOmega = clampStage;
+                            c->earlyEffectAmount = 0.0035f;
+                            c->useCubicEarly = true;
+                        }
+                        for (int n = 0; n < 3; ++n)
+                        {
+                            const double x0 = 0.25 * (n + 1), x1 = -0.2 * (n + 1);
+                            (void)s0.Process(x0, baseOm[ti], baseFb[ti], 6.366286);
+                            (void)s1.Process(x1, baseOm[ti], baseFb[ti], 6.366286);
+                            (void)p0.Process(x0, baseOm[ti], baseFb[ti], 6.366286);
+                            (void)p1.Process(x1, baseOm[ti], baseFb[ti], 6.366286);
+                            (void)g0.Process(x0, baseOm[ti], baseFb[ti], 6.366286);
+                            (void)g1.Process(x1, baseOm[ti], baseFb[ti], 6.366286);
+                        }
+                        double maxPairVsScalar = 0.0;
+                        double maxPairVsGeneral = 0.0;
+                        for (int n = 0; n < 32; ++n)
+                        {
+                            const double x0 = 0.6 * std::sin(0.21 * static_cast<double>(n + 4));
+                            const double x1 = -0.5 * std::cos(0.19 * static_cast<double>(n + 4));
+                            Traj trFast0 {}, trFast1 {}, trGen0 {}, trGen1 {};
+                            for (std::size_t k = 0; k < 7; ++k)
+                            {
+                                const double u = Cascade::kControlNodePositions[k];
+                                trFast0.omegaStep[k] = baseOm[ti] * (1.0 + 0.05 * u);
+                                trFast1.omegaStep[k] = baseOm[ti] * (1.0 - 0.04 * u);
+                                trFast0.feedback[k] = baseFb[ti];
+                                trFast1.feedback[k] = baseFb[ti] * 0.95;
+                                trFast0.headroom[k] = 6.366286;
+                                trFast1.headroom[k] = 6.366286 * 1.02;
+                            }
+                            trFast0.uniformFeedback = trFast0.uniformHeadroom = true;
+                            trFast1.uniformFeedback = trFast1.uniformHeadroom = true;
+                            // General trajectory with tiny 1e-15 headroom perturbation to force general path.
+                            trGen0 = trFast0;
+                            trGen1 = trFast1;
+                            trGen0.uniformHeadroom = false;
+                            trGen0.headroom[6] = std::nextafter(trGen0.headroom[6], 10.0);
+
+                            const double rs0 = s0.Process(x0, trFast0.omegaStep[6], baseFb[ti], 6.366286, &trFast0);
+                            const double rs1 = s1.Process(x1, trFast1.omegaStep[6], baseFb[ti] * 0.95, 6.366286 * 1.02, &trFast1);
+                            double rp0 = 0.0, rp1 = 0.0, rg0 = 0.0, rg1 = 0.0;
+                            CHECK(Cascade::TryProcessSettledPair(p0, x0, trFast0.omegaStep[6], baseFb[ti], 6.366286,
+                                                                 p1, x1, trFast1.omegaStep[6], baseFb[ti] * 0.95, 6.366286 * 1.02,
+                                                                 rp0, rp1, &trFast0, &trFast1));
+                            CHECK(Cascade::TryProcessSettledPair(g0, x0, trGen0.omegaStep[6], baseFb[ti], 6.366286,
+                                                                 g1, x1, trGen1.omegaStep[6], baseFb[ti] * 0.95, 6.366286 * 1.02,
+                                                                 rg0, rg1, &trGen0, &trGen1));
+                            CHECK(p0.LastTableau() == expectedTab[ti] && p1.LastTableau() == expectedTab[ti]);
+                            maxPairVsScalar = std::max(maxPairVsScalar, std::max(std::fabs(rp0 - rs0), std::fabs(rp1 - rs1)));
+                            maxPairVsGeneral = std::max(maxPairVsGeneral, std::max(std::fabs(rp0 - rg0), std::fabs(rp1 - rg1)));
+                        }
+                        CHECK(maxPairVsScalar < 1.0e-13);
+                        CHECK(maxPairVsGeneral < 1.0e-13);
+
+                        // Quad: sweeping omega (no trajectory) with constant headroom & feedback hits fast path.
+                        std::array<Cascade, 4> qRef {}, qSimd {};
+                        std::array<Cascade*, 4> qPtrs { &qSimd[0], &qSimd[1], &qSimd[2], &qSimd[3] };
+                        const std::array<double, 4> qFb { baseFb[ti], baseFb[ti] * 0.96, baseFb[ti] * 1.02, baseFb[ti] * 0.98 };
+                        const std::array<double, 4> qHd { 6.366286, 6.366286 * 1.01, 6.366286 * 0.99, 6.366286 };
+                        for (std::size_t l = 0; l < 4; ++l)
+                        {
+                            qRef[l].clampStageOmega = qSimd[l].clampStageOmega = clampStage;
+                            qRef[l].gScale = qSimd[l].gScale = { 1.01f, 0.99f, 1.02f, 0.98f };
+                            qRef[l].fixedLoopHeadroom = qSimd[l].fixedLoopHeadroom = 3.4666666984558105;
+                            qRef[l].nominalStageHeadroom = qSimd[l].nominalStageHeadroom = 6.366286277770996f;
+                            qRef[l].earlyEffectAmount = qSimd[l].earlyEffectAmount = 0.0035f;
+                            qRef[l].useCubicEarly = qSimd[l].useCubicEarly = true;
+                        }
+                        for (int n = 0; n < 3; ++n)
+                        {
+                            const std::array<double, 4> in { 0.2 * (n + 1), -0.15 * (n + 1), 0.1 * (n + 1), -0.25 * (n + 1) };
+                            for (std::size_t l = 0; l < 4; ++l)
+                            {
+                                (void)qRef[l].Process(in[l], baseOm[ti], qFb[l], qHd[l]);
+                                (void)qSimd[l].Process(in[l], baseOm[ti], qFb[l], qHd[l]);
+                            }
+                        }
+                        double maxQuadErr = 0.0;
+                        for (int n = 0; n < 24; ++n)
+                        {
+                            const double sweep = 1.0 + 0.002 * static_cast<double>(n + 1);
+                            const std::array<double, 4> qOm {
+                                baseOm[ti] * sweep, baseOm[ti] * (sweep * 0.99),
+                                baseOm[ti] * (sweep * 1.01), baseOm[ti] * (sweep * 0.98)
+                            };
+                            const std::array<double, 4> in {
+                                0.5 * std::sin(0.23 * (n + 4)), -0.4 * std::cos(0.17 * (n + 4)),
+                                0.35 * std::sin(0.31 * (n + 4)), -0.45 * std::cos(0.13 * (n + 4))
+                            };
+                            std::array<double, 4> out {};
+                            CHECK(Cascade::TryProcessSettledQuad(qPtrs, in, qOm, qFb, qHd, out));
+                            for (std::size_t l = 0; l < 4; ++l)
+                            {
+                                CHECK(qSimd[l].LastTableau() == expectedTab[ti]);
+                                const double r = qRef[l].Process(in[l], qOm[l], qFb[l], qHd[l]);
+                                maxQuadErr = std::max(maxQuadErr, std::fabs(out[l] - r));
+                            }
+                        }
+                        CHECK(maxQuadErr < 5.0e-4);
+                    }
+                }
+
+                // 13d. Exact proportional loop headroom parity (0 ULP at 25 C & non-25 C)
+                //      + clampStageOmega=false preserves gScale spread at top cutoff + YouKnow-scale Early in SIMD.
+                {
+                    constexpr float kStageAtt = 560.0f / (68000.0f + 560.0f);
+                    constexpr float kOtaHeadroom = 2.0f * 0.026f / kStageAtt;
+                    constexpr float kLoopHeadroom = 2.0f * 0.026f * (100000.0f / 1500.0f);
+
+                    Cascade c;
+                    c.fixedLoopHeadroom = static_cast<double>(kLoopHeadroom);
+                    c.nominalStageHeadroom = kOtaHeadroom;
+                    c.loopHeadroomFollowsStage = true;
+                    // Exact 0-ULP at 25 C and non-25 C.
+                    for (double scale : { 0.95, 1.0, 1.03, 1.1 })
+                    {
+                        const double stageH = static_cast<double>(kOtaHeadroom) * scale;
+                        const double expected = static_cast<double>(kLoopHeadroom)
+                                              * (stageH / static_cast<double>(kOtaHeadroom));
+                        CHECK(math::BitsOf(c.LoopHeadroomFor(stageH)) == math::BitsOf(expected));
+                    }
+                    c.loopHeadroomFollowsStage = false;
+                    CHECK(math::BitsOf(c.LoopHeadroomFor(static_cast<double>(kOtaHeadroom) * 1.1))
+                          == math::BitsOf(static_cast<double>(kLoopHeadroom)));
+
+                    // clampStageOmega=false differs from clampStageOmega=true when omega = kMaximumOmegaStep & gScale > 1.
+                    Cascade clamped, unclamped;
+                    clamped.gScale = unclamped.gScale = { 1.02f, 0.98f, 1.015f, 0.985f };
+                    clamped.clampStageOmega = true;
+                    unclamped.clampStageOmega = false;
+                    double maxSpreadDiff = 0.0;
+                    for (int n = 0; n < 32; ++n)
+                    {
+                        const double x = 0.4 * std::sin(0.37 * static_cast<double>(n));
+                        const double yc = clamped.Process(x, Cascade::kMaximumOmegaStep, 4.2, static_cast<double>(kOtaHeadroom));
+                        const double yu = unclamped.Process(x, Cascade::kMaximumOmegaStep, 4.2, static_cast<double>(kOtaHeadroom));
+                        CHECK(std::isfinite(yc) && std::isfinite(yu));
+                        maxSpreadDiff = std::max(maxSpreadDiff, std::fabs(yc - yu));
+                    }
+                    CHECK(maxSpreadDiff > 1.0e-4);
+
+                    // YouKnow max operating corner (omega=0.9*pi, fb=4.504, gScale=1.02, early=0.01) stays SIMD-eligible.
+                    Cascade m0, m1;
+                    m0.gScale = m1.gScale = { 1.02f, 0.98f, 1.01f, 0.99f };
+                    m0.clampStageOmega = m1.clampStageOmega = false;
+                    m0.fixedLoopHeadroom = m1.fixedLoopHeadroom = static_cast<double>(kLoopHeadroom);
+                    m0.nominalStageHeadroom = m1.nominalStageHeadroom = kOtaHeadroom;
+                    m0.earlyEffectAmount = m1.earlyEffectAmount = 0.01f;
+                    m0.useCubicEarly = m1.useCubicEarly = true;
+                    for (int n = 0; n < 3; ++n)
+                    {
+                        (void)m0.Process(0.1 * n, Cascade::kMaximumOmegaStep, 4.504, static_cast<double>(kOtaHeadroom));
+                        (void)m1.Process(-0.1 * n, Cascade::kMaximumOmegaStep, 4.504, static_cast<double>(kOtaHeadroom));
+                    }
+                    double mo0 = 0.0, mo1 = 0.0;
+                    CHECK(Cascade::TryProcessSettledMersonPair(
+                        m0, 0.3, Cascade::kMaximumOmegaStep, 4.504, static_cast<double>(kOtaHeadroom),
+                        m1, -0.3, Cascade::kMaximumOmegaStep, 4.504, static_cast<double>(kOtaHeadroom),
+                        mo0, mo1));
+                    CHECK(std::isfinite(mo0) && std::isfinite(mo1));
+                }
+
+                // 13e. Fixed 64.0 recovery bound (recovers poisoned 128.0 even at headroom = 6.366) + 1.7e308 pair safety.
+                {
+                    for (TanhMode mode : { TanhMode::Fast, TanhMode::Exact })
+                    {
+                        for (double bad : { 128.0, -128.0, dNan, dInf, -dInf })
+                        {
+                            Cascade rec;
+                            rec.Reset();
+                            rec.state = { bad, 0.0, 0.0, 0.0 };
+                            const double out = rec.Process(0.0, 1.0, 0.0, 6.366286, nullptr, mode, Solver::MersonHalfSteps);
+                            CHECK(out == 0.0);
+                            CHECK(rec.state[0] == 0.0 && rec.state[1] == 0.0 && rec.state[2] == 0.0 && rec.state[3] == 0.0);
+                        }
+                    }
+
+                    // Settled pair with extreme 1.7e308 / NaN / Inf inputs stays finite and recovers cleanly.
+                    Cascade ep0, ep1;
+                    for (int n = 0; n < 3; ++n)
+                    {
+                        (void)ep0.Process(0.1, 0.5, 2.0, 6.366286);
+                        (void)ep1.Process(-0.1, 0.5, 2.0, 6.366286);
+                    }
+                    double eo0 = 0.0, eo1 = 0.0;
+                    for (double badIn : { 1.7e308, dNan, dInf, -dInf })
+                    {
+                        Cascade::ProcessSettledPair(ep0, badIn, 0.5, 2.0, 6.366286,
+                                                    ep1, 0.2, 0.5, 2.0, 6.366286, eo0, eo1);
+                        CHECK(std::isfinite(eo0) && std::isfinite(eo1));
+                    }
+                    for (int n = 0; n < 8; ++n)
+                    {
+                        Cascade::ProcessSettledPair(ep0, 0.25, 0.5, 2.0, 6.366286,
+                                                    ep1, -0.25, 0.5, 2.0, 6.366286, eo0, eo1);
+                        CHECK(std::isfinite(eo0) && std::isfinite(eo1));
+                    }
+                }
+            }
         }
     }
 
