@@ -164,13 +164,25 @@ public:
     static constexpr double kSingleStepRk4Limit = 1.25;
     static constexpr double kHalfStepRk4Limit = 4.0;
     // Merson stability radius is ~3.55 real-axis / ~3.46 along dominant closed-loop
-    // root. When strong Early effect (> 0.1) pushes |h * lambda| past 2 half-steps'
-    // safe limit (6.5 total, 3.25 per half-step), ProcessImpl subdivides into enough
-    // Merson steps to keep each substep <= kMersonSubstepLimit.
+    // root. When strong Early effect (> kExtraSubstepEarlyThreshold) or unclamped
+    // stage scaling (clampStageOmega == false && scaledPoleStep > kUnclampedExtraSubstepPoleLimit)
+    // pushes |h * lambda| past 2 half-steps' safe limit (6.5 total, 3.25 per half-step),
+    // ProcessImpl subdivides into enough Merson steps to keep each substep <= kMersonSubstepLimit.
     static constexpr double kMersonHalfStepLimit = 6.5;
     static constexpr double kMersonSubstepLimit = 2.75;
+    static constexpr double kExtraSubstepEarlyThreshold = 0.125; // exact binary 1/8 (no float/double mismatch)
+    static constexpr double kUnclampedExtraSubstepPoleLimit = 3.0; // keeps 0.9*pi * 1.02 (~2.884) on 2-step SIMD path
     static constexpr double kMaximumEarlyAmount = 0.99;
     static constexpr double kStateRecoveryLimit = 64.0;
+    static constexpr double kMaxStateRecoveryLimit = 1.0e100;
+    static constexpr double kMaxLoopHeadroom = 1.0e100;
+
+    static double StateRecoveryLimit(double headroom) noexcept
+    {
+        const double safeH = math::IsFinite(headroom) ? math::Max(1.0, headroom) : 1.0;
+        const double scaled = kStateRecoveryLimit * safeH;
+        return math::IsFinite(scaled) ? math::Min(scaled, kMaxStateRecoveryLimit) : kMaxStateRecoveryLimit;
+    }
 
     // Closed-loop spectral factor at the sanitized feedback ceiling of 8.0:
     // sqrt((1 + 2^(1/4))^2 + sqrt(2)), where q = 8^(1/4) / sqrt(2) = 2^(1/4).
@@ -433,11 +445,7 @@ public:
     {
         if (!stageNoiseActive_ || !AnyStageNoiseHistoryNonZero())
         {
-            stageNoiseAt_.front().fill(0.0);
-            stageNoiseAt_.back().fill(0.0);
-            for (std::size_t point = 1; point + 1 < stageNoiseAt_.size(); ++point)
-                if (((nodeMask >> point) & 1u) != 0u)
-                    stageNoiseAt_[point].fill(0.0);
+            stageNoiseAt_ = {};
             stageNoiseActive_ = false;
             return;
         }
@@ -545,7 +553,9 @@ public:
         }
         stageNoiseHistoryCount_ = static_cast<std::uint8_t>(math::Clamp(historyCount, 0, 3));
         stageNoiseActive_ = anyNonZero;
-        if (!anyNonZero)
+        if (anyNonZero)
+            PrepareStageNoise();
+        else
             stageNoiseAt_ = {};
     }
 
@@ -606,9 +616,9 @@ public:
         SettledLaneMeta meta0 {};
         SettledLaneMeta meta1 {};
         if (!CheckSettledLane(first, firstInput, firstOmegaStep, firstFeedback, firstHeadroom,
-                              firstTrajectory, 1.0 + e0, options.solverMode, meta0)
+                              firstTrajectory, e0, options.solverMode, meta0)
             || !CheckSettledLane(second, secondInput, secondOmegaStep, secondFeedback, secondHeadroom,
-                                 secondTrajectory, 1.0 + e1, options.solverMode, meta1)
+                                 secondTrajectory, e1, options.solverMode, meta1)
             || meta0.tableau != meta1.tableau)
             return false;
 
@@ -647,9 +657,9 @@ public:
         SettledLaneMeta meta0 {};
         SettledLaneMeta meta1 {};
         if (!CheckSettledLane(first, firstInput, firstOmegaStep, firstFeedback, firstHeadroom,
-                              firstTrajectory, 1.0 + e0, options.solverMode, meta0)
+                              firstTrajectory, e0, options.solverMode, meta0)
             || !CheckSettledLane(second, secondInput, secondOmegaStep, secondFeedback, secondHeadroom,
-                                 secondTrajectory, 1.0 + e1, options.solverMode, meta1)
+                                 secondTrajectory, e1, options.solverMode, meta1)
             || meta0.tableau != meta1.tableau
             || meta0.tableau == Tableau::MersonHalf)
             return false;
@@ -680,9 +690,9 @@ public:
         SettledLaneMeta meta0 {};
         SettledLaneMeta meta1 {};
         if (!CheckSettledLane(first, firstInput, firstOmegaStep, firstFeedback, firstHeadroom,
-                              firstTrajectory, 1.0 + e0, options.solverMode, meta0)
+                              firstTrajectory, e0, options.solverMode, meta0)
             || !CheckSettledLane(second, secondInput, secondOmegaStep, secondFeedback, secondHeadroom,
-                                 secondTrajectory, 1.0 + e1, options.solverMode, meta1)
+                                 secondTrajectory, e1, options.solverMode, meta1)
             || meta0.tableau != Tableau::MersonHalf
             || meta1.tableau != Tableau::MersonHalf)
             return false;
@@ -752,7 +762,7 @@ public:
             const ControlTrajectory* traj = trajectories != nullptr ? (*trajectories)[lane] : nullptr;
             if (!CheckSettledLane(*cascades[lane], inputs[lane], omegaSteps[lane],
                                   feedbacks[lane], headrooms[lane], traj,
-                                  1.0 + earlyAmt[lane], options.solverMode, metas[lane])
+                                  earlyAmt[lane], options.solverMode, metas[lane])
                 || !QuadLaneWithinFloatRange(*cascades[lane], metas[lane], traj))
                 return false;
         }
@@ -796,7 +806,7 @@ public:
             const ControlTrajectory* traj = trajectories != nullptr ? (*trajectories)[lane] : nullptr;
             if (!CheckSettledLane(*cascades[lane], inputs[lane], omegaSteps[lane],
                                   feedbacks[lane], headrooms[lane], traj,
-                                  1.0 + earlyAmt[lane], options.solverMode, metas[lane])
+                                  earlyAmt[lane], options.solverMode, metas[lane])
                 || metas[lane].tableau != Tableau::MersonHalf
                 || !QuadLaneWithinFloatRange(*cascades[lane], metas[lane], traj))
                 return false;
@@ -960,6 +970,13 @@ private:
         return math::IsFinite(d) ? d : 0.0;
     }
 
+    static double ClampLoopHeadroom(double value) noexcept
+    {
+        if (!math::IsFinite(value))
+            return kMaxLoopHeadroom;
+        return math::Clamp(value, 1.0e-5, kMaxLoopHeadroom);
+    }
+
     static double LoopHeadroomFor(const OtaCascade& cascade, double headroom) noexcept
     {
         const double fixed = cascade.fixedLoopHeadroom;
@@ -969,14 +986,14 @@ private:
         if (hasFixed && hasNominalStage)
         {
             if (cascade.loopHeadroomFollowsStage)
-                return math::Max(fixed * (headroom / nomStage), 1.0e-5);
-            return math::Max(fixed, 1.0e-5);
+                return ClampLoopHeadroom(fixed * (headroom / nomStage));
+            return ClampLoopHeadroom(fixed);
         }
         if (hasFixed)
-            return math::Max(fixed, 1.0e-5);
+            return ClampLoopHeadroom(fixed);
         const double ratio = cascade.loopHeadroomRatio;
         const double safeRatio = (math::IsFinite(ratio) && ratio > 0.0) ? ratio : 1.0;
-        return math::Max(safeRatio * headroom, 1.0e-5);
+        return ClampLoopHeadroom(safeRatio * headroom);
     }
 
     static bool AllSameBits(const std::array<double, 7>& values) noexcept
@@ -991,7 +1008,7 @@ private:
     bool StateWithinBounds(double limit = kStateRecoveryLimit) const noexcept
     {
         for (double s : state)
-            if (!(math::Abs(s) <= limit))
+            if (!math::IsFinite(s) || math::Abs(s) > limit)
                 return false;
         return true;
     }
@@ -1048,18 +1065,18 @@ private:
                                  double input, double omegaStep,
                                  double feedback, double headroom,
                                  const ControlTrajectory* trajectory,
-                                 double earlyCeiling,
+                                 double earlyAmount,
                                  OtaLadderSolverMode solverMode,
                                  SettledLaneMeta& meta) noexcept
     {
         if (!cascade.parameterHistoryPrimed_ || cascade.inputHistoryCount_ != 2)
             return false;
-        if (!cascade.StateWithinBounds(kStateRecoveryLimit))
-            return false;
 
         const double currentOmega = ClampOmegaStep(omegaStep);
         const double currentFeedback = math::Clamp(math::IsFinite(feedback) ? feedback : 0.0, 0.0, kMaximumFeedback);
         const double currentHeadroom = math::Max(math::IsFinite(headroom) ? headroom : 0.0, 1.0e-5);
+        if (!cascade.StateWithinBounds(StateRecoveryLimit(currentHeadroom)))
+            return false;
 
         const bool constTrajOm = trajectory != nullptr
             && (trajectory->uniformOmega || AllSameBits(trajectory->omegaStep));
@@ -1068,9 +1085,17 @@ private:
         const bool constTrajHd = trajectory != nullptr
             && (trajectory->uniformHeadroom || AllSameBits(trajectory->headroom));
 
-        const bool allowExtraMersonSubsteps = (earlyCeiling - 1.0) > 0.1;
+        const bool allowEarlySubsteps = earlyAmount > kExtraSubstepEarlyThreshold;
+        bool mayNeedUnclampedSubsteps = false;
+        double largestScale = 0.0;
+        if (!cascade.clampStageOmega)
+        {
+            for (float s : cascade.gScale)
+                largestScale = math::Max(largestScale, SafeStageScale(s));
+            mayNeedUnclampedSubsteps = (kMaximumOmegaStep * largestScale) > kUnclampedExtraSubstepPoleLimit;
+        }
         Tableau plannedTableau = Tableau::MersonHalf;
-        if (solverMode != OtaLadderSolverMode::MersonHalfSteps || allowExtraMersonSubsteps)
+        if (solverMode != OtaLadderSolverMode::MersonHalfSteps || allowEarlySubsteps || mayNeedUnclampedSubsteps)
         {
             double planOmega = math::Max(cascade.previousOmegaStep_, currentOmega);
             double planFeedback = math::Max(cascade.previousFeedback_, currentFeedback);
@@ -1092,14 +1117,16 @@ private:
                             math::IsFinite(trajectory->feedback[p]) ? trajectory->feedback[p] : 0.0,
                             0.0, kMaximumFeedback));
             }
-            double largestScale = 0.0;
-            for (float s : cascade.gScale)
-                largestScale = math::Max(largestScale, SafeStageScale(s));
+            if (cascade.clampStageOmega)
+                for (float s : cascade.gScale)
+                    largestScale = math::Max(largestScale, SafeStageScale(s));
             const double scaledPoleStep = cascade.clampStageOmega
                 ? math::Min(planOmega * largestScale, kMaximumOmegaStep)
                 : (planOmega * largestScale);
-            const double effectivePoleStep = scaledPoleStep * earlyCeiling;
+            const double effectivePoleStep = scaledPoleStep * (1.0 + earlyAmount);
             plannedTableau = PlanTableau(solverMode, effectivePoleStep, planFeedback);
+            const bool allowExtraMersonSubsteps = allowEarlySubsteps
+                || (!cascade.clampStageOmega && scaledPoleStep > kUnclampedExtraSubstepPoleLimit);
             if (plannedTableau == Tableau::MersonHalf
                 && allowExtraMersonSubsteps
                 && PlanMersonSubsteps(effectivePoleStep, planFeedback, true) > kIntegrationSubsteps)
@@ -1219,9 +1246,10 @@ private:
         cascade.previousHeadroom_ = meta.headroom;
         cascade.lastTableau_ = meta.tableau;
 
-        if (!cascade.StateWithinBounds(kStateRecoveryLimit))
+        const double recoveryLimit = StateRecoveryLimit(meta.headroom);
+        if (!cascade.StateWithinBounds(recoveryLimit))
         {
-            const double safeHist = (math::Abs(meta.input) <= kStateRecoveryLimit) ? meta.input : 0.0;
+            const double safeHist = (math::Abs(meta.input) <= recoveryLimit) ? meta.input : 0.0;
             cascade.state.fill(0.0);
             cascade.inputHistory_.fill(safeHist);
             cascade.inputHistoryCount_ = 2;
@@ -2323,7 +2351,7 @@ private:
     }
 
     static bool QuadSharesProportionalLoopRatio(const std::array<OtaCascade*, 4>& cascades,
-                                                float& resRatioOut, float& invResRatioOut) noexcept
+                                                float& resRatioOut) noexcept
     {
         const OtaCascade* c0 = cascades[0];
         const double fixed0 = c0->fixedLoopHeadroom;
@@ -2339,11 +2367,11 @@ private:
                     || cascades[lane]->nominalStageHeadroom != nom0)
                     return false;
             }
-            const float fixedF = static_cast<float>(fixed0);
-            resRatioOut = fixedF / nom0;
-            invResRatioOut = nom0 / fixedF;
-            return math::IsFinite(resRatioOut) && math::IsFinite(invResRatioOut)
-                && resRatioOut > 0.0f && invResRatioOut > 0.0f;
+            const double ratioD = fixed0 / static_cast<double>(nom0);
+            if (!math::IsFinite(ratioD) || ratioD < 1.0e-30 || ratioD > 1.0e30)
+                return false;
+            resRatioOut = static_cast<float>(ratioD);
+            return math::IsFinite(resRatioOut) && resRatioOut > 0.0f;
         }
         return false;
     }
@@ -2421,8 +2449,7 @@ private:
         const bool allClampStage = cascades[0]->clampStageOmega && cascades[1]->clampStageOmega
             && cascades[2]->clampStageOmega && cascades[3]->clampStageOmega;
         float resRatioF = 1.0f;
-        float invResRatioF = 1.0f;
-        const bool allFollowRatio = QuadSharesProportionalLoopRatio(cascades, resRatioF, invResRatioF);
+        const bool allFollowRatio = QuadSharesProportionalLoopRatio(cascades, resRatioF);
 
         const bool allConst = metas[0].constantControls && metas[1].constantControls
             && metas[2].constantControls && metas[3].constantControls;
@@ -2472,12 +2499,13 @@ private:
             anyFb = false;
             return Quad::Of(laneFb(0), laneFb(1), laneFb(2), laneFb(3));
         };
-        const auto computeLoopTerms = [&](Quad fbQuad, Quad runH, Quad curInvH,
+        const auto computeLoopTerms = [&](Quad fbQuad, Quad runH,
                                           Quad& invLoopHOut, Quad& fbGainOut) noexcept {
             if (allFollowRatio)
             {
-                invLoopHOut = curInvH * Quad::Splat(invResRatioF);
-                fbGainOut = fbQuad * (runH * Quad::Splat(resRatioF));
+                const Quad lhQuad = math::Max(runH * Quad::Splat(resRatioF), Quad::Splat(1.0e-5f));
+                invLoopHOut = Quad::Splat(1.0f) / lhQuad;
+                fbGainOut = fbQuad * lhQuad;
             }
             else
             {
@@ -2507,7 +2535,6 @@ private:
                                static_cast<float>(h[2]), static_cast<float>(h[3]));
             invHOut = Quad::Splat(1.0f) / runHOut;
             invLoopHOut = !anyFb ? Quad::Splat(0.0f)
-                : allFollowRatio ? (invHOut * Quad::Splat(invResRatioF))
                 : Quad::Of(static_cast<float>(1.0 / lh[0]), static_cast<float>(1.0 / lh[1]),
                            static_cast<float>(1.0 / lh[2]), static_cast<float>(1.0 / lh[3]));
             fbGainOut = !anyFb ? Quad::Splat(0.0f)
@@ -2533,7 +2560,7 @@ private:
                 cInvH = Quad::Splat(1.0f) / cRunH;
             }
             if (allConstHeadroom && allConstFeedback && cHasFb)
-                computeLoopTerms(cFb, cRunH, cInvH, cInvLoopH, cFbGain);
+                computeLoopTerms(cFb, cRunH, cInvLoopH, cFbGain);
 
             for (std::size_t slot = 0; slot < nodeIndices.size(); ++slot)
             {
@@ -2554,7 +2581,7 @@ private:
                     }
                     else
                     {
-                        computeLoopTerms(fbQuad, runH, curInvH, invLoopHArr[slot], fbGainArr[slot]);
+                        computeLoopTerms(fbQuad, runH, invLoopHArr[slot], fbGainArr[slot]);
                     }
                 }
                 stageGainArr[slot] = MakeQuadStageGain(cascades, omQuad, runH, stageScale, anyClampStage, allClampStage);
@@ -2594,7 +2621,7 @@ private:
                 const Quad cInvH = Quad::Splat(1.0f) / cRunH;
                 Quad cInvLoopH {}, cFbGain {};
                 if (cHasFb)
-                    computeLoopTerms(cFb, cRunH, cInvH, cInvLoopH, cFbGain);
+                    computeLoopTerms(cFb, cRunH, cInvLoopH, cFbGain);
 
                 if (!anyClampStage)
                 {
@@ -2710,7 +2737,7 @@ private:
                 const Quad cInvH = Quad::Splat(1.0f) / cRunH;
                 Quad cInvLoopH {}, cFbGain {};
                 if (cHasFb)
-                    computeLoopTerms(cFb, cRunH, cInvH, cInvLoopH, cFbGain);
+                    computeLoopTerms(cFb, cRunH, cInvLoopH, cFbGain);
 
                 if (!anyClampStage)
                 {
@@ -2853,8 +2880,7 @@ private:
         const bool allClampStage = cascades[0]->clampStageOmega && cascades[1]->clampStageOmega
             && cascades[2]->clampStageOmega && cascades[3]->clampStageOmega;
         float resRatioF = 1.0f;
-        float invResRatioF = 1.0f;
-        const bool allFollowRatio = QuadSharesProportionalLoopRatio(cascades, resRatioF, invResRatioF);
+        const bool allFollowRatio = QuadSharesProportionalLoopRatio(cascades, resRatioF);
 
         const bool allConst = metas[0].constantControls && metas[1].constantControls
             && metas[2].constantControls && metas[3].constantControls;
@@ -2874,7 +2900,6 @@ private:
                                        static_cast<float>(h[2]), static_cast<float>(h[3]));
             const Quad invH = Quad::Splat(1.0f) / runH;
             const Quad invLoopH = !hasFb ? Quad::Splat(0.0f)
-                : allFollowRatio ? (invH * Quad::Splat(invResRatioF))
                 : Quad::Of(static_cast<float>(1.0 / lh[0]), static_cast<float>(1.0 / lh[1]),
                            static_cast<float>(1.0 / lh[2]), static_cast<float>(1.0 / lh[3]));
             const Quad fbGain = !hasFb ? Quad::Splat(0.0f)
@@ -2960,12 +2985,13 @@ private:
                 anyFb = false;
                 return Quad::Of(laneFb(0), laneFb(1), laneFb(2), laneFb(3));
             };
-            const auto computeLoopTerms = [&](Quad fbQuad, Quad runH, Quad curInvH,
+            const auto computeLoopTerms = [&](Quad fbQuad, Quad runH,
                                               Quad& invLoopHOut, Quad& fbGainOut) noexcept {
                 if (allFollowRatio)
                 {
-                    invLoopHOut = curInvH * Quad::Splat(invResRatioF);
-                    fbGainOut = fbQuad * (runH * Quad::Splat(resRatioF));
+                    const Quad lhQuad = math::Max(runH * Quad::Splat(resRatioF), Quad::Splat(1.0e-5f));
+                    invLoopHOut = Quad::Splat(1.0f) / lhQuad;
+                    fbGainOut = fbQuad * lhQuad;
                 }
                 else
                 {
@@ -2991,7 +3017,7 @@ private:
                 cInvH = Quad::Splat(1.0f) / cRunH;
             }
             if (allConstHeadroom && allConstFeedback && cHasFb)
-                computeLoopTerms(cFb, cRunH, cInvH, cInvLoopH, cFbGain);
+                computeLoopTerms(cFb, cRunH, cInvLoopH, cFbGain);
 
             if (allConstHeadroom && allConstFeedback)
             {
@@ -3095,7 +3121,7 @@ private:
                         }
                         else
                         {
-                            computeLoopTerms(fbQuad, runH, curInvH, invLoopH[pt], fbGain[pt]);
+                            computeLoopTerms(fbQuad, runH, invLoopH[pt], fbGain[pt]);
                         }
                     }
                     stageGain[pt] = MakeQuadStageGain(cascades, omQuad, runH, stageScale, anyClampStage, allClampStage);
@@ -3168,9 +3194,10 @@ private:
         }
 
         // Recover hostile / non-finite standalone state once per sample.
-        if (!StateWithinBounds(kStateRecoveryLimit))
+        const double recoveryLimit = StateRecoveryLimit(currentHeadroom);
+        if (!StateWithinBounds(recoveryLimit))
         {
-            const double safeHist = (math::Abs(currentInput) <= kStateRecoveryLimit) ? currentInput : 0.0;
+            const double safeHist = (math::Abs(currentInput) <= recoveryLimit) ? currentInput : 0.0;
             state.fill(0.0);
             inputHistory_.fill(safeHist);
             inputHistoryCount_ = 2;
@@ -3213,10 +3240,18 @@ private:
                                                 0.0, kMaximumFeedback);
         }
 
-        const bool allowExtraMersonSubsteps = earlyAmount > 0.1;
+        const bool allowEarlySubsteps = earlyAmount > kExtraSubstepEarlyThreshold;
+        bool mayNeedUnclampedSubsteps = false;
+        double largestScale = 0.0;
+        if (!clampStageOmega)
+        {
+            for (float s : gScale)
+                largestScale = math::Max(largestScale, SafeStageScale(s));
+            mayNeedUnclampedSubsteps = (kMaximumOmegaStep * largestScale) > kUnclampedExtraSubstepPoleLimit;
+        }
         Tableau plannedTableau = Tableau::MersonHalf;
         int mersonSubsteps = kIntegrationSubsteps;
-        if (solverMode != OtaLadderSolverMode::MersonHalfSteps || allowExtraMersonSubsteps)
+        if (solverMode != OtaLadderSolverMode::MersonHalfSteps || allowEarlySubsteps || mayNeedUnclampedSubsteps)
         {
             double planOmega = math::Max(previousOmegaStep_, currentOmega);
             double planFeedback = math::Max(previousFeedback_, currentFeedback);
@@ -3234,15 +3269,16 @@ private:
                     for (std::size_t p = 0; p < kPointCount; ++p)
                         planFeedback = math::Max(planFeedback, feedbackAt[p]);
             }
-            double largestScale = 0.0;
-            for (float s : gScale)
-                largestScale = math::Max(largestScale, SafeStageScale(s));
-            const double earlyCeiling = applyEarlyEffect ? (1.0 + earlyAmount) : 1.0;
+            if (clampStageOmega)
+                for (float s : gScale)
+                    largestScale = math::Max(largestScale, SafeStageScale(s));
             const double scaledPoleStep = clampStageOmega
                 ? math::Min(planOmega * largestScale, kMaximumOmegaStep)
                 : (planOmega * largestScale);
-            const double effectivePoleStep = scaledPoleStep * earlyCeiling;
+            const double effectivePoleStep = scaledPoleStep * (1.0 + earlyAmount);
             plannedTableau = PlanTableau(solverMode, effectivePoleStep, planFeedback);
+            const bool allowExtraMersonSubsteps = allowEarlySubsteps
+                || (!clampStageOmega && scaledPoleStep > kUnclampedExtraSubstepPoleLimit);
             if (plannedTableau == Tableau::MersonHalf && allowExtraMersonSubsteps)
                 mersonSubsteps = PlanMersonSubsteps(effectivePoleStep, planFeedback, true);
         }
@@ -3566,11 +3602,15 @@ private:
                 for (std::size_t s = 0; s < 4; ++s)
                 {
                     const double stageOm = clampStageOmega ? ClampOmegaStep(om * safeScale[s]) : (om * safeScale[s]);
-                    const double normV = value[s] * invH;
-                    const double earlyTanh = cubicEarly
-                        ? CubicEarlyTanh(normV)
-                        : (tanhMode == OtaLadderTanhMode::Fast ? math::TanhFast(normV) : math::Tanh(normV));
-                    const double early = 1.0 + earlyAmount * earlyTanh;
+                    double early = 1.0;
+                    if (applyEarlyEffect)
+                    {
+                        const double normV = value[s] * invH;
+                        const double earlyTanh = cubicEarly
+                            ? CubicEarlyTanh(normV)
+                            : (tanhMode == OtaLadderTanhMode::Fast ? math::TanhFast(normV) : math::Tanh(normV));
+                        early = 1.0 + earlyAmount * earlyTanh;
+                    }
                     const double arg = (previous - value[s] + off[s]) * invH;
                     const double stageTanh = (tanhMode == OtaLadderTanhMode::Fast)
                         ? math::TanhFast(arg) : math::Tanh(arg);
@@ -3634,9 +3674,9 @@ private:
         previousFeedback_ = currentFeedback;
         previousHeadroom_ = currentHeadroom;
 
-        if (!StateWithinBounds(kStateRecoveryLimit))
+        if (!StateWithinBounds(recoveryLimit))
         {
-            const double safeHist = (math::Abs(currentInput) <= kStateRecoveryLimit) ? currentInput : 0.0;
+            const double safeHist = (math::Abs(currentInput) <= recoveryLimit) ? currentInput : 0.0;
             state.fill(0.0);
             inputHistory_.fill(safeHist);
             inputHistoryCount_ = 2;
@@ -3704,8 +3744,8 @@ private:
     }
 };
 
-static_assert(sizeof(OtaCascade) <= 504 && alignof(OtaCascade) <= 8,
-              "OtaCascade must remain <= 504 B and 8-byte aligned for Rack compatibility");
+static_assert(sizeof(OtaCascade) == 504 && alignof(OtaCascade) == 8,
+              "OtaCascade must remain 504 B and 8-byte aligned for Rack compatibility");
 
 } // namespace protocodus::dsp::filters
 

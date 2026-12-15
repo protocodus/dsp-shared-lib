@@ -7959,8 +7959,8 @@ int main()
             //     bothConstHeadroom && bothConstFeedback fast paths, gScale + double/proportional headroom
             //     parity, and 64.0 recovery bound + extreme/NaN/Inf safety.
             {
-                static_assert(sizeof(Cascade) <= 504 && alignof(Cascade) <= 8,
-                              "OtaCascade v0.98.4 must remain <= 504 B and <= 8 B aligned");
+                static_assert(sizeof(Cascade) == 504 && alignof(Cascade) == 8,
+                              "OtaCascade v0.98.4 must be 504 B and 8 B aligned");
 
                 // 13a. Const getters, seeders, ReconstructInput, ClampOmegaStep, and warm-start resume parity.
                 {
@@ -8013,6 +8013,13 @@ int main()
                                                      { -dInf, 0.0, 0.0, 0.0 },
                                                      { 0.0, 0.0, 0.0, 0.0 } } }, 5);
                     CHECK(!seeded.StageNoiseActive() && seeded.StageNoiseHistoryCount() == 3);
+                    // Non-zero SeedStageNoiseHistory immediately refreshes StageNoiseAt().
+                    seeded.SeedStageNoiseHistory({ { { 0.002, 0.001, 0.0, 0.0 },
+                                                     { -0.002, -0.001, 0.0, 0.0 },
+                                                     { 0.003, 0.002, 0.0, 0.0 },
+                                                     { -0.003, -0.002, 0.0, 0.0 } } }, 3);
+                    CHECK(seeded.StageNoiseActive());
+                    CHECK(seeded.StageNoiseAt()[6][0] == 0.002 && seeded.StageNoiseAt()[0][0] == 0.001);
                 }
 
                 // 13b. Zero-noise early-out, drain-back-to-false, and Double2 PrepareStageNoise accuracy.
@@ -8260,11 +8267,19 @@ int main()
                     CHECK(std::isfinite(mo0) && std::isfinite(mo1));
                 }
 
-                // 13e. Fixed 64.0 recovery bound (recovers poisoned 128.0 even at headroom = 6.366) + 1.7e308 pair safety.
+                // 13e. Headroom-scaled recovery bound min(64 * max(1, headroom), 1e100):
+                //      sustained > 64 V audio at H > 1 never spuriously resets, while poisoned/extreme
+                //      states and 1.7e308 / NaN / Inf still recover cleanly.
                 {
+                    CHECK(Cascade::StateRecoveryLimit(1.0) == 64.0);
+                    CHECK(Cascade::StateRecoveryLimit(0.25) == 64.0);
+                    CHECK(Cascade::StateRecoveryLimit(6.366286) == 64.0 * 6.366286);
+                    CHECK(Cascade::StateRecoveryLimit(1.0e308) == 1.0e100);
+                    CHECK(Cascade::StateRecoveryLimit(dNan) == 64.0);
+
                     for (TanhMode mode : { TanhMode::Fast, TanhMode::Exact })
                     {
-                        for (double bad : { 128.0, -128.0, dNan, dInf, -dInf })
+                        for (double bad : { 500.0, -500.0, 1.7e308, dNan, dInf, -dInf })
                         {
                             Cascade rec;
                             rec.Reset();
@@ -8273,6 +8288,58 @@ int main()
                             CHECK(out == 0.0);
                             CHECK(rec.state[0] == 0.0 && rec.state[1] == 0.0 && rec.state[2] == 0.0 && rec.state[3] == 0.0);
                         }
+                        for (double bad : { 128.0, -128.0, dNan, dInf, -dInf })
+                        {
+                            Cascade rec;
+                            rec.Reset();
+                            rec.state = { bad, 0.0, 0.0, 0.0 };
+                            const double out = rec.Process(0.0, 1.0, 0.0, 1.0, nullptr, mode, Solver::MersonHalfSteps);
+                            CHECK(out == 0.0);
+                            CHECK(rec.state[0] == 0.0 && rec.state[1] == 0.0 && rec.state[2] == 0.0 && rec.state[3] == 0.0);
+                        }
+                    }
+
+                    // Sustained 70 V DC @ H = 6.366286: zero spurious resets, settles near 70 V.
+                    {
+                        Cascade dc, p0, p1;
+                        int zeros = 0;
+                        double lastDc = 0.0;
+                        for (int n = 0; n < 2000; ++n)
+                        {
+                            const double y = dc.Process(70.0, 0.5, 0.0, 6.366286);
+                            double o0 = 0.0, o1 = 0.0;
+                            Cascade::ProcessSettledPair(p0, 70.0, 0.5, 0.0, 6.366286,
+                                                        p1, -70.0, 0.5, 0.0, 6.366286, o0, o1);
+                            CHECK(std::isfinite(y) && std::isfinite(o0) && std::isfinite(o1));
+                            if (n >= 10 && (y == 0.0 || o0 == 0.0 || o1 == 0.0))
+                                ++zeros;
+                            lastDc = y;
+                        }
+                        CHECK(zeros == 0);
+                        CHECK(std::fabs(lastDc - 70.0) < 0.1);
+                    }
+
+                    // Sustained 100 V sine @ H = 6.366286 and 300 V sine @ H = 100.0: zero spurious resets.
+                    for (const auto& cfg : { std::pair<double, double>{ 100.0, 6.366286 },
+                                             std::pair<double, double>{ 300.0, 100.0 } })
+                    {
+                        Cascade s, p0, p1;
+                        int zeros = 0;
+                        double maxAbs = 0.0;
+                        for (int n = 0; n < 2000; ++n)
+                        {
+                            const double x = cfg.first * std::sin(0.05 * static_cast<double>(n + 1));
+                            const double y = s.Process(x, 0.5, 0.0, cfg.second);
+                            double o0 = 0.0, o1 = 0.0;
+                            Cascade::ProcessSettledPair(p0, x, 0.5, 0.0, cfg.second,
+                                                        p1, -x, 0.5, 0.0, cfg.second, o0, o1);
+                            CHECK(std::isfinite(y) && std::isfinite(o0) && std::isfinite(o1));
+                            if (n >= 4 && (y == 0.0 || o0 == 0.0 || o1 == 0.0))
+                                ++zeros;
+                            maxAbs = std::max(maxAbs, std::fabs(y));
+                        }
+                        CHECK(zeros == 0);
+                        CHECK(maxAbs > 0.5 * cfg.first);
                     }
 
                     // Settled pair with extreme 1.7e308 / NaN / Inf inputs stays finite and recovers cleanly.
@@ -8295,6 +8362,167 @@ int main()
                                                     ep1, -0.25, 0.5, 2.0, 6.366286, eo0, eo1);
                         CHECK(std::isfinite(eo0) && std::isfinite(eo1));
                     }
+                }
+
+                // 13f. B2 & N4: Quad proportional loop headroom floor/overflow safety (fixed=1e-35 & 1e-10 @ H=1e-5)
+                //      and LoopHeadroomFor +Inf overflow guard (no Inf * tanh(0) = NaN).
+                {
+                    for (double fixedVal : { 1.0e-35, 1.0e-10 })
+                    {
+                        for (double baseOm : { 0.25, 2.0 }) // RK4 and MersonHalf
+                        {
+                            std::array<Cascade, 4> qRef {}, qSimd {};
+                            std::array<Cascade*, 4> ptrs { &qSimd[0], &qSimd[1], &qSimd[2], &qSimd[3] };
+                            for (std::size_t l = 0; l < 4; ++l)
+                            {
+                                qRef[l].fixedLoopHeadroom = qSimd[l].fixedLoopHeadroom = fixedVal;
+                                qRef[l].nominalStageHeadroom = qSimd[l].nominalStageHeadroom = 1.0f;
+                                qRef[l].loopHeadroomFollowsStage = qSimd[l].loopHeadroomFollowsStage = true;
+                                qRef[l].state = qSimd[l].state = { 0.5, 0.0, 0.0, 0.0 };
+                            }
+                            const std::array<double, 4> hd { 1.0e-5, 1.0e-5, 1.0e-5, 1.0e-5 };
+                            const std::array<double, 4> fb { 2.0, 2.0, 2.0, 2.0 };
+                            const std::array<double, 4> in { 0.5, 0.5, 0.5, 0.5 };
+                            for (int n = 0; n < 4; ++n)
+                            {
+                                for (std::size_t l = 0; l < 4; ++l)
+                                {
+                                    (void)qRef[l].Process(in[l], baseOm, fb[l], hd[l]);
+                                    (void)qSimd[l].Process(in[l], baseOm, fb[l], hd[l]);
+                                }
+                            }
+                            // Both constant-control and sweeping-omega/headroom steps must match scalar reference (no NaN wipe).
+                            for (int n = 0; n < 16; ++n)
+                            {
+                                const double omNow = (n < 8) ? baseOm : (baseOm * (1.0 + 0.005 * (n - 7)));
+                                const double hdNow = (n < 12) ? 1.0e-5 : (1.0e-5 * (1.0 + 0.05 * (n - 11)));
+                                const std::array<double, 4> omA { omNow, omNow, omNow, omNow };
+                                const std::array<double, 4> hdA { hdNow, hdNow, hdNow, hdNow };
+                                std::array<double, 4> out {};
+                                CHECK(Cascade::TryProcessSettledQuad(ptrs, in, omA, fb, hdA, out));
+                                for (std::size_t l = 0; l < 4; ++l)
+                                {
+                                    const double r = qRef[l].Process(in[l], omA[l], fb[l], hdA[l]);
+                                    CHECK(std::isfinite(out[l]) && std::isfinite(r));
+                                    CHECK(std::fabs(out[l] - r) < 1.0e-4);
+                                    CHECK(std::fabs(qSimd[l].state[0] - qRef[l].state[0]) < 1.0e-4);
+                                }
+                            }
+                            CHECK(std::fabs(qSimd[0].state[0] - 0.5) < 1.0e-2);
+                        }
+                    }
+
+                    // N4: LoopHeadroomFor overflow guard prevents +Inf -> Inf * tanh(0) = NaN.
+                    Cascade ov;
+                    ov.loopHeadroomRatio = 1.0e300;
+                    CHECK(std::isfinite(ov.LoopHeadroomFor(1.0e20)));
+                    CHECK(ov.LoopHeadroomFor(1.0e20) == Cascade::kMaxLoopHeadroom);
+                    ov.fixedLoopHeadroom = 1.0e300;
+                    ov.nominalStageHeadroom = 1.0e-20f;
+                    ov.loopHeadroomFollowsStage = true;
+                    CHECK(std::isfinite(ov.LoopHeadroomFor(1.0)));
+                    CHECK(ov.LoopHeadroomFor(1.0) == Cascade::kMaxLoopHeadroom);
+
+                    Cascade ovRun;
+                    ovRun.loopHeadroomRatio = 1.0e300;
+                    for (int n = 0; n < 32; ++n)
+                    {
+                        const double y = ovRun.Process(0.5, 0.5, 4.0, 1.0e20);
+                        CHECK(std::isfinite(y));
+                    }
+                    CHECK(ovRun.Output() > 1.0e-3);
+                }
+
+                // 13g. N1 & N2: clampStageOmega=false with gScale >= 1.5 escalates Merson substeps safely,
+                //      while kExtraSubstepEarlyThreshold (0.125) has zero float/double boundary mismatch.
+                {
+                    // N1: clampStageOmega=false, gScale=1.5, omega=0.9*pi, fb=4.0 stays close to 32x sub-stepped ref.
+                    Cascade dut, ref;
+                    dut.clampStageOmega = ref.clampStageOmega = false;
+                    dut.gScale = ref.gScale = { 1.5f, 1.5f, 1.5f, 1.5f };
+                    double maxStepErr = 0.0;
+                    for (int n = 0; n < 96; ++n)
+                    {
+                        const double x = 0.05;
+                        const double yDut = dut.Process(x, Cascade::kMaximumOmegaStep, 4.0, 1.0, nullptr,
+                                                        TanhMode::Exact, Solver::Rk4Single);
+                        double yRef = 0.0;
+                        for (int sub = 0; sub < 32; ++sub)
+                        {
+                            yRef = ref.Process(x, Cascade::kMaximumOmegaStep / 32.0, 4.0, 1.0, nullptr,
+                                               TanhMode::Exact, Solver::MersonHalfSteps);
+                        }
+                        CHECK(std::isfinite(yDut) && std::isfinite(yRef));
+                        if (n >= 4)
+                            maxStepErr = std::max(maxStepErr, std::fabs(yDut - yRef));
+                    }
+                    CHECK(maxStepErr < 0.01);
+
+                    // Settled pair declines 2-step SIMD for gScale=1.5 @ omega=0.9*pi, fb=4.0 and ProcessSettledPair
+                    // matches scalar multi-substep Process bit-for-bit.
+                    Cascade sp0, sp1, sc0, sc1;
+                    for (Cascade* c : { &sp0, &sp1, &sc0, &sc1 })
+                    {
+                        c->clampStageOmega = false;
+                        c->gScale = { 1.5f, 1.5f, 1.5f, 1.5f };
+                        for (int n = 0; n < 3; ++n)
+                            (void)c->Process(0.05, Cascade::kMaximumOmegaStep, 4.0, 1.0);
+                    }
+                    double po0 = 0.0, po1 = 0.0;
+                    CHECK(!Cascade::TryProcessSettledMersonPair(
+                        sp0, 0.05, Cascade::kMaximumOmegaStep, 4.0, 1.0,
+                        sp1, -0.05, Cascade::kMaximumOmegaStep, 4.0, 1.0, po0, po1));
+                    Cascade::ProcessSettledPair(
+                        sp0, 0.05, Cascade::kMaximumOmegaStep, 4.0, 1.0,
+                        sp1, -0.05, Cascade::kMaximumOmegaStep, 4.0, 1.0, po0, po1);
+                    const double so0 = sc0.Process(0.05, Cascade::kMaximumOmegaStep, 4.0, 1.0);
+                    const double so1 = sc1.Process(-0.05, Cascade::kMaximumOmegaStep, 4.0, 1.0);
+                    CHECK(math::BitsOf(po0) == math::BitsOf(so0));
+                    CHECK(math::BitsOf(po1) == math::BitsOf(so1));
+
+                    // N2: Boundary consistency at kExtraSubstepEarlyThreshold (0.125 exact in float & double).
+                    static_assert(static_cast<double>(static_cast<float>(Cascade::kExtraSubstepEarlyThreshold))
+                                  == Cascade::kExtraSubstepEarlyThreshold,
+                                  "kExtraSubstepEarlyThreshold must be exact in float and double");
+                    Cascade b0, b1, br0, br1;
+                    for (Cascade* c : { &b0, &b1, &br0, &br1 })
+                    {
+                        c->earlyEffectAmount = static_cast<float>(Cascade::kExtraSubstepEarlyThreshold);
+                        for (int n = 0; n < 3; ++n)
+                            (void)c->Process(0.1 * (n + 1), Cascade::kMaximumOmegaStep, 4.5, 1.0);
+                    }
+                    double bo0 = 0.0, bo1 = 0.0;
+                    CHECK(Cascade::TryProcessSettledMersonPair(
+                        b0, 0.25, Cascade::kMaximumOmegaStep, 4.5, 1.0,
+                        b1, -0.25, Cascade::kMaximumOmegaStep, 4.5, 1.0, bo0, bo1));
+                    const double bro0 = br0.Process(0.25, Cascade::kMaximumOmegaStep, 4.5, 1.0,
+                                                    nullptr, TanhMode::Fast, Solver::Rk4Single,
+                                                    Cascade::kExtraSubstepEarlyThreshold, false);
+                    const double bro1 = br1.Process(-0.25, Cascade::kMaximumOmegaStep, 4.5, 1.0,
+                                                    nullptr, TanhMode::Fast, Solver::Rk4Single,
+                                                    Cascade::kExtraSubstepEarlyThreshold, false);
+                    CHECK(math::BitsOf(bo0) == math::BitsOf(bro0));
+                    CHECK(math::BitsOf(bo1) == math::BitsOf(bro1));
+
+                    // Above threshold (0.15 > 0.125): declines 2-step SIMD & falls back cleanly to multi-substep scalar.
+                    Cascade a0, a1, ar0, ar1;
+                    for (Cascade* c : { &a0, &a1, &ar0, &ar1 })
+                    {
+                        c->earlyEffectAmount = 0.15f;
+                        for (int n = 0; n < 3; ++n)
+                            (void)c->Process(0.1 * (n + 1), Cascade::kMaximumOmegaStep, 4.5, 1.0);
+                    }
+                    double ao0 = 0.0, ao1 = 0.0;
+                    CHECK(!Cascade::TryProcessSettledMersonPair(
+                        a0, 0.25, Cascade::kMaximumOmegaStep, 4.5, 1.0,
+                        a1, -0.25, Cascade::kMaximumOmegaStep, 4.5, 1.0, ao0, ao1));
+                    Cascade::ProcessSettledPair(
+                        a0, 0.25, Cascade::kMaximumOmegaStep, 4.5, 1.0,
+                        a1, -0.25, Cascade::kMaximumOmegaStep, 4.5, 1.0, ao0, ao1);
+                    const double aro0 = ar0.Process(0.25, Cascade::kMaximumOmegaStep, 4.5, 1.0);
+                    const double aro1 = ar1.Process(-0.25, Cascade::kMaximumOmegaStep, 4.5, 1.0);
+                    CHECK(math::BitsOf(ao0) == math::BitsOf(aro0));
+                    CHECK(math::BitsOf(ao1) == math::BitsOf(aro1));
                 }
             }
         }
