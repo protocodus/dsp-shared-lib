@@ -5974,6 +5974,82 @@ int main()
             for (int i = 0; i < 8; ++i)
                 CHECK(std::isfinite(blk[i][0]) && std::isfinite(blk[i][1]));
         }
+
+        // 7. Pass C: TapeBrake SetTimes-before-Prepare & WowFlutterAndAm O(1) Reset() bit-exactness.
+        {
+            auto preBrake = std::make_unique<TapeBrake>();
+            auto postBrake = std::make_unique<TapeBrake>();
+            preBrake->SetTimes(0.20, 0.12);
+            preBrake->Prepare(96000.0);
+            postBrake->Prepare(96000.0);
+            postBrake->SetTimes(0.20, 0.12);
+
+            preBrake->SetRunning(false);
+            postBrake->SetRunning(false);
+            constexpr int kChunk = 256;
+            std::array<Double2, kChunk> bufPre {}, bufPost {};
+            bool sawStopped = false;
+            for (int block = 0; block < 120; ++block)
+            {
+                if (block == 90)
+                {
+                    preBrake->SetRunning(true);
+                    postBrake->SetRunning(true);
+                }
+                for (int i = 0; i < kChunk; ++i)
+                {
+                    const double t = static_cast<double>(block * kChunk + i) / 96000.0;
+                    const Double2 s = Double2::Of(0.5 * std::sin(2.0 * kPi * 440.0 * t),
+                                                  -0.4 * std::cos(2.0 * kPi * 660.0 * t));
+                    bufPre[static_cast<std::size_t>(i)] = s;
+                    bufPost[static_cast<std::size_t>(i)] = s;
+                }
+                preBrake->Process(bufPre.data(), kChunk);
+                postBrake->Process(bufPost.data(), kChunk);
+                CHECK(preBrake->Mode() == postBrake->Mode());
+                CHECK(preBrake->Speed() == postBrake->Speed());
+                if (preBrake->Mode() == TapeBrake::State::Stopped)
+                    sawStopped = true;
+                for (int i = 0; i < kChunk; ++i)
+                {
+                    CHECK(bufPre[static_cast<std::size_t>(i)][0] == bufPost[static_cast<std::size_t>(i)][0]);
+                    CHECK(bufPre[static_cast<std::size_t>(i)][1] == bufPost[static_cast<std::size_t>(i)][1]);
+                }
+            }
+            CHECK(sawStopped);
+
+            // Non-finite / extreme Prepare & SetTimes stay UB-free and finite.
+            preBrake->SetTimes(dNan, -5.0);
+            preBrake->Prepare(dNan);
+            preBrake->Prepare(1.0e9);
+            preBrake->SetRunning(false);
+            bufPre.fill(Double2::Splat(0.25));
+            preBrake->Process(bufPre.data(), 64);
+            for (int i = 0; i < 64; ++i)
+                CHECK(std::isfinite(bufPre[static_cast<std::size_t>(i)][0])
+                      && std::isfinite(bufPre[static_cast<std::size_t>(i)][1]));
+
+            // WowFlutterAndAm O(1) Reset() bit-exactness vs freshly prepared / Cleared instance.
+            auto wfFresh = std::make_unique<WowFlutterAndAm>();
+            auto wfReused = std::make_unique<WowFlutterAndAm>();
+            wfFresh->Prepare(48000.0, 0.3, 0x123456789abcdef0ull);
+            wfReused->Prepare(48000.0, 0.3, 0x123456789abcdef0ull);
+            // Dirty entire 8192-sample delay buffer.
+            for (std::size_t n = 0; n < WowFlutterAndAm::kMaxDelaySamples + 256u; ++n)
+                (void)wfReused->Process(0.85 * std::sin(0.07 * static_cast<double>(n)), 0.7, 0.5);
+            // Re-prepare oscillators/RNG (which invokes O(1) Reset() without zeroing buffer)
+            // and verify bit-exact match with a freshly cleared instance.
+            wfFresh->Clear();
+            wfFresh->Prepare(48000.0, 0.3, 0x123456789abcdef0ull);
+            wfReused->Prepare(48000.0, 0.3, 0x123456789abcdef0ull);
+            for (int n = 0; n < 512; ++n)
+            {
+                const double x = (n == 0) ? 1.0 : 0.3 * std::cos(0.13 * static_cast<double>(n));
+                const double yf = wfFresh->Process(x, 0.5, 0.3);
+                const double yr = wfReused->Process(x, 0.5, 0.3);
+                CHECK(yf == yr);
+            }
+        }
     }
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Tape");
 }

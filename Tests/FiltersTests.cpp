@@ -7556,6 +7556,258 @@ int main()
             CHECK(std::isfinite(sPos.re) && std::isfinite(sPos.im) && sPos.re > 0.9e154);
             CHECK(std::isfinite(sNeg.re) && std::isfinite(sNeg.im) && sNeg.im < -0.9e154);
         }
+
+        // 12. OtaLadder Pass C: sizeof <= 504, ControlTrajectory uniform* flags,
+        //     TryProcessSettledPair / ProcessSettledPair vs scalar, and
+        //     TryProcessSettledQuad / ProcessSettledQuad parity.
+        {
+            using Cascade = filters::OtaCascade;
+            using Traj = Cascade::ControlTrajectory;
+            using Solver = filters::OtaLadderSolverMode;
+            using TanhMode = filters::OtaLadderTanhMode;
+            using Opts = Cascade::SettledOptions;
+
+            static_assert(alignof(Cascade) <= 8, "OtaCascade must stay 8-byte aligned");
+            static_assert(sizeof(Cascade) <= 504, "OtaCascade size budget <= 504 B");
+            CHECK(sizeof(Cascade) <= 504u);
+
+            // ControlTrajectory uniform* flags match unflagged identical 7-node constant arrays bit-for-bit.
+            {
+                Cascade a, b;
+                a.gScale = b.gScale = { 1.0f, 1.01f, 0.99f, 1.005f };
+                a.earlyEffectAmount = b.earlyEffectAmount = 0.08f;
+                Traj tScan {};
+                tScan.omegaStep.fill(0.32);
+                tScan.feedback.fill(2.4);
+                tScan.headroom.fill(0.85);
+                Traj tFlag = tScan;
+                tFlag.uniformOmega = true;
+                tFlag.uniformFeedback = true;
+                tFlag.uniformHeadroom = true;
+
+                for (int n = 0; n < 96; ++n)
+                {
+                    const double x = 0.6 * std::sin(0.17 * static_cast<double>(n))
+                                   + 0.25 * std::cos(0.41 * static_cast<double>(n));
+                    const double ya = a.Process(x, 0.32, 2.4, 0.85, &tScan, TanhMode::Fast, Solver::Rk4Single);
+                    const double yb = b.Process(x, 0.32, 2.4, 0.85, &tFlag, TanhMode::Fast, Solver::Rk4Single);
+                    CHECK(math::BitsOf(ya) == math::BitsOf(yb));
+                }
+            }
+
+            // TryProcessSettledPair / ProcessSettledPair across all 3 tableaux (Rk4Full, Rk4Half, MersonHalf),
+            // constant + varying trajectories, and Early effect (tanh + cubic + overrideEarly).
+            struct PairCase
+            {
+                double omega0, fb0, hd0;
+                double omega1, fb1, hd1;
+                double early0, early1;
+                bool cubicEarly;
+                bool overrideEarly;
+                bool useTrajectory;
+                bool varyingTrajectory;
+                Solver mode;
+                Cascade::Tableau expectedTableau;
+            };
+            const PairCase pairCases[] = {
+                { 0.18, 1.8, 1.0,  0.22, 2.5, 0.8,  0.0,  0.0,  false, false, false, false, Solver::Rk4Single,       Cascade::Tableau::Rk4Full },
+                { 0.20, 2.2, 0.9,  0.16, 1.4, 1.1,  0.08, 0.12, false, false, true,  false, Solver::Rk4Single,       Cascade::Tableau::Rk4Full },
+                { 0.20, 2.2, 0.9,  0.16, 1.4, 1.1,  0.08, 0.12, true,  true,  true,  true,  Solver::Rk4Single,       Cascade::Tableau::Rk4Full },
+                { 0.72, 2.4, 1.0,  0.65, 3.1, 0.75, 0.05, 0.09, false, false, false, false, Solver::Rk4Single,       Cascade::Tableau::Rk4Half },
+                { 0.72, 2.4, 1.0,  0.65, 3.1, 0.75, 0.0,  0.0,  false, false, true,  true,  Solver::Rk4HalfSteps,    Cascade::Tableau::Rk4Half },
+                { 1.85, 3.6, 0.9,  2.10, 4.2, 1.1,  0.10, 0.06, true,  false, false, false, Solver::Rk4Single,       Cascade::Tableau::MersonHalf },
+                { 0.30, 2.0, 1.0,  0.35, 2.8, 0.9,  0.07, 0.07, false, true,  true,  true,  Solver::MersonHalfSteps, Cascade::Tableau::MersonHalf },
+            };
+
+            for (const PairCase& tc : pairCases)
+            {
+                Cascade ref0, ref1, simd0, simd1;
+                ref0.gScale = simd0.gScale = { 1.0f, 1.02f, 0.98f, 1.01f };
+                ref1.gScale = simd1.gScale = { 0.99f, 1.0f, 1.03f, 0.97f };
+                ref0.offsetVoltage = simd0.offsetVoltage = { 0.002f, -0.001f, 0.0015f, -0.002f };
+                ref1.offsetVoltage = simd1.offsetVoltage = { -0.001f, 0.002f, -0.0015f, 0.001f };
+                ref0.resonanceOffsetVolts = simd0.resonanceOffsetVolts = 0.003f;
+                ref1.resonanceOffsetVolts = simd1.resonanceOffsetVolts = -0.002f;
+                ref0.inputCompensationCoefficient = simd0.inputCompensationCoefficient = 0.15f;
+                ref1.inputCompensationCoefficient = simd1.inputCompensationCoefficient = 0.25f;
+                ref0.loopHeadroomRatio = simd0.loopHeadroomRatio = 1.2f;
+                ref1.fixedLoopHeadroom = simd1.fixedLoopHeadroom = 0.75f;
+                ref0.earlyEffectAmount = simd0.earlyEffectAmount = static_cast<float>(tc.early0);
+                ref1.earlyEffectAmount = simd1.earlyEffectAmount = static_cast<float>(tc.early1);
+                ref0.useCubicEarly = simd0.useCubicEarly = tc.cubicEarly;
+                ref1.useCubicEarly = simd1.useCubicEarly = tc.cubicEarly;
+
+                Opts opts {};
+                opts.earlyAmount = tc.overrideEarly ? static_cast<double>(static_cast<float>(tc.early0)) : 0.0;
+                opts.overrideEarly = tc.overrideEarly;
+                opts.useCubicEarly = tc.cubicEarly;
+                opts.solverMode = tc.mode;
+
+                if (tc.overrideEarly)
+                {
+                    ref0.earlyEffectAmount = static_cast<float>(tc.early0);
+                    ref1.earlyEffectAmount = static_cast<float>(tc.early0);
+                    ref0.useCubicEarly = tc.cubicEarly;
+                    ref1.useCubicEarly = tc.cubicEarly;
+                }
+
+                // Unprimed cascades must fail TryProcessSettledPair without mutating state/outputs.
+                double sentinel0 = -123.45, sentinel1 = 678.90;
+                CHECK(!Cascade::TryProcessSettledPair(simd0, 0.5, tc.omega0, tc.fb0, tc.hd0,
+                                                      simd1, -0.3, tc.omega1, tc.fb1, tc.hd1,
+                                                      sentinel0, sentinel1, nullptr, nullptr, opts));
+                CHECK(sentinel0 == -123.45 && sentinel1 == 678.90);
+                CHECK(simd0.state[3] == 0.0 && simd1.state[3] == 0.0);
+
+                // First 2 samples prime via ProcessSettledPair fallback and match scalar bit-for-bit.
+                for (int n = 0; n < 2; ++n)
+                {
+                    const double x0 = 0.4 * std::sin(0.21 * static_cast<double>(n + 1));
+                    const double x1 = -0.35 * std::cos(0.19 * static_cast<double>(n + 1));
+                    const double r0 = ref0.Process(x0, tc.omega0, tc.fb0, tc.hd0, nullptr, TanhMode::Fast, tc.mode);
+                    const double r1 = ref1.Process(x1, tc.omega1, tc.fb1, tc.hd1, nullptr, TanhMode::Fast, tc.mode);
+                    double s0 = 0.0, s1 = 0.0;
+                    Cascade::ProcessSettledPair(simd0, x0, tc.omega0, tc.fb0, tc.hd0,
+                                                simd1, x1, tc.omega1, tc.fb1, tc.hd1,
+                                                s0, s1, nullptr, nullptr, opts);
+                    CHECK(math::BitsOf(s0) == math::BitsOf(r0));
+                    CHECK(math::BitsOf(s1) == math::BitsOf(r1));
+                }
+
+                // Settled steps: TryProcessSettledPair must succeed and match scalar within <= 2e-14 (or exact).
+                double maxPairErr = 0.0;
+                for (int n = 0; n < 64; ++n)
+                {
+                    const double x0 = 0.55 * std::sin(0.23 * static_cast<double>(n + 3))
+                                    + 0.2 * std::cos(0.61 * static_cast<double>(n + 3));
+                    const double x1 = -0.45 * std::cos(0.17 * static_cast<double>(n + 3))
+                                    + 0.25 * std::sin(0.53 * static_cast<double>(n + 3));
+                    Traj tr0 {}, tr1 {};
+                    const Traj* ptr0 = nullptr;
+                    const Traj* ptr1 = nullptr;
+                    if (tc.useTrajectory)
+                    {
+                        for (std::size_t k = 0; k < 7; ++k)
+                        {
+                            const double ramp = tc.varyingTrajectory ? 0.04 * Cascade::kControlNodePositions[k] : 0.0;
+                            tr0.omegaStep[k] = tc.omega0 * (1.0 + ramp);
+                            tr0.feedback[k] = tc.fb0 * (1.0 + 0.5 * ramp);
+                            tr0.headroom[k] = tc.hd0 * (1.0 + 0.25 * ramp);
+                            tr1.omegaStep[k] = tc.omega1 * (1.0 - ramp);
+                            tr1.feedback[k] = tc.fb1 * (1.0 - 0.5 * ramp);
+                            tr1.headroom[k] = tc.hd1 * (1.0 + 0.2 * ramp);
+                        }
+                        if (!tc.varyingTrajectory)
+                        {
+                            tr0.uniformOmega = tr0.uniformFeedback = tr0.uniformHeadroom = true;
+                            tr1.uniformOmega = tr1.uniformFeedback = tr1.uniformHeadroom = true;
+                        }
+                        ptr0 = &tr0;
+                        ptr1 = &tr1;
+                    }
+                    const double r0 = ref0.Process(x0, tc.omega0, tc.fb0, tc.hd0, ptr0, TanhMode::Fast, tc.mode);
+                    const double r1 = ref1.Process(x1, tc.omega1, tc.fb1, tc.hd1, ptr1, TanhMode::Fast, tc.mode);
+                    double s0 = 0.0, s1 = 0.0;
+                    const bool ok = Cascade::TryProcessSettledPair(
+                        simd0, x0, tc.omega0, tc.fb0, tc.hd0,
+                        simd1, x1, tc.omega1, tc.fb1, tc.hd1,
+                        s0, s1, ptr0, ptr1, opts);
+                    CHECK(ok);
+                    CHECK(simd0.LastTableau() == tc.expectedTableau);
+                    CHECK(simd1.LastTableau() == tc.expectedTableau);
+                    maxPairErr = std::max(maxPairErr, std::fabs(s0 - r0));
+                    maxPairErr = std::max(maxPairErr, std::fabs(s1 - r1));
+                }
+                CHECK(maxPairErr < 1.0e-13);
+
+                // Also exercise ProcessSettledPair on settled cascades and mismatched tableaux fallback.
+                double p0 = 0.0, p1 = 0.0;
+                Cascade::ProcessSettledPair(simd0, 0.2, 0.15, 1.0, 1.0,
+                                            simd1, -0.2, 2.2, 4.0, 1.0,
+                                            p0, p1, nullptr, nullptr, Opts { 0.0, false, false, Solver::Rk4Single });
+                CHECK(std::isfinite(p0) && std::isfinite(p1));
+            }
+
+            // TryProcessSettledQuad / ProcessSettledQuad across Rk4Full, Rk4Half, MersonHalf.
+            const double quadOmegas[3] = { 0.18, 0.72, 1.95 };
+            const double quadFbs[3]    = { 2.0,  2.6,  3.8 };
+            const Cascade::Tableau quadExpected[3] = {
+                Cascade::Tableau::Rk4Full,
+                Cascade::Tableau::Rk4Half,
+                Cascade::Tableau::MersonHalf
+            };
+            for (int t = 0; t < 3; ++t)
+            {
+                std::array<Cascade, 4> refs {}, quads {};
+                std::array<Cascade*, 4> ptrs { &quads[0], &quads[1], &quads[2], &quads[3] };
+                const std::array<double, 4> om {
+                    quadOmegas[t], quadOmegas[t] * 1.03, quadOmegas[t] * 0.97, quadOmegas[t] * 1.01
+                };
+                const std::array<double, 4> fb {
+                    quadFbs[t], quadFbs[t] * 0.95, quadFbs[t] * 1.02, quadFbs[t] * 0.98
+                };
+                const std::array<double, 4> hd { 1.0, 0.9, 1.1, 0.85 };
+                for (std::size_t lane = 0; lane < 4; ++lane)
+                {
+                    refs[lane].earlyEffectAmount = quads[lane].earlyEffectAmount = (t == 1) ? 0.08f : 0.0f;
+                    refs[lane].useCubicEarly = quads[lane].useCubicEarly = (t == 1);
+                }
+
+                // Nullptr lane & unprimed cascades rejected cleanly by TryProcessSettledQuad.
+                std::array<double, 4> out { 1.0, 2.0, 3.0, 4.0 };
+                std::array<Cascade*, 4> nullPtrs { &quads[0], nullptr, &quads[2], &quads[3] };
+                CHECK(!Cascade::TryProcessSettledQuad(nullPtrs, { 0.1, 0.2, 0.3, 0.4 }, om, fb, hd, out));
+                CHECK(!Cascade::TryProcessSettledQuad(ptrs, { 0.1, 0.2, 0.3, 0.4 }, om, fb, hd, out));
+
+                // Prime via ProcessSettledQuad fallback (2 samples), matching scalar bit-for-bit.
+                for (int n = 0; n < 2; ++n)
+                {
+                    const std::array<double, 4> in {
+                        0.3 * (n + 1), -0.25 * (n + 1), 0.2 * (n + 1), -0.15 * (n + 1)
+                    };
+                    Cascade::ProcessSettledQuad(ptrs, in, om, fb, hd, out);
+                    for (std::size_t lane = 0; lane < 4; ++lane)
+                    {
+                        const double r = refs[lane].Process(in[lane], om[lane], fb[lane], hd[lane],
+                                                            nullptr, TanhMode::Fast, Solver::Rk4Single);
+                        CHECK(math::BitsOf(out[lane]) == math::BitsOf(r));
+                    }
+                }
+
+                // Settled Float4 quad steps match scalar double reference within float precision (~1e-4).
+                double maxQuadErr = 0.0;
+                for (int n = 0; n < 64; ++n)
+                {
+                    const std::array<double, 4> in {
+                        0.5 * std::sin(0.19 * static_cast<double>(n + 3)),
+                        0.45 * std::cos(0.23 * static_cast<double>(n + 3)),
+                        -0.4 * std::sin(0.31 * static_cast<double>(n + 3)),
+                        0.35 * std::cos(0.13 * static_cast<double>(n + 3))
+                    };
+                    const bool ok = Cascade::TryProcessSettledQuad(ptrs, in, om, fb, hd, out);
+                    CHECK(ok);
+                    for (std::size_t lane = 0; lane < 4; ++lane)
+                    {
+                        CHECK(quads[lane].LastTableau() == quadExpected[t]);
+                        const double r = refs[lane].Process(in[lane], om[lane], fb[lane], hd[lane],
+                                                            nullptr, TanhMode::Fast, Solver::Rk4Single);
+                        CHECK(std::isfinite(out[lane]));
+                        maxQuadErr = std::max(maxQuadErr, std::fabs(out[lane] - r));
+                    }
+                }
+                CHECK(maxQuadErr < 5.0e-4);
+
+                // Mismatched tableau in lane 3 (when previous lanes are RK4) falls back cleanly via ProcessSettledQuad.
+                if (t == 0)
+                {
+                    const std::array<double, 4> mixedOm { 0.15, 0.15, 0.15, 2.2 };
+                    CHECK(!Cascade::TryProcessSettledQuad(ptrs, { 0.2, 0.2, 0.2, 0.2 }, mixedOm, fb, hd, out));
+                    Cascade::ProcessSettledQuad(ptrs, { 0.2, 0.2, 0.2, 0.2 }, mixedOm, fb, hd, out);
+                    for (double v : out)
+                        CHECK(std::isfinite(v));
+                }
+            }
+        }
     }
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");

@@ -1,4 +1,4 @@
-# Protocodus DSP Catalog (`v0.98.2`)
+# Protocodus DSP Catalog (`v0.98.3`)
 
 Reference guide for choosing, placing, and integrating the 158 headers across 24 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
@@ -28,7 +28,7 @@ Reference guide for choosing, placing, and integrating the 158 headers across 24
 | Solve a small square real system with partial pivoting | `Math/LinearAlgebra.h` | `math::SolveLinearSystem(matrix, rhs, result, minPivot)` uses fixed-size double arrays and an absolute pivot floor. Failure leaves the output untouched. |
 | Invert a finite nonsingular real or complex matrix at setup | `Math/LinearAlgebra.h` | `math::Inverse(matrix)` takes a square nested `std::array`. The caller ensures nonzero pivots and representable intermediate values. |
 | Portable SIMD lanes (`alignof <= 8`), integer masks/select, scalar-broadcast ops, 4x4 transpose, FDN Hadamard, Catmull-Rom, full `Double2` + `Float4` vectorized math | `Math/Simd.h` | `Double2`, `Float2`, `Float2Fast` (no width barrier), `Float4`, `WidenLow`, `WidenHigh`, `ToFloat4(low, high)`, `Int4`, `UInt4`, `Select`, `ToInt4`/`ToFloat4`, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `Copysign`, `FlushDenormal`, `FlushTiny`, `AnyMagBitsExceed`, `Sanitize`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `SwapPairs`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom`, `Exp2`, `Exp2Fast`, `Exp`, `Expm1`, `Log2`, `Log2Fast`, `Log`, `Log1p`, `Log10`, `Pow`, `PowFast`, `Tanh`, `TanhFast`, `TanhEstrin`, `Sinh`, `Cosh`, `Sin`, `Cos`, `SinCos`, `SinTurns`, `CosTurns`, `SinCosTurns`, `Tan`, `Atan`, `Atan2`, `DecibelsToGain`, `GainToDecibels`, `GainToDecibelsFast`, `DecibelsToPower`, `PowerToDecibels`, `PowerToDecibelsFast` |
-| Analytic Shockley diode / series resistor-exponential junction solve (`y + ln(y) = v` to `1e-15`) | `Math/WrightOmega.h` | `WrightOmega` |
+| Analytic Shockley diode / series resistor-exponential junction solve (`y + ln(y) = v` to `1e-15`), tail-accelerated & Hermite LUT `Double2` pair evaluation | `Math/WrightOmega.h` | `WrightOmega`, `WrightOmegaFast`, `WrightOmegaCache`, `WrightOmegaTable<Steps>` (`Eval`, `EvalPair`) |
 
 ### Filters (`namespace protocodus::dsp::filters`)
 
@@ -50,7 +50,7 @@ Reference guide for choosing, placing, and integrating the 158 headers across 24
 | FP64/FP32 TPT one-pole, FOH ramp-invariant low-pass, DF-II shelves/emphasis/reciprocal (scalar & `Double2`), Nyquist-matched poles, Vicanek difference-form LP, DC blocker, and rate scaling | `Filters/OnePole.h` | `OnePoleT<T>`, `OnePole`, `OnePolePair`, `OnePoleFoh`, `OnePoleSection`, `OnePoleSectionPair`, `MatchedPole`, `MatchedPolePair`, `MatchedPoleZero`, `VicanekOnePole`, `VicanekOnePolePair`, `DcBlocker`, `BilinearPoleRemap`, `RestoreOnePoleState`, `DesignZeroFreeMatchedPole`, `PoleAtRate`, `SmootherAtRate`, `CascadeVariance` |
 | Zero-allocation sliding median filter (impulse/click rejection, `NaN`-immune, odd/even windows) | `Filters/MovingMedian.h` | `MovingMedian<T, MaxWindow>` |
 | Solve Bernoulli flow with a linear load | `Filters/OrificeFlow.h` | `OrificeFlow` |
-| Continuous-time 4-pole nonlinear OTA ladder ODE (spectral-radius-adaptive RK4/Merson, causal cubic input, `Double2` `TanhFast`, Early effect, stage mismatch) | `Filters/OtaLadder.h` | `OtaCascade`, `OtaLadderSolverMode`, `OtaLadderTanhMode` |
+| Continuous-time 4-pole nonlinear OTA ladder ODE (`sizeof <= 504`, adaptive RK4/Merson, `ControlTrajectory` `uniform*`, `Double2` settled pair & `Float4` settled quad SIMD, Early effect, stage mismatch) | `Filters/OtaLadder.h` | `OtaCascade`, `OtaLadderSolverMode`, `OtaLadderTanhMode`, `OtaLadderSettledOptions`, `TryProcessSettledPair`, `ProcessSettledPair`, `TryProcessSettledQuad`, `ProcessSettledQuad` |
 | Nonlinear trapezoidal 2-integrator OTA SVF (`tanh` Newton + bracketed fallback, prewarp decramping, `Double2` `ProcessPair` & `TanhEstrin` `ProcessQuad`) | `Filters/OtaSvf.h` | `OtaSvfNetwork`, `OtaSvfOutputs`, `OtaSvf` (`Process`, `ProcessPair`, `ProcessQuad`) |
 | Finger lifts with persistent waveguide arrivals | `Filters/ReleaseTouch.h` | `ReleaseEnvelope`, `ReleaseTouch`, `ReleaseTravel` |
 | Condition a ringing string and add a new release at its current period | `Filters/Repluck.h` | `RepluckCycle`, `RepluckGain` |
@@ -279,7 +279,10 @@ For a mechanical tank, use `Reverbs/SpringReverb.h`. Its three coupled springs m
   - `Rigs/AmpStage.h`: Introduces halfband upsampler/decimator group delay when `hostRate < 88200` Hz (1x bypass at `>= 88200` Hz).
 - **Real-Time Call Rules**:
   - **Setup-time only**: `Prepare(...)`, `Settle(...)`, `Build(...)`, `SaveIdle(...)`.
-  - **Audio-thread O(1) safe**: `Process(...)`, `Clear()`, `Reset()` (including `BassAmplifier::Reset()`, `PushPullAmp::Reset()`, and `TubeCircuit::Reset()`/`RestoreIdle()`, which restore pre-settled idle state without re-running Newton settling), `Retune(...)`, `SetCoefficients(...)`.
+  - **Audio-thread O(1) safe**: `Process(...)`, `Reset()` (including `BassAmplifier::Reset()`, `PushPullAmp::Reset()`, `TubeCircuit::Reset()`/`RestoreIdle()`, `OutputStage::Reset()`, `ModalBank::Reset()`, `BridgeMobility::Reset()`, `PartitionedConvolver::Reset()`, `Church::Reset()`, `ConcertHall::Reset()`, `AcousticCaptureRoom::Reset()`, `RateBridge::Reset()`, `RateIsland::Reset()`, `BbdLine::Reset()`, and `WowFlutterAndAm::Reset()`, which use horizon/epoch tracking or saved idle snapshots instead of O(N) zeroing; use setup-time `Clear()` when explicit full-buffer zeroing is desired), `Retune(...)`, `SetCoefficients(...)`.
+- **NaN / Non-Finite Contract (`W1`)**:
+  - **High-level processors gate audio entry**: Processors at module/stage boundaries (`OutputStage`, `FeedForwardCompressor`, `AnalogLimiter`, `AmpRig`, `AmpStage`, `TapeMachine`, `Reverbs/*`, `ModalBank`, `BridgeMobility`, `OtaCascade`, `OtaSvf`, `PartitionedConvolver`, `NonUniformConvolver`, `StereoWola`, `RateBridge`, `RateIsland`, `PolyphaseResampler`, etc.) sanitize `NaN`/`±Inf` audio inputs and recover internal state without latching non-finite outputs.
+  - **Raw IIR/filter primitives are caller-sanitized**: Hot inner-loop primitives (`Biquad`, `OnePole`, `AnalogFilter`, `Thiran1`/`2`, `SecondOrderAllpass`, `UnitDcSection`, `TptSvf`, raw `DelayLine` rings) assume finite audio-stream inputs from their enclosing processor to avoid redundant per-sample `IsFinite` branches, while still guarding parameter setters/designers and offering NaN-safe flushes (`FlushDenormal`/`FlushTiny`) and resets.
 
 ---
 

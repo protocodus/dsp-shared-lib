@@ -1856,6 +1856,68 @@ void PassBModalAndSurfaceRadiationRegressions()
         }
         CHECK(maxCached < 1.0f && maxCont < 1.0f);
     }
+
+    // 4. Pass C: BridgeMobility O(1) Reset() bit-exactness vs fresh / Clear() instance.
+    {
+        auto fresh = std::make_unique<BridgeMobility<16>>();
+        auto reused = std::make_unique<BridgeMobility<16>>();
+        auto cleared = std::make_unique<BridgeMobility<16>>();
+        for (BridgeMobility<16>* bm : { fresh.get(), reused.get(), cleared.get() })
+        {
+            for (std::size_t i = 0; i < 6; ++i)
+            {
+                const double omega = 2.0 * 3.14159265358979323846 * (110.0 + 75.0 * static_cast<double>(i));
+                const double damp = 6.0 + 1.5 * static_cast<double>(i);
+                const float rock = (i % 2 == 0) ? 0.02f : 0.0f;
+                const float cross = (i % 2 == 0) ? 0.005f : 0.0f;
+                bm->modes[i].Set({ omega, damp }, 48000.0, 0.04f, cross, rock);
+            }
+            bm->UpdateModes(false);
+        }
+
+        // Excite `reused` and `cleared` across both heave and rock coordinates.
+        for (int n = 0; n < 256; ++n)
+        {
+            BridgeDrive d {};
+            d.impedance0 = 0.8f;
+            d.impedance1 = 0.12f;
+            d.impedance2 = 0.35f;
+            d.incidentHeave = static_cast<float>(0.9 * std::sin(0.19 * static_cast<double>(n + 1)));
+            d.incidentRock = static_cast<float>(-0.4 * std::cos(0.27 * static_cast<double>(n + 1)));
+            reused->Process(d);
+            cleared->Process(d);
+        }
+        CHECK(!reused->silent);
+
+        reused->Reset();
+        cleared->Clear();
+        CHECK(reused->silent && cleared->silent);
+
+        // Zero drive right after Reset() must stay silent and output exact zeros.
+        BridgeDrive zeroDrive {};
+        zeroDrive.impedance0 = 0.8f;
+        reused->Process(zeroDrive);
+        cleared->Process(zeroDrive);
+        fresh->Process(zeroDrive);
+        CHECK(reused->silent && reused->displacement == 0.0f && reused->rotation == 0.0f);
+
+        // Re-excitation after O(1) Reset() must match fresh & Clear() bit-for-bit.
+        for (int n = 0; n < 128; ++n)
+        {
+            BridgeDrive d {};
+            d.impedance0 = 0.8f;
+            d.impedance1 = 0.12f;
+            d.impedance2 = 0.35f;
+            d.incidentHeave = static_cast<float>(n == 0 ? 1.0 : 0.3 * std::sin(0.23 * static_cast<double>(n)));
+            d.incidentRock = static_cast<float>(n == 0 ? -0.5 : 0.2 * std::cos(0.31 * static_cast<double>(n)));
+            fresh->Process(d);
+            reused->Process(d);
+            cleared->Process(d);
+            CHECK(reused->displacement == fresh->displacement && reused->rotation == fresh->rotation);
+            CHECK(reused->displacement == cleared->displacement && reused->rotation == cleared->rotation);
+            CHECK(reused->pastHeave == fresh->pastHeave && reused->pastRock == fresh->pastRock);
+        }
+    }
 }
 
 } // namespace

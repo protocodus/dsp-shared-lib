@@ -3682,6 +3682,153 @@ int main()
                 CHECK(s == 0.0 || s == 1.0 || s == -1.0);
             }
         }
+
+        // WrightOmegaFast, WrightOmegaCache, and WrightOmegaTable<2048> (Eval + EvalPair):
+        // accuracy vs exact WrightOmega + NaN / +-Inf / overflow safety.
+        {
+            static_assert(alignof(m::WrightOmegaCache) <= 8);
+            static_assert(alignof(m::WrightOmegaTable<2048>) <= 8);
+
+            const double dNan = std::numeric_limits<double>::quiet_NaN();
+            const double dInf = std::numeric_limits<double>::infinity();
+
+            // 1. WrightOmegaFast accuracy across full domain (low tail, middle, mid-high, high tail, huge).
+            double worstFastRel = 0.0;
+            const double probes[] = {
+                -750.0, -709.5, -708.0, -500.0, -100.0, -32.0, -16.5, -16.0, -15.5,
+                -4.0, -1.0, 0.0, 1.0, 10.0, 39.5, 40.0, 40.5, 100.0, 179.5, 180.0,
+                180.5, 240.0, 240.5, 500.0, 1.0e4, 1.0e12, 1.0e50, 1.0e99, 1.0e100, 1.0e300
+            };
+            for (double v : probes)
+            {
+                const double ref = m::WrightOmega(v);
+                const double got = m::WrightOmegaFast(v);
+                CHECK(std::isfinite(got) && got >= 0.0);
+                if (ref > 0.0)
+                {
+                    const double rel = std::fabs(got - ref) / ref;
+                    worstFastRel = std::max(worstFastRel, rel);
+                }
+                else
+                {
+                    CHECK(got == 0.0);
+                }
+            }
+            CHECK(worstFastRel < 1.0e-13);
+
+            // Sweep fine grid across [-30, 300]
+            double worstSweepFast = 0.0;
+            for (int i = 0; i <= 3300; ++i)
+            {
+                const double v = -30.0 + 0.1 * static_cast<double>(i);
+                const double ref = m::WrightOmega(v);
+                const double got = m::WrightOmegaFast(v);
+                const double rel = std::fabs(got - ref) / std::max(ref, 1.0e-300);
+                worstSweepFast = std::max(worstSweepFast, rel);
+            }
+            CHECK(worstSweepFast < 1.0e-13);
+
+            // 2. WrightOmegaCache with WrightOmegaFast on slowly varying low & high tails + Reset.
+            m::WrightOmegaCache cache;
+            double worstCachedFast = 0.0;
+            for (int i = 0; i < 400; ++i)
+            {
+                const double vLow = -25.0 + 0.01 * static_cast<double>(i); // hits <= 0.05 Taylor patch
+                const double refL = m::WrightOmega(vLow);
+                const double gotL = m::WrightOmegaFast(vLow, cache);
+                worstCachedFast = std::max(worstCachedFast, std::fabs(gotL - refL) / std::max(refL, 1.0e-300));
+
+                const double vHigh = 185.0 + 0.04 * static_cast<double>(i); // hits <= 0.25 Taylor patch
+                const double refH = m::WrightOmega(vHigh);
+                const double gotH = m::WrightOmegaFast(vHigh, cache);
+                worstCachedFast = std::max(worstCachedFast, std::fabs(gotH - refH) / refH);
+            }
+            CHECK(worstCachedFast < 1.0e-11);
+            cache.Reset();
+            CHECK(cache.lastHighV == 0.0 && cache.lastLowV == 0.0);
+
+            // 3. WrightOmegaTable<2048> Prepare, Create, constexpr node-array ctor, Eval & EvalPair.
+            auto table = std::make_unique<m::WrightOmegaTable<2048>>();
+            table->Prepare();
+            auto tableCopy = std::make_unique<m::WrightOmegaTable<2048>>(table->Nodes());
+
+            double worstTableRel = 0.0;
+            m::WrightOmegaCache tblCache;
+            for (int i = 0; i <= 6000; ++i)
+            {
+                const double v = -30.0 + 0.05 * static_cast<double>(i); // [-30, 270]: low tail, LUT, high tail
+                const double ref = m::WrightOmega(v);
+                const double e0 = table->Eval(v);
+                const double e1 = tableCopy->Eval(v, &tblCache);
+                CHECK(std::isfinite(e0) && std::isfinite(e1));
+                const double rel0 = std::fabs(e0 - ref) / std::max(ref, 1.0e-300);
+                const double rel1 = std::fabs(e1 - ref) / std::max(ref, 1.0e-300);
+                worstTableRel = std::max(worstTableRel, std::max(rel0, rel1));
+            }
+            // Theoretical cubic Hermite bound on step h = 256/2048 = 0.125 near v = -16 is h^4/384 = 6.36e-7.
+            CHECK(worstTableRel < 7.0e-7);
+
+            // EvalPair: in-table SIMD, cached high-tail Double2 hit, miss, and mixed-region lanes.
+            m::WrightOmegaCache c0, c1;
+            double worstPairRel = 0.0;
+            double worstPairVsScalar = 0.0;
+            for (int i = 0; i < 400; ++i)
+            {
+                const double a = -15.5 + 0.62 * static_cast<double>(i);
+                const double b = 235.0 - 0.58 * static_cast<double>(i);
+                const m::Double2 v = m::Double2::Of(a, b);
+                const m::Double2 pNoCache = table->EvalPair(v);
+                const m::Double2 pCached = table->EvalPair(v, c0, c1);
+                const double s0 = table->Eval(a);
+                const double s1 = table->Eval(b);
+                const double r0 = m::WrightOmega(a);
+                const double r1 = m::WrightOmega(b);
+                worstPairVsScalar = std::max(worstPairVsScalar, std::fabs(pNoCache[0] - s0) / std::max(r0, 1.0e-300));
+                worstPairVsScalar = std::max(worstPairVsScalar, std::fabs(pNoCache[1] - s1) / std::max(r1, 1.0e-300));
+                worstPairRel = std::max(worstPairRel, std::fabs(pNoCache[0] - r0) / std::max(r0, 1.0e-300));
+                worstPairRel = std::max(worstPairRel, std::fabs(pNoCache[1] - r1) / std::max(r1, 1.0e-300));
+                worstPairRel = std::max(worstPairRel, std::fabs(pCached[0] - r0) / std::max(r0, 1.0e-300));
+                worstPairRel = std::max(worstPairRel, std::fabs(pCached[1] - r1) / std::max(r1, 1.0e-300));
+            }
+            // High-tail EvalPair cache-hit path (both lanes > 240, step <= 0.25).
+            double worstHighTailPairRel = 0.0;
+            for (int i = 0; i < 200; ++i)
+            {
+                const double a = 245.0 + 0.03 * static_cast<double>(i);
+                const double b = 310.0 + 0.05 * static_cast<double>(i);
+                const m::Double2 p = table->EvalPair(m::Double2::Of(a, b), c0, c1);
+                worstHighTailPairRel = std::max(worstHighTailPairRel, std::fabs(p[0] - m::WrightOmega(a)) / m::WrightOmega(a));
+                worstHighTailPairRel = std::max(worstHighTailPairRel, std::fabs(p[1] - m::WrightOmega(b)) / m::WrightOmega(b));
+            }
+            CHECK(worstPairVsScalar < 1.0e-14);
+            CHECK(worstPairRel < 7.0e-7);
+            CHECK(worstHighTailPairRel < 1.0e-11);
+
+            // 4. NaN / +-Inf / overflow safety across all overloads (never poisons caches!).
+            CHECK(std::isnan(m::WrightOmegaFast(dNan)));
+            CHECK(std::isinf(m::WrightOmegaFast(dInf)) && m::WrightOmegaFast(dInf) > 0.0);
+            CHECK(m::WrightOmegaFast(-dInf) == 0.0);
+            CHECK(std::isnan(m::WrightOmegaFast(dNan, cache)));
+            CHECK(std::isinf(m::WrightOmegaFast(dInf, cache)) && m::WrightOmegaFast(dInf, cache) > 0.0);
+            CHECK(m::WrightOmegaFast(-dInf, cache) == 0.0);
+
+            CHECK(std::isnan(table->Eval(dNan, &tblCache)));
+            CHECK(std::isinf(table->Eval(dInf, &tblCache)) && table->Eval(dInf, &tblCache) > 0.0);
+            CHECK(table->Eval(-dInf, &tblCache) == 0.0);
+            CHECK(std::isfinite(table->Eval(1.0e300, &tblCache)));
+            CHECK(table->Eval(-1.0e300, &tblCache) == 0.0);
+
+            // EvalPair with primed high-tail caches receiving NaN / +-Inf must bypass Taylor fast path safely.
+            const m::Double2 pNan = table->EvalPair(m::Double2::Of(dNan, -dInf), c0, c1);
+            CHECK(std::isnan(pNan[0]) && pNan[1] == 0.0);
+            const m::Double2 pInf = table->EvalPair(m::Double2::Of(dInf, 1.0e300), c0, c1);
+            CHECK(std::isinf(pInf[0]) && pInf[0] > 0.0 && std::isfinite(pInf[1]));
+            // Subsequent finite evaluation remains accurate after non-finite probes.
+            const m::Double2 pRec = table->EvalPair(m::Double2::Of(250.0, 2.5), c0, c1);
+            CHECK(std::isfinite(pRec[0]) && std::isfinite(pRec[1]));
+            CHECK(std::fabs(pRec[0] - m::WrightOmega(250.0)) / m::WrightOmega(250.0) < 1.0e-10);
+            CHECK(std::fabs(pRec[1] - m::WrightOmega(2.5)) / m::WrightOmega(2.5) < 1.0e-10);
+        }
     }
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }

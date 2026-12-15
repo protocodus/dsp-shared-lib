@@ -89,6 +89,12 @@ static_assert(alignof(oversampling::PolyphaseResampler<math::Double2, 64, 64>) <
 static_assert(alignof(oversampling::PolyphaseResampler<double, 64, 64>) <= 8);
 static_assert(alignof(oversampling::PolyphaseResampler<float, 64, 64>) <= 8);
 
+// Filters & Math (Pass C)
+static_assert(alignof(filters::OtaCascade) <= 8);
+static_assert(sizeof(filters::OtaCascade) <= 504);
+static_assert(alignof(math::WrightOmegaCache) <= 8);
+static_assert(alignof(math::WrightOmegaTable<2048>) <= 8);
+
 // ---------------------------------------------------------------------------
 // 2. Non-inline external-linkage instantiation probes across all 24 domains
 // ---------------------------------------------------------------------------
@@ -97,7 +103,9 @@ static_assert(alignof(oversampling::PolyphaseResampler<float, 64, 64>) <= 8);
 double ProbeMath(double x, double y, float fx, float fy,
                  math::Random* rng, math::PinkNoise* pink,
                  math::BrownNoise* brown, math::VelvetNoise* velvet,
-                 math::GivensQrSolver<4>* qr) noexcept
+                 math::GivensQrSolver<4>* qr,
+                 math::WrightOmegaCache* omegaCache,
+                 math::WrightOmegaTable<2048>* omegaTable) noexcept
 {
     double s = 0.0;
     s += math::Exp(x) + math::Exp2(x) + math::Expm1(x) + math::Exp10(x);
@@ -110,7 +118,23 @@ double ProbeMath(double x, double y, float fx, float fy,
     s += math::Sin(x) + math::Cos(x) + math::Tan(x * 0.25) + math::Atan(x) + math::Atan2(y, x);
     s += math::Asin(math::Clamp(x, -0.9, 0.9)) + math::Acos(math::Clamp(x, -0.9, 0.9));
     s += math::SinTurns(x) + math::CosTurns(x) + math::SinTurnsFast(x) + math::CosTurnsFast(x);
-    s += math::Cbrt(x) + math::Hypot(x, y) + math::Erfc(x) + math::BesselI0(x * 0.5) + math::WrightOmega(x);
+    s += math::Cbrt(x) + math::Hypot(x, y) + math::Erfc(x) + math::BesselI0(x * 0.5)
+       + math::WrightOmega(x) + math::WrightOmegaFast(x);
+    if (omegaCache != nullptr)
+        s += math::WrightOmegaFast(x, *omegaCache);
+    if (omegaTable != nullptr)
+    {
+        omegaTable->Prepare();
+        s += omegaTable->Eval(x, omegaCache);
+        const math::Double2 wp0 = omegaTable->EvalPair(math::Double2::Of(x, y));
+        s += math::Sum(wp0);
+        if (omegaCache != nullptr)
+        {
+            math::WrightOmegaCache cacheB = *omegaCache;
+            const math::Double2 wp1 = omegaTable->EvalPair(math::Double2::Of(x, y), *omegaCache, cacheB);
+            s += math::Sum(wp1);
+        }
+    }
     s += math::DecibelsToGain(x) + math::GainToDecibels(math::Abs(x) + 1.0e-3);
     s += math::Floor(x) + math::Ceil(x) + math::Round(x) + math::Trunc(x) + static_cast<double>(math::Lround(x));
 
@@ -174,6 +198,9 @@ double ProbeFilters(double sampleRate, double x,
                     filters::TptSvf<math::Double2>* svf,
                     filters::OtaSvf* otaSvf,
                     filters::OtaCascade* otaLadder,
+                    filters::OtaCascade* otaLadder2,
+                    filters::OtaCascade* otaLadder3,
+                    filters::OtaCascade* otaLadder4,
                     filters::DelayLine<math::Double2, 256>* delay,
                     filters::HilbertTransformer* hilbert,
                     filters::Lr4ThreeBandSplitter* xover,
@@ -223,6 +250,31 @@ double ProbeFilters(double sampleRate, double x,
         acc += otaSvf->Process(x, 1200.0, 0.5, sampleRate, false);
     if (otaLadder != nullptr)
         acc += otaLadder->Process(x, 0.15, 0.5);
+    if (otaLadder != nullptr && otaLadder2 != nullptr)
+    {
+        double o0 = 0.0, o1 = 0.0;
+        (void)filters::OtaCascade::TryProcessSettledRk4Pair(
+            *otaLadder, x, 0.18, 1.5, 1.0, *otaLadder2, -x, 0.22, 1.8, 1.0, o0, o1);
+        (void)filters::OtaCascade::TryProcessSettledMersonPair(
+            *otaLadder, x, 2.0, 3.8, 1.0, *otaLadder2, -x, 2.1, 3.9, 1.0, o0, o1);
+        filters::OtaCascade::ProcessSettledPair(
+            *otaLadder, x, 0.25, 2.0, 1.0, *otaLadder2, -x, 0.25, 2.0, 1.0, o0, o1);
+        acc += o0 + o1;
+        if (otaLadder3 != nullptr && otaLadder4 != nullptr)
+        {
+            const std::array<filters::OtaCascade*, 4> quadPtrs { otaLadder, otaLadder2, otaLadder3, otaLadder4 };
+            const std::array<double, 4> qIn { x, -x, 0.5 * x, -0.5 * x };
+            const std::array<double, 4> qOm { 0.20, 0.21, 0.19, 0.22 };
+            const std::array<double, 4> qFb { 1.5, 1.6, 1.4, 1.7 };
+            const std::array<double, 4> qHd { 1.0, 1.0, 1.0, 1.0 };
+            std::array<double, 4> qOut {};
+            (void)filters::OtaCascade::TryProcessSettledQuad(quadPtrs, qIn, qOm, qFb, qHd, qOut);
+            (void)filters::OtaCascade::TryProcessSettledMersonQuad(
+                quadPtrs, qIn, { 2.0, 2.0, 2.0, 2.0 }, { 3.8, 3.8, 3.8, 3.8 }, qHd, qOut);
+            filters::OtaCascade::ProcessSettledQuad(quadPtrs, qIn, qOm, qFb, qHd, qOut);
+            acc += qOut[0] + qOut[1] + qOut[2] + qOut[3];
+        }
+    }
     if (delay != nullptr)
     {
         delay->Write(math::Double2::Splat(x));
@@ -674,6 +726,15 @@ double ProbeModalPhysicsSpatial(double sampleRate, double x, float fx,
         const auto path = spatial::ComputeEarPath(head, { 0.4, 0.5, 0.1 }, 0);
         const auto cue = nf.Design(0.65, path.incidence);
         acc += static_cast<double>(nearField->Process(fx, cue));
+    }
+    {
+        double barShape[modal::kSurfaceRadiationNodes] {};
+        for (int i = 0; i < modal::kSurfaceRadiationNodes; ++i)
+            barShape[i] = modal::UniformBarShape(1, modal::kSurfaceRadiationTable[i].x);
+        const modal::ModalRadiationPaths paths = modal::PrepareModalRadiationPaths(
+            0.35, 0.055, modal::ModalRadiationPoint { x * 0.1, -0.04, 0.25 });
+        const modal::ModalRadiationCoefficient coeff = modal::ProjectModalSurface(barShape, 440.0, paths);
+        acc += coeff.Read(x, static_cast<double>(fx)) + modal::BarDirectRadiationScale(440.0, 0.055);
     }
     return acc;
 }

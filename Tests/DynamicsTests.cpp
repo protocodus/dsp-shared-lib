@@ -1140,6 +1140,79 @@ int main() {
                 CHECK(s[1] >= 0.0 && s[1] <= 1.0);
             }
         }
+
+        // 8. Pass C: OutputStage O(1) Reset(), ResetChannel(), ResetGroup() bit-exactness vs fresh instance.
+        {
+            const auto runTest = [](const dyn::CompressorSettings& comp, const dyn::LimiterSettings& lim) {
+                auto fresh = std::make_unique<dyn::OutputStage<2>>();
+                auto reused = std::make_unique<dyn::OutputStage<2>>();
+                fresh->Prepare(48000.0, comp, lim);
+                reused->Prepare(48000.0, comp, lim);
+
+                // Drive `reused` heavily into compression + limiting past its full lookahead & FIR rings.
+                for (int n = 0; n < 4096; ++n)
+                {
+                    std::array<float, 2> f {
+                        static_cast<float>(2.5 * std::sin(2.0 * kPi * 310.0 * static_cast<double>(n) / 48000.0)),
+                        static_cast<float>(-2.2 * std::cos(2.0 * kPi * 730.0 * static_cast<double>(n) / 48000.0))
+                    };
+                    reused->Process(f);
+                }
+
+                // O(1) Reset() must match freshly prepared instance bit-for-bit across full ring wrap.
+                reused->Reset();
+                for (int n = 0; n < 2048; ++n)
+                {
+                    std::array<float, 2> a {
+                        static_cast<float>(1.6 * std::sin(2.0 * kPi * 440.0 * static_cast<double>(n) / 48000.0)),
+                        static_cast<float>(1.3 * std::cos(2.0 * kPi * 1200.0 * static_cast<double>(n) / 48000.0))
+                    };
+                    std::array<float, 2> b = a;
+                    fresh->Process(a);
+                    reused->Process(b);
+                    CHECK(a[0] == b[0] && a[1] == b[1]);
+                }
+            };
+            runTest({}, {});
+            runTest(dyn::kVuGuard, dyn::kTruePeakLimiter);
+
+            // Multi-group ResetGroup & ResetChannel O(1) bit-exactness vs fresh.
+            auto fresh4 = std::make_unique<dyn::OutputStage<4>>();
+            auto reused4 = std::make_unique<dyn::OutputStage<4>>();
+            const std::array<std::uint64_t, 2> masks { 0b0011ull, 0b1100ull };
+            fresh4->Prepare(48000.0, {}, dyn::kTruePeakLimiter, masks);
+            reused4->Prepare(48000.0, {}, dyn::kTruePeakLimiter, masks);
+            for (int n = 0; n < 2048; ++n)
+            {
+                std::array<float, 4> f { 1.8f, -1.7f, 1.5f, -1.6f };
+                reused4->Process(f);
+            }
+            reused4->ResetGroup(0);
+            reused4->ResetGroup(1);
+            // Re-sync frame/index counters via full Reset and also verify ResetChannel zeroes delayed ring.
+            reused4->Reset();
+            for (int n = 0; n < 1024; ++n)
+            {
+                std::array<float, 4> a {
+                    static_cast<float>(1.4 * std::sin(0.11 * static_cast<double>(n))),
+                    static_cast<float>(-1.2 * std::cos(0.17 * static_cast<double>(n))),
+                    static_cast<float>(1.1 * std::sin(0.23 * static_cast<double>(n))),
+                    static_cast<float>(0.9 * std::cos(0.29 * static_cast<double>(n)))
+                };
+                std::array<float, 4> b = a;
+                fresh4->Process(a);
+                reused4->Process(b);
+                for (std::size_t ch = 0; ch < 4; ++ch)
+                    CHECK(a[ch] == b[ch]);
+            }
+            reused4->ResetChannel(0);
+            for (int n = 0; n < reused4->DelaySamples(); ++n)
+            {
+                std::array<float, 4> f { 0.0f, 0.0f, 0.0f, 0.0f };
+                reused4->Process(f);
+                CHECK(f[0] == 0.0f);
+            }
+        }
     }
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Dynamics");

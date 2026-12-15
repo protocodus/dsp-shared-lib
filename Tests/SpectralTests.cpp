@@ -1929,6 +1929,99 @@ void PsychophysicalScalesAndSpectralDescriptorsMatchClosedForms()
     std::printf("Spectral: Descriptors (Bark/ERB/Mel + MPEG-7) verified\n");
 }
 
+template <typename T>
+void PartitionedConvolverO1ResetAndNanIr()
+{
+    constexpr std::size_t kBlock = 32;
+    constexpr std::size_t kParts = 4;
+    using Conv = PartitionedConvolver<T, kBlock, kParts>;
+
+    auto fresh = std::make_unique<Conv>();
+    auto reused = std::make_unique<Conv>();
+    CHECK(fresh->Prepare(kBlock));
+    CHECK(reused->Prepare(kBlock));
+
+    std::vector<T> ir(kBlock * 3 + 7);
+    for (std::size_t i = 0; i < ir.size(); ++i)
+        ir[i] = static_cast<T>(std::exp(-0.04 * static_cast<double>(i)) * std::cos(0.37 * static_cast<double>(i)));
+
+    CHECK(fresh->SetImpulseResponse(ir.data(), ir.size()));
+    CHECK(reused->SetImpulseResponse(ir.data(), ir.size()));
+
+    // Dirty all partitions of `reused` via ProcessSample + ProcessPartition.
+    for (std::size_t i = 0; i < kBlock * 6; ++i)
+        (void)reused->ProcessSample(static_cast<T>(0.8 * std::sin(0.29 * static_cast<double>(i))));
+
+    // O(1) Reset() must be bit-exact vs fresh instance for ProcessSample / ProcessBlock.
+    reused->Reset();
+    for (std::size_t i = 0; i < kBlock * 5; ++i)
+    {
+        const T x = static_cast<T>((i == 0 ? 1.0 : 0.35 * std::sin(0.19 * static_cast<double>(i))));
+        const T yf = fresh->ProcessSample(x);
+        const T yr = reused->ProcessSample(x);
+        CHECK(yf == yr);
+    }
+
+    // Also verify bit-exact O(1) Reset() for ProcessPartition.
+    auto freshP = std::make_unique<Conv>();
+    auto reusedP = std::make_unique<Conv>();
+    CHECK(freshP->Prepare(kBlock));
+    CHECK(reusedP->Prepare(kBlock));
+    CHECK(freshP->SetImpulseResponse(ir.data(), ir.size()));
+    CHECK(reusedP->SetImpulseResponse(ir.data(), ir.size()));
+
+    std::array<T, kBlock> dirtyIn {}, dirtyOut {};
+    for (std::size_t b = 0; b < 6; ++b)
+    {
+        for (std::size_t i = 0; i < kBlock; ++i)
+            dirtyIn[i] = static_cast<T>(0.9 * std::cos(0.31 * static_cast<double>(b * kBlock + i)));
+        reusedP->ProcessPartition(dirtyIn.data(), dirtyOut.data());
+    }
+    reusedP->Reset();
+    for (std::size_t b = 0; b < 5; ++b)
+    {
+        std::array<T, kBlock> in {}, outF {}, outR {};
+        for (std::size_t i = 0; i < kBlock; ++i)
+            in[i] = static_cast<T>(0.4 * std::sin(0.13 * static_cast<double>(b * kBlock + i + 1)));
+        freshP->ProcessPartition(in.data(), outF.data());
+        reusedP->ProcessPartition(in.data(), outR.data());
+        for (std::size_t i = 0; i < kBlock; ++i)
+            CHECK(outF[i] == outR[i]);
+    }
+
+    // NaN / +-Inf taps in SetImpulseResponse are sanitized to 0, and non-finite inputs stay finite.
+    const T tNan = std::numeric_limits<T>::quiet_NaN();
+    const T tInf = std::numeric_limits<T>::infinity();
+    std::vector<T> dirtyIr = ir;
+    std::vector<T> cleanIr = ir;
+    dirtyIr[0] = tNan;
+    dirtyIr[kBlock + 3] = tInf;
+    dirtyIr[2 * kBlock + 5] = -tInf;
+    cleanIr[0] = T(0);
+    cleanIr[kBlock + 3] = T(0);
+    cleanIr[2 * kBlock + 5] = T(0);
+
+    auto cDirty = std::make_unique<Conv>();
+    auto cClean = std::make_unique<Conv>();
+    CHECK(cDirty->Prepare(kBlock) && cClean->Prepare(kBlock));
+    CHECK(cDirty->SetImpulseResponse(dirtyIr.data(), dirtyIr.size()));
+    CHECK(cClean->SetImpulseResponse(cleanIr.data(), cleanIr.size()));
+    for (std::size_t i = 0; i < kBlock * 4; ++i)
+    {
+        const T x = static_cast<T>(i == 0 ? 1.0 : 0.25 * std::sin(0.21 * static_cast<double>(i)));
+        const T yd = cDirty->ProcessSample(x);
+        const T yc = cClean->ProcessSample(x);
+        CHECK(std::isfinite(yd) && yd == yc);
+    }
+
+    // Non-finite audio samples during ProcessSample & ProcessPartition never poison subsequent output.
+    CHECK(std::isfinite(cDirty->ProcessSample(tNan)));
+    CHECK(std::isfinite(cDirty->ProcessSample(tInf)));
+    CHECK(std::isfinite(cDirty->ProcessSample(-tInf)));
+    for (std::size_t i = 0; i < kBlock * 3; ++i)
+        CHECK(std::isfinite(cDirty->ProcessSample(static_cast<T>(0.1))));
+}
+
 } // namespace
 
 int main()
@@ -1948,6 +2041,8 @@ int main()
     WolaWindowsSatisfyColaAndPeakProperties();
     PartitionedConvolverMatchesDirectConvolution<float>(5.0e-5);
     PartitionedConvolverMatchesDirectConvolution<double>(1.0e-11);
+    PartitionedConvolverO1ResetAndNanIr<float>();
+    PartitionedConvolverO1ResetAndNanIr<double>();
 
     RealFft4MatchesScalarRealFft128();
     PrefixAverageAndFlatnessMatchDirectReference();
