@@ -79,7 +79,7 @@ public:
     // Resets state in O(1).
     void Prepare(double sampleRate) noexcept
     {
-        sampleRate_ = (math::IsFinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 0.0;
+        sampleRate_ = (math::IsFinite(sampleRate) && sampleRate >= 1.0e-300) ? sampleRate : 0.0;
         if (hasTargetHz_)
             UpdateCoefficientsFromHz();
         else if (sampleRate_ > 0.0)
@@ -91,7 +91,7 @@ public:
     // Configure sample rate (Hz) and target frequency (Hz). Resets state in O(1).
     void Prepare(double sampleRate, double targetFreqHz) noexcept
     {
-        sampleRate_ = (math::IsFinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 0.0;
+        sampleRate_ = (math::IsFinite(sampleRate) && sampleRate >= 1.0e-300) ? sampleRate : 0.0;
         hasTargetHz_ = true;
         targetFreqHz_ = math::IsFinite(targetFreqHz) ? targetFreqHz : 0.0;
         UpdateCoefficientsFromHz();
@@ -232,10 +232,10 @@ public:
 private:
     void UpdateCoefficientsFromHz() noexcept
     {
-        if (sampleRate_ > 0.0)
+        if (sampleRate_ >= 1.0e-300)
         {
             const double raw = targetFreqHz_ / sampleRate_;
-            normFreq_ = raw - math::Round(raw);
+            normFreq_ = math::IsFinite(raw) ? (raw - math::Round(raw)) : 0.0;
         }
         else
         {
@@ -275,7 +275,7 @@ public:
     // Configure sample rate while preserving any previously set frequencies.
     void Prepare(double sampleRate) noexcept
     {
-        sampleRate_ = (math::IsFinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 0.0;
+        sampleRate_ = (math::IsFinite(sampleRate) && sampleRate >= 1.0e-300) ? sampleRate : 0.0;
         if (hasTargetHz_)
             UpdateCoefficientsFromHz();
         else if (sampleRate_ > 0.0)
@@ -287,7 +287,7 @@ public:
     // Configure sample rate and independent target frequencies for lane 0 & 1.
     void Prepare(double sampleRate, double freq0Hz, double freq1Hz) noexcept
     {
-        sampleRate_ = (math::IsFinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 0.0;
+        sampleRate_ = (math::IsFinite(sampleRate) && sampleRate >= 1.0e-300) ? sampleRate : 0.0;
         hasTargetHz_ = true;
         targetFreqHz_ = math::Double2::Of(
             math::IsFinite(freq0Hz) ? freq0Hz : 0.0,
@@ -471,12 +471,14 @@ public:
 private:
     void UpdateCoefficientsFromHz() noexcept
     {
-        if (sampleRate_ > 0.0)
+        if (sampleRate_ >= 1.0e-300)
         {
             const double invFs = 1.0 / sampleRate_;
             const double r0 = targetFreqHz_[0] * invFs;
             const double r1 = targetFreqHz_[1] * invFs;
-            normFreq_ = math::Double2::Of(r0 - math::Round(r0), r1 - math::Round(r1));
+            normFreq_ = math::Double2::Of(
+                math::IsFinite(r0) ? (r0 - math::Round(r0)) : 0.0,
+                math::IsFinite(r1) ? (r1 - math::Round(r1)) : 0.0);
         }
         else
         {

@@ -140,9 +140,12 @@ class RigToneCircuit
 public:
     void Prepare(double rate, bool bass, bool mic) noexcept
     {
-        lowScale = 2.0 * rate * (bass ? (mic ? 120e-9 : 100e-9) : (mic ? 68e-9 : 56e-9));
-        highScale = 2.0 * rate * (bass ? (mic ? 2.7e-9 : 3.3e-9) : (mic ? 1.5e-9 : 2.2e-9));
-        rampSamples = math::RoundToInt(0.008 * rate);
+        const double safeRate = (math::IsFinite(rate) && rate > 0.0)
+            ? math::Clamp(rate, 8000.0, 1536000.0)
+            : 48000.0;
+        lowScale = 2.0 * safeRate * (bass ? (mic ? 120e-9 : 100e-9) : (mic ? 68e-9 : 56e-9));
+        highScale = 2.0 * safeRate * (bass ? (mic ? 2.7e-9 : 3.3e-9) : (mic ? 1.5e-9 : 2.2e-9));
+        rampSamples = math::RoundToInt(0.008 * safeRate);
         Reset({});
     }
 
@@ -157,6 +160,8 @@ public:
 
     void Set(ToneSettings knobs, bool snap = false) noexcept
     {
+        knobs.low = math::IsFinite(knobs.low) ? math::Clamp(knobs.low, 0.0, 1.0) : 0.5;
+        knobs.high = math::IsFinite(knobs.high) ? math::Clamp(knobs.high, 0.0, 1.0) : 0.5;
         if (!snap && knobs == current)
             return;
         current = knobs;

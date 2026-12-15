@@ -1499,6 +1499,113 @@ void PiezoPreampHotInputAndNonFiniteSafety()
     std::printf("PiezoPreamp hot-input (1e20) & non-finite containment verified\n");
 }
 
+void PassACircuitsHardeningRegressions()
+{
+    const double dNan = std::numeric_limits<double>::quiet_NaN();
+    const double dInf = std::numeric_limits<double>::infinity();
+
+    // 1. PickupNetwork::Prepare failure must roll back sampleRate_ atomically (no mismatched rate/coeffs).
+    {
+        using protocodus::dsp::circuits::SwitchBusPickupNetwork;
+        using protocodus::dsp::circuits::DualVolumePickupNetwork;
+
+        SwitchBusPickupNetwork<3, 2> sw;
+        SwitchBusPickupNetwork<3, 2>::Configuration good {};
+        SwitchBusPickupNetwork<3, 2>::Configuration bad {};
+        bad.coils[0].henries = -1.0;
+
+        // Fresh unprepared instance stays unprepared on failed Prepare.
+        CHECK(!sw.Prepare(96000.0, bad));
+        CHECK(!sw.IsPrepared());
+        CHECK(sw.SampleRate() == 48000.0);
+
+        // Prepared instance at 48 kHz keeps 48 kHz rate & valid response on failed Prepare(96 kHz, bad).
+        CHECK(sw.Prepare(48000.0, good));
+        CHECK(sw.IsPrepared() && sw.SampleRate() == 48000.0);
+        CHECK(!sw.Prepare(96000.0, bad));
+        CHECK(sw.IsPrepared() && sw.SampleRate() == 48000.0);
+        const double emf[3] = { 0.5, 0.0, 0.0 };
+        for (int i = 0; i < 64; ++i)
+            CHECK(std::isfinite(sw.Process(emf)));
+
+        DualVolumePickupNetwork dv;
+        DualVolumePickupNetwork::Configuration dvGood {};
+        DualVolumePickupNetwork::Configuration dvBad {};
+        dvBad.load.potOhms = 0.0;
+
+        CHECK(!dv.Prepare(96000.0, dvBad));
+        CHECK(!dv.IsPrepared());
+        CHECK(dv.SampleRate() == 48000.0);
+
+        CHECK(dv.Prepare(48000.0, dvGood));
+        CHECK(dv.IsPrepared() && dv.SampleRate() == 48000.0);
+        CHECK(!dv.Prepare(96000.0, dvBad));
+        CHECK(dv.IsPrepared() && dv.SampleRate() == 48000.0);
+        for (int i = 0; i < 64; ++i)
+            CHECK(std::isfinite(dv.Process(0.5, 0.25)));
+    }
+
+    // 2. LinearCircuit: setup bounds/capacity validation and SetResistance(i, 0/neg/NaN) pivot safety.
+    {
+        LinearCircuit<2, 1, 1, 1> c;
+        const int rIdx = c.AddResistor(1, 2, 1000.0);
+        const int cIdx = c.AddCapacitor(2, 0, 1.0e-6);
+        const int inIdx = c.AddVoltageInput(1, 0);
+        const int outIdx = c.AddVoltageOutput(2, 0);
+        CHECK(rIdx == 0 && cIdx == 0 && inIdx == 0 && outIdx == 0);
+
+        // Out-of-bounds nodes & invalid component values rejected with -1.
+        CHECK(c.AddResistor(-1, 1, 1000.0) == -1);
+        CHECK(c.AddResistor(1, 99, 1000.0) == -1);
+        CHECK(c.AddResistor(1, 2, 0.0) == -1);
+        CHECK(c.AddResistor(1, 2, -10.0) == -1);
+        CHECK(c.AddResistor(1, 2, dNan) == -1);
+        CHECK(c.AddCapacitor(1, 0, 0.0) == -1);
+        CHECK(c.AddVoltageInput(1, 0) == -1); // MaxInputs == 1 full
+        CHECK(c.AddVoltageOutput(1, 0) == -1); // MaxOutputs == 1 full
+        CHECK(c.AddSourceCurrentOutput(99) == -1);
+
+        // Fill remaining resistor slots to capacity (kMaxResistors = 4 * 2 = 8); 9th returns -1.
+        for (int k = 1; k < LinearCircuit<2, 1, 1, 1>::kMaxResistors; ++k)
+            CHECK(c.AddResistor(2, 0, 1.0e6) == k);
+        CHECK(c.AddResistor(2, 0, 1.0e6) == -1);
+
+        c.Prepare(48000.0);
+        const double u = 1.0;
+        double yBefore = 0.0;
+        c.Process(&u, &yBefore);
+        CHECK(std::isfinite(yBefore) && yBefore > 0.0);
+
+        // Bad resistance / reactance / out-of-range indices must be ignored (no NaN pivot).
+        c.SetResistance(rIdx, 0.0);
+        c.SetResistance(rIdx, -100.0);
+        c.SetResistance(rIdx, dNan);
+        c.SetResistance(rIdx, dInf);
+        c.SetResistance(-1, 100.0);
+        c.SetResistance(999, 100.0);
+        c.SetReactance(cIdx, 0.0);
+        c.SetReactance(cIdx, -1.0e-6);
+        c.SetReactance(cIdx, dNan);
+        c.SetPot(-1, 0.5);
+        c.SetPot(99, 0.5);
+        c.Update();
+
+        double yAfter = 0.0;
+        c.Process(&u, &yAfter);
+        CHECK(std::isfinite(yAfter) && yAfter > 0.0);
+
+        // Bad sampleRate in Prepare falls back safely instead of dividing by 0.
+        c.Prepare(0.0);
+        c.Prepare(dNan);
+        double ySafe = 0.0;
+        c.Process(&u, &ySafe);
+        CHECK(std::isfinite(ySafe));
+
+        // TaperFraction(taper, NaN) stays finite.
+        CHECK(std::isfinite(protocodus::dsp::circuits::TaperFraction(protocodus::dsp::circuits::Taper::Audio, dNan)));
+    }
+}
+
 } // namespace
 
 int main()
@@ -1527,5 +1634,6 @@ int main()
     PiezoChargeAmpExactResponseAndOverload();
     DacQuantizerChecks();
     CompanderG711Checks();
+    PassACircuitsHardeningRegressions();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Circuits");
 }

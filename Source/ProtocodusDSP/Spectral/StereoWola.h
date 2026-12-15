@@ -134,8 +134,14 @@ public:
     void ProcessBlock(const math::Double2* in, math::Double2* out, std::size_t count,
                       HopFn&& onHop) noexcept
     {
-        if (count == 0 || fftSize_ == 0 || in == nullptr || out == nullptr)
+        if (count == 0 || out == nullptr)
             return;
+        if (fftSize_ == 0 || in == nullptr)
+        {
+            for (std::size_t i = 0; i < count; ++i)
+                out[i] = math::Double2::Splat(0.0);
+            return;
+        }
 
         const std::size_t n = fftSize_;
         const std::size_t silMax = n * 4;
@@ -201,8 +207,14 @@ public:
     // Zero-FFT unity COLA pass-through (exact latency = FftSize()).
     void ProcessBlockUnity(const math::Double2* in, math::Double2* out, std::size_t count) noexcept
     {
-        if (count == 0 || fftSize_ == 0 || in == nullptr || out == nullptr)
+        if (count == 0 || out == nullptr)
             return;
+        if (fftSize_ == 0 || in == nullptr)
+        {
+            for (std::size_t i = 0; i < count; ++i)
+                out[i] = math::Double2::Splat(0.0);
+            return;
+        }
 
         const std::size_t n = fftSize_;
         const std::size_t silMax = n * 4;
@@ -293,8 +305,9 @@ private:
     }
 
     // Pack chronological windowed samples into workRe_/workIm_ and compute
-    // 32 sub-window high-pass energies plus earlyLead.
-    double PackWindowAndSub32(double* sub32) noexcept
+    // 32 sub-window high-pass energies plus earlyLead. Rescales only if raw
+    // squared differences overflow (keeping normal inputs bit-exact).
+    double PackWindowAndSub32(double* sub32, double& energyScaleOut) noexcept
     {
         const std::size_t n = fftSize_;
         const std::size_t subSize = n >> 5;
@@ -302,6 +315,8 @@ private:
         double earlyLead = 0.0;
         double prev0 = 0.0;
         double prev1 = 0.0;
+        double maxSample = 0.0;
+        double totalEnergy = 0.0;
 
         for (std::size_t m = 0; m < kSubBlocks; ++m)
         {
@@ -315,6 +330,9 @@ private:
                 const double w = win_[i];
                 workRe_[i] = s0 * w;
                 workIm_[i] = s1 * w;
+                const double am = math::Max(math::Abs(s0), math::Abs(s1));
+                if (am > maxSample)
+                    maxSample = am;
                 if (i > 0)
                 {
                     const double d0 = s0 - prev0;
@@ -328,6 +346,39 @@ private:
                 prev1 = s1;
             }
             sub32[m] = eSum;
+            totalEnergy += eSum;
+        }
+        energyScaleOut = 1.0;
+        if (!math::IsFinite(totalEnergy) || !math::IsFinite(earlyLead))
+        {
+            const double invScale = (math::IsFinite(maxSample) && maxSample > 0.0) ? (0.5 / maxSample) : 0.0;
+            energyScaleOut = invScale;
+            earlyLead = 0.0;
+            prev0 = 0.0;
+            prev1 = 0.0;
+            for (std::size_t m = 0; m < kSubBlocks; ++m)
+            {
+                const std::size_t base = m * subSize;
+                double eSum = 0.0;
+                for (std::size_t j = 0; j < subSize; ++j)
+                {
+                    const std::size_t i = base + j;
+                    const double s0 = ReadIn0(i);
+                    const double s1 = ReadIn1(i);
+                    if (i > 0)
+                    {
+                        const double d0 = s0 * invScale - prev0 * invScale;
+                        const double d1 = s1 * invScale - prev1 * invScale;
+                        const double e = d0 * d0 + d1 * d1;
+                        eSum += e;
+                        if (i < earlyLen)
+                            earlyLead += e;
+                    }
+                    prev0 = s0;
+                    prev1 = s1;
+                }
+                sub32[m] = eSum;
+            }
         }
         return earlyLead;
     }
@@ -375,7 +426,8 @@ private:
         }
 
         double sub32[kSubBlocks]{};
-        const double earlyLead = PackWindowAndSub32(sub32);
+        double energyScale = 1.0;
+        const double earlyLead = PackWindowAndSub32(sub32, energyScale);
 
         // Compute sub-frame lookahead onset strength in [0, 1] (Unrest formula).
         double subE[8]{};
@@ -385,8 +437,13 @@ private:
         const double lateE = math::Max(
             math::Max(subE[2], subE[3]),
             math::Max(math::Max(subE[4], subE[5]), math::Max(subE[6], subE[7])));
-        const double onsetDb = 10.0 * math::Log10((lateE + 1.0e-14) / earlyE);
-        const double lookaheadOnset = math::Clamp((onsetDb - 5.5) * (1.0 / 8.5), 0.0, 1.0);
+        const double ratio = (lateE + 1.0e-14) / earlyE;
+        const double onsetDb = (math::IsFinite(ratio) && ratio > 0.0)
+            ? (10.0 * math::Log10(ratio))
+            : (lateE > earlyE ? 100.0 : 0.0);
+        const double lookaheadOnset = math::IsFinite(onsetDb)
+            ? math::Clamp((onsetDb - 5.5) * (1.0 / 8.5), 0.0, 1.0)
+            : 0.0;
 
         fft_.ForwardPair(workRe_.data(), workIm_.data(),
                          x0Re_.data(), x0Im_.data(),
@@ -461,8 +518,8 @@ private:
                 {
                     const double s0 = ReadIn0(i);
                     const double s1 = ReadIn1(i);
-                    const double d0 = s0 - p0;
-                    const double d1 = s1 - p1;
+                    const double d0 = s0 * energyScale - p0 * energyScale;
+                    const double d1 = s1 * energyScale - p1 * energyScale;
                     p0 = s0;
                     p1 = s1;
                     if (d0 * d0 + d1 * d1 > thresh)
@@ -478,8 +535,13 @@ private:
         double maxAbs = 0.0;
         if (iHit >= 0)
         {
-            const double preEnergyGate =
-                math::Clamp(preMaxForHit / (1.0e-3 * maxSub32ForHit + 1.0e-18), 0.0, 1.0);
+            const double gateDenom = 1.0e-3 * maxSub32ForHit + 1.0e-18;
+            const double gateRatio = (math::IsFinite(preMaxForHit) && math::IsFinite(gateDenom) && gateDenom > 0.0)
+                ? (preMaxForHit / gateDenom)
+                : 1.0;
+            const double preEnergyGate = math::IsFinite(gateRatio)
+                ? math::Clamp(gateRatio, 0.0, 1.0)
+                : 1.0;
             const double effPreKeep = heldKeep * preEnergyGate;
             const std::size_t hitIdx = static_cast<std::size_t>(iHit);
             const std::size_t postRamp = math::Min<std::size_t>(

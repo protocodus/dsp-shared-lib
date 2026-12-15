@@ -1055,6 +1055,91 @@ int main() {
             CHECK(std::isfinite(vup.Decibels(0)) && std::fabs(vup.Decibels(0) - 0.0) < 0.15);
             CHECK(std::isfinite(vup.Decibels(1)) && std::fabs(vup.Decibels(1) - 0.0) < 0.15);
         }
+
+        // 7. W2/W3/W5: LoudnessMeter extreme sampleRate + FeedForwardCompressor makeup clamp,
+        //    Configure-before-Prepare preservation, Active() consistency, and Process(4096) ramp bound.
+        {
+            const double dInf = std::numeric_limits<double>::infinity();
+
+            // LoudnessMeter::Prepare(1e11 / 1e12 / +Inf / NaN): no float-cast-overflow.
+            dyn::LoudnessMeter lm;
+            for (double badRate : { 1.0e11, 1.0e12, dInf, -dInf, dNan, 0.0, -48000.0 })
+            {
+                lm.Prepare(badRate);
+                CHECK(std::isfinite(lm.SampleRate()));
+                CHECK(lm.SampleRate() >= 8000.0 && lm.SampleRate() <= 1536000.0);
+                CHECK(lm.HopSamples() >= 1u);
+                lm.ProcessSample(0.25, -0.25);
+                CHECK(std::isfinite(lm.MomentaryLufs()) && std::isfinite(lm.IntegratedLufs()));
+            }
+
+            // FeedForwardCompressor: extreme makeupDb (1e4) must not overflow gain_ to +Inf/NaN.
+            dyn::FeedForwardCompressor c;
+            c.Prepare(48000.0);
+            c.Configure(-12.0, 4.0, 6.0, 2.0, 50.0, 1.0e4, true, true);
+            CHECK(c.Active()); // Active() consistent immediately after Configure (before Reset/Tick)
+            std::array<protocodus::dsp::math::Double2, 16> blk {};
+            for (int t = 0; t < 200; ++t)
+            {
+                for (auto& s : blk) s = protocodus::dsp::math::Double2::Splat(0.1);
+                c.Process(blk.data(), 16);
+                c.Tick();
+                for (const auto& s : blk)
+                    CHECK(std::isfinite(s[0]) && std::isfinite(s[1]));
+            }
+            // Restoring makeupDb = 0 must recover cleanly without NaN latch.
+            c.Configure(-12.0, 4.0, 6.0, 2.0, 50.0, 0.0, true, true);
+            for (int t = 0; t < 200; ++t)
+            {
+                for (auto& s : blk) s = protocodus::dsp::math::Double2::Splat(0.5);
+                c.Process(blk.data(), 16);
+                c.Tick();
+                for (const auto& s : blk)
+                    CHECK(std::isfinite(s[0]) && std::isfinite(s[1]));
+            }
+            CHECK(std::isfinite(c.GainReductionDb()) && c.GainReductionDb() > 0.5);
+
+            // Configure() before Prepare() must be preserved across Prepare().
+            dyn::FeedForwardCompressor preCfg, postCfg;
+            preCfg.Configure(-18.0, 4.0, 6.0, 2.0, 80.0, 3.0, true, true);
+            preCfg.Prepare(48000.0);
+            postCfg.Prepare(48000.0);
+            postCfg.Configure(-18.0, 4.0, 6.0, 2.0, 80.0, 3.0, true, true);
+            postCfg.Reset();
+            CHECK(preCfg.Active() && postCfg.Active());
+            for (int t = 0; t < 32; ++t)
+            {
+                std::array<protocodus::dsp::math::Double2, 16> a {}, b {};
+                for (int k = 0; k < 16; ++k)
+                    a[k] = b[k] = protocodus::dsp::math::Double2::Splat(0.5);
+                preCfg.Process(a.data(), 16);
+                preCfg.Tick();
+                postCfg.Process(b.data(), 16);
+                postCfg.Tick();
+                for (int k = 0; k < 16; ++k)
+                {
+                    CHECK(a[k][0] == b[k][0] && a[k][1] == b[k][1]);
+                }
+            }
+
+            // Process(4096) without intermediate Tick() must NOT ramp gain unboundedly.
+            dyn::FeedForwardCompressor big;
+            big.Prepare(48000.0);
+            big.Configure(-24.0, 8.0, 0.0, 1.0, 50.0, 0.0, true, true);
+            big.Reset();
+            std::array<protocodus::dsp::math::Double2, 16> seed {};
+            for (auto& s : seed) s = protocodus::dsp::math::Double2::Splat(0.8);
+            big.Process(seed.data(), 16);
+            big.Tick(); // starts a negative gain step toward compression target
+            std::vector<protocodus::dsp::math::Double2> longBuf(4096, protocodus::dsp::math::Double2::Splat(0.5));
+            big.Process(longBuf.data(), 4096);
+            for (const auto& s : longBuf)
+            {
+                CHECK(std::isfinite(s[0]) && std::isfinite(s[1]));
+                CHECK(s[0] >= 0.0 && s[0] <= 1.0);
+                CHECK(s[1] >= 0.0 && s[1] <= 1.0);
+            }
+        }
     }
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Dynamics");

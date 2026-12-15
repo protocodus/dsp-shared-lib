@@ -155,7 +155,7 @@ struct KWeightingCoefficients
     static KWeightingCoefficients Design(double sampleRate) noexcept
     {
         const double fs = (math::IsFinite(sampleRate) && sampleRate >= 8000.0)
-                              ? sampleRate
+                              ? math::Clamp(sampleRate, 8000.0, 1536000.0)
                               : 48000.0;
         KWeightingCoefficients out;
 
@@ -294,7 +294,9 @@ public:
 
     void Prepare(double sampleRate) noexcept
     {
-        sampleRate_ = (math::IsFinite(sampleRate) && sampleRate >= 8000.0) ? sampleRate : 48000.0;
+        sampleRate_ = (math::IsFinite(sampleRate) && sampleRate >= 8000.0)
+                          ? math::Clamp(sampleRate, 8000.0, 1536000.0)
+                          : 48000.0;
         hopSamples_ = static_cast<std::size_t>(math::Max(1, math::RoundToInt(0.1 * sampleRate_)));
         kFilter_.Prepare(sampleRate_);
         histEpoch_.fill(0u);
@@ -399,8 +401,10 @@ public:
         if (relativeGateLufs > kHistMinLufs)
         {
             const double raw = (relativeGateLufs - kHistMinLufs) / kHistBinWidthLu;
-            const std::size_t idx = static_cast<std::size_t>(math::Floor(raw));
-            startBin = idx < kHistBins ? idx : (kHistBins - 1);
+            if (!math::IsFinite(raw) || raw >= static_cast<double>(kHistBins - 1))
+                startBin = kHistBins - 1;
+            else
+                startBin = static_cast<std::size_t>(math::Floor(raw));
         }
 
         std::uint64_t relCount = 0;

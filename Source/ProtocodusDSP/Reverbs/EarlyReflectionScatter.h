@@ -37,12 +37,20 @@ public:
 
     static constexpr double kMaxBaseTotalSeconds = 0.021; // [estimate] > sum(kBaseSeconds) (~0.02026 s)
     static constexpr float kDefaultGain = 0.55f;          // [estimate] Maremba default allpass diffusion gain
+    static constexpr double kMinSampleRate = 1.0;         // [estimate] positive lower bound for delay sizing
+    static constexpr double kMaxSampleRate = 1536000.0;   // [estimate] 32x 48 kHz upper bound preventing int overflow
+    static constexpr double kMinScale = 0.1;              // [estimate] matches SetScale lower bound
+    static constexpr double kMaxScale = 1000.0;           // [estimate] upper bound preventing float-cast-overflow
 
     // Minimum float buffer size required for Prepare(sampleRate, maxScale).
     static std::size_t RequiredSamples(double sampleRate, double maxScale = 2.0) noexcept
     {
-        const double sr = (math::IsFinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 48000.0;
-        const double sc = (math::IsFinite(maxScale) && maxScale > 0.0) ? maxScale : 1.0;
+        const double sr = (math::IsFinite(sampleRate) && sampleRate > 0.0)
+            ? math::Clamp(sampleRate, kMinSampleRate, kMaxSampleRate)
+            : 48000.0;
+        const double sc = (math::IsFinite(maxScale) && maxScale > 0.0)
+            ? math::Clamp(maxScale, kMinScale, kMaxScale)
+            : 1.0;
         std::size_t total = 0;
         for (int i = 0; i < kStages; ++i)
         {
@@ -54,8 +62,12 @@ public:
 
     void Prepare(double sampleRate, double scale = 1.0, double maxScale = 2.0) noexcept
     {
-        sampleRate_ = (math::IsFinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 48000.0;
-        maxScale_ = (math::IsFinite(maxScale) && maxScale > 0.0) ? maxScale : 1.0;
+        sampleRate_ = (math::IsFinite(sampleRate) && sampleRate > 0.0)
+            ? math::Clamp(sampleRate, kMinSampleRate, kMaxSampleRate)
+            : 48000.0;
+        maxScale_ = (math::IsFinite(maxScale) && maxScale > 0.0)
+            ? math::Clamp(maxScale, kMinScale, kMaxScale)
+            : 1.0;
 
         std::size_t offset = 0;
         for (int i = 0; i < kStages; ++i)
@@ -77,7 +89,8 @@ public:
     // uninitialized slots beyond the previous length are never read.
     void SetScale(double scale) noexcept
     {
-        const double sc = math::IsFinite(scale) ? math::Clamp(scale, 0.1, maxScale_) : 1.0;
+        const double hi = math::Max(kMinScale, maxScale_);
+        const double sc = math::IsFinite(scale) ? math::Clamp(scale, kMinScale, hi) : math::Min(1.0, hi);
         for (int i = 0; i < kStages; ++i)
         {
             const std::size_t idx = static_cast<std::size_t>(i);

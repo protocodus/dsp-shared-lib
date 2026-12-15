@@ -3193,6 +3193,42 @@ void AdversarialRigsAndTapsSafety()
             CHECK(std::isfinite(outR[static_cast<std::size_t>(n)]));
         }
     }
+
+    // 5. W3: RigToneCircuit, AmpStage, and RoomSend extreme setup rates / warmSeconds no float-cast-overflow.
+    {
+        rigs::RigToneCircuit eq;
+        for (double badRate : { 1.0e12, pinf, -pinf, qnan, 0.0, -48000.0 })
+        {
+            eq.Prepare(badRate, false, false);
+            eq.Set({qnan, pinf});
+            CHECK(std::isfinite(eq.Mono(0.25)));
+        }
+
+        rigs::AmpStage::RoomSend send;
+        for (double badRate : { 1.0e12, pinf, qnan, 0.0 })
+        {
+            send.Prepare(badRate);
+            double l = 0.0, r = 0.0;
+            send.Process(0.1, 0.1, l, r);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+        }
+
+        auto stage = std::make_unique<rigs::AmpStage>();
+        rigs::AmpStageConfig extremeCfg {};
+        extremeCfg.warmSeconds = 1.0e12;
+        extremeCfg.fadeSeconds = 1.0e12;
+        extremeCfg.controlSmoothSeconds = qnan;
+        extremeCfg.useCaptureRoom = false;
+        extremeCfg.useSpringReverb = false;
+        stage->Prepare(1.0e12, extremeCfg);
+        float in[16] {};
+        float outL[16] {};
+        float outR[16] {};
+        in[0] = 0.1f;
+        stage->Process(in, outL, outR, 16);
+        for (int i = 0; i < 16; ++i)
+            CHECK(std::isfinite(outL[i]) && std::isfinite(outR[i]));
+    }
     std::printf("Adversarial Rigs, RoomSend, and InstrumentTaps safety checks passed\n");
 }
 

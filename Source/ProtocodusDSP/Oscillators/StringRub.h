@@ -40,10 +40,13 @@ public:
     // to freeze both clocks through gaps in contact.
     float Process(float speed, double wrapMetres, double ridgeGain, double textureGain) noexcept
     {
+        const double safeSpeed = (math::IsFinite(speed) && speed > 0.0f) ? static_cast<double>(speed) : 0.0;
+        const double safeRidgeGain = math::IsFinite(ridgeGain) ? ridgeGain : 0.0;
+        const double safeTextureGain = math::IsFinite(textureGain) ? textureGain : 0.0;
         float force = 0.0f;
-        if (wrapMetres > 0.0)
+        if (math::IsFinite(wrapMetres) && wrapMetres > 0.0)
         {
-            const double increment = speed / (wrapMetres * rate_);
+            const double increment = safeSpeed / (wrapMetres * rate_);
             if (math::IsFinite(increment))
             {
                 phase_ += increment;
@@ -56,7 +59,7 @@ public:
                     double saw = 2.0 * phase_ - 1.0;
                     if (increment > 0.0)
                         saw -= PolyBlep<double>(phase_, increment);
-                    const double term = ridgeGain * saw;
+                    const double term = safeRidgeGain * saw;
                     force = static_cast<float>(increment > 0.35 ? (0.49 - increment) / 0.14 * term : term);
                 }
             }
@@ -70,7 +73,7 @@ public:
             next_ = Draw(current_);
         }
         const float texture = current_ + static_cast<float>(clock_) * (next_ - current_);
-        return static_cast<float>(force + textureGain * texture);
+        return static_cast<float>(force + safeTextureGain * texture);
     }
 
 private:

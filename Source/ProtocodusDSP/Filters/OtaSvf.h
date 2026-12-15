@@ -87,10 +87,10 @@ struct OtaSvfNetwork
     {
         const double safeValue = math::IsFinite(value) ? value : 0.0;
         const double clamped = math::Clamp(safeValue, 0.0, 1.0);
+        if (resonanceReady && pendingMode == PendingMode::Resonance && clamped == resonance)
+            return;
         pendingMode = PendingMode::Resonance;
         pendingControl = clamped;
-        if (resonanceReady && clamped == resonance)
-            return;
         if (!(conductance > 0.0) || !(divisor > 0.0))
         {
             damping = 2.0 * math::Exp10(-clamped);
@@ -112,6 +112,8 @@ struct OtaSvfNetwork
     {
         const double safeD = math::IsFinite(dampingValue) ? dampingValue : 2.0;
         const double d = math::Max(safeD, 1.0e-4);
+        if (resonanceReady && pendingMode == PendingMode::Damping && d == pendingControl)
+            return;
         pendingMode = PendingMode::Damping;
         pendingControl = d;
         if (!(conductance > 0.0) || !(divisor > 0.0))
@@ -157,6 +159,7 @@ struct OtaSvf
     double cachedCutoff = 0.0;
     double cachedRate = 0.0;
     double cachedDamping = 0.0;
+    double cachedLinear = 0.0;
     double cachedG = 0.0;
     double cachedNonlinear = 0.0;
     double cachedDecramp = 0.0;
@@ -173,6 +176,7 @@ struct OtaSvf
         cachedCutoff = 0.0;
         cachedRate = 0.0;
         cachedDamping = 0.0;
+        cachedLinear = 0.0;
         cachedG = 0.0;
         cachedNonlinear = 0.0;
         cachedDecramp = 0.0;
@@ -187,7 +191,8 @@ struct OtaSvf
         }
         const double safeFreq = frequency == frequency ? frequency : 0.0;
         const double cutoff = math::Clamp(safeFreq, 0.0, kPrewarpCeiling * network.fs);
-        if (cutoff != cachedCutoff || network.fs != cachedRate || network.damping != cachedDamping)
+        if (cutoff != cachedCutoff || network.fs != cachedRate
+            || network.damping != cachedDamping || network.linear != cachedLinear)
         {
             const double knee = kPrewarpKnee * network.fs;
             cachedG = cutoff <= knee
@@ -200,6 +205,7 @@ struct OtaSvf
             cachedCutoff = cutoff;
             cachedRate = network.fs;
             cachedDamping = network.damping;
+            cachedLinear = network.linear;
         }
         if (!previousTanhReady)
         {
@@ -534,8 +540,10 @@ private:
         const double maxCutoff = kPrewarpCeiling * network.fs;
         const double c0 = math::Clamp(firstFrequency == firstFrequency ? firstFrequency : 0.0, 0.0, maxCutoff);
         const double c1 = math::Clamp(secondFrequency == secondFrequency ? secondFrequency : 0.0, 0.0, maxCutoff);
-        const bool miss0 = (c0 != first.cachedCutoff || network.fs != first.cachedRate || network.damping != first.cachedDamping);
-        const bool miss1 = (c1 != second.cachedCutoff || network.fs != second.cachedRate || network.damping != second.cachedDamping);
+        const bool miss0 = (c0 != first.cachedCutoff || network.fs != first.cachedRate
+                            || network.damping != first.cachedDamping || network.linear != first.cachedLinear);
+        const bool miss1 = (c1 != second.cachedCutoff || network.fs != second.cachedRate
+                            || network.damping != second.cachedDamping || network.linear != second.cachedLinear);
         if (miss0 && miss1)
         {
             const double knee = kPrewarpKnee * network.fs;
@@ -565,12 +573,14 @@ private:
             first.cachedCutoff = c0;
             first.cachedRate = network.fs;
             first.cachedDamping = network.damping;
+            first.cachedLinear = network.linear;
             second.cachedG = g[1];
             second.cachedNonlinear = nonlin[1];
             second.cachedDecramp = dec[1];
             second.cachedCutoff = c1;
             second.cachedRate = network.fs;
             second.cachedDamping = network.damping;
+            second.cachedLinear = network.linear;
             if (!first.previousTanhReady && !second.previousTanhReady)
             {
                 const math::Double2 th = math::Tanh(math::Double2::Of(first.previousB, second.previousB));

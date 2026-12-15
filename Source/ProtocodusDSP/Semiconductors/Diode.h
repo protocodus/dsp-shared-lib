@@ -53,12 +53,34 @@ class DiodeModel
 {
 public:
     // Tabulates the law from `from` volts, well below the knee, to `to`.
+    // Rejects non-positive/non-finite diode parameters or invalid `from >= to` ranges.
     void Prepare(const DiodeParameters& p, double from, double to) noexcept
     {
         const double r = p.resistance, is = p.saturation, nvt = p.emission;
-        const double logIsROverNvt = math::Log(is * r / nvt);
+        if (!math::IsFinite(r) || !(r > 0.0)
+            || !math::IsFinite(is) || !(is > 0.0)
+            || !math::IsFinite(nvt) || !(nvt > 0.0)
+            || !math::IsFinite(from) || !math::IsFinite(to) || !(from < to))
+            return;
+        const double span = to - from;
+        if (!math::IsFinite(span) || !(span / 4096.0 > 0.0) || !math::IsFinite(4096.0 / span))
+            return;
+        const double ratio = is * r / nvt;
         const double nvtOverR = nvt / r;
         const double isR = is * r;
+        if (!math::IsFinite(ratio) || !(ratio > 0.0) || !math::IsFinite(nvtOverR) || !math::IsFinite(isR))
+            return;
+        const double logIsROverNvt = math::Log(ratio);
+        if (!math::IsFinite(logIsROverNvt))
+            return;
+        const double argLo = (from + isR) / nvt + logIsROverNvt;
+        const double argHi = (to + isR) / nvt + logIsROverNvt;
+        if (!math::IsFinite(argLo) || !math::IsFinite(argHi))
+            return;
+        const double wHi = math::WrightOmega(argHi);
+        if (!math::IsFinite(wHi) || !math::IsFinite(nvtOverR * wHi - is))
+            return;
+
         table.Build([&](double v) {
             if (v == 0.0)
                 return Table::Sample {0.0, 1.0 / (r + nvt / is)};
@@ -67,16 +89,29 @@ public:
             const double slope = (w > 1.0 ? 1.0 / (1.0 + 1.0 / w) : w / (1.0 + w)) / r;
             return Table::Sample {i, slope};
         }, from, to);
+        prepared_ = true;
     }
+
+    bool IsPrepared() const noexcept { return prepared_; }
 
     DiodeCurrent Evaluate(double v) const noexcept
     {
+        if (!prepared_ || !math::IsFinite(v))
+            return {0.0, 0.0};
         const auto s = table.Evaluate(v);
         return {s.value, s.slope};
     }
 
     DiodeCurrentPair EvaluatePair(math::Double2 v) const noexcept
     {
+        if (!prepared_)
+            return {math::Double2::Splat(0.0), math::Double2::Splat(0.0)};
+        if (!math::IsFinite(v[0]) || !math::IsFinite(v[1]))
+        {
+            const auto s0 = Evaluate(v[0]);
+            const auto s1 = Evaluate(v[1]);
+            return {math::Double2::Of(s0.current, s1.current), math::Double2::Of(s0.slope, s1.slope)};
+        }
         const auto s = table.EvaluatePair(v);
         return {s.value, s.slope};
     }
@@ -84,6 +119,7 @@ public:
 private:
     using Table = math::HermiteTable<4096>;
     Table table;
+    bool prepared_ = false;
 };
 
 } // namespace protocodus::dsp::semiconductors

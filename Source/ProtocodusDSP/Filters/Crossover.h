@@ -122,39 +122,34 @@ public:
         if (c == lastCharacter_)
             return;
         lastCharacter_ = c;
+        const double maxLow = kMaxLowSampleRateRatio * sampleRate_;
+        const double minLow = math::Min(kMinLowHz, maxLow);
         const double fLow = math::Clamp(
             kRemixCharacterMinLowHz * math::Pow(kRemixCharacterLowSpan, c),
-            kMinLowHz, kMaxLowSampleRateRatio * sampleRate_);
+            minLow, maxLow);
+        const double maxHigh = kMaxHighSampleRateRatio * sampleRate_;
+        const double minHigh = math::Min(fLow * kMinHighToLowRatio, maxHigh);
         const double fHigh = math::Clamp(
             fLow * kRemixCharacterHighToLowRatio,
-            fLow * kMinHighToLowRatio, kMaxHighSampleRateRatio * sampleRate_);
-        SetCrossoverFrequencies(fLow, fHigh);
+            minHigh, maxHigh);
+        ApplyCrossoverFrequencies(fLow, fHigh);
     }
 
     void SetCrossoverFrequencies(double fLowHz, double fHighHz) noexcept
     {
-        const double rawLow = math::IsFinite(fLowHz) ? fLowHz : 180.0;
-        const double rawHigh = math::IsFinite(fHighHz) ? fHighHz : 2200.0;
-        fLowHz_ = math::Clamp(rawLow, kMinLowHz, kMaxLowSampleRateRatio * sampleRate_);
-        fHighHz_ = math::Clamp(rawHigh, fLowHz_ * kMinHighToLowRatio, kMaxHighSampleRateRatio * sampleRate_);
-
-        const math::Double2 g = math::Tan(math::Double2::Of(fLowHz_, fHighHz_) * (math::kPi / sampleRate_));
-        const double gLow = g[0];
-        const double gHigh = g[1];
-        cLow_ = TptSvfCoefficients<math::Double2>::FromPrewarped(gLow, kButterworthDamping);
-        cHigh_ = TptSvfCoefficients<math::Double2>::FromPrewarped(gHigh, kButterworthDamping);
-        apHigh_ = TptSvfSection<math::Double2>::FromPrewarped(
-            TptSvfMode::AllPass,
-            math::Double2::Splat(gHigh),
-            math::Double2::Splat(kButterworthQ));
+        lastCharacter_ = -1.0;
+        ApplyCrossoverFrequencies(fLowHz, fHighHz);
     }
 
     Bands Process(math::Double2 x) noexcept
     {
-        auto flush = [](math::Double2 v) noexcept { return math::FlushDenormal(v); };
+        const math::Double2 safeX = math::Double2::Of(
+            math::IsFinite(x[0]) ? x[0] : 0.0,
+            math::IsFinite(x[1]) ? x[1] : 0.0);
+        auto flush = [](math::Double2 v) noexcept { return math::FlushTiny(v, 1.0e-100); };
 
         // Low split: cascaded 2nd-order Butterworth LP (LP4) and HP (HP4) at fLow.
-        const auto lp1 = cLow_.Process(x, lp1Ic1_, lp1Ic2_, flush);
+        const auto lp1 = cLow_.Process(safeX, lp1Ic1_, lp1Ic2_, flush);
         const auto lp2 = cLow_.Process(lp1.low, lp2Ic1_, lp2Ic2_, flush);
         const auto hp1 = cLow_.Process(lp1.high, hp1Ic1_, hp1Ic2_, flush);
         const math::Double2 midHigh = hp1.high;
@@ -185,6 +180,28 @@ public:
     double HighCutoffHz() const noexcept { return fHighHz_; }
 
 private:
+    void ApplyCrossoverFrequencies(double fLowHz, double fHighHz) noexcept
+    {
+        const double rawLow = math::IsFinite(fLowHz) ? fLowHz : 180.0;
+        const double rawHigh = math::IsFinite(fHighHz) ? fHighHz : 2200.0;
+        const double maxLow = kMaxLowSampleRateRatio * sampleRate_;
+        const double minLow = math::Min(kMinLowHz, maxLow);
+        fLowHz_ = math::Clamp(rawLow, minLow, maxLow);
+        const double maxHigh = kMaxHighSampleRateRatio * sampleRate_;
+        const double minHigh = math::Min(fLowHz_ * kMinHighToLowRatio, maxHigh);
+        fHighHz_ = math::Clamp(rawHigh, minHigh, maxHigh);
+
+        const math::Double2 g = math::Tan(math::Double2::Of(fLowHz_, fHighHz_) * (math::kPi / sampleRate_));
+        const double gLow = g[0];
+        const double gHigh = g[1];
+        cLow_ = TptSvfCoefficients<math::Double2>::FromPrewarped(gLow, kButterworthDamping);
+        cHigh_ = TptSvfCoefficients<math::Double2>::FromPrewarped(gHigh, kButterworthDamping);
+        apHigh_ = TptSvfSection<math::Double2>::FromPrewarped(
+            TptSvfMode::AllPass,
+            math::Double2::Splat(gHigh),
+            math::Double2::Splat(kButterworthQ));
+    }
+
     double sampleRate_ = 44100.0;
     double fLowHz_ = 180.0;
     double fHighHz_ = 2200.0;
@@ -231,8 +248,12 @@ public:
     {
         const double rawLow = math::IsFinite(fLowHz) ? fLowHz : 180.0;
         const double rawHigh = math::IsFinite(fHighHz) ? fHighHz : 2200.0;
-        fLowHz_ = math::Clamp(rawLow, kMinLowHz, kMaxLowSampleRateRatio * sampleRate_);
-        fHighHz_ = math::Clamp(rawHigh, fLowHz_ * kMinHighToLowRatio, kMaxHighSampleRateRatio * sampleRate_);
+        const double maxLow = kMaxLowSampleRateRatio * sampleRate_;
+        const double minLow = math::Min(kMinLowHz, maxLow);
+        fLowHz_ = math::Clamp(rawLow, minLow, maxLow);
+        const double maxHigh = kMaxHighSampleRateRatio * sampleRate_;
+        const double minHigh = math::Min(fLowHz_ * kMinHighToLowRatio, maxHigh);
+        fHighHz_ = math::Clamp(rawHigh, minHigh, maxHigh);
         const math::Double2 g = math::Tan(math::Double2::Of(fLowHz_, fHighHz_) * (math::kPi / sampleRate_));
         gLow_ = g[0];
         gHigh_ = g[1];
@@ -278,15 +299,18 @@ public:
     // the mid base gain.
     math::Double2 Process(math::Double2 x, double gLow, double gMid, double gHigh) noexcept
     {
+        const math::Double2 safeX = math::Double2::Of(
+            math::IsFinite(x[0]) ? x[0] : 0.0,
+            math::IsFinite(x[1]) ? x[1] : 0.0);
         const double lGain = (math::IsFinite(gLow) && gLow > 0.0) ? gLow : 0.0;
         const double mGain = (math::IsFinite(gMid) && gMid > 0.0) ? gMid : 0.0;
         const double hGain = (math::IsFinite(gHigh) && gHigh > 0.0) ? gHigh : 0.0;
         const double maxG = math::Max(lGain, math::Max(mGain, hGain));
-        auto flush = [](math::Double2 v) noexcept { return math::FlushDenormal(v); };
+        auto flush = [](math::Double2 v) noexcept { return math::FlushTiny(v, 1.0e-100); };
 
         if (maxG <= 0.0)
         {
-            const math::Double2 y1 = unityLow_.Process(x, lowIc1_, lowIc2_, flush);
+            const math::Double2 y1 = unityLow_.Process(safeX, lowIc1_, lowIc2_, flush);
             (void)unityHigh_.Process(y1, highIc1_, highIc2_, flush);
             return math::Double2::Splat(0.0);
         }
@@ -311,7 +335,7 @@ public:
                      secHigh_ = BroadcastSection(TptSvfSection<double>::FromPrewarped(
                          TptSvfMode::HighShelf, gHigh_, kShelfQ, math::Sqrt(ratioHigh)))));
 
-        const math::Double2 y1 = activeLow.Process(x, lowIc1_, lowIc2_, flush);
+        const math::Double2 y1 = activeLow.Process(safeX, lowIc1_, lowIc2_, flush);
         const math::Double2 y2 = activeHigh.Process(y1, highIc1_, highIc2_, flush);
         return y2 * base;
     }

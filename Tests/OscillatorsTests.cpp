@@ -689,6 +689,52 @@ void ContactGesturesChecks()
     }
 }
 
+void PassAOscillatorsHardeningRegressions()
+{
+    const double dNan = std::numeric_limits<double>::quiet_NaN();
+    const double dInf = std::numeric_limits<double>::infinity();
+    const float fNan = std::numeric_limits<float>::quiet_NaN();
+    const float fInf = std::numeric_limits<float>::infinity();
+
+    // 1. SincStepBuffer::Prepare(NaN / +Inf / negative / > 700) produces finite step response.
+    {
+        SincStepBuffer<8, 16> buf;
+        for (double badBeta : { dNan, dInf, -dInf, -5.0, 700.0, 1000.0 })
+        {
+            buf.Prepare(badBeta);
+            buf.Reset(dNan);
+            buf.AddStep(0.0, 1.0);
+            double last = 0.0;
+            for (int i = 0; i < 64; ++i)
+            {
+                last = buf.ProcessSample();
+                CHECK(std::isfinite(last));
+            }
+            CHECK(std::fabs(last - 1.0) < 1.0e-6);
+        }
+    }
+
+    // 2. StringRub::Process with negative or non-finite speed must stay bounded (never drift to -Inf).
+    {
+        StringRub rub;
+        rub.Prepare(48000.0);
+        rub.Reset();
+        for (float badSpeed : { -1.0f, -100.0f, fNan, fInf, -fInf })
+        {
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float y = rub.Process(badSpeed, 0.0005, 1.0, 0.25);
+                CHECK(std::isfinite(y));
+                CHECK(std::fabs(y) < 10.0f);
+            }
+        }
+        // Non-finite wrap/gains also stay finite.
+        CHECK(std::isfinite(rub.Process(0.5f, dNan, 1.0, 1.0)));
+        CHECK(std::isfinite(rub.Process(0.5f, dInf, 1.0, 1.0)));
+        CHECK(std::isfinite(rub.Process(0.5f, 0.001, dNan, dInf)));
+    }
+}
+
 } // namespace
 
 int main()
@@ -703,5 +749,6 @@ int main()
     FixedPointSincStepBufferInvariantsAndExactSum();
     FixedPointSincStepBufferSuppressesAliasing();
     ContactGesturesChecks();
+    PassAOscillatorsHardeningRegressions();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Oscillators");
 }

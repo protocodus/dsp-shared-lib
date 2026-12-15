@@ -111,6 +111,25 @@ void CheckRationalRatioStepper()
     stepper.Reset();
     CHECK(stepper.HostCount() == 0 && stepper.TakeWhole() == 0 && stepper.TakeRemainder() == 0);
     CHECK(!stepper.CanStepMachine(0));
+
+    // Regression W3: huge coprime int64 rates must not overflow signed int64 cross-products.
+    {
+        RationalRatioStepper huge;
+        huge.Prepare(4000000000LL, 1LL, 1LL, 4000000001LL);
+        CHECK(huge.TakeModulus() > 0 && huge.SinceModulus() > 0);
+        huge.AdvanceHost();
+        CHECK(huge.HostPhase() >= 0.0 && huge.HostPhase() < 1.0);
+
+        const std::int64_t max64 = std::numeric_limits<std::int64_t>::max();
+        huge.Prepare(max64, 1LL, 1LL, max64 - 1LL);
+        CHECK(huge.TakeModulus() > 0 && huge.SinceModulus() > 0);
+        for (int i = 0; i < 8; ++i)
+            huge.AdvanceHost();
+        CHECK(huge.HostPhase() >= 0.0 && huge.HostPhase() < 1.0);
+
+        const RationalRate hugeApprox = ApproximateRationalRate(1.0e25);
+        CHECK(hugeApprox.num > 0 && hugeApprox.den >= 1);
+    }
 }
 
 void CheckRationalClock()
@@ -189,10 +208,30 @@ void CheckRationalClock()
     const double fracAfter = static_cast<double>(trimmed.PhaseOffset()) / static_cast<double>(trimmed.PerSample());
     CHECK(std::fabs(fracAfter - fracBefore) < 1.0e-9);
 
-    // Negative cycle (cycle < Start()) in Position must not trigger UBSan and stays monotonic.
+    // Negative cycle (cycle < Start()) in Position must not trigger UBSan and stays monotonic,
+    // and CycleAtPosition(pos, subBits) round-trips cleanly for pos <= 0.
     const std::int64_t negPos = trimmed.Position(cBefore - 10, 7);
     CHECK(negPos < 0);
     CHECK(trimmed.Position(cBefore - 1, 7) > negPos);
+    for (int sb : { 0, 4, 7, 12 })
+    {
+        for (std::int64_t delta : { 1LL, 2LL, 10LL, 137LL, 4096LL })
+        {
+            const std::int64_t c = cBefore - delta;
+            const std::int64_t p = trimmed.Position(c, sb);
+            CHECK(p < 0);
+            CHECK(trimmed.CycleAtPosition(p, sb) <= c);
+            CHECK(trimmed.CycleAtPosition(p + 1, sb) >= c);
+        }
+        CHECK(trimmed.CycleAtPosition(0, sb) == trimmed.Start());
+    }
+    // Extreme negative position (INT64_MIN) must not trigger signed overflow UB.
+    {
+        RationalClock negEdge;
+        negEdge.Set(1000LL, 1LL, 48000, 0);
+        const std::int64_t min64 = std::numeric_limits<std::int64_t>::min();
+        (void)negEdge.CycleAtPosition(min64, 16);
+    }
 
     // Regression B5: Standard DAW buffer sizes (1024..4096) on PAL NES, NTSC 2A03 (max trim),
     // and 100 MHz clock must never overflow int64_t in CycleAt, CycleAtPosition, or Advance.

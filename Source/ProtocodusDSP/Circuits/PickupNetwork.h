@@ -196,10 +196,15 @@ public:
 
     bool Prepare(double sampleRate, const Configuration& config) noexcept
     {
+        const double prevRate = sampleRate_;
         sampleRate_ = SanitizeRate(sampleRate);
-        const bool ok = Configure(config);
+        if (!Configure(config))
+        {
+            sampleRate_ = prevRate;
+            return false;
+        }
         Reset();
-        return ok;
+        return true;
     }
 
     bool Configure(const Configuration& config) noexcept
@@ -425,12 +430,17 @@ public:
 
     bool Prepare(double sampleRate, const Configuration& config) noexcept
     {
+        const double prevRate = sampleRate_;
         sampleRate_ = (math::IsFinite(sampleRate) && sampleRate > 0.0)
             ? math::Clamp(sampleRate, 8000.0, 1536000.0)
             : 48000.0;
-        const bool ok = Configure(config);
+        if (!Configure(config))
+        {
+            sampleRate_ = prevRate;
+            return false;
+        }
         Reset();
-        return ok;
+        return true;
     }
 
     bool Configure(const Configuration& config) noexcept

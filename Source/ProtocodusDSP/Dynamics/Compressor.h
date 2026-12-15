@@ -34,12 +34,13 @@ class FeedForwardCompressor
 public:
     static constexpr int kControlInterval = 16;
     static constexpr double kDbPerOctave = 6.020599913279624;
+    static constexpr double kMaxMakeupDb = 96.0; // [estimate] bounds gain_ <= ~63096 (prevents Exp2 overflow)
 
     void Prepare(double fs) noexcept
     {
-        const double safeFs = (math::IsFinite(fs) && fs > 0.0) ? math::Max(fs, 1.0) : 48000.0;
+        const double safeFs = (math::IsFinite(fs) && fs > 0.0) ? math::Clamp(fs, 1.0, 1536000.0) : 48000.0;
         interval_ = static_cast<double>(kControlInterval) / safeFs;
-        Configure(-12.0, 1.0, 12.0, 5.0, 200.0, 0.0, false, false);
+        Configure(thresholdDb_, ratio_, kneeDb_, attackMs_, releaseMs_, makeupConfigDb_, linked_, configEnabled_);
         Reset();
     }
 
@@ -50,9 +51,16 @@ public:
                    bool linked, bool enabled = true) noexcept
     {
         const double safeRatio = math::IsFinite(ratio) ? math::Max(ratio, 1.0) : 1.0;
-        const double safeMakeup = math::IsFinite(makeupDb) ? makeupDb : 0.0;
+        const double safeMakeup = math::IsFinite(makeupDb)
+            ? math::Clamp(makeupDb, -kMaxMakeupDb, kMaxMakeupDb)
+            : 0.0;
         const double safeAttack = math::IsFinite(attackMs) ? math::Max(attackMs, 0.05) : 5.0;
         const double safeRelease = math::IsFinite(releaseMs) ? math::Max(releaseMs, 1.0) : 200.0;
+        ratio_ = safeRatio;
+        attackMs_ = safeAttack;
+        releaseMs_ = safeRelease;
+        makeupConfigDb_ = safeMakeup;
+        configEnabled_ = enabled;
         enabled_ = enabled && (safeRatio > 1.0 || safeMakeup != 0.0);
         linked_ = linked;
         thresholdDb_ = math::IsFinite(thresholdDb) ? thresholdDb : -12.0;
@@ -68,8 +76,11 @@ public:
         release_ = eFast[1];
         slowAttack_ = eSlow[0];
         slowRelease_ = eSlow[1];
-        makeupTarget_ = safeMakeup;
+        makeupTarget_ = enabled ? safeMakeup : 0.0;
         makeupGlide_ = -math::Expm1(-interval_ / 0.025);
+        active_ = enabled_ || makeupTarget_ != 0.0 || makeupDb_ != 0.0
+               || gain_[0] != 1.0 || gain_[1] != 1.0
+               || step_[0] != 0.0 || step_[1] != 0.0;
     }
 
     void Reset() noexcept
@@ -77,16 +88,22 @@ public:
         peak_ = math::Double2::Splat(0.0);
         fast_[0] = fast_[1] = slow_[0] = slow_[1] = 0.0;
         reduction_[0] = reduction_[1] = 0.0;
+        makeupTarget_ = math::IsFinite(makeupTarget_)
+            ? math::Clamp(makeupTarget_, -kMaxMakeupDb, kMaxMakeupDb)
+            : 0.0;
         makeupDb_ = makeupTarget_;
         const double rest = Gain(0.0);
-        gain_ = math::Double2::Splat(rest);
+        gain_ = math::Double2::Splat(math::IsFinite(rest) ? rest : 1.0);
         step_ = math::Double2::Splat(0.0);
-        active_ = enabled_ || makeupDb_ != 0.0;
+        rampRemaining_ = 0;
+        active_ = enabled_ || makeupDb_ != 0.0 || gain_[0] != 1.0 || gain_[1] != 1.0;
     }
 
     // Static curve gain reduction in dB (>= 0) at a level in dBFS.
     double Reduction(double levelDb) const noexcept
     {
+        if (!math::IsFinite(levelDb))
+            return 0.0;
         const double d = levelDb - thresholdDb_;
         const double w = kneeDb_;
         if (w <= 0.0)
@@ -115,14 +132,20 @@ public:
         peak_ = math::Double2::Splat(0.0);
         if (linked_)
             peak[0] = peak[1] = math::Max(peak[0], peak[1]);
+        makeupTarget_ = math::IsFinite(makeupTarget_)
+            ? math::Clamp(makeupTarget_, -kMaxMakeupDb, kMaxMakeupDb)
+            : 0.0;
         const double nextMakeup = makeupDb_ + makeupGlide_ * (makeupTarget_ - makeupDb_);
         makeupDb_ = math::Abs(makeupTarget_ - nextMakeup) < 1.0e-9 ? makeupTarget_ : nextMakeup;
+        if (!math::IsFinite(makeupDb_))
+            makeupDb_ = makeupTarget_;
         const math::Double2 pVec = math::Max(math::Double2::Of(peak[0], peak[1]), math::Double2::Splat(1.0e-10));
         const math::Double2 levelDb = kDbPerOctave * math::Log2(pVec);
         for (int lane = 0; lane < 2; ++lane)
         {
             const double lDb = levelDb[lane];
-            const double want = math::IsFinite(lDb) ? Reduction(lDb) : 0.0;
+            const double rawWant = math::IsFinite(lDb) ? Reduction(lDb) : 0.0;
+            const double want = (math::IsFinite(rawWant) && rawWant > 0.0) ? rawWant : 0.0;
             double fast = want + (want > fast_[lane] ? attack_ : release_) * (fast_[lane] - want);
             fast = (math::IsFinite(fast) && fast >= 1.0e-9) ? fast : 0.0;
             double slow = fast + (fast > slow_[lane] ? slowAttack_ : slowRelease_) * (slow_[lane] - fast);
@@ -134,33 +157,50 @@ public:
             slow_[lane] = slow;
             reduction_[lane] = reduction;
         }
-        const math::Double2 dbVec = math::Double2::Of(makeupDb_ - reduction_[0], makeupDb_ - reduction_[1]);
-        const math::Double2 aimVec = (dbVec[0] == 0.0 && dbVec[1] == 0.0)
+        const double db0 = math::Clamp(makeupDb_ - reduction_[0], -1000.0, kMaxMakeupDb);
+        const double db1 = math::Clamp(makeupDb_ - reduction_[1], -1000.0, kMaxMakeupDb);
+        const math::Double2 dbVec = math::Double2::Of(db0, db1);
+        const math::Double2 rawAim = (dbVec[0] == 0.0 && dbVec[1] == 0.0)
             ? math::Double2::Splat(1.0)
             : math::Exp2(dbVec * (1.0 / kDbPerOctave));
+        const math::Double2 aimVec = math::Double2::Of(
+            math::IsFinite(rawAim[0]) ? rawAim[0] : 1.0,
+            math::IsFinite(rawAim[1]) ? rawAim[1] : 1.0);
+        if (!math::IsFinite(gain_[0]) || !math::IsFinite(gain_[1]))
+            gain_ = aimVec;
         const math::Double2 gap = aimVec - gain_;
         if (math::Abs(gap[0]) < 1.0e-12 && math::Abs(gap[1]) < 1.0e-12)
         {
             gain_ = aimVec;
             step_ = math::Double2::Splat(0.0);
+            rampRemaining_ = 0;
         }
         else
         {
             step_ = gap * (1.0 / kControlInterval);
+            rampRemaining_ = kControlInterval;
         }
-        active_ = enabled_ || makeupDb_ != 0.0 || gain_[0] != 1.0 || gain_[1] != 1.0
+        active_ = enabled_ || makeupTarget_ != 0.0 || makeupDb_ != 0.0
+               || gain_[0] != 1.0 || gain_[1] != 1.0
                || step_[0] != 0.0 || step_[1] != 0.0;
     }
 
     void Process(math::Double2* io, int count) noexcept
     {
+        if (io == nullptr || count <= 0)
+            return;
         for (int i = 0; i < count; ++i)
         {
             const math::Double2 clean = math::Double2::Of(
                 math::IsFinite(io[i][0]) ? io[i][0] : 0.0,
                 math::IsFinite(io[i][1]) ? io[i][1] : 0.0);
             peak_ = math::Max(math::Abs(clean), peak_);
-            gain_ += step_;
+            if (rampRemaining_ > 0)
+            {
+                gain_ += step_;
+                if (--rampRemaining_ == 0)
+                    step_ = math::Double2::Splat(0.0);
+            }
             io[i] = clean * gain_;
         }
     }
@@ -168,16 +208,22 @@ public:
 protected:
     double Gain(double reductionDb) const noexcept
     {
-        const double db = makeupDb_ - reductionDb;
+        const double raw = makeupDb_ - reductionDb;
+        const double db = math::IsFinite(raw) ? math::Clamp(raw, -1000.0, kMaxMakeupDb) : 0.0;
         return db == 0.0 ? 1.0 : math::Exp2(db / kDbPerOctave);
     }
 
     double interval_ = 16.0 / 48000.0;
     bool enabled_ = false;
+    bool configEnabled_ = false;
     bool linked_ = false;
     bool active_ = false;
     double thresholdDb_ = -12.0;
+    double ratio_ = 1.0;
     double kneeDb_ = 12.0;
+    double attackMs_ = 5.0;
+    double releaseMs_ = 200.0;
+    double makeupConfigDb_ = 0.0;
     double slope_ = 0.0; // 1 / ratio - 1
     double attack_ = 0.0, release_ = 0.0, slowAttack_ = 0.0, slowRelease_ = 0.0;
     double makeupDb_ = 0.0;
@@ -186,6 +232,7 @@ protected:
     double fast_[2] = { 0.0, 0.0 };
     double slow_[2] = { 0.0, 0.0 };
     double reduction_[2] = { 0.0, 0.0 };
+    int rampRemaining_ = 0;
     math::Double2 peak_ = math::Double2::Splat(0.0);
     math::Double2 gain_ = math::Double2::Splat(1.0);
     math::Double2 step_ = math::Double2::Splat(0.0);

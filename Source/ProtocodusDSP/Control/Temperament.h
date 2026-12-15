@@ -172,7 +172,7 @@ inline constexpr std::array<TemperamentSpec, kHistoricalTemperamentCount> kHisto
 [[nodiscard]] constexpr double TemperamentCentsForPianoKey(HistoricalTemperament temperament,
                                                            int keyIndex) noexcept
 {
-    return TemperamentCentsForPitchClass(temperament, keyIndex + 9);
+    return TemperamentCentsForPitchClass(temperament, ((keyIndex % 12) + 21) % 12);
 }
 
 // Frequency multiplier 2^(cents / 1200) relative to 12-TET for a MIDI note.

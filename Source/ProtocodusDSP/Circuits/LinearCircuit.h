@@ -51,7 +51,7 @@ enum class Taper
 
 inline double TaperFraction(Taper taper, double position) noexcept
 {
-    const double p = math::Clamp(position, 0.0, 1.0);
+    const double p = math::IsFinite(position) ? math::Clamp(position, 0.0, 1.0) : 0.0;
     switch (taper)
     {
     case Taper::Linear:
@@ -175,9 +175,12 @@ public:
 
     // ---- Describing the circuit (setup time) ----------------------------
 
-    // Returns the resistor's index, for SetResistance.
+    // Returns the resistor's index, for SetResistance (or -1 on invalid args / full capacity).
     int AddResistor(int a, int b, double ohms) noexcept
     {
+        if (resistorCount >= kMaxResistors || a < 0 || a > MaxNodes || b < 0 || b > MaxNodes
+            || !math::IsFinite(ohms) || !(ohms > 0.0))
+            return -1;
         Resistor& r = resistors[resistorCount];
         r = {a, b, ohms};
         Touch(a, b);
@@ -194,6 +197,11 @@ public:
     // resistances, leakage and magnetising inductance are parts of their own.
     void AddTransformer(int p1, int p2, int s1, int s2, double turns) noexcept
     {
+        if (transformerCount >= kMaxTransformers
+            || p1 < 0 || p1 > MaxNodes || p2 < 0 || p2 > MaxNodes
+            || s1 < 0 || s1 > MaxNodes || s2 < 0 || s2 > MaxNodes
+            || !math::IsFinite(turns) || turns == 0.0)
+            return;
         transformers[transformerCount++] = {p1, p2, s1, s2, turns};
         Touch(p1, p2);
         Touch(s1, s2);
@@ -202,9 +210,13 @@ public:
 
     // A potentiometer from `ccw` through `wiper` to `cw`; position 0 puts the
     // wiper at `ccw`. Its ends keep 1 ohm, as a real track's do. Returns the
-    // pot's index, for SetPot.
+    // pot's index, for SetPot (or -1 on invalid args / full capacity).
     int AddPot(int ccw, int wiper, int cw, double ohms, Taper taper, double position) noexcept
     {
+        if (potCount >= kMaxPots || resistorCount + 2 > kMaxResistors
+            || ccw < 0 || ccw > MaxNodes || wiper < 0 || wiper > MaxNodes || cw < 0 || cw > MaxNodes
+            || !math::IsFinite(ohms) || !(ohms > 0.0))
+            return -1;
         Pot& pot = pots[potCount];
         pot.ohms = ohms;
         pot.taper = taper;
@@ -217,6 +229,8 @@ public:
     // An ideal voltage source between `plus` and `minus`; returns its input index.
     int AddVoltageInput(int plus, int minus = 0) noexcept
     {
+        if (inputCount >= MaxInputs || plus < 0 || plus > MaxNodes || minus < 0 || minus > MaxNodes)
+            return -1;
         InputSpec& in = inputs[inputCount];
         in = {true, plus, minus, voltageInputCount++};
         Touch(plus, minus);
@@ -227,6 +241,8 @@ public:
     // A current pushed into `into` and drawn from `from`; returns its input index.
     int AddCurrentInput(int into, int from = 0) noexcept
     {
+        if (inputCount >= MaxInputs || into < 0 || into > MaxNodes || from < 0 || from > MaxNodes)
+            return -1;
         InputSpec& in = inputs[inputCount];
         in = {false, into, from, -1};
         Touch(into, from);
@@ -237,6 +253,8 @@ public:
     // The voltage of `plus` against `minus`; returns its output index.
     int AddVoltageOutput(int plus, int minus = 0) noexcept
     {
+        if (outputCount >= MaxOutputs || plus < 0 || plus > MaxNodes || minus < 0 || minus > MaxNodes)
+            return -1;
         outputs[outputCount] = {plus, minus, -1};
         dirty = true;
         return outputCount++;
@@ -246,6 +264,9 @@ public:
     // circuit; returns its output index.
     int AddSourceCurrentOutput(int voltageInput) noexcept
     {
+        if (outputCount >= MaxOutputs || voltageInput < 0 || voltageInput >= inputCount
+            || inputs[voltageInput].voltageIndex < 0)
+            return -1;
         outputs[outputCount] = {0, 0, inputs[voltageInput].voltageIndex};
         dirty = true;
         return outputCount++;
@@ -255,12 +276,16 @@ public:
 
     void SetPot(int index, double position) noexcept
     {
+        if (index < 0 || index >= potCount)
+            return;
         if (SetPotResistances(pots[index], position))
             dirty = true;
     }
 
     void SetResistance(int index, double ohms) noexcept
     {
+        if (index < 0 || index >= resistorCount || !math::IsFinite(ohms) || !(ohms > 0.0))
+            return;
         if (resistors[index].ohms == ohms)
             return;
         resistors[index].ohms = ohms;
@@ -271,6 +296,8 @@ public:
     // is meaningless afterwards until Settle or Reset.
     void SetReactance(int index, double value) noexcept
     {
+        if (index < 0 || index >= reactiveCount || !math::IsFinite(value) || !(value > 0.0))
+            return;
         if (reactive[index].value == value)
             return;
         reactive[index].value = value;
@@ -279,7 +306,8 @@ public:
 
     void Prepare(double sampleRate) noexcept
     {
-        period = 1.0 / sampleRate;
+        const double safeRate = (math::IsFinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 48000.0;
+        period = 1.0 / safeRate;
         dirty = true;
         Update();
         Reset();
@@ -461,6 +489,9 @@ private:
 
     int AddReactive(int a_, int b_, double value, double sign) noexcept
     {
+        if (reactiveCount >= MaxReactive || a_ < 0 || a_ > MaxNodes || b_ < 0 || b_ > MaxNodes
+            || !math::IsFinite(value) || !(value > 0.0))
+            return -1;
         reactive[reactiveCount] = {a_, b_, value, sign};
         Touch(a_, b_);
         dirty = true;
@@ -474,6 +505,8 @@ private:
 
     bool SetPotResistances(const Pot& pot, double position) noexcept
     {
+        if (pot.ccwSide < 0 || pot.ccwSide >= resistorCount || pot.cwSide < 0 || pot.cwSide >= resistorCount)
+            return false;
         const double fraction = TaperFraction(pot.taper, position);
         const double ccwOhms = math::Max(pot.ohms * fraction, 1.0);
         const double cwOhms = math::Max(pot.ohms * (1.0 - fraction), 1.0);
@@ -494,16 +527,20 @@ private:
         {
             int pivot = col;
             double best = math::Abs(m[col][col]);
+            if (!math::IsFinite(best))
+                return false;
             for (int r = col + 1; r < n; ++r)
             {
                 const double mag = math::Abs(m[r][col]);
+                if (!math::IsFinite(mag))
+                    return false;
                 if (mag > best)
                 {
                     best = mag;
                     pivot = r;
                 }
             }
-            if (best < 1.0e-300)
+            if (!(best >= 1.0e-300) || !math::IsFinite(best))
                 return false;
             if (pivot != col)
                 for (int k = col; k < width; ++k)
@@ -513,6 +550,8 @@ private:
                     m[pivot][k] = t;
                 }
             const double inverse = 1.0 / m[col][col];
+            if (!math::IsFinite(inverse))
+                return false;
             const math::Double2 invVec = math::Double2::Splat(inverse);
             int k = col + 1;
             for (; k + 2 <= width; k += 2)
@@ -559,12 +598,24 @@ private:
             }
         };
         for (int i = 0; i < resistorCount; ++i)
-            stamp(resistors[i].a, resistors[i].b, 1.0 / resistors[i].ohms);
+        {
+            if (!math::IsFinite(resistors[i].ohms) || !(resistors[i].ohms > 0.0))
+                return;
+            const double g = 1.0 / resistors[i].ohms;
+            if (!math::IsFinite(g))
+                return;
+            stamp(resistors[i].a, resistors[i].b, g);
+        }
         for (int r = 0; r < reactiveCount; ++r)
         {
             const ReactivePart& p = reactive[r];
-            conductance[r] = p.sign < 0.0 ? 2.0 * p.value / period : period / (2.0 * p.value);
-            stamp(p.a, p.b, conductance[r]);
+            if (!math::IsFinite(p.value) || !(p.value > 0.0))
+                return;
+            const double g = p.sign < 0.0 ? 2.0 * p.value / period : period / (2.0 * p.value);
+            if (!math::IsFinite(g))
+                return;
+            conductance[r] = g;
+            stamp(p.a, p.b, g);
             // The history source's current s J leaves through the part from
             // a to b, so it enters the right-hand side as -s J at a, +s J at b.
             if (p.a > 0)

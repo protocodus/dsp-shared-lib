@@ -1370,6 +1370,100 @@ void CheckArpeggiator()
     }
 }
 
+void CheckPassAHardeningRegressions()
+{
+    using namespace protocodus::dsp::control;
+    const double dNan = std::numeric_limits<double>::quiet_NaN();
+    const double dInf = std::numeric_limits<double>::infinity();
+    const float fNan = std::numeric_limits<float>::quiet_NaN();
+    const float fInf = std::numeric_limits<float>::infinity();
+
+    // 1. OnePoleSmoother: NaN/Inf in Prepare, SetTarget, Snap never poisons output.
+    {
+        OnePoleSmoother s;
+        s.Prepare(dNan, dInf, dNan);
+        CHECK(std::isfinite(s.Next()));
+        s.Prepare(48000.0, 5.0, 0.25);
+        s.SetTarget(dNan);
+        s.SetTarget(dInf);
+        s.Snap(dNan);
+        CHECK(std::isfinite(s.Next()) && std::fabs(s.current - 0.25) < 1.0e-12);
+        s.SetTarget(1.0);
+        for (int i = 0; i < 4096; ++i)
+            CHECK(std::isfinite(s.Next()));
+        CHECK(std::fabs(s.current - 1.0) < 1.0e-6);
+    }
+
+    // 2. BatchGlide: NaN/Inf targets & tau guarded.
+    {
+        CHECK(std::isfinite(BatchGlide::CoefficientForSamples(dNan)));
+        CHECK(std::isfinite(BatchGlide::CoefficientForSamples(dInf)));
+        BatchGlide g;
+        g.Snap(0.5);
+        g.Retarget(dNan, 16);
+        g.Retarget(dInf, 16);
+        g.Snap(dNan);
+        CHECK(g.Settled() && g.value == 0.5);
+        g.Retarget(1.0, 16);
+        const double coeff = BatchGlide::CoefficientForSamples(8.0);
+        for (int i = 0; i < 512; ++i)
+            CHECK(std::isfinite(g.Advance(coeff)));
+        CHECK(g.Settled() && g.value == 1.0);
+    }
+
+    // 3. TriangularSmoother: Next(NaN/Inf) & extreme Prepare must never poison or latch NaN.
+    {
+        TriangularSmoother<64> tri;
+        tri.Prepare(1.0e20, 1.0e20, fNan);
+        CHECK(tri.HalfLength() == 64 && std::isfinite(tri.Value()));
+        tri.Prepare(48000.0, 0.001, 0.25f);
+        CHECK(std::isfinite(tri.Next(fNan)));
+        CHECK(std::isfinite(tri.Next(fInf)));
+        CHECK(std::isfinite(tri.Next(-fInf)));
+        float last = 0.0f;
+        for (int i = 0; i < 256; ++i)
+        {
+            last = tri.Next(0.75f);
+            CHECK(std::isfinite(last));
+        }
+        CHECK(tri.SettledAt(0.75f) && std::fabs(last - 0.75f) < 1.0e-6f);
+    }
+
+    // 4. PendingCrossfader: Prepare(sr, +Inf / 1e12 / NaN) + StepsLeftInFade() no float-cast-overflow.
+    {
+        PendingCrossfader<double> cf;
+        for (double badSec : { dInf, -dInf, dNan, 1.0e12, 0.0, -1.0 })
+        {
+            cf.Prepare(48000.0, badSec);
+            cf.next = 1.0;
+            cf.Request();
+            CHECK(cf.Tick());
+            const int left = cf.StepsLeftInFade();
+            CHECK(left >= 0);
+            CHECK(std::isfinite(cf.Weight()));
+        }
+        // Prepare(48000, +Inf) falls back safely and completes in 1 tick (never stuck at step_ == 0).
+        cf.Prepare(48000.0, dInf);
+        cf.next = 2.0;
+        cf.Request();
+        CHECK(cf.Tick());
+        CHECK(cf.Settled() && cf.StepsLeftInFade() == 0);
+    }
+
+    // 5. TemperamentCentsForPianoKey: INT_MAX / INT_MIN no signed overflow UB.
+    {
+        const int intMax = std::numeric_limits<int>::max();
+        const int intMin = std::numeric_limits<int>::min();
+        for (int key : { intMax, intMax - 1, intMax - 8, intMin, intMin + 1 })
+        {
+            const double c = TemperamentCentsForPianoKey(HistoricalTemperament::Vallotti, key);
+            const int expectedPc = ((key % 12) + 21) % 12;
+            CHECK(std::isfinite(c));
+            CHECK(c == TemperamentCentsForPitchClass(HistoricalTemperament::Vallotti, expectedPc));
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1389,5 +1483,6 @@ int main()
     CheckCrossfadeCurves();
     CheckStereoRouter();
     CheckArpeggiator();
+    CheckPassAHardeningRegressions();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Control");
 }

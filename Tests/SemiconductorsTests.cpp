@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 using namespace protocodus::dsp;
 using semiconductors::DiodeModel;
@@ -97,6 +98,57 @@ void EvaluatePairMatchesScalar()
     }
 }
 
+void UnpreparedAndInvalidRangeAreGuarded()
+{
+    const double dNan = std::numeric_limits<double>::quiet_NaN();
+    const double dInf = std::numeric_limits<double>::infinity();
+
+    // Unprepared DiodeModel returns safe finite {0, 0} on both scalar and pair paths.
+    DiodeModel model;
+    CHECK(!model.IsPrepared());
+    for (double v : { -10.0, 0.0, 0.7, 10.0, dNan, dInf, -dInf })
+    {
+        const auto s = model.Evaluate(v);
+        CHECK(s.current == 0.0 && s.slope == 0.0);
+    }
+    const auto p0 = model.EvaluatePair(math::Double2::Of(0.7, dNan));
+    CHECK(p0.current[0] == 0.0 && p0.current[1] == 0.0 && p0.slope[0] == 0.0 && p0.slope[1] == 0.0);
+
+    // Invalid ranges (from >= to, NaN/Inf) and invalid parameters are rejected without marking prepared.
+    model.Prepare(semiconductors::kR3000, 4.0, -4.0);
+    CHECK(!model.IsPrepared());
+    model.Prepare(semiconductors::kR3000, 1.0, 1.0);
+    CHECK(!model.IsPrepared());
+    model.Prepare(semiconductors::kR3000, dNan, 4.0);
+    CHECK(!model.IsPrepared());
+    model.Prepare(semiconductors::kR3000, -4.0, dInf);
+    CHECK(!model.IsPrepared());
+    model.Prepare(DiodeParameters { 0.0, 0.1, 0.2 }, -4.0, 4.0);
+    CHECK(!model.IsPrepared());
+    model.Prepare(DiodeParameters { 1.0e-8, -0.1, 0.2 }, -4.0, 4.0);
+    CHECK(!model.IsPrepared());
+    model.Prepare(DiodeParameters { 1.0e-8, 0.1, 0.0 }, -4.0, 4.0);
+    CHECK(!model.IsPrepared());
+
+    // Valid Prepare succeeds and preserves valid table if a subsequent invalid Prepare is attempted.
+    model.Prepare(semiconductors::k1N4148, -1.0, 4.0);
+    CHECK(model.IsPrepared());
+    const auto ref = model.Evaluate(0.7);
+    CHECK(std::isfinite(ref.current) && ref.current > 0.0 && std::isfinite(ref.slope) && ref.slope > 0.0);
+
+    model.Prepare(semiconductors::k1N4148, 4.0, -1.0);
+    CHECK(model.IsPrepared());
+    const auto afterBad = model.Evaluate(0.7);
+    CHECK(afterBad.current == ref.current && afterBad.slope == ref.slope);
+
+    // Non-finite voltage on prepared model returns finite {0, 0}.
+    const auto nanRes = model.Evaluate(dNan);
+    CHECK(nanRes.current == 0.0 && nanRes.slope == 0.0);
+    const auto pairMixed = model.EvaluatePair(math::Double2::Of(0.7, dNan));
+    CHECK(pairMixed.current[0] == ref.current && pairMixed.slope[0] == ref.slope);
+    CHECK(pairMixed.current[1] == 0.0 && pairMixed.slope[1] == 0.0);
+}
+
 } // namespace
 
 int main()
@@ -104,5 +156,6 @@ int main()
     TableFollowsTheLaw();
     R3000MeetsItsCurve();
     EvaluatePairMatchesScalar();
+    UnpreparedAndInvalidRangeAreGuarded();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Semiconductors");
 }

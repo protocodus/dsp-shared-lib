@@ -210,6 +210,9 @@ struct RationalRate
 {
     if (!math::IsFinite(rateHz) || !(rateHz > 0.0))
         return { 1, 1 };
+    constexpr double kMaxExactRate = 4.0e18; // [estimate] safely below INT64_MAX for RoundToInt64
+    if (rateHz >= kMaxExactRate)
+        return { static_cast<std::int64_t>(kMaxExactRate), 1 };
     const std::int64_t limitDen = math::Clamp<std::int64_t>(maxDen, 1, 65536);
     std::int64_t bestNum = math::Max<std::int64_t>(1, math::RoundToInt64(rateHz));
     std::int64_t bestDen = 1;
@@ -217,6 +220,8 @@ struct RationalRate
     for (std::int64_t den = 1; den <= limitDen; ++den)
     {
         const double scaled = rateHz * static_cast<double>(den);
+        if (!math::IsFinite(scaled) || scaled >= kMaxExactRate)
+            break;
         const std::int64_t num = math::Max<std::int64_t>(1, math::RoundToInt64(scaled));
         const double err = math::Abs(scaled - static_cast<double>(num));
         if (err < bestErr)
@@ -248,11 +253,32 @@ public:
         const RationalRate h = ReduceRational(hostNum > 0 ? hostNum : 1, hostDen > 0 ? hostDen : 1);
         const RationalRate m = ReduceRational(machineNum > 0 ? machineNum : 1, machineDen > 0 ? machineDen : 1);
         // Host samples per machine tick = (h.num * m.den) / (h.den * m.num).
-        // Reduce cross-factors before multiplying so intermediates stay small.
+        // Reduce cross-factors before multiplying in 128-bit unsigned arithmetic
+        // so large coprime 64-bit inputs never overflow signed int64_t.
         const std::int64_t g1 = Gcd64(h.num, m.num);
         const std::int64_t g2 = Gcd64(m.den, h.den);
-        const std::int64_t takeNum = (h.num / g1) * (m.den / g2);
-        const std::int64_t takeDen = (h.den / g2) * (m.num / g1);
+        detail::UInt128 num128 = detail::UInt128::Mul64(
+            static_cast<std::uint64_t>(h.num / g1),
+            static_cast<std::uint64_t>(m.den / g2));
+        detail::UInt128 den128 = detail::UInt128::Mul64(
+            static_cast<std::uint64_t>(h.den / g2),
+            static_cast<std::uint64_t>(m.num / g1));
+        constexpr std::uint64_t kMaxSigned = 0x7fffffffffffffffull;
+        const detail::UInt128 limit(0, kMaxSigned);
+        if (num128 > limit || den128 > limit)
+        {
+            const detail::UInt128 g = detail::Gcd128(num128, den128);
+            detail::UInt128 rUnused;
+            detail::DivMod128(num128, g, num128, rUnused);
+            detail::DivMod128(den128, g, den128, rUnused);
+            while (num128 > limit || den128 > limit)
+            {
+                num128 = (num128 + detail::UInt128(1)) >> 1;
+                den128 = (den128 + detail::UInt128(1)) >> 1;
+            }
+        }
+        const std::int64_t takeNum = num128.lo > 0 ? static_cast<std::int64_t>(num128.lo) : 1;
+        const std::int64_t takeDen = den128.lo > 0 ? static_cast<std::int64_t>(den128.lo) : 1;
 
         takeWholeStep_ = takeNum / takeDen;
         takeRemStep_ = takeNum % takeDen;
@@ -287,9 +313,11 @@ public:
     void AdvanceHost() noexcept
     {
         ++hostCount_;
-        sinceRem_ += sinceStep_;
-        if (sinceRem_ >= sinceMod_)
-            sinceRem_ -= sinceMod_;
+        const std::int64_t gap = sinceMod_ - sinceStep_;
+        if (sinceRem_ >= gap)
+            sinceRem_ -= gap;
+        else
+            sinceRem_ += sinceStep_;
     }
 
     // True when enough host samples have arrived to step the machine once
@@ -306,11 +334,15 @@ public:
         wholeOut = takeWhole_;
         fractionOut = static_cast<double>(takeRem_) * invTakeMod_;
         takeWhole_ += takeWholeStep_;
-        takeRem_ += takeRemStep_;
-        if (takeRem_ >= takeMod_)
+        const std::int64_t gap = takeMod_ - takeRemStep_;
+        if (takeRem_ >= gap)
         {
-            takeRem_ -= takeMod_;
+            takeRem_ -= gap;
             ++takeWhole_;
+        }
+        else
+        {
+            takeRem_ += takeRemStep_;
         }
     }
 
@@ -564,13 +596,28 @@ private:
 
     [[nodiscard]] std::int64_t CycleFromScaledSamples(std::int64_t position, int bits) const noexcept
     {
-        if (position <= 0)
+        if (position == 0)
             return c0_;
-        const std::uint64_t posU = static_cast<std::uint64_t>(position);
         const std::uint64_t ps = static_cast<std::uint64_t>(perSample_);
         const std::uint64_t pc = static_cast<std::uint64_t>(perCycle_);
         const std::uint64_t f0u = static_cast<std::uint64_t>(f0_);
 
+        if (position < 0)
+        {
+            // Smallest c with f0 + (c - c0) * pc >= ceil(position * ps / 2^bits)
+            // = -floor((-position) * ps / 2^bits), i.e., largest k = c0 - c with
+            // k * pc <= f0 + floor((-position) * ps / 2^bits).
+            const std::uint64_t negPos = 0ull - static_cast<std::uint64_t>(position);
+            detail::UInt128 scaled = detail::UInt128::Mul64(negPos, ps);
+            if (bits > 0)
+                scaled = scaled >> bits;
+            const detail::UInt128 sum = scaled + detail::UInt128(f0u);
+            detail::UInt128 steps, rem;
+            detail::DivMod128(sum, detail::UInt128(pc), steps, rem);
+            return static_cast<std::int64_t>(static_cast<std::uint64_t>(c0_) - steps.lo);
+        }
+
+        const std::uint64_t posU = static_cast<std::uint64_t>(position);
         detail::UInt128 scaled = detail::UInt128::Mul64(posU, ps);
         if (bits > 0)
         {

@@ -130,22 +130,36 @@ struct OnePoleSmoother
 
     void Prepare(double sampleRate, double timeMs, double initialVal) noexcept
     {
-        const double samples = math::Max(1.0, (timeMs * 0.001) * math::Max(1.0, sampleRate));
+        const double sr = (math::IsFinite(sampleRate) && sampleRate > 0.0) ? math::Max(1.0, sampleRate) : 48000.0;
+        const double tMs = (math::IsFinite(timeMs) && timeMs > 0.0) ? timeMs : 0.0;
+        const double prod = (tMs * 0.001) * sr;
+        const double samples = (math::IsFinite(prod) && prod > 1.0) ? prod : 1.0;
         coeff = math::Exp(-1.0 / samples);
-        current = initialVal;
-        target = initialVal;
+        const double safeInit = math::IsFinite(initialVal) ? initialVal : 0.0;
+        current = safeInit;
+        target = safeInit;
     }
 
-    void SetTarget(double t) noexcept { target = t; }
+    void SetTarget(double t) noexcept
+    {
+        if (math::IsFinite(t))
+            target = t;
+    }
 
     void Snap(double v) noexcept
     {
+        if (!math::IsFinite(v))
+            return;
         current = v;
         target = v;
     }
 
     double Next() noexcept
     {
+        if (!math::IsFinite(target))
+            target = math::IsFinite(current) ? current : 0.0;
+        if (!math::IsFinite(current))
+            current = target;
         current = math::FlushDenormal(target + coeff * (current - target));
         return current;
     }
@@ -189,12 +203,14 @@ struct BatchGlide
 
     static double CoefficientForSamples(double tauSamples) noexcept
     {
+        if (!math::IsFinite(tauSamples))
+            return 1.0;
         return tauSamples > 0.0 ? -math::Expm1(-1.0 / tauSamples) : 1.0;
     }
 
     void Retarget(double next, int frames) noexcept
     {
-        if (next == target)
+        if (!math::IsFinite(next) || next == target)
             return;
         target = next;
         moving = true;
@@ -207,6 +223,8 @@ struct BatchGlide
 
     void Snap() noexcept
     {
+        if (!math::IsFinite(target))
+            target = math::IsFinite(value) ? value : 0.0;
         value = line = target;
         lineFrames = 0;
         stages.fill(target);
@@ -215,6 +233,8 @@ struct BatchGlide
 
     void Snap(double v) noexcept
     {
+        if (!math::IsFinite(v))
+            return;
         target = v;
         Snap();
     }
@@ -273,9 +293,15 @@ public:
 
     void Prepare(double sampleRate, double halfWindowSeconds = 0.005, float initialValue = 1.0f) noexcept
     {
-        const double raw = (sampleRate > 0.0 && halfWindowSeconds > 0.0)
-            ? math::Ceil(halfWindowSeconds * sampleRate)
-            : 1.0;
+        double raw = 1.0;
+        if (math::IsFinite(sampleRate) && sampleRate > 0.0
+            && math::IsFinite(halfWindowSeconds) && halfWindowSeconds > 0.0)
+        {
+            const double prod = halfWindowSeconds * sampleRate;
+            raw = math::IsFinite(prod)
+                ? math::Ceil(math::Min(prod, static_cast<double>(MaxHalfLength)))
+                : static_cast<double>(MaxHalfLength);
+        }
         length_ = static_cast<std::size_t>(math::Clamp(raw, 1.0, static_cast<double>(MaxHalfLength)));
         inverseLength_ = 1.0 / static_cast<double>(length_);
         Reset(initialValue);
@@ -283,11 +309,12 @@ public:
 
     void Reset(float value) noexcept
     {
-        value_ = value;
-        target_ = value;
+        const float safe = math::IsFinite(value) ? value : 0.0f;
+        value_ = safe;
+        target_ = safe;
         remaining_ = 0;
-        first_.Reset(value, length_);
-        second_.Reset(value, length_);
+        first_.Reset(safe, length_);
+        second_.Reset(safe, length_);
     }
 
     bool SettledAt(float target) const noexcept
@@ -297,16 +324,17 @@ public:
 
     float Next(float target) noexcept
     {
-        if (target != target_)
+        const float safeTarget = math::IsFinite(target) ? target : target_;
+        if (safeTarget != target_)
         {
-            target_ = target;
+            target_ = safeTarget;
             remaining_ = 2 * length_ - 1;
         }
         if (remaining_ == 0)
             return value_;
-        value_ = second_.Next(first_.Next(target, length_, inverseLength_), length_, inverseLength_);
+        value_ = second_.Next(first_.Next(safeTarget, length_, inverseLength_), length_, inverseLength_);
         if (--remaining_ == 0)
-            Reset(target);
+            Reset(safeTarget);
         return value_;
     }
 
@@ -436,9 +464,14 @@ public:
 
     void Prepare(double sampleRate, double fadeSeconds = kDefaultFadeSeconds) noexcept
     {
-        const double fadeSamples = (sampleRate > 0.0 && fadeSeconds > 0.0)
-            ? (fadeSeconds * sampleRate)
-            : 1.0;
+        constexpr double kMaxFadeSamples = 1.0e9; // [estimate] < INT_MAX so step_ > 0 and StepsLeftInFade cannot overflow
+        double fadeSamples = 1.0;
+        if (math::IsFinite(sampleRate) && sampleRate > 0.0
+            && math::IsFinite(fadeSeconds) && fadeSeconds > 0.0)
+        {
+            const double raw = fadeSeconds * sampleRate;
+            fadeSamples = math::IsFinite(raw) ? math::Min(raw, kMaxFadeSamples) : kMaxFadeSamples;
+        }
         step_ = fadeSamples > 1.0 ? (1.0 / fadeSamples) : 1.0;
         Settle();
     }
@@ -482,9 +515,14 @@ public:
 
     int StepsLeftInFade() const noexcept
     {
-        if (at_ >= 1.0)
+        if (at_ >= 1.0 || !(step_ > 0.0) || !math::IsFinite(step_) || !math::IsFinite(at_))
             return 0;
-        const int rem = static_cast<int>((1.0 - at_) / step_);
+        const double raw = (1.0 - at_) / step_;
+        if (!math::IsFinite(raw) || !(raw > 0.0))
+            return 0;
+        if (raw >= 2147483647.0)
+            return 2147483647;
+        const int rem = static_cast<int>(raw);
         return rem > 0 ? rem : 0;
     }
 
