@@ -164,6 +164,7 @@ public:
         modeCount_ = 0;
         activeCoordinates_ = 0;
         activeGroups_ = 0;
+        resetHighWaterGroups_ = 0;
         evenEnd_ = 0;
         oddEnd_ = 0;
         parityPartitioned_ = false;
@@ -177,9 +178,11 @@ public:
     }
 
     // O(1) audio-thread-safe reset: enters silence immediately and defers
-    // active-group state zeroing to the next active step (bit-exact vs fresh).
+    // state zeroing up to the high-water group count to the next active step
+    // (bit-exact vs fresh, even across shrink -> step -> grow).
     void Reset() noexcept
     {
+        resetHighWaterGroups_ = math::Max(resetHighWaterGroups_, activeGroups_);
         silent_ = true;
         pendingReset_ = true;
     }
@@ -195,13 +198,16 @@ public:
         }
         silent_ = true;
         pendingReset_ = false;
+        resetHighWaterGroups_ = 0;
     }
 
     void SetActiveDimensions(std::size_t numModes, std::size_t numCoordinates) noexcept
     {
+        resetHighWaterGroups_ = math::Max(resetHighWaterGroups_, activeGroups_);
         modeCount_ = math::Min(numModes, MaxModes);
         activeCoordinates_ = math::Min(numCoordinates, MaxCoordinates);
         activeGroups_ = (modeCount_ + Lanes - 1) / Lanes;
+        resetHighWaterGroups_ = math::Max(resetHighWaterGroups_, activeGroups_);
         for (std::size_t g = activeGroups_; g < kGroups; ++g)
             groupKind_[g] = GroupKind::Unheard;
         if (parityPartitioned_)
@@ -235,6 +241,7 @@ public:
         {
             modeCount_ = index + 1;
             activeGroups_ = (modeCount_ + Lanes - 1) / Lanes;
+            resetHighWaterGroups_ = math::Max(resetHighWaterGroups_, activeGroups_);
         }
         const std::size_t coords = math::Min(numCoords, MaxCoordinates);
         if (coords > activeCoordinates_)
@@ -503,9 +510,26 @@ public:
         return group < kGroups ? groupKind_[group] : GroupKind::Unheard;
     }
     bool IsSilent() const noexcept { return silent_; }
-    const Group& GetGroup(std::size_t group) const noexcept { return groups_[group]; }
+    const Group& GetGroup(std::size_t group) const noexcept
+    {
+        if (pendingReset_)
+            MaterializePendingReset();
+        return groups_[group];
+    }
 
 private:
+    void MaterializePendingReset() const noexcept
+    {
+        const std::size_t limit = math::Min(math::Max(resetHighWaterGroups_, activeGroups_), kGroups);
+        for (std::size_t g = 0; g < limit; ++g)
+        {
+            groups_[g].s1.fill(0.0);
+            groups_[g].s2.fill(0.0);
+            groups_[g].s1Float.fill(0.0f);
+        }
+        pendingReset_ = false;
+        resetHighWaterGroups_ = activeGroups_;
+    }
     template <bool Precise, bool QuadOutputs>
     void StepDispatch(const double* force, double& outLeft, double& outRight,
                       double& outLeftQuad, double& outRightQuad, double* outPull,
@@ -548,15 +572,7 @@ private:
         }
 
         if (pendingReset_)
-        {
-            for (std::size_t g = 0; g < activeGroups_; ++g)
-            {
-                groups_[g].s1.fill(0.0);
-                groups_[g].s2.fill(0.0);
-                groups_[g].s1Float.fill(0.0f);
-            }
-            pendingReset_ = false;
-        }
+            MaterializePendingReset();
         if (runsDirty_)
             RebuildRuns();
 
@@ -1148,7 +1164,7 @@ private:
             RebuildParityCoords();
     }
 
-    std::array<Group, kGroups> groups_ {};
+    mutable std::array<Group, kGroups> groups_ {};
     std::array<std::array<float, kCapacity>, MaxCoordinates> shape_ {};
     std::conditional_t<Outputs == 4, std::array<double, kCapacity>, EmptyQuad> root_ {};
     std::array<bool, kCapacity> heard_ {};
@@ -1160,11 +1176,12 @@ private:
     std::size_t modeCount_ = 0;
     std::size_t activeCoordinates_ = 0;
     std::size_t activeGroups_ = 0;
+    mutable std::size_t resetHighWaterGroups_ = 0;
     std::size_t evenEnd_ = 0;
     std::size_t oddEnd_ = 0;
     bool parityPartitioned_ = false;
     bool runsDirty_ = false;
-    bool pendingReset_ = false;
+    mutable bool pendingReset_ = false;
     bool silent_ = true;
     bool useAvx2Fma_ = false;
 };

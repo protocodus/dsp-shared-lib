@@ -1139,6 +1139,52 @@ int main() {
                 CHECK(s[0] >= 0.0 && s[0] <= 1.0);
                 CHECK(s[1] >= 0.0 && s[1] <= 1.0);
             }
+
+            // Disabled compressor with ratio=4 and makeup=6 dB must be true unity bypass (not -6 dB cut).
+            dyn::FeedForwardCompressor bypassComp;
+            bypassComp.Prepare(48000.0);
+            bypassComp.Configure(-24.0, 4.0, 6.0, 2.0, 50.0, 6.0, true, false);
+            bypassComp.Reset();
+            CHECK(!bypassComp.Active());
+            for (int t = 0; t < 200; ++t)
+            {
+                std::array<protocodus::dsp::math::Double2, 16> inBlk {};
+                for (auto& s : inBlk) s = protocodus::dsp::math::Double2::Splat(0.25);
+                bypassComp.Process(inBlk.data(), 16);
+                bypassComp.Tick();
+                for (const auto& s : inBlk)
+                {
+                    CHECK(std::fabs(s[0] - 0.25) < 1.0e-12);
+                    CHECK(std::fabs(s[1] - 0.25) < 1.0e-12);
+                }
+            }
+            CHECK(bypassComp.GainReductionDb() == 0.0 && !bypassComp.Active());
+
+            // Disabling an active compressing instance ramps cleanly back to unity bypass.
+            dyn::FeedForwardCompressor disableComp;
+            disableComp.Prepare(48000.0);
+            disableComp.Configure(-24.0, 4.0, 6.0, 1.0, 20.0, 6.0, true, true);
+            disableComp.Reset();
+            for (int t = 0; t < 100; ++t)
+            {
+                std::array<protocodus::dsp::math::Double2, 16> inBlk {};
+                for (auto& s : inBlk) s = protocodus::dsp::math::Double2::Splat(0.5);
+                disableComp.Process(inBlk.data(), 16);
+                disableComp.Tick();
+            }
+            CHECK(disableComp.GainReductionDb() > 2.0);
+            disableComp.Configure(-24.0, 4.0, 6.0, 1.0, 20.0, 6.0, true, false);
+            double lastOut = 0.0;
+            for (int t = 0; t < 8000; ++t)
+            {
+                std::array<protocodus::dsp::math::Double2, 16> inBlk {};
+                for (auto& s : inBlk) s = protocodus::dsp::math::Double2::Splat(0.25);
+                disableComp.Process(inBlk.data(), 16);
+                disableComp.Tick();
+                lastOut = inBlk.back()[0];
+            }
+            CHECK(std::fabs(lastOut - 0.25) < 1.0e-6);
+            CHECK(disableComp.GainReductionDb() == 0.0 && !disableComp.Active());
         }
 
         // 8. Pass C: OutputStage O(1) Reset(), ResetChannel(), ResetGroup() bit-exactness vs fresh instance.

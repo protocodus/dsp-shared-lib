@@ -133,10 +133,10 @@ struct SecondOrderAllpass
     {
         const T output = x2 + a1 * (x1 - y1) + a2 * (input - y2);
         x2 = x1;
-        x1 = detail::FlushFiniteAllpass(input);
+        x1 = input;
         y2 = y1;
-        y1 = detail::FlushFiniteAllpass(output);
-        return y1;
+        y1 = math::FlushDenormal(output);
+        return output;
     }
 };
 

@@ -143,9 +143,13 @@ public:
         const math::Double2 levelDb = kDbPerOctave * math::Log2(pVec);
         for (int lane = 0; lane < 2; ++lane)
         {
-            const double lDb = levelDb[lane];
-            const double rawWant = math::IsFinite(lDb) ? Reduction(lDb) : 0.0;
-            const double want = (math::IsFinite(rawWant) && rawWant > 0.0) ? rawWant : 0.0;
+            double want = 0.0;
+            if (enabled_)
+            {
+                const double lDb = levelDb[lane];
+                const double rawWant = math::IsFinite(lDb) ? Reduction(lDb) : 0.0;
+                want = (math::IsFinite(rawWant) && rawWant > 0.0) ? rawWant : 0.0;
+            }
             double fast = want + (want > fast_[lane] ? attack_ : release_) * (fast_[lane] - want);
             fast = (math::IsFinite(fast) && fast >= 1.0e-9) ? fast : 0.0;
             double slow = fast + (fast > slow_[lane] ? slowAttack_ : slowRelease_) * (slow_[lane] - fast);
@@ -189,20 +193,36 @@ public:
     {
         if (io == nullptr || count <= 0)
             return;
-        for (int i = 0; i < count; ++i)
+        const int rampCount = rampRemaining_ < count ? rampRemaining_ : count;
+        math::Double2 peak = peak_;
+        math::Double2 gain = gain_;
+        const math::Double2 step = step_;
+        int i = 0;
+        for (; i < rampCount; ++i)
         {
             const math::Double2 clean = math::Double2::Of(
                 math::IsFinite(io[i][0]) ? io[i][0] : 0.0,
                 math::IsFinite(io[i][1]) ? io[i][1] : 0.0);
-            peak_ = math::Max(math::Abs(clean), peak_);
-            if (rampRemaining_ > 0)
-            {
-                gain_ += step_;
-                if (--rampRemaining_ == 0)
-                    step_ = math::Double2::Splat(0.0);
-            }
-            io[i] = clean * gain_;
+            peak = math::Max(math::Abs(clean), peak);
+            gain += step;
+            io[i] = clean * gain;
         }
+        if (rampCount > 0)
+        {
+            rampRemaining_ -= rampCount;
+            if (rampRemaining_ == 0)
+                step_ = math::Double2::Splat(0.0);
+        }
+        for (; i < count; ++i)
+        {
+            const math::Double2 clean = math::Double2::Of(
+                math::IsFinite(io[i][0]) ? io[i][0] : 0.0,
+                math::IsFinite(io[i][1]) ? io[i][1] : 0.0);
+            peak = math::Max(math::Abs(clean), peak);
+            io[i] = clean * gain;
+        }
+        peak_ = peak;
+        gain_ = gain;
     }
 
 protected:

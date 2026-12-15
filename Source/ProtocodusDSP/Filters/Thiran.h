@@ -140,9 +140,9 @@ struct Thiran1
         {
             y = x1Tap + eta * (x0 - y1);
         }
-        x1 = detail::FlushFiniteThiran(x0);
-        y1 = detail::FlushFiniteThiran(y);
-        return y1;
+        x1 = x0;
+        y1 = math::FlushDenormal(y);
+        return y;
     }
 
     // Self-contained standalone form using stored previous input.
@@ -159,9 +159,9 @@ struct Thiran1
         {
             y = x1 + eta * (x - y1);
         }
-        x1 = detail::FlushFiniteThiran(x);
-        y1 = detail::FlushFiniteThiran(y);
-        return y1;
+        x1 = x;
+        y1 = math::FlushDenormal(y);
+        return y;
     }
 };
 
@@ -209,8 +209,8 @@ struct Thiran2
             y = s2 + a1 * (s1 - y1) + a2 * (s0 - y2);
         }
         y2 = y1;
-        y1 = detail::FlushFiniteThiran(y);
-        return y1;
+        y1 = math::FlushDenormal(y);
+        return y;
     }
 
     // Self-contained standalone form using stored input history.
@@ -229,10 +229,10 @@ struct Thiran2
             y = x2 + a1 * (x1 - y1) + a2 * (x - y2);
         }
         x2 = x1;
-        x1 = detail::FlushFiniteThiran(x);
+        x1 = x;
         y2 = y1;
-        y1 = detail::FlushFiniteThiran(y);
-        return y1;
+        y1 = math::FlushDenormal(y);
+        return y;
     }
 };
 

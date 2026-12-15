@@ -20,6 +20,7 @@
 #include "ProtocodusDSP/Math/Builtins.h"
 
 #include <cstdint>
+#include <limits>
 
 namespace protocodus::dsp::timing {
 
@@ -324,6 +325,14 @@ public:
     // with the given lookahead requirement (in whole host samples).
     [[nodiscard]] bool CanStepMachine(std::int64_t lookaheadHostSamples = 0) const noexcept
     {
+        if (lookaheadHostSamples >= 0)
+        {
+            if (takeWhole_ > (std::numeric_limits<std::int64_t>::max)() - lookaheadHostSamples)
+                return false;
+            return takeWhole_ + lookaheadHostSamples < hostCount_;
+        }
+        if (takeWhole_ < (std::numeric_limits<std::int64_t>::min)() - lookaheadHostSamples)
+            return true;
         return takeWhole_ + lookaheadHostSamples < hostCount_;
     }
 

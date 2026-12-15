@@ -73,28 +73,19 @@ struct OnePoleT
 
     static T StepLow(T x, T bigG, T& state) noexcept
     {
-        if (!math::IsFinite(x))
-            x = T(0);
-        if (!math::IsFinite(state))
-            state = T(0);
         const T v = (x - state) * bigG;
         const T y = v + state;
-        const T next = y + v;
-        state = math::IsFinite(next) ? math::FlushDenormal(next) : T(0);
-        return math::IsFinite(y) ? y : T(0);
+        state = math::FlushDenormal(y + v);
+        return y;
     }
 
     static T StepHigh(T x, T bigG, T& state) noexcept
     {
-        if (!math::IsFinite(x))
-            x = T(0);
         return x - StepLow(x, bigG, state);
     }
 
     static T StepShelf(T x, T bigG, T& state, T lowGain, T highGain) noexcept
     {
-        if (!math::IsFinite(x))
-            x = T(0);
         const T low = StepLow(x, bigG, state);
         const T high = x - low;
         return highGain * high + lowGain * low;
@@ -120,14 +111,9 @@ struct OnePoleT
 
     T Low(T x) noexcept { return StepLow(x, G, s); }
     T Low(T x, T bigG) noexcept { return StepLow(x, bigG, s); }
-    T High(T x) noexcept { return StepHigh(x, G, s); }
+    T High(T x) noexcept { return x - Low(x); }
     T High(T x, T bigG) noexcept { return StepHigh(x, bigG, s); }
-    T Allpass(T x) noexcept
-    {
-        if (!math::IsFinite(x))
-            x = T(0);
-        return T(2) * Low(x) - x;
-    }
+    T Allpass(T x) noexcept { return T(2) * Low(x) - x; }
     T Shelf(T x, T lowGain, T highGain) noexcept
     {
         return StepShelf(x, G, s, lowGain, highGain);
@@ -182,47 +168,18 @@ struct OnePolePair
 
     math::Double2 Low(math::Double2 x) noexcept
     {
-        if (!math::IsFinite(x[0]) || !math::IsFinite(x[1]))
-            x = math::Double2::Of(math::IsFinite(x[0]) ? x[0] : 0.0,
-                                  math::IsFinite(x[1]) ? x[1] : 0.0);
-        if (!math::IsFinite(s[0]) || !math::IsFinite(s[1]))
-            s = math::Double2::Of(math::IsFinite(s[0]) ? s[0] : 0.0,
-                                  math::IsFinite(s[1]) ? s[1] : 0.0);
         const math::Double2 v = (x - s) * G;
         const math::Double2 y = v + s;
-        const math::Double2 next = y + v;
-        if (!math::IsFinite(next[0]) || !math::IsFinite(next[1]))
-        {
-            s = math::Double2::Of(math::IsFinite(next[0]) ? math::FlushDenormal(next[0]) : 0.0,
-                                  math::IsFinite(next[1]) ? math::FlushDenormal(next[1]) : 0.0);
-            return math::Double2::Of(math::IsFinite(y[0]) ? y[0] : 0.0,
-                                     math::IsFinite(y[1]) ? y[1] : 0.0);
-        }
-        s = math::FlushDenormal(next);
+        s = math::FlushDenormal(y + v);
         return y;
     }
 
-    math::Double2 High(math::Double2 x) noexcept
-    {
-        if (!math::IsFinite(x[0]) || !math::IsFinite(x[1]))
-            x = math::Double2::Of(math::IsFinite(x[0]) ? x[0] : 0.0,
-                                  math::IsFinite(x[1]) ? x[1] : 0.0);
-        return x - Low(x);
-    }
+    math::Double2 High(math::Double2 x) noexcept { return x - Low(x); }
 
-    math::Double2 Allpass(math::Double2 x) noexcept
-    {
-        if (!math::IsFinite(x[0]) || !math::IsFinite(x[1]))
-            x = math::Double2::Of(math::IsFinite(x[0]) ? x[0] : 0.0,
-                                  math::IsFinite(x[1]) ? x[1] : 0.0);
-        return Low(x) * 2.0 - x;
-    }
+    math::Double2 Allpass(math::Double2 x) noexcept { return Low(x) * 2.0 - x; }
 
     math::Double2 Shelf(math::Double2 x, math::Double2 lowGain, math::Double2 highGain) noexcept
     {
-        if (!math::IsFinite(x[0]) || !math::IsFinite(x[1]))
-            x = math::Double2::Of(math::IsFinite(x[0]) ? x[0] : 0.0,
-                                  math::IsFinite(x[1]) ? x[1] : 0.0);
         const math::Double2 low = Low(x);
         const math::Double2 high = x - low;
         return highGain * high + lowGain * low;
@@ -586,15 +543,8 @@ struct MatchedPole
 
     double Low(double x) noexcept
     {
-        if (!math::IsFinite(x))
-            x = 0.0;
-        if (!math::IsFinite(x1))
-            x1 = 0.0;
-        if (!math::IsFinite(y1))
-            y1 = 0.0;
-        const double y = b0 * x + b1 * x1 - a1 * y1;
+        y1 = math::FlushDenormal(b0 * x + b1 * x1 - a1 * y1);
         x1 = x;
-        y1 = math::IsFinite(y) ? math::FlushDenormal(y) : 0.0;
         return y1;
     }
 
@@ -639,24 +589,8 @@ struct MatchedPolePair
 
     math::Double2 Low(math::Double2 x) noexcept
     {
-        if (!math::IsFinite(x[0]) || !math::IsFinite(x[1]))
-            x = math::Double2::Of(math::IsFinite(x[0]) ? x[0] : 0.0,
-                                  math::IsFinite(x[1]) ? x[1] : 0.0);
-        if (!math::IsFinite(x1[0]) || !math::IsFinite(x1[1]))
-            x1 = math::Double2::Of(math::IsFinite(x1[0]) ? x1[0] : 0.0,
-                                   math::IsFinite(x1[1]) ? x1[1] : 0.0);
-        if (!math::IsFinite(y1[0]) || !math::IsFinite(y1[1]))
-            y1 = math::Double2::Of(math::IsFinite(y1[0]) ? y1[0] : 0.0,
-                                   math::IsFinite(y1[1]) ? y1[1] : 0.0);
-        const math::Double2 y = math::MulSub(math::MulAdd(b1 * x1, b0, x), a1, y1);
+        y1 = math::FlushDenormal(math::MulSub(math::MulAdd(b1 * x1, b0, x), a1, y1));
         x1 = x;
-        if (!math::IsFinite(y[0]) || !math::IsFinite(y[1]))
-        {
-            y1 = math::Double2::Of(math::IsFinite(y[0]) ? math::FlushDenormal(y[0]) : 0.0,
-                                   math::IsFinite(y[1]) ? math::FlushDenormal(y[1]) : 0.0);
-            return y1;
-        }
-        y1 = math::FlushDenormal(y);
         return y1;
     }
 
@@ -870,17 +804,9 @@ struct VicanekOnePole
 
     double Process(double input, const Coefficients& c) noexcept
     {
-        if (!math::IsFinite(input))
-            input = 0.0;
-        if (!math::IsFinite(previousInput))
-            previousInput = 0.0;
-        if (!math::IsFinite(difference))
-            difference = 0.0;
-        const double nextDiff = c.correction * (input - previousInput) - c.a1 * difference;
-        difference = math::IsFinite(nextDiff) ? math::FlushDenormal(nextDiff) : 0.0;
+        difference = math::FlushDenormal(c.correction * (input - previousInput) - c.a1 * difference);
         previousInput = input;
-        const double out = input + difference;
-        return math::IsFinite(out) ? out : 0.0;
+        return input + difference;
     }
 
     double Process(double input) noexcept { return Process(input, coeffs); }
@@ -1017,27 +943,9 @@ struct VicanekOnePolePair
 
     math::Double2 Process(math::Double2 x) noexcept
     {
-        if (!math::IsFinite(x[0]) || !math::IsFinite(x[1]))
-            x = math::Double2::Of(math::IsFinite(x[0]) ? x[0] : 0.0,
-                                  math::IsFinite(x[1]) ? x[1] : 0.0);
-        if (!math::IsFinite(previousInput[0]) || !math::IsFinite(previousInput[1]))
-            previousInput = math::Double2::Of(math::IsFinite(previousInput[0]) ? previousInput[0] : 0.0,
-                                              math::IsFinite(previousInput[1]) ? previousInput[1] : 0.0);
-        if (!math::IsFinite(difference[0]) || !math::IsFinite(difference[1]))
-            difference = math::Double2::Of(math::IsFinite(difference[0]) ? difference[0] : 0.0,
-                                           math::IsFinite(difference[1]) ? difference[1] : 0.0);
-        const math::Double2 nextDiff = math::MulAdd(-(a1 * difference), correction, x - previousInput);
-        if (!math::IsFinite(nextDiff[0]) || !math::IsFinite(nextDiff[1]))
-            difference = math::Double2::Of(math::IsFinite(nextDiff[0]) ? math::FlushDenormal(nextDiff[0]) : 0.0,
-                                           math::IsFinite(nextDiff[1]) ? math::FlushDenormal(nextDiff[1]) : 0.0);
-        else
-            difference = math::FlushDenormal(nextDiff);
+        difference = math::FlushDenormal(math::MulAdd(-(a1 * difference), correction, x - previousInput));
         previousInput = x;
-        const math::Double2 out = x + difference;
-        if (!math::IsFinite(out[0]) || !math::IsFinite(out[1]))
-            return math::Double2::Of(math::IsFinite(out[0]) ? out[0] : 0.0,
-                                     math::IsFinite(out[1]) ? out[1] : 0.0);
-        return out;
+        return x + difference;
     }
 };
 

@@ -196,14 +196,13 @@ private:
 
     bool IsDenominatorStable() const noexcept
     {
-        constexpr double kMargin = 1.0e-14;
         if (order_ == 1)
-            return math::Abs(a_[0]) < 1.0 - kMargin;
+            return math::Abs(a_[0]) < 1.0;
         if (order_ == 2)
         {
             const double a1 = a_[0];
             const double a2 = a_[1];
-            if (!(math::Abs(a2) < 1.0 - kMargin))
+            if (!(math::Abs(a2) < 1.0))
                 return false;
             double e1 = 0.0;
             const double s1 = TwoSumAdd(1.0, a2, e1);
@@ -211,25 +210,25 @@ private:
             const double d1 = TwoSumAdd(s1, a1, e2) + (e1 + e2);
             double e3 = 0.0;
             const double dm1 = TwoSumAdd(s1, -a1, e3) + (e1 + e3);
-            return d1 > kMargin && dm1 > kMargin;
+            return d1 > 0.0 && dm1 > 0.0;
         }
         if constexpr (MaxOrder >= 3)
         {
             const double a1 = a_[0];
             const double a2 = a_[1];
             const double a3 = a_[2];
-            if (!(math::Abs(a3) < 1.0 - kMargin))
+            if (!(math::Abs(a3) < 1.0))
                 return false;
             double e1 = 0.0, e2 = 0.0, e3 = 0.0, e4 = 0.0;
             const double even = TwoSumAdd(1.0, a2, e1);
             const double odd = TwoSumAdd(a1, a3, e2);
             const double d1 = TwoSumAdd(even, odd, e3) + (e1 + e2 + e3);
             const double dm1 = TwoSumAdd(even, -odd, e4) + (e1 - e2 + e4);
-            if (!(d1 > kMargin && dm1 > kMargin))
+            if (!(d1 > 0.0 && dm1 > 0.0))
                 return false;
             const double lhs = (1.0 - a3) * (1.0 + a3);
             const double rhs = a3 * a1 - a2;
-            return (lhs - math::Abs(rhs)) > kMargin;
+            return (lhs - math::Abs(rhs)) > 0.0;
         }
         return false;
     }

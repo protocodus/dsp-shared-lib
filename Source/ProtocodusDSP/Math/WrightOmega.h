@@ -7,9 +7,11 @@
 // applied voltage.
 //
 // Three tiers share one freestanding implementation (zero libm, alignof <= 8):
-//   - WrightOmega(v):      exact Newton solver (<= 1e-15 relative error).
+//   - WrightOmega(v):      exact Newton solver (~2e-15 relative error on
+//                          [-708.4, +Inf); underflows cleanly to 0 below -708.4).
 //   - WrightOmegaFast(v):  closed-form Maclaurin (v <= -16) and asymptotic
-//                          (v >= 40) tails with exact middle (<= 1e-14 rel).
+//                          (v >= 40) tails with exact middle (~1e-14 rel on
+//                          [-708.4, +Inf); underflows cleanly to 0 below -708.4).
 //   - WrightOmegaTable<>:  constexpr-initializable Hermite LUT on [-16, 240]
 //                          with per-voice WrightOmegaCache Taylor patches and
 //                          Double2 EvalPair SIMD evaluation.
@@ -63,9 +65,9 @@ namespace detail {
 // Newton's method in double precision: from y0 = exp(v) (v <= 1) or
 // y0 = v - ln(v) (v > 1), the first step lands at or below the root and every
 // later step climbs monotonically toward it, staying strictly in y > 0.
-// Quadratic convergence reaches relative accuracy <= 1e-15 well within 12
-// iterations. Below v ~= -708.39, exp(v) underflows to 0, which is the root
-// to double precision, avoiding ln(0) -> NaN.
+// Quadratic convergence reaches ~2e-15 relative accuracy well within 12
+// iterations. Below v ~= -708.4, exp(v) underflows cleanly to 0, which is the
+// root to double precision, avoiding ln(0) -> NaN.
 [[nodiscard]] inline double WrightOmega(double v) noexcept
 {
     if (v != v)
@@ -108,8 +110,9 @@ struct WrightOmegaCache
 
 static_assert(alignof(WrightOmegaCache) <= 8, "WrightOmegaCache must stay 8-byte aligned");
 
-// Closed-form tail-accelerated Wright omega (<= 1e-14 relative error across
-// (-Inf, +Inf), preserving NaN / +Inf / -Inf -> 0 semantics).
+// Closed-form tail-accelerated Wright omega (~1e-14 relative error on
+// [-708.4, +Inf), underflowing cleanly to 0 below v ~= -708.4 and preserving
+// NaN / +Inf / -Inf -> 0 semantics).
 [[nodiscard]] inline double WrightOmegaFast(double v) noexcept
 {
     if (v != v)

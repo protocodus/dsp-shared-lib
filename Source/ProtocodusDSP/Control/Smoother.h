@@ -156,10 +156,6 @@ struct OnePoleSmoother
 
     double Next() noexcept
     {
-        if (!math::IsFinite(target))
-            target = math::IsFinite(current) ? current : 0.0;
-        if (!math::IsFinite(current))
-            current = target;
         current = math::FlushDenormal(target + coeff * (current - target));
         return current;
     }

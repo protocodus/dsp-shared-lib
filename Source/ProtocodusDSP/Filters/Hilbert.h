@@ -66,21 +66,12 @@ public:
 
     AnalyticSample Process(double sample) noexcept
     {
-        if (!math::IsFinite(sample))
-            sample = 0.0;
-        if (!math::IsFinite(delay1_))
-            delay1_ = 0.0;
         math::Double2 x = math::Double2::Of(sample, delay1_);
         delay1_ = sample;
         for (int s = 0; s < 4; ++s)
         {
             const math::Double2 a = math::Double2::Of(kBranchA[s], kBranchB[s]);
-            math::Double2 y = math::MulAdd(-x2_[s], a, x + y2_[s]);
-            if (!math::IsFinite(y[0]) || !math::IsFinite(y[1]))
-                y = math::Double2::Of(math::IsFinite(y[0]) ? math::FlushDenormal(y[0]) : 0.0,
-                                      math::IsFinite(y[1]) ? math::FlushDenormal(y[1]) : 0.0);
-            else
-                y = math::FlushDenormal(y);
+            const math::Double2 y = math::FlushDenormal(math::MulAdd(-x2_[s], a, x + y2_[s]));
             x2_[s] = x1_[s];
             x1_[s] = x;
             y2_[s] = y1_[s];

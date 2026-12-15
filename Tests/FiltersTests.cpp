@@ -7299,25 +7299,30 @@ int main()
         const float fNan = std::numeric_limits<float>::quiet_NaN();
         const float fInf = std::numeric_limits<float>::infinity();
 
-        // 1. OnePole: ComputeGain(NaN), rate < 0.02, NaN recovery, MatchedPole sub-1 Hz, Vicanek, DcBlocker bypass.
+        // 1. OnePole: ComputeGain(NaN), rate < 0.02, W1 NaN-safe setters & Flush(), MatchedPole sub-1 Hz, Vicanek, DcBlocker bypass.
         CHECK(filters::OnePole::ComputeGain(dNan, 48000.0) == 0.0);
         const double tinyRateGain = filters::OnePole::ComputeGain(0.004, 0.01);
         CHECK(std::isfinite(tinyRateGain) && tinyRateGain > 0.0 && tinyRateGain < 1.0);
         {
             filters::OnePole op;
+            op.SetPrewarped(dNan);
+            CHECK(op.G == 0.0);
+            op.SetStep(dInf);
+            CHECK(op.G == 0.0);
             op.Set(1000.0, 48000.0);
-            CHECK(std::isfinite(op.Low(dNan)));
-            CHECK(std::isfinite(op.High(dInf)));
-            CHECK(std::isfinite(op.Allpass(dNan)));
+            op.s = dNan;
             op.Flush();
+            CHECK(op.s == 0.0);
             for (int n = 0; n < 32; ++n)
                 CHECK(std::isfinite(op.Low(0.5)));
 
             filters::OnePolePair opp;
+            opp.SetPrewarped(math::Double2::Of(dNan, dInf));
+            CHECK(opp.G[0] == 0.0 && opp.G[1] == 0.0);
             opp.Set(500.0, 2000.0, 48000.0);
-            const auto badP = opp.Low(math::Double2::Of(dNan, dInf));
-            CHECK(std::isfinite(badP[0]) && std::isfinite(badP[1]));
+            opp.s = math::Double2::Of(dNan, dInf);
             opp.Flush();
+            CHECK(opp.s[0] == 0.0 && opp.s[1] == 0.0);
             const auto recP = opp.Low(math::Double2::Of(0.25, -0.25));
             CHECK(std::isfinite(recP[0]) && std::isfinite(recP[1]));
 
@@ -7327,36 +7332,44 @@ int main()
             mpOne.Set(1.0, 48000.0);
             CHECK(std::isfinite(mpLow.a1) && std::fabs(mpLow.a1) < 1.0);
             CHECK(std::fabs(mpLow.a1 - mpOne.a1) > 1.0e-5);
-            CHECK(std::isfinite(mpLow.Low(dNan)));
+            mpLow.x1 = dNan;
+            mpLow.y1 = dInf;
             mpLow.Flush();
+            CHECK(mpLow.x1 == 0.0 && mpLow.y1 == 0.0);
             CHECK(std::isfinite(mpLow.Low(0.5)));
 
             filters::MatchedPolePair mpp;
             mpp.Set(0.2, 1000.0, 48000.0);
-            const auto mBad = mpp.Low(math::Double2::Of(dNan, -dInf));
-            CHECK(std::isfinite(mBad[0]) && std::isfinite(mBad[1]));
+            mpp.x1 = math::Double2::Of(dNan, -dInf);
+            mpp.y1 = math::Double2::Of(dInf, dNan);
             mpp.Flush();
+            CHECK(mpp.x1[0] == 0.0 && mpp.x1[1] == 0.0 && mpp.y1[0] == 0.0 && mpp.y1[1] == 0.0);
             CHECK(std::isfinite(mpp.Low(math::Double2::Splat(0.5))[0]));
 
             filters::VicanekOnePole vic;
             vic.Set(4000.0, 48000.0);
-            CHECK(std::isfinite(vic.Process(dNan)));
+            vic.previousInput = dNan;
+            vic.difference = dInf;
             vic.Flush();
+            CHECK(vic.previousInput == 0.0 && vic.difference == 0.0);
             CHECK(std::isfinite(vic.Process(0.5)));
             filters::VicanekOnePolePair vicP;
             vicP.Set(filters::VicanekOnePole::DesignLowPass(4000.0, 48000.0));
-            const auto vBad = vicP.Process(math::Double2::Of(dNan, dInf));
-            CHECK(std::isfinite(vBad[0]) && std::isfinite(vBad[1]));
+            vicP.previousInput = math::Double2::Of(dNan, dInf);
+            vicP.difference = math::Double2::Of(-dInf, dNan);
             vicP.Flush();
+            CHECK(vicP.previousInput[0] == 0.0 && vicP.difference[1] == 0.0);
             CHECK(std::isfinite(vicP.Process(math::Double2::Splat(0.5))[0]));
 
-            // Default/unprepared and invalidly set DcBlocker act as unity bypass (not Nyquist gain 2).
+            // Default/unprepared and invalidly set DcBlocker act as unity bypass (not Nyquist gain 2),
+            // and DcBlocker::Process remains NaN-safe.
             filters::DcBlocker dcDefault;
             for (int n = 0; n < 16; ++n)
             {
                 const double nyq = (n & 1) ? -0.75 : 0.75;
                 CHECK(dcDefault.Process(nyq) == nyq);
             }
+            CHECK(std::isfinite(dcDefault.Process(dNan)));
             dcDefault.Set(dNan, 5.0);
             CHECK(dcDefault.Process(-0.5) == -0.5);
             CHECK(dcDefault.Process(0.5) == 0.5);
@@ -7380,22 +7393,24 @@ int main()
             CHECK(bp.z1[1] == 0.0 && bp.z2[1] == 0.0);
         }
 
-        // 3. SecondOrderAllpass NaN-safe coefficients, Process, and Flush.
+        // 3. SecondOrderAllpass W1 NaN-safe coefficients and Flush() recovery.
         {
             double a1 = 1.0, a2 = 1.0;
             filters::SecondOrderAllpassCoefficients(dNan, 0.1, 1.0, a1, a2);
             CHECK(a1 == 0.0 && a2 == 0.0);
             filters::SecondOrderAllpass<double> ap;
-            CHECK(std::isfinite(ap.Process(dNan, -0.5, 0.25)));
+            ap.x1 = dNan;
+            ap.y1 = dInf;
             ap.Flush();
+            CHECK(ap.x1 == 0.0 && ap.y1 == 0.0);
             for (int n = 0; n < 16; ++n)
                 CHECK(std::isfinite(ap.Process(0.5, -0.5, 0.25)));
         }
 
-        // 4. HilbertTransformer Reset(), Hypot Envelope (>1e154), and NaN recovery.
+        // 4. HilbertTransformer Reset(), Flush() NaN clearing, and Hypot Envelope (>1e154).
         {
             filters::HilbertTransformer ht;
-            CHECK(std::isfinite(ht.Process(dNan).inPhase));
+            (void)ht.Process(dNan);
             ht.Flush();
             CHECK(std::isfinite(ht.Process(0.5).inPhase));
             ht.Reset();
@@ -7432,23 +7447,64 @@ int main()
             CHECK(!tfp.active && tfp.Quiet(1.0e-30));
         }
 
-        // 6. AnalogFilter<3> at extreme low fc/fs = 1e-6 @ 192 kHz never blows up.
+        // 6. AnalogFilter<3>: low-corner 3rd-order HP at 0.5 Hz / 192 kHz actually filters
+        //    (does not silently fall back to unity wire), and fc/fs = 1e-6 stays bounded/finite.
         {
             const double fs = 192000.0;
-            const double fc = 1.0e-6 * fs;
-            const double wc = 2.0 * kPi * fc;
-            const std::array<double, 4> b { wc * wc * wc, 0.0, 0.0, 0.0 };
-            const std::array<double, 4> a { wc * wc * wc, 2.0 * wc * wc, 2.0 * wc, 1.0 };
-            filters::AnalogFilter<3> af;
-            af.Design(b, a, fs, fc);
-            double peak = 0.0;
-            for (int n = 0; n < 40000; ++n)
+            // 3rd-order Butterworth HP at 0.5 Hz / 192 kHz (fc/fs = 2.604e-6):
+            // D(1) = (2*pi*fc/fs)^3 ~= 4.38e-15 > 0, must filter unit step rather than pass 1.0.
             {
-                const double y = af.Process(1.0);
-                CHECK(std::isfinite(y));
-                peak = std::max(peak, std::fabs(y));
+                const double fc = 0.5;
+                const double wc = 2.0 * kPi * fc;
+                const std::array<double, 4> bHp { 0.0, 0.0, 0.0, 1.0 };
+                const std::array<double, 4> aHp { wc * wc * wc, 2.0 * wc * wc, 2.0 * wc, 1.0 };
+                filters::AnalogFilter<3> hp;
+                hp.Design(bHp, aHp, fs, fc);
+                // Not unity wire: a_[0] ~= -3, b_[1] ~= -3.
+                CHECK(hp.Denominator()[0] < -2.9);
+                double yLast = 1.0;
+                double peak = 0.0;
+                // 3 seconds at 192 kHz (~9.4 time constants): unit step decays close to 0.
+                for (int n = 0; n < 576000; ++n)
+                {
+                    yLast = hp.Process(1.0);
+                    CHECK(std::isfinite(yLast));
+                    peak = std::max(peak, std::fabs(yLast));
+                }
+                CHECK(peak <= 1.2);
+                CHECK(std::fabs(yLast) < 0.02);
             }
-            CHECK(peak <= 1.5);
+            // 3rd-order Butterworth LP at 0.5 Hz / 192 kHz also filters (starts near 0, not 1.0 unity).
+            {
+                const double fc = 0.5;
+                const double wc = 2.0 * kPi * fc;
+                const std::array<double, 4> bLp { wc * wc * wc, 0.0, 0.0, 0.0 };
+                const std::array<double, 4> aLp { wc * wc * wc, 2.0 * wc * wc, 2.0 * wc, 1.0 };
+                filters::AnalogFilter<3> lp;
+                lp.Design(bLp, aLp, fs, fc);
+                CHECK(lp.Denominator()[0] < -2.9);
+                double y = 0.0;
+                for (int n = 0; n < 10000; ++n)
+                    y = lp.Process(1.0);
+                CHECK(std::isfinite(y) && y > 1.0e-5 && y < 0.01);
+            }
+            // Extreme low fc/fs = 1e-6 @ 192 kHz stays bounded and finite.
+            {
+                const double fc = 1.0e-6 * fs;
+                const double wc = 2.0 * kPi * fc;
+                const std::array<double, 4> b { wc * wc * wc, 0.0, 0.0, 0.0 };
+                const std::array<double, 4> a { wc * wc * wc, 2.0 * wc * wc, 2.0 * wc, 1.0 };
+                filters::AnalogFilter<3> af;
+                af.Design(b, a, fs, fc);
+                double peak = 0.0;
+                for (int n = 0; n < 40000; ++n)
+                {
+                    const double y = af.Process(1.0);
+                    CHECK(std::isfinite(y));
+                    peak = std::max(peak, std::fabs(y));
+                }
+                CHECK(peak <= 1.5);
+            }
         }
 
         // 7. DelayLine: KaiserSincTable(beta > 700, NaN) & TransportDelay::Prepare(NaN / 1e7).
@@ -7489,12 +7545,26 @@ int main()
             CHECK(!firF.SetTaps(hugeTaps, 3u));
         }
 
-        // 9. IirDesign rejects out-of-range Chebyshev ripple/stopband instead of silently clamping.
+        // 9. IirDesign Chebyshev I/II match DesignIir (> 0 contract): smooth clamping toward
+        //    Butterworth for tiny positive ripple/stopband, while rejecting <= 0 / > max / NaN.
         {
-            const auto c1Bad = filters::DesignChebyshevI(filters::IirResponse::LowPass, 4, 48000.0, 1000.0, 1.0e-6);
-            CHECK(!c1Bad.valid);
-            const auto c2Bad = filters::DesignChebyshevII(filters::IirResponse::LowPass, 4, 48000.0, 1000.0, 0.1);
-            CHECK(!c2Bad.valid);
+            const auto c1Tiny = filters::DesignChebyshevI(filters::IirResponse::LowPass, 4, 48000.0, 1000.0, 1.0e-6);
+            const auto c1Floor = filters::DesignChebyshevI(filters::IirResponse::LowPass, 4, 48000.0, 1000.0, 1.0e-4);
+            CHECK(c1Tiny.valid && c1Floor.valid);
+            CHECK(c1Tiny.numSections == c1Floor.numSections);
+            CHECK(std::fabs(c1Tiny.sections[0].a1 - c1Floor.sections[0].a1) < 1.0e-12);
+            CHECK(!filters::DesignChebyshevI(filters::IirResponse::LowPass, 4, 48000.0, 1000.0, 0.0).valid);
+            CHECK(!filters::DesignChebyshevI(filters::IirResponse::LowPass, 4, 48000.0, 1000.0, 50.0).valid);
+            CHECK(!filters::DesignChebyshevI(filters::IirResponse::LowPass, 4, 48000.0, 1000.0, dNan).valid);
+
+            const auto c2Tiny = filters::DesignChebyshevII(filters::IirResponse::LowPass, 4, 48000.0, 1000.0, 0.1);
+            const auto c2Floor = filters::DesignChebyshevII(filters::IirResponse::LowPass, 4, 48000.0, 1000.0, 0.5);
+            CHECK(c2Tiny.valid && c2Floor.valid);
+            CHECK(c2Tiny.numSections == c2Floor.numSections);
+            CHECK(std::fabs(c2Tiny.sections[0].a1 - c2Floor.sections[0].a1) < 1.0e-12);
+            CHECK(!filters::DesignChebyshevII(filters::IirResponse::LowPass, 4, 48000.0, 1000.0, 0.0).valid);
+            CHECK(!filters::DesignChebyshevII(filters::IirResponse::LowPass, 4, 48000.0, 1000.0, 200.0).valid);
+            CHECK(!filters::DesignChebyshevII(filters::IirResponse::LowPass, 4, 48000.0, 1000.0, dNan).valid);
         }
 
         // 10. FixedDerivative O(1) Reset(value) is bit-exact vs freshly cleared instance.
@@ -7805,6 +7875,74 @@ int main()
                     Cascade::ProcessSettledQuad(ptrs, { 0.2, 0.2, 0.2, 0.2 }, mixedOm, fb, hd, out);
                     for (double v : out)
                         CHECK(std::isfinite(v));
+                }
+            }
+
+            // OtaLadder Merson Early-effect sub-stepping: omega=2.8, earlyEffectAmount >= 0.4
+            // with feedback stays close to 32x sub-stepped reference (no 0.04-0.59 oscillation).
+            for (double earlyAmt : { 0.4, 0.6, 0.9 })
+            {
+                for (double fbVal : { 0.0, 2.0, 4.0 })
+                {
+                    Cascade dut, ref;
+                    dut.earlyEffectAmount = ref.earlyEffectAmount = static_cast<float>(earlyAmt);
+                    const double omega = 2.8;
+                    const auto sig = [](double t) { return 0.75 * std::sin(0.11 * t); };
+                    double maxErr = 0.0;
+                    for (int n = 0; n < 128; ++n)
+                    {
+                        const double x = sig(static_cast<double>(n));
+                        const double yDut = dut.Process(x, omega, fbVal, 1.0, nullptr,
+                                                        TanhMode::Exact, Solver::Rk4Single);
+                        // 32x sub-stepped reference evaluating the continuous signal across (n-1, n].
+                        double yRef = 0.0;
+                        for (int sub = 0; sub < 32; ++sub)
+                        {
+                            const double t = static_cast<double>(n - 1) + static_cast<double>(sub + 1) / 32.0;
+                            yRef = ref.Process(t < 0.0 ? 0.0 : sig(t), omega / 32.0, fbVal, 1.0, nullptr,
+                                               TanhMode::Exact, Solver::MersonHalfSteps);
+                        }
+                        CHECK(std::isfinite(yDut) && std::isfinite(yRef));
+                        if (n >= 4)
+                            maxErr = std::max(maxErr, std::fabs(yDut - yRef));
+                    }
+                    CHECK(maxErr < 0.01);
+                }
+            }
+
+            // OtaLadder Float4 quad > FLT_MAX guard + scalar 1.7e308 & earlyEffectAmount=1e30 finiteness.
+            {
+                std::array<Cascade, 4> quads {};
+                std::array<Cascade*, 4> ptrs { &quads[0], &quads[1], &quads[2], &quads[3] };
+                const std::array<double, 4> om { 0.3, 0.3, 0.3, 0.3 };
+                const std::array<double, 4> fb { 1.5, 1.5, 1.5, 1.5 };
+                const std::array<double, 4> hd { 1.0, 1.0, 1.0, 1.0 };
+                std::array<double, 4> out {};
+                for (int n = 0; n < 4; ++n)
+                    Cascade::ProcessSettledQuad(ptrs, { 0.1, 0.2, 0.3, 0.4 }, om, fb, hd, out);
+                // Input > 1e38 must decline Float4 quad (no double->float UB) and succeed via scalar fallback.
+                CHECK(!Cascade::TryProcessSettledQuad(ptrs, { 1.0e40, 0.1, 0.1, 0.1 }, om, fb, hd, out));
+                Cascade::ProcessSettledQuad(ptrs, { 1.0e40, 0.1, 0.1, 0.1 }, om, fb, hd, out);
+                for (double v : out)
+                    CHECK(std::isfinite(v));
+
+                // Scalar ProcessImpl with input = 1.7e308 (no 0*Inf = NaN) and earlyEffectAmount = 1e30.
+                Cascade extreme;
+                for (double fbVal : { 0.0, 4.0 })
+                {
+                    extreme.Reset();
+                    extreme.earlyEffectAmount = 0.0f;
+                    for (int n = 0; n < 4; ++n)
+                        CHECK(std::isfinite(extreme.Process(1.7e308, 0.5, fbVal, 1.0)));
+                    for (int n = 0; n < 8; ++n)
+                        CHECK(std::isfinite(extreme.Process(0.2, 0.5, fbVal, 1.0)));
+                }
+                extreme.Reset();
+                extreme.earlyEffectAmount = 1.0e30f;
+                for (int n = 0; n < 32; ++n)
+                {
+                    const double y = extreme.Process(0.5, 2.5, 2.0, 1.0);
+                    CHECK(std::isfinite(y) && std::fabs(y) < 10.0);
                 }
             }
         }

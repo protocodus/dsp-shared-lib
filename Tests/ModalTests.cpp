@@ -1786,6 +1786,64 @@ void PassBModalAndSurfaceRadiationRegressions()
         bank->Process(fCoord1, outL, outR);
         CHECK(outL == 0.0 && outR == 0.0);
 
+        // Regression: 16 -> excite -> Reset -> GetGroup zeroed + shrink to 8 -> step -> grow to 16
+        // must be bit-exact vs a fresh 16-mode bank (zero stale ringing in group 1).
+        {
+            auto fresh16 = std::make_unique<ModalBank<24, 8, 4>>();
+            auto reused16 = std::make_unique<ModalBank<24, 8, 4>>();
+            const double pAll[4] { 1.0, 0.5, 0.25, 0.1 };
+            for (ModalBank<24, 8, 4>* b : { fresh16.get(), reused16.get() })
+            {
+                b->SetActiveDimensions(16, 4);
+                for (std::size_t m = 0; m < 16; ++m)
+                    b->ConfigureMode(m, 220.0 + 45.0 * static_cast<double>(m), 1.5, 48000.0, 0.05, pAll, 4, 0.8, 0.6, true);
+                b->FinalizeGroups();
+            }
+            // Excite all 16 modes strongly so group 1 carries large non-zero s1/s2.
+            for (int n = 0; n < 128; ++n)
+            {
+                const double f[4] { n == 0 ? 1.0 : 0.2 * std::sin(0.25 * n), 0.15, -0.1, 0.05 };
+                double l = 0.0, r = 0.0;
+                reused16->Process(f, l, r);
+            }
+            reused16->Reset();
+            // Shrink to 8 -> step -> grow back to 16 -> verify bit-exact parity vs fresh16.
+            reused16->SetActiveDimensions(8, 4);
+            const double fStep[4] { 0.3, 0.0, 0.0, 0.0 };
+            double sL = 0.0, sR = 0.0;
+            reused16->Process(fStep, sL, sR);
+            // Also prepare fresh16 with the same 8-mode step, then grow both to 16.
+            fresh16->SetActiveDimensions(8, 4);
+            double fSL = 0.0, fSR = 0.0;
+            fresh16->Process(fStep, fSL, fSR);
+            CHECK(sL == fSL && sR == fSR);
+
+            reused16->SetActiveDimensions(16, 4);
+            reused16->FinalizeGroups();
+            fresh16->SetActiveDimensions(16, 4);
+            fresh16->FinalizeGroups();
+            double maxDiff = 0.0;
+            for (int n = 0; n < 128; ++n)
+            {
+                const double f[4] { n == 0 ? 0.5 : 0.02 * std::cos(0.17 * n), 0.01, 0.0, 0.0 };
+                double fL = 0.0, fR = 0.0, rL = 0.0, rR = 0.0;
+                fresh16->Process(f, fL, fR);
+                reused16->Process(f, rL, rR);
+                maxDiff = std::max(maxDiff, std::max(std::fabs(fL - rL), std::fabs(fR - rR)));
+                CHECK(fL == rL && fR == rR);
+            }
+            CHECK(maxDiff == 0.0);
+
+            // GetGroup() immediately after Reset() (before any Process()) must never expose stale state.
+            reused16->Reset();
+            for (std::size_t g = 0; g < 2; ++g)
+            {
+                const auto& grp = reused16->GetGroup(g);
+                for (std::size_t l = 0; l < 8; ++l)
+                    CHECK(grp.s1[l] == 0.0 && grp.s2[l] == 0.0 && grp.s1Float[l] == 0.0f);
+            }
+        }
+
         // O(1) Reset() bit-exact parity vs fresh bank across Process, silence, RetuneMode, FlushDenormals.
         auto fresh = std::make_unique<ModalBank<24, 8, 4>>();
         auto reused = std::make_unique<ModalBank<24, 8, 4>>();

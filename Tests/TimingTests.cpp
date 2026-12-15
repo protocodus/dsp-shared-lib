@@ -375,6 +375,21 @@ void CheckClockDivider()
     // Non-positive period safety.
     ClockDivider bad { 0, 0 };
     CHECK(bad.CatchUp(100) == 0);
+
+    // RationalRatioStepper::CanStepMachine signed int64 overflow guard at INT64_MAX / INT64_MIN.
+    {
+        RationalRatioStepper stepper;
+        stepper.Prepare(48000, 1, 44100, 1);
+        for (int n = 0; n < 8; ++n)
+            stepper.AdvanceHost();
+        std::int64_t whole = 0;
+        double frac = 0.0;
+        stepper.StepMachine(whole, frac);
+        CHECK(stepper.TakeWhole() > 0);
+        CHECK(!stepper.CanStepMachine(std::numeric_limits<std::int64_t>::max()));
+        CHECK(!stepper.CanStepMachine(std::numeric_limits<std::int64_t>::max() - stepper.TakeWhole() + 1));
+        CHECK(stepper.CanStepMachine(std::numeric_limits<std::int64_t>::min()));
+    }
 }
 
 } // namespace

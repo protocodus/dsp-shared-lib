@@ -151,6 +151,13 @@ public:
     // RK4 rung is allowed to take before PlanTableau escalates it.
     static constexpr double kSingleStepRk4Limit = 1.25;
     static constexpr double kHalfStepRk4Limit = 4.0;
+    // Merson stability radius is ~3.55 real-axis / ~3.46 along dominant closed-loop
+    // root. When Early effect pushes |h * lambda| past 2 half-steps' safe limit
+    // (6.5 total, 3.25 per half-step), ProcessImpl subdivides into enough Merson
+    // steps to keep each substep <= kMersonSubstepLimit.
+    static constexpr double kMersonHalfStepLimit = 6.5;
+    static constexpr double kMersonSubstepLimit = 2.75;
+    static constexpr double kMaximumEarlyAmount = 0.99;
 
     // Closed-loop spectral factor at the sanitized feedback ceiling of 8.0:
     // sqrt((1 + 2^(1/4))^2 + sqrt(2)), where q = 8^(1/4) / sqrt(2) = 2^(1/4).
@@ -206,6 +213,19 @@ public:
         if (mode == OtaLadderSolverMode::Rk4Single && normalisedStep <= kSingleStepRk4Limit)
             return Tableau::Rk4Full;
         return normalisedStep <= kHalfStepRk4Limit ? Tableau::Rk4Half : Tableau::MersonHalf;
+    }
+
+    // Substep count for Merson integration: stays at 2 half-steps unless Early
+    // effect pushes the closed-loop spectral radius beyond Merson's 2-step limit.
+    static int PlanMersonSubsteps(double poleStep, double feedback, bool applyEarlyEffect) noexcept
+    {
+        if (!applyEarlyEffect)
+            return kIntegrationSubsteps;
+        const double normalisedStep = poleStep * ClosedLoopSpectralFactor(feedback);
+        if (!(normalisedStep > kMersonHalfStepLimit))
+            return kIntegrationSubsteps;
+        const int needed = static_cast<int>(math::Ceil(normalisedStep / kMersonSubstepLimit));
+        return math::Clamp(needed, kIntegrationSubsteps + 1, 16);
     }
 
     // Smooth cubic saturation approximation matching tanh's slope at 0 and
@@ -321,8 +341,7 @@ public:
                    OtaLadderTanhMode tanhMode = OtaLadderTanhMode::Fast,
                    OtaLadderSolverMode solverMode = OtaLadderSolverMode::Rk4Single) noexcept
     {
-        const double rawEarly = static_cast<double>(earlyEffectAmount);
-        const double earlyAmt = math::Max(math::IsFinite(rawEarly) ? rawEarly : 0.0, 0.0);
+        const double earlyAmt = SanitizeEarlyAmount(static_cast<double>(earlyEffectAmount));
         return ProcessImpl(input, omegaStep, feedback, headroom, trajectory,
                            tanhMode, solverMode, earlyAmt, useCubicEarly);
     }
@@ -455,11 +474,11 @@ public:
             return;
 
         const double e0 = options.overrideEarly
-            ? SanitizeNonNegative(options.earlyAmount)
-            : SanitizeNonNegative(static_cast<double>(first.earlyEffectAmount));
+            ? SanitizeEarlyAmount(options.earlyAmount)
+            : SanitizeEarlyAmount(static_cast<double>(first.earlyEffectAmount));
         const double e1 = options.overrideEarly
-            ? SanitizeNonNegative(options.earlyAmount)
-            : SanitizeNonNegative(static_cast<double>(second.earlyEffectAmount));
+            ? SanitizeEarlyAmount(options.earlyAmount)
+            : SanitizeEarlyAmount(static_cast<double>(second.earlyEffectAmount));
         const bool c0 = options.overrideEarly ? options.useCubicEarly : first.useCubicEarly;
         const bool c1 = options.overrideEarly ? options.useCubicEarly : second.useCubicEarly;
         firstOutput = first.ProcessImpl(firstInput, firstOmegaStep, firstFeedback, firstHeadroom,
@@ -496,7 +515,8 @@ public:
             const ControlTrajectory* traj = trajectories != nullptr ? (*trajectories)[lane] : nullptr;
             if (!CheckSettledLane(*cascades[lane], inputs[lane], omegaSteps[lane],
                                   feedbacks[lane], headrooms[lane], traj,
-                                  1.0 + earlyAmt[lane], options.solverMode, metas[lane]))
+                                  1.0 + earlyAmt[lane], options.solverMode, metas[lane])
+                || !QuadLaneWithinFloatRange(*cascades[lane], metas[lane], traj))
                 return false;
         }
         const Tableau shared = metas[0].tableau;
@@ -540,7 +560,8 @@ public:
             if (!CheckSettledLane(*cascades[lane], inputs[lane], omegaSteps[lane],
                                   feedbacks[lane], headrooms[lane], traj,
                                   1.0 + earlyAmt[lane], options.solverMode, metas[lane])
-                || metas[lane].tableau != Tableau::MersonHalf)
+                || metas[lane].tableau != Tableau::MersonHalf
+                || !QuadLaneWithinFloatRange(*cascades[lane], metas[lane], traj))
                 return false;
         }
 
@@ -575,8 +596,8 @@ public:
             }
             const ControlTrajectory* traj = trajectories != nullptr ? (*trajectories)[lane] : nullptr;
             const double e = options.overrideEarly
-                ? SanitizeNonNegative(options.earlyAmount)
-                : SanitizeNonNegative(static_cast<double>(cascades[lane]->earlyEffectAmount));
+                ? SanitizeEarlyAmount(options.earlyAmount)
+                : SanitizeEarlyAmount(static_cast<double>(cascades[lane]->earlyEffectAmount));
             const bool cubic = options.overrideEarly ? options.useCubicEarly : cascades[lane]->useCubicEarly;
             outputs[lane] = cascades[lane]->ProcessImpl(
                 inputs[lane], omegaSteps[lane], feedbacks[lane], headrooms[lane],
@@ -603,9 +624,48 @@ private:
         Tableau tableau = Tableau::MersonHalf;
     };
 
-    static double SanitizeNonNegative(double value) noexcept
+    static double SanitizeEarlyAmount(double value) noexcept
     {
-        return math::IsFinite(value) ? math::Max(value, 0.0) : 0.0;
+        return math::IsFinite(value) ? math::Clamp(value, 0.0, kMaximumEarlyAmount) : 0.0;
+    }
+
+    static bool QuadLaneWithinFloatRange(const OtaCascade& cascade,
+                                         const SettledLaneMeta& meta,
+                                         const ControlTrajectory* trajectory) noexcept
+    {
+        constexpr double kMaxQuadInput = 1.0e37;
+        constexpr double kMaxQuadHeadroom = 1.0e36;
+        if (math::Abs(meta.input) > kMaxQuadInput)
+            return false;
+        for (double h : cascade.inputHistory_)
+            if (!math::IsFinite(h) || math::Abs(h) > kMaxQuadInput)
+                return false;
+        for (double s : cascade.state)
+            if (!math::IsFinite(s) || math::Abs(s) > kMaxQuadInput)
+                return false;
+        if (meta.headroom > kMaxQuadHeadroom || cascade.previousHeadroom_ > kMaxQuadHeadroom)
+            return false;
+        if (LoopHeadroomFor(cascade, meta.headroom) > kMaxQuadHeadroom
+            || LoopHeadroomFor(cascade, cascade.previousHeadroom_) > kMaxQuadHeadroom)
+            return false;
+        if (trajectory != nullptr)
+        {
+            for (std::size_t p = 0; p < kControlNodePositions.size(); ++p)
+            {
+                const double rawHd = trajectory->headroom[p];
+                const double hd = math::Max(math::IsFinite(rawHd) ? rawHd : 0.0, 1.0e-5);
+                if (hd > kMaxQuadHeadroom || LoopHeadroomFor(cascade, hd) > kMaxQuadHeadroom)
+                    return false;
+            }
+        }
+        if (cascade.stageNoiseActive_)
+        {
+            for (const auto& hist : cascade.stageNoiseHistory_)
+                for (double n : hist)
+                    if (!math::IsFinite(n) || math::Abs(n) > kMaxQuadInput)
+                        return false;
+        }
+        return true;
     }
 
     static double ClampOmegaStep(double omegaStep) noexcept
@@ -661,12 +721,12 @@ private:
         if (options.overrideEarly)
         {
             cubicOut = options.useCubicEarly;
-            e0Out = SanitizeNonNegative(options.earlyAmount);
+            e0Out = SanitizeEarlyAmount(options.earlyAmount);
             e1Out = e0Out;
             return true;
         }
-        e0Out = SanitizeNonNegative(static_cast<double>(first.earlyEffectAmount));
-        e1Out = SanitizeNonNegative(static_cast<double>(second.earlyEffectAmount));
+        e0Out = SanitizeEarlyAmount(static_cast<double>(first.earlyEffectAmount));
+        e1Out = SanitizeEarlyAmount(static_cast<double>(second.earlyEffectAmount));
         if (e0Out > 0.0 && e1Out > 0.0 && first.useCubicEarly != second.useCubicEarly)
             return false;
         cubicOut = (e0Out > 0.0) ? first.useCubicEarly : second.useCubicEarly;
@@ -680,7 +740,7 @@ private:
         if (options.overrideEarly)
         {
             cubicOut = options.useCubicEarly;
-            const double e = SanitizeNonNegative(options.earlyAmount);
+            const double e = SanitizeEarlyAmount(options.earlyAmount);
             earlyOut.fill(e);
             return true;
         }
@@ -688,7 +748,7 @@ private:
         bool activeCubic = false;
         for (std::size_t lane = 0; lane < 4; ++lane)
         {
-            const double e = SanitizeNonNegative(static_cast<double>(cascades[lane]->earlyEffectAmount));
+            const double e = SanitizeEarlyAmount(static_cast<double>(cascades[lane]->earlyEffectAmount));
             earlyOut[lane] = e;
             if (e > 0.0)
             {
@@ -729,8 +789,9 @@ private:
         meta.constantTrajectoryFeedback = constTrajFb;
         meta.constantTrajectoryHeadroom = constTrajHd;
 
+        const bool applyEarly = earlyCeiling > 1.0;
         Tableau plannedTableau = Tableau::MersonHalf;
-        if (solverMode != OtaLadderSolverMode::MersonHalfSteps)
+        if (solverMode != OtaLadderSolverMode::MersonHalfSteps || applyEarly)
         {
             double planOmega = math::Max(cascade.previousOmegaStep_, currentOmega);
             double planFeedback = math::Max(cascade.previousFeedback_, currentFeedback);
@@ -756,7 +817,13 @@ private:
             for (float s : cascade.gScale)
                 largestScale = math::Max(largestScale, SafeStageScale(s));
             const double cappedPoleStep = math::Min(planOmega * largestScale, kMaximumOmegaStep);
-            plannedTableau = PlanTableau(solverMode, cappedPoleStep * earlyCeiling, planFeedback);
+            const double effectivePoleStep = cappedPoleStep * earlyCeiling;
+            plannedTableau = PlanTableau(solverMode, effectivePoleStep, planFeedback);
+            if (plannedTableau == Tableau::MersonHalf
+                && PlanMersonSubsteps(effectivePoleStep, planFeedback, applyEarly) > kIntegrationSubsteps)
+            {
+                return false;
+            }
         }
 
         meta.tableau = plannedTableau;
@@ -1987,7 +2054,8 @@ private:
         }
 
         Tableau plannedTableau = Tableau::MersonHalf;
-        if (solverMode != OtaLadderSolverMode::MersonHalfSteps)
+        int mersonSubsteps = kIntegrationSubsteps;
+        if (solverMode != OtaLadderSolverMode::MersonHalfSteps || applyEarlyEffect)
         {
             double planOmega = math::Max(previousOmegaStep_, currentOmega);
             double planFeedback = math::Max(previousFeedback_, currentFeedback);
@@ -2010,7 +2078,10 @@ private:
                 largestScale = math::Max(largestScale, SafeStageScale(s));
             const double earlyCeiling = applyEarlyEffect ? (1.0 + earlyAmount) : 1.0;
             const double cappedPoleStep = math::Min(planOmega * largestScale, kMaximumOmegaStep);
-            plannedTableau = PlanTableau(solverMode, cappedPoleStep * earlyCeiling, planFeedback);
+            const double effectivePoleStep = cappedPoleStep * earlyCeiling;
+            plannedTableau = PlanTableau(solverMode, effectivePoleStep, planFeedback);
+            if (plannedTableau == Tableau::MersonHalf)
+                mersonSubsteps = PlanMersonSubsteps(effectivePoleStep, planFeedback, applyEarlyEffect);
         }
         lastTableau_ = plannedTableau;
 
@@ -2193,10 +2264,11 @@ private:
             auto derivative = [&](std::array<double, 4> value, double drive, std::size_t point) noexcept {
                 const double invH = inverseHeadroomAt[point];
                 const double runH = headroomAt[point];
+                const double fbDrive = (resComp == 0.0) ? value[3] : (value[3] - resComp * drive);
                 const double loopReturn = feedbackAt[point] == 0.0
                     ? drive
                     : drive - feedbackAt[point] * loopHeadroomAt[point]
-                        * math::TanhFast((value[3] - resComp * drive + resOff) * inverseLoopHeadroomAt[point]);
+                        * math::TanhFast((fbDrive + resOff) * inverseLoopHeadroomAt[point]);
 
                 const math::Double2 arg01 = math::Double2::Of(
                     (loopReturn - value[0] + stageOffset[point][0]) * invH,
@@ -2239,10 +2311,11 @@ private:
         auto runExact = [&](auto tableauTag) noexcept {
             auto derivative = [&](std::array<double, 4> value, double drive, std::size_t point) noexcept {
                 const double runH = headroomAt[point];
+                const double fbDrive = (resComp == 0.0) ? value[3] : (value[3] - resComp * drive);
                 const double loopReturn = feedbackAt[point] == 0.0
                     ? drive
                     : drive - feedbackAt[point] * loopHeadroomAt[point]
-                        * math::Tanh((value[3] - resComp * drive + resOff) / loopHeadroomAt[point]);
+                        * math::Tanh((fbDrive + resOff) / loopHeadroomAt[point]);
                 std::array<double, 4> result {};
                 double previous = loopReturn;
                 for (std::size_t s = 0; s < 4; ++s)
@@ -2262,7 +2335,104 @@ private:
             integrateSteps(tableauTag, derivative);
         };
 
-        if (tanhMode == OtaLadderTanhMode::Fast)
+        if (plannedTableau == Tableau::MersonHalf && mersonSubsteps > kIntegrationSubsteps)
+        {
+            auto evalInputAt = [&](double t) noexcept -> double {
+                const IntegrationNode nd = MakeNode(t);
+                if (inputHistoryCount_ == 0)
+                    return nd.linear[0] * currentInput + nd.linear[1] * inputHistory_[0];
+                if (inputHistoryCount_ == 1)
+                    return nd.quadratic[0] * currentInput + nd.quadratic[1] * inputHistory_[0]
+                         + nd.quadratic[2] * inputHistory_[1];
+                return nd.cubic[0] * currentInput + nd.cubic[1] * inputHistory_[0]
+                     + nd.cubic[2] * inputHistory_[1] + nd.cubic[3] * inputHistory_[2];
+            };
+            auto sampleTrajectory = [](const std::array<double, kPointCount>& vals, double t) noexcept -> double {
+                for (std::size_t p = 0; p + 1u < kPointCount; ++p)
+                {
+                    if (t <= kControlNodePositions[p + 1u])
+                    {
+                        const double span = kControlNodePositions[p + 1u] - kControlNodePositions[p];
+                        const double frac = span > 0.0 ? (t - kControlNodePositions[p]) / span : 0.0;
+                        return vals[p] + frac * (vals[p + 1u] - vals[p]);
+                    }
+                }
+                return vals[kPointCount - 1u];
+            };
+            auto evalSubstepDerivative = [&](std::array<double, 4> value, double t) noexcept -> std::array<double, 4> {
+                const double drive = evalInputAt(t);
+                const double om = settledEndpointControls ? currentOmega
+                    : (trajectory != nullptr ? (constantTrajectoryOmega ? omegaAt[0] : sampleTrajectory(omegaAt, t))
+                                             : (previousOmegaStep_ + t * (currentOmega - previousOmegaStep_)));
+                const double fb = settledEndpointControls ? currentFeedback
+                    : (trajectory != nullptr ? (constantTrajectoryFeedback ? feedbackAt[0] : sampleTrajectory(feedbackAt, t))
+                                             : (previousFeedback_ + t * (currentFeedback - previousFeedback_)));
+                const double runH = constantHeadroom ? uniformHeadroom
+                    : (trajectory != nullptr ? math::Max(sampleTrajectory(headroomAt, t), 1.0e-5)
+                                             : math::Max(previousHeadroom_ + t * (currentHeadroom - previousHeadroom_), 1.0e-5));
+                const double invH = 1.0 / runH;
+                const double lh = loopHeadroomForNode(runH);
+                const double fbDrive = (resComp == 0.0) ? value[3] : (value[3] - resComp * drive);
+                const double fbTanh = (tanhMode == OtaLadderTanhMode::Fast)
+                    ? math::TanhFast((fbDrive + resOff) / lh)
+                    : math::Tanh((fbDrive + resOff) / lh);
+                const double loopReturn = (fb == 0.0) ? drive : (drive - fb * lh * fbTanh);
+
+                std::array<double, 4> off {};
+                if (stageNoiseActive_)
+                {
+                    const IntegrationNode nd = MakeNode(t);
+                    for (std::size_t s = 0; s < 4; ++s)
+                    {
+                        const auto& h = stageNoiseHistory_[s];
+                        double n = 0.0;
+                        if (stageNoiseHistoryCount_ <= 1)
+                            n = nd.linear[0] * h[0] + nd.linear[1] * h[1];
+                        else if (stageNoiseHistoryCount_ == 2)
+                            n = nd.quadratic[0] * h[0] + nd.quadratic[1] * h[1] + nd.quadratic[2] * h[2];
+                        else
+                            n = nd.cubic[0] * h[0] + nd.cubic[1] * h[1] + nd.cubic[2] * h[2] + nd.cubic[3] * h[3];
+                        off[s] = SafeFiniteOrZero(offsetVoltage[s]) + n;
+                    }
+                }
+                else
+                {
+                    for (std::size_t s = 0; s < 4; ++s)
+                        off[s] = SafeFiniteOrZero(offsetVoltage[s]);
+                }
+
+                std::array<double, 4> result {};
+                double previous = loopReturn;
+                for (std::size_t s = 0; s < 4; ++s)
+                {
+                    const double stageOm = ClampOmegaStep(om * safeScale[s]);
+                    const double normV = value[s] * invH;
+                    const double earlyTanh = cubicEarly
+                        ? CubicEarlyTanh(normV)
+                        : (tanhMode == OtaLadderTanhMode::Fast ? math::TanhFast(normV) : math::Tanh(normV));
+                    const double early = 1.0 + earlyAmount * earlyTanh;
+                    const double arg = (previous - value[s] + off[s]) * invH;
+                    const double stageTanh = (tanhMode == OtaLadderTanhMode::Fast)
+                        ? math::TanhFast(arg) : math::Tanh(arg);
+                    result[s] = stageOm * early * runH * stageTanh;
+                    previous = value[s];
+                }
+                return result;
+            };
+
+            const double h = 1.0 / static_cast<double>(mersonSubsteps);
+            for (int step = 0; step < mersonSubsteps; ++step)
+            {
+                const double t0 = static_cast<double>(step) * h;
+                const auto k1 = evalSubstepDerivative(state, t0);
+                const auto k2 = evalSubstepDerivative(AdvanceOne(state, k1, h / 3.0), t0 + h / 3.0);
+                const auto k3 = evalSubstepDerivative(AdvanceTwo(state, h, k1, 1.0 / 6.0, k2, 1.0 / 6.0), t0 + h / 3.0);
+                const auto k4 = evalSubstepDerivative(AdvanceTwo(state, h, k1, 1.0 / 8.0, k3, 3.0 / 8.0), t0 + 0.5 * h);
+                const auto k5 = evalSubstepDerivative(AdvanceThree(state, h, k1, 0.5, k3, -1.5, k4, 2.0), t0 + h);
+                state = AdvanceThree(state, h, k1, 1.0 / 6.0, k4, 2.0 / 3.0, k5, 1.0 / 6.0);
+            }
+        }
+        else if (tanhMode == OtaLadderTanhMode::Fast)
         {
             switch (plannedTableau)
             {
@@ -2302,6 +2472,14 @@ private:
         previousOmegaStep_ = currentOmega;
         previousFeedback_ = currentFeedback;
         previousHeadroom_ = currentHeadroom;
+
+        if (!StateWithinBounds(64.0 * math::Max(1.0, currentHeadroom)))
+        {
+            state.fill(0.0);
+            inputHistory_.fill(0.0);
+            inputHistoryCount_ = 2;
+            return 0.0;
+        }
 
         for (double& s : state)
             s = math::FlushDenormal(s);
