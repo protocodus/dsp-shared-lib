@@ -26,6 +26,8 @@ static_assert(alignof(reverbs::Church) <= 8);
 static_assert(alignof(reverbs::Church48k) <= 8);
 static_assert(alignof(reverbs::ConcertHall) <= 8);
 static_assert(alignof(reverbs::ConcertHall48k) <= 8);
+static_assert(alignof(reverbs::ConcertHallTankState<4>) <= 8);
+static_assert(alignof(reverbs::ConcertHallTankState<1>) <= 8);
 static_assert(alignof(reverbs::AcousticCaptureRoom) <= 8);
 static_assert(alignof(reverbs::MultirateCaptureRoom) <= 8);
 static_assert(alignof(reverbs::HouseholderRoom) <= 8);
@@ -394,6 +396,8 @@ double ProbeReverbs(double sampleRate, float inL, float inR,
                     reverbs::Church48k* church48,
                     reverbs::ConcertHall* hall,
                     reverbs::ConcertHall48k* hall48,
+                    reverbs::ConcertHallTankState<4>* auxTank,
+                    reverbs::ConcertHallDesign* auxDesign,
                     reverbs::MultirateCaptureRoom* capture,
                     reverbs::HouseholderRoom* hh,
                     reverbs::LongCaptureRoom* longCap,
@@ -421,9 +425,21 @@ double ProbeReverbs(double sampleRate, float inL, float inR,
     if (hall != nullptr)
     {
         hall->Prepare(sampleRate);
+        hall->SetSize(0.75f, true);
         float ol = 0.0f, orr = 0.0f;
         hall->ProcessBlock(&inL, &inR, &ol, &orr, 1);
         acc += static_cast<double>(ol + orr);
+    }
+    if (auxTank != nullptr && auxDesign != nullptr)
+    {
+        auxDesign->Prepare(sampleRate, 4);
+        auxDesign->SetSize(0.85f, true);
+        float auxFeed[8] { inL, inR, inL, inR, inL, inR, inL, inR };
+        float auxOutL[8] {}, auxOutR[8] {};
+        const reverbs::ConcertHallTankState<4>::TankTap auxTap { 2, auxOutL, auxOutR };
+        auxTank->ProcessChunk(*auxDesign, auxFeed, auxFeed, auxFeed, &auxTap, 1, 8);
+        auxDesign->AdvanceBlock(8);
+        acc += static_cast<double>(auxOutL[7] + auxOutR[7]);
     }
     if (hall48 != nullptr)
     {

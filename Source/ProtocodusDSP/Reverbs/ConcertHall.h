@@ -915,7 +915,7 @@ struct ConcertHallTankState
         const bool diffFull = baseValid > design.diffMask;
         const bool ringFull = baseValid > design.longestRingMask;
         const bool innerFull = baseValid > design.innerDiffMask;
-        float diffFeed[2][C::kMaxChunk] {};
+        float diffFeed[2][C::kMaxChunk];
 
         // Stage 0: golden-ratio pre-delay + fixed 42 Hz sub-bass clarity shelf.
         const float sb0 = design.subB0;
@@ -1101,217 +1101,427 @@ struct ConcertHallTankState
             }
         }
 
-        // Stage 2: 32 FDN lines (16 modulated with Hermite cubic interpolation +
-        // 16 unmodulated), dual air/bass decay shelves, and 8 alternating-L/R
-        // Fibonacci inner dispersion allpasses.
-        float back[C::kLines][C::kMaxChunk] {};
-        for (int k = 0; k < C::kLines; ++k)
+        // Stage 2: 32 FDN lines (16 unmodulated in 4-line Float4 groups +
+        // 16 modulated with Hermite cubic interpolation / LFO in 4-line Float4
+        // groups), dual air/bass decay shelves, and 8 alternating-L/R Fibonacci
+        // inner dispersion allpasses.
+        float back[C::kLines][C::kMaxChunk];
+        const math::Float4 airA1_4 = math::Float4::Splat(design.airA1);
+        const math::Float4 loA1_4 = math::Float4::Splat(design.loA1);
+
+        // 16 unmodulated lines in 4-line Float4 groups (k = 0..15).
+        for (int kBase = 0; kBase < C::kModulatedStart; kBase += 4)
         {
-            const std::size_t ks = static_cast<std::size_t>(k);
-            const float* lineRing = ring.data() + design.ringStart[ks];
-            const int read = design.ringAt - design.delay[ks];
-            const int mask = design.ringMask[ks];
-            float in = airIn[ks];
-            float state = airState[ks];
-            float lIn = loIn[ks];
-            float lState = loState[ks];
+            const std::size_t kb = static_cast<std::size_t>(kBase);
+            const float* const ring0 = ring.data() + design.ringStart[kb + 0];
+            const float* const ring1 = ring.data() + design.ringStart[kb + 1];
+            const float* const ring2 = ring.data() + design.ringStart[kb + 2];
+            const float* const ring3 = ring.data() + design.ringStart[kb + 3];
+            const int mask0 = design.ringMask[kb + 0];
+            const int mask1 = design.ringMask[kb + 1];
+            const int mask2 = design.ringMask[kb + 2];
+            const int mask3 = design.ringMask[kb + 3];
+            const int delay0 = design.delay[kb + 0];
+            const int delay1 = design.delay[kb + 1];
+            const int delay2 = design.delay[kb + 2];
+            const int delay3 = design.delay[kb + 3];
+            const int read0 = design.ringAt - delay0;
+            const int read1 = design.ringAt - delay1;
+            const int read2 = design.ringAt - delay2;
+            const int read3 = design.ringAt - delay3;
+            const math::Int4 masks4 = math::Int4::Of(mask0, mask1, mask2, mask3);
+            const math::Int4 maxNoWrap4 = masks4 - math::Int4::Splat(3);
 
-            double b0N = design.b0[ks];
-            double b1N = design.b1[ks];
-            double lb0N = design.loB0[ks];
-            double lb1N = design.loB1[ks];
-            const double b0S = design.b0Step[ks];
-            const double b1S = design.b1Step[ks];
-            const double lb0S = design.loB0Step[ks];
-            const double lb1S = design.loB1Step[ks];
-            const float b0T = static_cast<float>(design.b0Target[ks]);
-            const float b1T = static_cast<float>(design.b1Target[ks]);
-            const float lb0T = static_cast<float>(design.loB0Target[ks]);
-            const float lb1T = static_cast<float>(design.loB1Target[ks]);
+            math::Float4 in = math::Float4::Load(airIn.data() + kb);
+            math::Float4 state = math::Float4::Load(airState.data() + kb);
+            math::Float4 lIn = math::Float4::Load(loIn.data() + kb);
+            math::Float4 lState = math::Float4::Load(loState.data() + kb);
 
-            const auto filterGlide = [&](int s, float x) noexcept {
-                b0N += b0S;
-                b1N += b1S;
-                lb0N += lb0S;
-                lb1N += lb1S;
-                state = static_cast<float>(b0N) * x + static_cast<float>(b1N) * in - design.airA1 * state;
-                in = x;
-                lState = static_cast<float>(lb0N) * state + static_cast<float>(lb1N) * lIn - design.loA1 * lState;
-                lIn = state;
-                back[k][s] = lState;
-            };
-            const auto filterTarget = [&](int s, float x) noexcept {
-                state = b0T * x + b1T * in - design.airA1 * state;
-                in = x;
-                lState = lb0T * state + lb1T * lIn - design.loA1 * lState;
-                lIn = state;
-                back[k][s] = lState;
-            };
-            const auto hermiteSample = [&](int s, float d) noexcept -> float {
-                const int whole = static_cast<int>(d);
-                const float part = d - static_cast<float>(whole);
-                const int index = design.ringAt + s - whole;
-                float xm1, x0, x1, x2;
-                if (ringFull)
-                {
-                    xm1 = lineRing[(index + 1) & mask];
-                    x0 = lineRing[index & mask];
-                    x1 = lineRing[(index - 1) & mask];
-                    x2 = lineRing[(index - 2) & mask];
-                }
-                else
-                {
-                    const int avail = baseValid + s;
-                    xm1 = (avail >= whole - 1) ? lineRing[(index + 1) & mask] : 0.0f;
-                    x0 = (avail >= whole) ? lineRing[index & mask] : 0.0f;
-                    x1 = (avail >= whole + 1) ? lineRing[(index - 1) & mask] : 0.0f;
-                    x2 = (avail >= whole + 2) ? lineRing[(index - 2) & mask] : 0.0f;
-                }
-                const float c1 = 0.5f * (x1 - xm1);
-                const float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
-                const float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
-                return ((c3 * part + c2) * part + c1) * part + x0;
-            };
-
-            if (k >= C::kModulatedStart)
+            if (gliding > 0)
             {
-                const std::size_t mod = static_cast<std::size_t>(k - C::kModulatedStart);
-                double lRe = design.lfoRe[mod];
-                double lIm = design.lfoIm[mod];
-                const double sRe = design.lfoStepRe[mod];
-                const double sIm = design.lfoStepIm[mod];
-                double depth = design.modDepthNow;
-                const auto stepLfo = [&]() noexcept {
-                    const double nr = lRe * sRe - lIm * sIm;
-                    lIm = lRe * sIm + lIm * sRe;
-                    lRe = nr;
-                };
-                double dNow = design.glideAt[ks];
-                const float minModDelay = static_cast<float>(C::kMaxChunk + 2);
+                math::Double2 b0_01 = math::Double2::Load(design.b0.data() + kb);
+                math::Double2 b0_23 = math::Double2::Load(design.b0.data() + kb + 2);
+                math::Double2 b1_01 = math::Double2::Load(design.b1.data() + kb);
+                math::Double2 b1_23 = math::Double2::Load(design.b1.data() + kb + 2);
+                math::Double2 lb0_01 = math::Double2::Load(design.loB0.data() + kb);
+                math::Double2 lb0_23 = math::Double2::Load(design.loB0.data() + kb + 2);
+                math::Double2 lb1_01 = math::Double2::Load(design.loB1.data() + kb);
+                math::Double2 lb1_23 = math::Double2::Load(design.loB1.data() + kb + 2);
+                math::Double2 dNow01 = math::Double2::Load(design.glideAt.data() + kb);
+                math::Double2 dNow23 = math::Double2::Load(design.glideAt.data() + kb + 2);
+
                 for (int s = 0; s < gliding; ++s)
                 {
-                    dNow += design.glideStep[ks];
-                    depth += design.modDepthStep;
-                    const float dClamped = math::Max(minModDelay, static_cast<float>(dNow + depth * lRe));
-                    filterGlide(s, hermiteSample(s, dClamped));
-                    stepLfo();
-                }
-                const float baseDelay = static_cast<float>(design.delay[ks]);
-                const float modT = static_cast<float>(design.modDepthTarget);
-                for (int s = gliding; s < frames; ++s)
-                {
-                    const float dClamped = math::Max(minModDelay, baseDelay + modT * static_cast<float>(lRe));
-                    filterTarget(s, hermiteSample(s, dClamped));
-                    stepLfo();
+                    dNow01 += math::Double2::Load(design.glideStep.data() + kb);
+                    dNow23 += math::Double2::Load(design.glideStep.data() + kb + 2);
+                    b0_01 += math::Double2::Load(design.b0Step.data() + kb);
+                    b0_23 += math::Double2::Load(design.b0Step.data() + kb + 2);
+                    b1_01 += math::Double2::Load(design.b1Step.data() + kb);
+                    b1_23 += math::Double2::Load(design.b1Step.data() + kb + 2);
+                    lb0_01 += math::Double2::Load(design.loB0Step.data() + kb);
+                    lb0_23 += math::Double2::Load(design.loB0Step.data() + kb + 2);
+                    lb1_01 += math::Double2::Load(design.loB1Step.data() + kb);
+                    lb1_23 += math::Double2::Load(design.loB1Step.data() + kb + 2);
+                    const math::Float4 d4 = math::ToFloat4(dNow01, dNow23);
+                    const math::Float4 x = SampleHermiteGroup4(
+                        ring0, ring1, ring2, ring3, mask0, mask1, mask2, mask3,
+                        masks4, maxNoWrap4, design.ringAt + s, d4, ringFull, baseValid + s);
+                    const math::Float4 y = StepDecayFilters4(
+                        x,
+                        math::ToFloat4(b0_01, b0_23), math::ToFloat4(b1_01, b1_23), airA1_4,
+                        math::ToFloat4(lb0_01, lb0_23), math::ToFloat4(lb1_01, lb1_23), loA1_4,
+                        in, state, lIn, lState);
+                    back[kBase + 0][s] = y[0];
+                    back[kBase + 1][s] = y[1];
+                    back[kBase + 2][s] = y[2];
+                    back[kBase + 3][s] = y[3];
                 }
             }
-            else
+
+            if (gliding < frames)
             {
-                double dNow = design.glideAt[ks];
-                for (int s = 0; s < gliding; ++s)
+                const math::Float4 b0T = math::Float4::Of(
+                    static_cast<float>(design.b0Target[kb + 0]), static_cast<float>(design.b0Target[kb + 1]),
+                    static_cast<float>(design.b0Target[kb + 2]), static_cast<float>(design.b0Target[kb + 3]));
+                const math::Float4 b1T = math::Float4::Of(
+                    static_cast<float>(design.b1Target[kb + 0]), static_cast<float>(design.b1Target[kb + 1]),
+                    static_cast<float>(design.b1Target[kb + 2]), static_cast<float>(design.b1Target[kb + 3]));
+                const math::Float4 lb0T = math::Float4::Of(
+                    static_cast<float>(design.loB0Target[kb + 0]), static_cast<float>(design.loB0Target[kb + 1]),
+                    static_cast<float>(design.loB0Target[kb + 2]), static_cast<float>(design.loB0Target[kb + 3]));
+                const math::Float4 lb1T = math::Float4::Of(
+                    static_cast<float>(design.loB1Target[kb + 0]), static_cast<float>(design.loB1Target[kb + 1]),
+                    static_cast<float>(design.loB1Target[kb + 2]), static_cast<float>(design.loB1Target[kb + 3]));
+
+                if (ringFull)
                 {
-                    dNow += design.glideStep[ks];
-                    filterGlide(s, hermiteSample(s, static_cast<float>(dNow)));
-                }
-                if (gliding == 0)
-                {
-                    const float fb0 = static_cast<float>(b0N);
-                    const float fb1 = static_cast<float>(b1N);
-                    const float fa1 = design.airA1;
-                    const float flb0 = static_cast<float>(lb0N);
-                    const float flb1 = static_cast<float>(lb1N);
-                    const float fla1 = design.loA1;
-                    float* dst = back[k];
-                    if (ringFull)
+                    const int rStart0 = (read0 + gliding) & mask0;
+                    const int rStart1 = (read1 + gliding) & mask1;
+                    const int rStart2 = (read2 + gliding) & mask2;
+                    const int rStart3 = (read3 + gliding) & mask3;
+                    const int rem = frames - gliding;
+                    const bool noWrap = (rStart0 + rem <= mask0 + 1)
+                                     && (rStart1 + rem <= mask1 + 1)
+                                     && (rStart2 + rem <= mask2 + 1)
+                                     && (rStart3 + rem <= mask3 + 1);
+                    if (noWrap)
                     {
-                        const auto stepRead = [&](const float* src, int start, int count) noexcept {
-                            for (int s = 0; s < count; ++s)
-                            {
-                                const float x = src[s];
-                                state = fb0 * x + fb1 * in - fa1 * state;
-                                in = x;
-                                lState = flb0 * state + flb1 * lIn - fla1 * lState;
-                                lIn = state;
-                                dst[start + s] = lState;
-                            }
-                        };
-                        const int r0 = read & mask;
-                        const int first = math::Min(frames, mask + 1 - r0);
-                        stepRead(lineRing + r0, 0, first);
-                        if (first < frames)
-                            stepRead(lineRing, first, frames - first);
+                        const float* const src0 = ring0 + rStart0;
+                        const float* const src1 = ring1 + rStart1;
+                        const float* const src2 = ring2 + rStart2;
+                        const float* const src3 = ring3 + rStart3;
+                        int s = gliding;
+                        int off = 0;
+                        for (; s + 4 <= frames; s += 4, off += 4)
+                        {
+                            math::Float4 x0 = math::Float4::Load(src0 + off);
+                            math::Float4 x1 = math::Float4::Load(src1 + off);
+                            math::Float4 x2 = math::Float4::Load(src2 + off);
+                            math::Float4 x3 = math::Float4::Load(src3 + off);
+                            math::Transpose4x4(x0, x1, x2, x3);
+                            math::Float4 y0 = StepDecayFilters4(x0, b0T, b1T, airA1_4, lb0T, lb1T, loA1_4, in, state, lIn, lState);
+                            math::Float4 y1 = StepDecayFilters4(x1, b0T, b1T, airA1_4, lb0T, lb1T, loA1_4, in, state, lIn, lState);
+                            math::Float4 y2 = StepDecayFilters4(x2, b0T, b1T, airA1_4, lb0T, lb1T, loA1_4, in, state, lIn, lState);
+                            math::Float4 y3 = StepDecayFilters4(x3, b0T, b1T, airA1_4, lb0T, lb1T, loA1_4, in, state, lIn, lState);
+                            math::Transpose4x4(y0, y1, y2, y3);
+                            y0.Store(back[kBase + 0] + s);
+                            y1.Store(back[kBase + 1] + s);
+                            y2.Store(back[kBase + 2] + s);
+                            y3.Store(back[kBase + 3] + s);
+                        }
+                        for (; s < frames; ++s, ++off)
+                        {
+                            const math::Float4 x = math::Float4::Of(src0[off], src1[off], src2[off], src3[off]);
+                            const math::Float4 y = StepDecayFilters4(x, b0T, b1T, airA1_4, lb0T, lb1T, loA1_4, in, state, lIn, lState);
+                            back[kBase + 0][s] = y[0];
+                            back[kBase + 1][s] = y[1];
+                            back[kBase + 2][s] = y[2];
+                            back[kBase + 3][s] = y[3];
+                        }
                     }
                     else
                     {
-                        const int delayK = design.delay[ks];
-                        for (int s = 0; s < frames; ++s)
+                        int s = gliding;
+                        for (; s + 4 <= frames; s += 4)
                         {
-                            const float x = (baseValid + s >= delayK) ? lineRing[(read + s) & mask] : 0.0f;
-                            state = fb0 * x + fb1 * in - fa1 * state;
-                            in = x;
-                            lState = flb0 * state + flb1 * lIn - fla1 * lState;
-                            lIn = state;
-                            dst[s] = lState;
+                            math::Float4 yCol[4];
+                            for (int q = 0; q < 4; ++q)
+                            {
+                                const int sq = s + q;
+                                const math::Float4 x = math::Float4::Of(
+                                    ring0[(read0 + sq) & mask0],
+                                    ring1[(read1 + sq) & mask1],
+                                    ring2[(read2 + sq) & mask2],
+                                    ring3[(read3 + sq) & mask3]);
+                                yCol[q] = StepDecayFilters4(x, b0T, b1T, airA1_4, lb0T, lb1T, loA1_4, in, state, lIn, lState);
+                            }
+                            math::Transpose4x4(yCol[0], yCol[1], yCol[2], yCol[3]);
+                            yCol[0].Store(back[kBase + 0] + s);
+                            yCol[1].Store(back[kBase + 1] + s);
+                            yCol[2].Store(back[kBase + 2] + s);
+                            yCol[3].Store(back[kBase + 3] + s);
+                        }
+                        for (; s < frames; ++s)
+                        {
+                            const math::Float4 x = math::Float4::Of(
+                                ring0[(read0 + s) & mask0],
+                                ring1[(read1 + s) & mask1],
+                                ring2[(read2 + s) & mask2],
+                                ring3[(read3 + s) & mask3]);
+                            const math::Float4 y = StepDecayFilters4(x, b0T, b1T, airA1_4, lb0T, lb1T, loA1_4, in, state, lIn, lState);
+                            back[kBase + 0][s] = y[0];
+                            back[kBase + 1][s] = y[1];
+                            back[kBase + 2][s] = y[2];
+                            back[kBase + 3][s] = y[3];
                         }
                     }
                 }
                 else
                 {
-                    const int delayK = design.delay[ks];
                     for (int s = gliding; s < frames; ++s)
                     {
-                        const float x = (ringFull || baseValid + s >= delayK) ? lineRing[(read + s) & mask] : 0.0f;
-                        filterTarget(s, x);
+                        const int avail = baseValid + s;
+                        const math::Float4 x = math::Float4::Of(
+                            (avail >= delay0) ? ring0[(read0 + s) & mask0] : 0.0f,
+                            (avail >= delay1) ? ring1[(read1 + s) & mask1] : 0.0f,
+                            (avail >= delay2) ? ring2[(read2 + s) & mask2] : 0.0f,
+                            (avail >= delay3) ? ring3[(read3 + s) & mask3] : 0.0f);
+                        const math::Float4 y = StepDecayFilters4(x, b0T, b1T, airA1_4, lb0T, lb1T, loA1_4, in, state, lIn, lState);
+                        back[kBase + 0][s] = y[0];
+                        back[kBase + 1][s] = y[1];
+                        back[kBase + 2][s] = y[2];
+                        back[kBase + 3][s] = y[3];
                     }
                 }
             }
 
-            airIn[ks] = math::FlushTiny(in, 1.0e-18f);
-            airState[ks] = math::FlushTiny(state, 1.0e-18f);
-            loIn[ks] = math::FlushTiny(lIn, 1.0e-18f);
-            loState[ks] = math::FlushTiny(lState, 1.0e-18f);
+            math::FlushTiny(in, 1.0e-18f).Store(airIn.data() + kb);
+            math::FlushTiny(state, 1.0e-18f).Store(airState.data() + kb);
+            math::FlushTiny(lIn, 1.0e-18f).Store(loIn.data() + kb);
+            math::FlushTiny(lState, 1.0e-18f).Store(loState.data() + kb);
+        }
 
-            if (C::HasInnerDiffuser(k))
+        // 16 modulated lines with Hermite cubic interpolation and LFOs in 4-line Float4 groups (k = 16..31).
+        const math::Float4 minModDelay4 = math::Float4::Splat(static_cast<float>(C::kMaxChunk + 2));
+        for (int kBase = C::kModulatedStart; kBase < C::kLines; kBase += 4)
+        {
+            const std::size_t kb = static_cast<std::size_t>(kBase);
+            const std::size_t mb = static_cast<std::size_t>(kBase - C::kModulatedStart);
+            const float* const ring0 = ring.data() + design.ringStart[kb + 0];
+            const float* const ring1 = ring.data() + design.ringStart[kb + 1];
+            const float* const ring2 = ring.data() + design.ringStart[kb + 2];
+            const float* const ring3 = ring.data() + design.ringStart[kb + 3];
+            const int mask0 = design.ringMask[kb + 0];
+            const int mask1 = design.ringMask[kb + 1];
+            const int mask2 = design.ringMask[kb + 2];
+            const int mask3 = design.ringMask[kb + 3];
+            const math::Int4 masks4 = math::Int4::Of(mask0, mask1, mask2, mask3);
+            const math::Int4 maxNoWrap4 = masks4 - math::Int4::Splat(3);
+
+            math::Float4 in = math::Float4::Load(airIn.data() + kb);
+            math::Float4 state = math::Float4::Load(airState.data() + kb);
+            math::Float4 lIn = math::Float4::Load(loIn.data() + kb);
+            math::Float4 lState = math::Float4::Load(loState.data() + kb);
+
+            math::Double2 lRe01 = math::Double2::Load(design.lfoRe.data() + mb);
+            math::Double2 lRe23 = math::Double2::Load(design.lfoRe.data() + mb + 2);
+            math::Double2 lIm01 = math::Double2::Load(design.lfoIm.data() + mb);
+            math::Double2 lIm23 = math::Double2::Load(design.lfoIm.data() + mb + 2);
+            const auto stepLfo4 = [&]() noexcept {
+                const math::Double2 sRe01 = math::Double2::Load(design.lfoStepRe.data() + mb);
+                const math::Double2 sRe23 = math::Double2::Load(design.lfoStepRe.data() + mb + 2);
+                const math::Double2 sIm01 = math::Double2::Load(design.lfoStepIm.data() + mb);
+                const math::Double2 sIm23 = math::Double2::Load(design.lfoStepIm.data() + mb + 2);
+                const math::Double2 nr01 = math::MulAdd(-(lIm01 * sIm01), lRe01, sRe01);
+                lIm01 = math::MulAdd(lIm01 * sRe01, lRe01, sIm01);
+                lRe01 = nr01;
+                const math::Double2 nr23 = math::MulAdd(-(lIm23 * sIm23), lRe23, sRe23);
+                lIm23 = math::MulAdd(lIm23 * sRe23, lRe23, sIm23);
+                lRe23 = nr23;
+            };
+
+            if (gliding > 0)
             {
-                const int idx = k >> 2;
-                float* buf = innerDiffBuf[static_cast<std::size_t>(idx)].data();
-                const int dLen = design.innerDiffDelay[static_cast<std::size_t>(idx)];
-                const int iMask = design.innerDiffMask;
-                const float sgn = ((idx >> 1) & 1) ? -1.0f : 1.0f;
-                double gNow = design.innerGNow;
-                float* bk = back[k];
+                math::Double2 b0_01 = math::Double2::Load(design.b0.data() + kb);
+                math::Double2 b0_23 = math::Double2::Load(design.b0.data() + kb + 2);
+                math::Double2 b1_01 = math::Double2::Load(design.b1.data() + kb);
+                math::Double2 b1_23 = math::Double2::Load(design.b1.data() + kb + 2);
+                math::Double2 lb0_01 = math::Double2::Load(design.loB0.data() + kb);
+                math::Double2 lb0_23 = math::Double2::Load(design.loB0.data() + kb + 2);
+                math::Double2 lb1_01 = math::Double2::Load(design.loB1.data() + kb);
+                math::Double2 lb1_23 = math::Double2::Load(design.loB1.data() + kb + 2);
+                math::Double2 dNow01 = math::Double2::Load(design.glideAt.data() + kb);
+                math::Double2 dNow23 = math::Double2::Load(design.glideAt.data() + kb + 2);
+                double depth = design.modDepthNow;
+
                 for (int s = 0; s < gliding; ++s)
                 {
-                    gNow += design.innerGStep;
-                    const float g = sgn * static_cast<float>(gNow);
+                    dNow01 += math::Double2::Load(design.glideStep.data() + kb);
+                    dNow23 += math::Double2::Load(design.glideStep.data() + kb + 2);
+                    depth += design.modDepthStep;
+                    b0_01 += math::Double2::Load(design.b0Step.data() + kb);
+                    b0_23 += math::Double2::Load(design.b0Step.data() + kb + 2);
+                    b1_01 += math::Double2::Load(design.b1Step.data() + kb);
+                    b1_23 += math::Double2::Load(design.b1Step.data() + kb + 2);
+                    lb0_01 += math::Double2::Load(design.loB0Step.data() + kb);
+                    lb0_23 += math::Double2::Load(design.loB0Step.data() + kb + 2);
+                    lb1_01 += math::Double2::Load(design.loB1Step.data() + kb);
+                    lb1_23 += math::Double2::Load(design.loB1Step.data() + kb + 2);
+                    const math::Float4 dClamped = math::Max(
+                        minModDelay4,
+                        math::ToFloat4(math::MulAdd(dNow01, math::Double2::Splat(depth), lRe01),
+                                       math::MulAdd(dNow23, math::Double2::Splat(depth), lRe23)));
+                    const math::Float4 x = SampleHermiteGroup4(
+                        ring0, ring1, ring2, ring3, mask0, mask1, mask2, mask3,
+                        masks4, maxNoWrap4, design.ringAt + s, dClamped, ringFull, baseValid + s);
+                    const math::Float4 y = StepDecayFilters4(
+                        x,
+                        math::ToFloat4(b0_01, b0_23), math::ToFloat4(b1_01, b1_23), airA1_4,
+                        math::ToFloat4(lb0_01, lb0_23), math::ToFloat4(lb1_01, lb1_23), loA1_4,
+                        in, state, lIn, lState);
+                    back[kBase + 0][s] = y[0];
+                    back[kBase + 1][s] = y[1];
+                    back[kBase + 2][s] = y[2];
+                    back[kBase + 3][s] = y[3];
+                    stepLfo4();
+                }
+            }
+
+            if (gliding < frames)
+            {
+                const math::Float4 b0T = math::Float4::Of(
+                    static_cast<float>(design.b0Target[kb + 0]), static_cast<float>(design.b0Target[kb + 1]),
+                    static_cast<float>(design.b0Target[kb + 2]), static_cast<float>(design.b0Target[kb + 3]));
+                const math::Float4 b1T = math::Float4::Of(
+                    static_cast<float>(design.b1Target[kb + 0]), static_cast<float>(design.b1Target[kb + 1]),
+                    static_cast<float>(design.b1Target[kb + 2]), static_cast<float>(design.b1Target[kb + 3]));
+                const math::Float4 lb0T = math::Float4::Of(
+                    static_cast<float>(design.loB0Target[kb + 0]), static_cast<float>(design.loB0Target[kb + 1]),
+                    static_cast<float>(design.loB0Target[kb + 2]), static_cast<float>(design.loB0Target[kb + 3]));
+                const math::Float4 lb1T = math::Float4::Of(
+                    static_cast<float>(design.loB1Target[kb + 0]), static_cast<float>(design.loB1Target[kb + 1]),
+                    static_cast<float>(design.loB1Target[kb + 2]), static_cast<float>(design.loB1Target[kb + 3]));
+                const math::Float4 baseDelay4 = math::Float4::Of(
+                    static_cast<float>(design.delay[kb + 0]), static_cast<float>(design.delay[kb + 1]),
+                    static_cast<float>(design.delay[kb + 2]), static_cast<float>(design.delay[kb + 3]));
+                const math::Float4 modT4 = math::Float4::Splat(static_cast<float>(design.modDepthTarget));
+
+                int s = gliding;
+                for (; s + 4 <= frames; s += 4)
+                {
+                    math::Float4 yCol[4];
+                    for (int q = 0; q < 4; ++q)
+                    {
+                        const int sq = s + q;
+                        const math::Float4 dClamped = math::Max(
+                            minModDelay4,
+                            math::MulAdd(baseDelay4, modT4, math::ToFloat4(lRe01, lRe23)));
+                        const math::Float4 x = SampleHermiteGroup4(
+                            ring0, ring1, ring2, ring3, mask0, mask1, mask2, mask3,
+                            masks4, maxNoWrap4, design.ringAt + sq, dClamped, ringFull, baseValid + sq);
+                        yCol[q] = StepDecayFilters4(x, b0T, b1T, airA1_4, lb0T, lb1T, loA1_4, in, state, lIn, lState);
+                        stepLfo4();
+                    }
+                    math::Transpose4x4(yCol[0], yCol[1], yCol[2], yCol[3]);
+                    yCol[0].Store(back[kBase + 0] + s);
+                    yCol[1].Store(back[kBase + 1] + s);
+                    yCol[2].Store(back[kBase + 2] + s);
+                    yCol[3].Store(back[kBase + 3] + s);
+                }
+                for (; s < frames; ++s)
+                {
+                    const math::Float4 dClamped = math::Max(
+                        minModDelay4,
+                        math::MulAdd(baseDelay4, modT4, math::ToFloat4(lRe01, lRe23)));
+                    const math::Float4 x = SampleHermiteGroup4(
+                        ring0, ring1, ring2, ring3, mask0, mask1, mask2, mask3,
+                        masks4, maxNoWrap4, design.ringAt + s, dClamped, ringFull, baseValid + s);
+                    const math::Float4 y = StepDecayFilters4(x, b0T, b1T, airA1_4, lb0T, lb1T, loA1_4, in, state, lIn, lState);
+                    back[kBase + 0][s] = y[0];
+                    back[kBase + 1][s] = y[1];
+                    back[kBase + 2][s] = y[2];
+                    back[kBase + 3][s] = y[3];
+                    stepLfo4();
+                }
+            }
+
+            math::FlushTiny(in, 1.0e-18f).Store(airIn.data() + kb);
+            math::FlushTiny(state, 1.0e-18f).Store(airState.data() + kb);
+            math::FlushTiny(lIn, 1.0e-18f).Store(loIn.data() + kb);
+            math::FlushTiny(lState, 1.0e-18f).Store(loState.data() + kb);
+        }
+
+        // 8 alternating-L/R Fibonacci inner dispersion allpasses.
+        for (int idx = 0; idx < C::kInnerDiffuserLines; ++idx)
+        {
+            const std::size_t is = static_cast<std::size_t>(idx);
+            const int k = (idx << 2) + (idx & 1);
+            float* buf = innerDiffBuf[is].data();
+            const int dLen = design.innerDiffDelay[is];
+            const int iMask = design.innerDiffMask;
+            const float sgn = ((idx >> 1) & 1) ? -1.0f : 1.0f;
+            double gNow = design.innerGNow;
+            float* bk = back[k];
+            for (int s = 0; s < gliding; ++s)
+            {
+                gNow += design.innerGStep;
+                const float g = sgn * static_cast<float>(gNow);
+                const int pos = (design.innerDiffAt + s) & iMask;
+                const float delayed = (innerFull || baseValid + s >= dLen) ? buf[(pos - dLen) & iMask] : 0.0f;
+                const float w = bk[s] + g * delayed;
+                buf[pos] = math::FlushTiny(w, 1.0e-18f);
+                bk[s] = delayed - g * w;
+            }
+            const float gFixed = sgn * static_cast<float>(design.innerGTarget);
+            const math::Float4 gFixed4 = math::Float4::Splat(gFixed);
+            if (innerFull)
+            {
+                int s = gliding;
+                if (dLen >= 4 && dLen <= iMask - 4)
+                {
+                    for (; s + 4 <= frames; s += 4)
+                    {
+                        const int pos = (design.innerDiffAt + s) & iMask;
+                        const int readPos = (pos - dLen) & iMask;
+                        if (pos <= iMask - 3 && readPos <= iMask - 3)
+                        {
+                            const math::Float4 delayed = math::Float4::Load(buf + readPos);
+                            const math::Float4 bkv = math::Float4::Load(bk + s);
+                            const math::Float4 w = math::MulAdd(bkv, gFixed4, delayed);
+                            math::FlushTiny(w, 1.0e-18f).Store(buf + pos);
+                            math::MulSub(delayed, gFixed4, w).Store(bk + s);
+                        }
+                        else
+                        {
+                            for (int q = 0; q < 4; ++q)
+                            {
+                                const int pq = (design.innerDiffAt + s + q) & iMask;
+                                const float delayed = buf[(pq - dLen) & iMask];
+                                const float w = bk[s + q] + gFixed * delayed;
+                                buf[pq] = math::FlushTiny(w, 1.0e-18f);
+                                bk[s + q] = delayed - gFixed * w;
+                            }
+                        }
+                    }
+                }
+                for (; s < frames; ++s)
+                {
                     const int pos = (design.innerDiffAt + s) & iMask;
-                    const float delayed = (innerFull || baseValid + s >= dLen) ? buf[(pos - dLen) & iMask] : 0.0f;
-                    const float w = bk[s] + g * delayed;
+                    const float delayed = buf[(pos - dLen) & iMask];
+                    const float w = bk[s] + gFixed * delayed;
                     buf[pos] = math::FlushTiny(w, 1.0e-18f);
-                    bk[s] = delayed - g * w;
+                    bk[s] = delayed - gFixed * w;
                 }
-                const float gFixed = sgn * static_cast<float>(design.innerGTarget);
-                if (innerFull)
+            }
+            else
+            {
+                for (int s = gliding; s < frames; ++s)
                 {
-                    for (int s = gliding; s < frames; ++s)
-                    {
-                        const int pos = (design.innerDiffAt + s) & iMask;
-                        const float delayed = buf[(pos - dLen) & iMask];
-                        const float w = bk[s] + gFixed * delayed;
-                        buf[pos] = math::FlushTiny(w, 1.0e-18f);
-                        bk[s] = delayed - gFixed * w;
-                    }
-                }
-                else
-                {
-                    for (int s = gliding; s < frames; ++s)
-                    {
-                        const int pos = (design.innerDiffAt + s) & iMask;
-                        const float delayed = (baseValid + s >= dLen) ? buf[(pos - dLen) & iMask] : 0.0f;
-                        const float w = bk[s] + gFixed * delayed;
-                        buf[pos] = math::FlushTiny(w, 1.0e-18f);
-                        bk[s] = delayed - gFixed * w;
-                    }
+                    const int pos = (design.innerDiffAt + s) & iMask;
+                    const float delayed = (baseValid + s >= dLen) ? buf[(pos - dLen) & iMask] : 0.0f;
+                    const float w = bk[s] + gFixed * delayed;
+                    buf[pos] = math::FlushTiny(w, 1.0e-18f);
+                    bk[s] = delayed - gFixed * w;
                 }
             }
         }
@@ -1367,7 +1577,8 @@ struct ConcertHallTankState
             }
         }
 
-        float feedScalePerSample[C::kMaxChunk] {};
+        // Stage 5: Feedback injection + ring writes in Float4 across 4 frames at a time.
+        float feedScalePerSample[C::kMaxChunk];
         double fs = design.feedScaleNow;
         for (int s = 0; s < gliding; ++s)
         {
@@ -1378,45 +1589,221 @@ struct ConcertHallTankState
         for (int s = gliding; s < frames; ++s)
             feedScalePerSample[s] = fsT;
 
-        for (int k = 0; k < C::kLines; ++k)
+        const math::Float4 roomMix4 = math::Float4::Splat(C::kRoomMix);
+        if (!auxSpreadFeed)
         {
-            const std::size_t ks = static_cast<std::size_t>(k);
-            float* lineRing = ring.data() + design.ringStart[ks];
-            const int mask = design.ringMask[ks];
-            const float* feed = diffFeed[(k ^ (k >> 1) ^ (k >> 3)) & 1];
-            const float kf = (k & 2) ? -C::kRoomFeed : C::kRoomFeed;
-            const float sf = ((k ^ (k >> 1)) & 2) ? -C::kRoomFeed : C::kRoomFeed;
-            const float* bk = back[k];
-            const int writeAt = design.ringAt & mask;
-            const int first = math::Min(frames, mask + 1 - writeAt);
-            const auto writeSlice = [&](int dstOff, int srcOff, int count) noexcept {
-                if (auxSpreadFeed)
+            float scaledFeed[2][C::kMaxChunk];
+            const math::Float4 roomFeed4 = math::Float4::Splat(C::kRoomFeed);
+            for (int c = 0; c < 2; ++c)
+            {
+                int s = 0;
+                for (; s + 4 <= frames; s += 4)
                 {
-                    for (int s = 0; s < count; ++s)
+                    const math::Float4 fd4 = math::Float4::Load(diffFeed[c] + s);
+                    const math::Float4 fs4 = math::Float4::Load(feedScalePerSample + s);
+                    ((fd4 * roomFeed4) * fs4).Store(scaledFeed[c] + s);
+                }
+                for (; s < frames; ++s)
+                    scaledFeed[c][s] = (diffFeed[c][s] * C::kRoomFeed) * feedScalePerSample[s];
+            }
+
+            for (int k = 0; k < C::kLines; ++k)
+            {
+                const std::size_t ks = static_cast<std::size_t>(k);
+                float* lineRing = ring.data() + design.ringStart[ks];
+                const int mask = design.ringMask[ks];
+                const float* sf = scaledFeed[(k ^ (k >> 1) ^ (k >> 3)) & 1];
+                const bool negFeed = (k & 2) != 0;
+                const float* bk = back[k];
+                const int writeAt = design.ringAt & mask;
+                const int first = math::Min(frames, mask + 1 - writeAt);
+                const auto writeSliceNoAux = [&](int dstOff, int srcOff, int count) noexcept {
+                    int s = 0;
+                    if (negFeed)
+                    {
+                        for (; s + 4 <= count; s += 4)
+                        {
+                            const int i = srcOff + s;
+                            const math::Float4 bk4 = math::Float4::Load(bk + i);
+                            const math::Float4 sf4 = math::Float4::Load(sf + i);
+                            const math::Float4 v = math::MulAdd(-sf4, roomMix4, bk4);
+                            math::FlushTiny(v, 1.0e-18f).Store(lineRing + dstOff + s);
+                        }
+                        for (; s < count; ++s)
+                        {
+                            const int i = srcOff + s;
+                            const float v = C::kRoomMix * bk[i] - sf[i];
+                            lineRing[dstOff + s] = math::FlushTiny(v, 1.0e-18f);
+                        }
+                    }
+                    else
+                    {
+                        for (; s + 4 <= count; s += 4)
+                        {
+                            const int i = srcOff + s;
+                            const math::Float4 bk4 = math::Float4::Load(bk + i);
+                            const math::Float4 sf4 = math::Float4::Load(sf + i);
+                            const math::Float4 v = math::MulAdd(sf4, roomMix4, bk4);
+                            math::FlushTiny(v, 1.0e-18f).Store(lineRing + dstOff + s);
+                        }
+                        for (; s < count; ++s)
+                        {
+                            const int i = srcOff + s;
+                            const float v = C::kRoomMix * bk[i] + sf[i];
+                            lineRing[dstOff + s] = math::FlushTiny(v, 1.0e-18f);
+                        }
+                    }
+                };
+                writeSliceNoAux(writeAt, 0, first);
+                if (first < frames)
+                    writeSliceNoAux(0, first, frames - first);
+            }
+        }
+        else
+        {
+            for (int k = 0; k < C::kLines; ++k)
+            {
+                const std::size_t ks = static_cast<std::size_t>(k);
+                float* lineRing = ring.data() + design.ringStart[ks];
+                const int mask = design.ringMask[ks];
+                const float* feed = diffFeed[(k ^ (k >> 1) ^ (k >> 3)) & 1];
+                const float kf = (k & 2) ? -C::kRoomFeed : C::kRoomFeed;
+                const float sf = ((k ^ (k >> 1)) & 2) ? -C::kRoomFeed : C::kRoomFeed;
+                const math::Float4 kf4 = math::Float4::Splat(kf);
+                const math::Float4 sf4 = math::Float4::Splat(sf);
+                const float* bk = back[k];
+                const int writeAt = design.ringAt & mask;
+                const int first = math::Min(frames, mask + 1 - writeAt);
+                const auto writeSlice = [&](int dstOff, int srcOff, int count) noexcept {
+                    int s = 0;
+                    for (; s + 4 <= count; s += 4)
+                    {
+                        const int i = srcOff + s;
+                        const math::Float4 bk4 = math::Float4::Load(bk + i);
+                        const math::Float4 fd4 = math::Float4::Load(feed + i);
+                        const math::Float4 ax4 = math::Float4::Load(auxSpreadFeed + i);
+                        const math::Float4 fs4 = math::Float4::Load(feedScalePerSample + i);
+                        const math::Float4 term = math::MulAdd(ax4 * sf4, fd4, kf4) * fs4;
+                        const math::Float4 v = math::MulAdd(term, roomMix4, bk4);
+                        math::FlushTiny(v, 1.0e-18f).Store(lineRing + dstOff + s);
+                    }
+                    for (; s < count; ++s)
                     {
                         const int i = srcOff + s;
                         const float v = C::kRoomMix * bk[i]
                             + (feed[i] * kf + auxSpreadFeed[i] * sf) * feedScalePerSample[i];
                         lineRing[dstOff + s] = math::FlushTiny(v, 1.0e-18f);
                     }
-                }
-                else
-                {
-                    for (int s = 0; s < count; ++s)
-                    {
-                        const int i = srcOff + s;
-                        const float v = C::kRoomMix * bk[i]
-                            + (feed[i] * kf) * feedScalePerSample[i];
-                        lineRing[dstOff + s] = math::FlushTiny(v, 1.0e-18f);
-                    }
-                }
-            };
-            writeSlice(writeAt, 0, first);
-            if (first < frames)
-                writeSlice(0, first, frames - first);
+                };
+                writeSlice(writeAt, 0, first);
+                if (first < frames)
+                    writeSlice(0, first, frames - first);
+            }
         }
         validFrames = math::Min(baseValid + frames, C::kLongestRing48k * MaximumRateMultiple + 8);
     }
+
+#if defined(__clang__) || defined(__GNUC__)
+#define PROTOCODUSDSP_CH_FORCE_INLINE __attribute__((always_inline)) inline
+#else
+#define PROTOCODUSDSP_CH_FORCE_INLINE inline
+#endif
+
+    static PROTOCODUSDSP_CH_FORCE_INLINE math::Float4 HermiteCubic4(
+        math::Float4 xm1, math::Float4 x0, math::Float4 x1, math::Float4 x2, math::Float4 part) noexcept
+    {
+        const math::Float4 half = math::Float4::Splat(0.5f);
+        const math::Float4 two = math::Float4::Splat(2.0f);
+        const math::Float4 c1p5 = math::Float4::Splat(1.5f);
+        const math::Float4 c2p5 = math::Float4::Splat(2.5f);
+        const math::Float4 c1 = half * (x1 - xm1);
+        const math::Float4 c2 = math::MulSub(math::MulAdd(math::MulSub(xm1, c2p5, x0), two, x1), half, x2);
+        const math::Float4 c3 = math::MulAdd(c1p5 * (x0 - x1), half, x2 - xm1);
+        const math::Float4 h1 = math::MulAdd(c2, c3, part);
+        const math::Float4 h2 = math::MulAdd(c1, h1, part);
+        return math::MulAdd(x0, h2, part);
+    }
+
+    static inline void LoadHermiteSlow4(
+        const float* ring0, const float* ring1, const float* ring2, const float* ring3,
+        int mask0, int mask1, int mask2, int mask3,
+        math::Int4 idx2, math::Int4 whole, bool ringFull, int avail,
+        math::Float4& r0, math::Float4& r1, math::Float4& r2, math::Float4& r3) noexcept
+    {
+        if (ringFull)
+        {
+            const auto loadWrap = [](const float* r, int i2, int m) noexcept {
+                return math::Float4::Of(r[i2], r[(i2 + 1) & m], r[(i2 + 2) & m], r[(i2 + 3) & m]);
+            };
+            r0 = loadWrap(ring0, idx2[0], mask0);
+            r1 = loadWrap(ring1, idx2[1], mask1);
+            r2 = loadWrap(ring2, idx2[2], mask2);
+            r3 = loadWrap(ring3, idx2[3], mask3);
+        }
+        else
+        {
+            const auto loadCold = [avail](const float* r, int i2, int m, int w) noexcept {
+                const float v2 = (avail >= w + 2) ? r[i2] : 0.0f;
+                const float v1 = (avail >= w + 1) ? r[(i2 + 1) & m] : 0.0f;
+                const float v0 = (avail >= w) ? r[(i2 + 2) & m] : 0.0f;
+                const float vm1 = (avail >= w - 1) ? r[(i2 + 3) & m] : 0.0f;
+                return math::Float4::Of(v2, v1, v0, vm1);
+            };
+            r0 = loadCold(ring0, idx2[0], mask0, whole[0]);
+            r1 = loadCold(ring1, idx2[1], mask1, whole[1]);
+            r2 = loadCold(ring2, idx2[2], mask2, whole[2]);
+            r3 = loadCold(ring3, idx2[3], mask3, whole[3]);
+        }
+    }
+
+    static PROTOCODUSDSP_CH_FORCE_INLINE math::Float4 SampleHermiteGroup4(
+        const float* ring0, const float* ring1, const float* ring2, const float* ring3,
+        int mask0, int mask1, int mask2, int mask3,
+        math::Int4 masks4, math::Int4 maxNoWrap4,
+        int ringAtS, math::Float4 d, bool ringFull, int avail) noexcept
+    {
+        const math::Int4 whole = math::ToInt4(d);
+        const math::Float4 part = d - math::ToFloat4(whole);
+        const math::Int4 index = math::Int4::Splat(ringAtS) - whole;
+        const math::Int4 idx2 = (index - math::Int4::Splat(2)) & masks4;
+        const math::Int4 noWrap = idx2 <= maxNoWrap4;
+        const math::Int4 fastOk = ringFull
+            ? noWrap
+            : (noWrap & (math::Int4::Splat(avail) >= (whole + math::Int4::Splat(2))));
+        std::uint64_t okLanes[2] {};
+        math::MemCopy(okLanes, &fastOk, sizeof okLanes);
+        math::Float4 r0, r1, r2, r3;
+        if ((okLanes[0] & okLanes[1]) == 0xffffffffffffffffull)
+        {
+            r0 = math::Float4::Load(ring0 + idx2[0]);
+            r1 = math::Float4::Load(ring1 + idx2[1]);
+            r2 = math::Float4::Load(ring2 + idx2[2]);
+            r3 = math::Float4::Load(ring3 + idx2[3]);
+        }
+        else
+        {
+            LoadHermiteSlow4(ring0, ring1, ring2, ring3, mask0, mask1, mask2, mask3,
+                             idx2, whole, ringFull, avail, r0, r1, r2, r3);
+        }
+        math::Transpose4x4(r0, r1, r2, r3);
+        return HermiteCubic4(r3, r2, r1, r0, part);
+    }
+
+    static PROTOCODUSDSP_CH_FORCE_INLINE math::Float4 StepDecayFilters4(
+        math::Float4 x,
+        math::Float4 b0, math::Float4 b1, math::Float4 airA1,
+        math::Float4 lb0, math::Float4 lb1, math::Float4 loA1,
+        math::Float4& in, math::Float4& state,
+        math::Float4& lIn, math::Float4& lState) noexcept
+    {
+        state = math::MulSub(math::MulAdd(b1 * in, b0, x), airA1, state);
+        in = x;
+        lState = math::MulSub(math::MulAdd(lb1 * lIn, lb0, state), loA1, lState);
+        lIn = state;
+        return lState;
+    }
+
+#undef PROTOCODUSDSP_CH_FORCE_INLINE
 
     // Scalar state kept compact; large delay buffers placed last.
     int validFrames = 0;

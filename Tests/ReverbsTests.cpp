@@ -2357,6 +2357,65 @@ void ReverbsPassCW8ResetAndHardeningTests()
         const reverbs::ConcertHallTankState<1>::TankTap tap { 2, bigOutL.data(), bigOutR.data() };
         tank->ProcessChunk(design, bigIn.data(), bigIn.data(), nullptr, &tap, 1, 128);
         CHECK(std::isfinite(bigOutL[0]) && std::isfinite(bigOutR[0]));
+
+        // Direct ConcertHallTankState<4> auxSpreadFeed chunk-split & glide invariance (1, 7, 29, 32).
+        for (double rate : { 48000.0, 192000.0 })
+        {
+            reverbs::ConcertHallDesign dRef {}, dSplit {};
+            dRef.Prepare(rate, 4);
+            dSplit.Prepare(rate, 4);
+            dRef.SetSize(0.25f, false);
+            dSplit.SetSize(0.25f, false);
+            auto tRef = std::make_unique<reverbs::ConcertHallTankState<4>>();
+            auto tSplit = std::make_unique<reverbs::ConcertHallTankState<4>>();
+            tRef->Clear();
+            tSplit->Clear();
+
+            const int total = 4096;
+            std::vector<float> in(static_cast<std::size_t>(total), 0.0f);
+            std::vector<float> aux(static_cast<std::size_t>(total), 0.0f);
+            math::Random rng(0x55aa1234u);
+            for (int i = 0; i < 1024; ++i)
+            {
+                in[static_cast<std::size_t>(i)] = 0.3f * static_cast<float>(rng.Bipolar());
+                aux[static_cast<std::size_t>(i)] = 0.2f * static_cast<float>(rng.Bipolar());
+            }
+
+            std::vector<float> refL(static_cast<std::size_t>(total)), refR(static_cast<std::size_t>(total));
+            std::vector<float> splL(static_cast<std::size_t>(total)), splR(static_cast<std::size_t>(total));
+
+            dRef.SetSize(0.85f, true);
+            dSplit.SetSize(0.85f, true);
+            for (int off = 0; off < total; off += 32)
+            {
+                const int n = std::min(32, total - off);
+                const reverbs::ConcertHallTankState<4>::TankTap t {
+                    2, refL.data() + off, refR.data() + off
+                };
+                tRef->ProcessChunk(dRef, in.data() + off, in.data() + off, aux.data() + off, &t, 1, n);
+                dRef.AdvanceBlock(n);
+            }
+            constexpr int chunks[] { 1, 7, 29, 32 };
+            int off = 0, ci = 0;
+            while (off < total)
+            {
+                const int n = std::min(chunks[ci % 4], total - off);
+                const reverbs::ConcertHallTankState<4>::TankTap t {
+                    2, splL.data() + off, splR.data() + off
+                };
+                tSplit->ProcessChunk(dSplit, in.data() + off, in.data() + off, aux.data() + off, &t, 1, n);
+                dSplit.AdvanceBlock(n);
+                off += n;
+                ++ci;
+            }
+            for (int i = 0; i < total; ++i)
+            {
+                const std::size_t is = static_cast<std::size_t>(i);
+                CHECK(std::isfinite(refL[is]) && std::isfinite(refR[is]));
+                CHECK(math::BitsOf(refL[is]) == math::BitsOf(splL[is]));
+                CHECK(math::BitsOf(refR[is]) == math::BitsOf(splR[is]));
+            }
+        }
     }
 
     // 2. MultirateCaptureRoom (legacy & corrected FIR, directional & non-directional): O(1) Reset() bit-exact vs fresh.
