@@ -8,6 +8,7 @@
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Oversampling/PolyphaseHalfband.h"
 #include "ProtocodusDSP/Tape/TapeMachine.h"
 #include "ProtocodusDSP/Waveshapers/AdaaShaper.h"
 
@@ -82,6 +83,97 @@ void Versus(const char* name, Ours ours, const char* theirName, Theirs theirs)
     const double a = NanosecondsPerCall([&](double) { return ours(); }, arguments);
     const double b = NanosecondsPerCall([&](double) { return theirs(); }, arguments);
     std::printf("%-13s %7.2f ns   %s %7.2f ns   %5.2fx\n", name, a, theirName, b, b / a);
+}
+
+// Oversampling: nanoseconds per 1x sample (Upsample+Downsample round-trip for
+// halfband stages; Decimate for down-only Fast2Decimator2x), buffer-driven.
+void OversamplingSection()
+{
+    namespace os = protocodus::dsp::oversampling;
+    constexpr std::size_t kSamples = 1 << 18;
+    std::vector<double> dIn(kSamples);
+    std::vector<float> fIn(kSamples);
+    std::vector<m::Double2> d2In(kSamples);
+    std::vector<float> fEven(kSamples), fOdd(kSamples);
+    for (std::size_t i = 0; i < kSamples; ++i)
+    {
+        const double x = 0.35 * std::sin(0.09 * static_cast<double>(i));
+        const double y = 0.35 * std::cos(0.13 * static_cast<double>(i));
+        dIn[i] = x;
+        fIn[i] = static_cast<float>(x);
+        d2In[i] = m::Double2::Of(x, y);
+        fEven[i] = static_cast<float>(x);
+        fOdd[i] = static_cast<float>(y);
+    }
+
+    auto benchSamples = [&](auto fn) {
+        double best = 1.0e30;
+        for (int round = 0; round < 7; ++round)
+        {
+            const auto start = std::chrono::steady_clock::now();
+            const double acc = fn();
+            const auto stop = std::chrono::steady_clock::now();
+            sink = sink + acc;
+            const double ns = std::chrono::duration<double, std::nano>(stop - start).count()
+                            / static_cast<double>(kSamples);
+            best = ns < best ? ns : best;
+        }
+        return best;
+    };
+
+    os::Hiir19Halfband2x<m::Double2> hiirD2;
+    const double hiirD2Ns = benchSamples([&] {
+        hiirD2.Reset();
+        m::Double2 acc = m::Double2::Splat(0.0);
+        for (std::size_t i = 0; i < kSamples; ++i)
+        {
+            m::Double2 u0 {}, u1 {};
+            hiirD2.Upsample(d2In[i], u0, u1);
+            acc += hiirD2.Downsample(u0, u1);
+        }
+        return m::Sum(acc);
+    });
+
+    os::Elliptic12Halfband2x<double> ellipD;
+    const double ellipDNs = benchSamples([&] {
+        ellipD.Reset();
+        double acc = 0.0;
+        for (std::size_t i = 0; i < kSamples; ++i)
+        {
+            double u0 = 0.0, u1 = 0.0;
+            ellipD.Upsample(dIn[i], u0, u1);
+            acc += ellipD.Downsample(u0, u1);
+        }
+        return acc;
+    });
+
+    os::Hiir19Halfband2x<float> hiirF;
+    const double hiirFNs = benchSamples([&] {
+        hiirF.Reset();
+        float acc = 0.0f;
+        for (std::size_t i = 0; i < kSamples; ++i)
+        {
+            float u0 = 0.0f, u1 = 0.0f;
+            hiirF.Upsample(fIn[i], u0, u1);
+            acc += hiirF.Downsample(u0, u1);
+        }
+        return static_cast<double>(acc);
+    });
+
+    os::Fast2Decimator2x fast2Dec;
+    const double fast2Ns = benchSamples([&] {
+        fast2Dec.Reset();
+        float acc = 0.0f;
+        for (std::size_t i = 0; i < kSamples; ++i)
+            acc += fast2Dec.Decimate(fEven[i], fOdd[i]);
+        return static_cast<double>(acc);
+    });
+
+    std::printf("\nOversampling (ns per 1x sample)\n");
+    std::printf("%-26s %7.2f ns   (2x Up+Down, stereo Double2)\n", "Hiir19Halfband2x<Double2>", hiirD2Ns);
+    std::printf("%-26s %7.2f ns   (2x Up+Down, mono double)\n", "Elliptic12Halfband2x<dbl>", ellipDNs);
+    std::printf("%-26s %7.2f ns   (2x Up+Down, mono float)\n", "Hiir19Halfband2x<float>", hiirFNs);
+    std::printf("%-26s %7.2f ns   (2x Decimate, mono float)\n", "Fast2Decimator2x", fast2Ns);
 }
 
 // TapeMachine: nanoseconds per stereo frame of ProcessStereo(double*) and the
@@ -550,6 +642,7 @@ int main()
         rowD2("D2 Atan2", [](m::Double2 x, m::Double2 y) { return m::Atan2(x, y); }, [](double x, double y) { return m::Atan2(x, y); });
     }
 
+    OversamplingSection();
     TapeSection();
 
     return 0;

@@ -23,6 +23,11 @@ endif()
 
 include(CTest)
 option(PROTOCODUSDSP_ENABLE_SANITIZERS "Build the checks under ASan and UBSan (Clang or GCC)" OFF)
+option(PROTOCODUSDSP_USE_SCALAR_LANES "Force scalar lane fallback across all runtime tests" OFF)
+
+if(PROTOCODUSDSP_USE_SCALAR_LANES)
+    target_compile_definitions(ProtocodusDSP INTERFACE PROTOCODUSDSP_SCALAR_LANES)
+endif()
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release)
@@ -47,10 +52,15 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     foreach(header IN LISTS PROTOCODUSDSP_HEADERS)
         string(APPEND PROTOCODUSDSP_ALL_HEADERS "#include \"${header}\"\n")
     endforeach()
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/IncludeAll.h"
+         CONTENT "#pragma once\n${PROTOCODUSDSP_ALL_HEADERS}")
     file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/IncludeAll.cpp"
-         CONTENT "${PROTOCODUSDSP_ALL_HEADERS}int protocodusDspIncludeAll() { return 0; }\n")
-    add_library(ProtocodusDSPCxx17 OBJECT "${CMAKE_CURRENT_BINARY_DIR}/IncludeAll.cpp")
+         CONTENT "#include \"IncludeAll.h\"\nint protocodusDspIncludeAll() { return 0; }\n")
+    add_library(ProtocodusDSPCxx17 OBJECT
+        "${CMAKE_CURRENT_BINARY_DIR}/IncludeAll.cpp"
+        "Tests/FreestandingGate.cpp")
     target_link_libraries(ProtocodusDSPCxx17 PRIVATE ProtocodusDSP)
+    target_include_directories(ProtocodusDSPCxx17 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     set_target_properties(ProtocodusDSPCxx17 PROPERTIES
         CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_compile_options(ProtocodusDSPCxx17 PRIVATE
@@ -58,8 +68,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 
     # Again with Simd.h's arrays, which compilers without GNU vectors (MSVC,
     # for the plug-ins) get.
-    add_library(ProtocodusDSPScalarLanes OBJECT "${CMAKE_CURRENT_BINARY_DIR}/IncludeAll.cpp")
+    add_library(ProtocodusDSPScalarLanes OBJECT
+        "${CMAKE_CURRENT_BINARY_DIR}/IncludeAll.cpp"
+        "Tests/FreestandingGate.cpp")
     target_link_libraries(ProtocodusDSPScalarLanes PRIVATE ProtocodusDSP)
+    target_include_directories(ProtocodusDSPScalarLanes PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     set_target_properties(ProtocodusDSPScalarLanes PROPERTIES
         CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_compile_options(ProtocodusDSPScalarLanes PRIVATE
@@ -69,13 +82,19 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     # The Rack's SDK refuses a global whose value is computed when the device
     # loads (a namespace-scope constant that needs std::exp, say), and GCC
     # does not warn about one; Clang's -Wglobal-constructors does.
+    # Compile the instantiated FreestandingGate.cpp to an object file (not just
+    # -fsyntax-only on empty IncludeAll.cpp) so template instantiations across
+    # all 24 domains are verified.
     find_program(PROTOCODUSDSP_CLANGXX NAMES clang++)
     if(BUILD_TESTING AND PROTOCODUSDSP_CLANGXX)
         add_test(NAME ProtocodusDSP.NoLoadTimeGlobals
-                 COMMAND "${PROTOCODUSDSP_CLANGXX}" -std=c++17 -fsyntax-only -fno-builtin
+                 COMMAND "${PROTOCODUSDSP_CLANGXX}" -std=c++17 -O2 -c
+                         -fno-builtin -fno-exceptions -fno-rtti
                          -Wall -Wextra -Werror -Wglobal-constructors -Wexit-time-destructors
                          "-I${CMAKE_CURRENT_SOURCE_DIR}/Source"
-                         "${CMAKE_CURRENT_BINARY_DIR}/IncludeAll.cpp")
+                         "-I${CMAKE_CURRENT_BINARY_DIR}"
+                         "${CMAKE_CURRENT_SOURCE_DIR}/Tests/FreestandingGate.cpp"
+                         -o "${CMAKE_CURRENT_BINARY_DIR}/FreestandingGate.NoLoadTimeGlobals.o")
         set_tests_properties(ProtocodusDSP.NoLoadTimeGlobals PROPERTIES LABELS unit)
     endif()
 endif()
@@ -146,4 +165,15 @@ if(BUILD_TESTING AND Python3_FOUND)
              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Tools/generate_gaussian_aperture.py"
                      --check)
     set_tests_properties(ProtocodusDSP.GaussianAperture PROPERTIES LABELS unit)
+
+    # Freestanding symbol & load-time-initializer gate on instantiated codegen
+    # across all 24 domains (both vector and scalar-lanes; dual-arch on macOS).
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        add_test(NAME ProtocodusDSP.FreestandingSymbols
+                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Tools/check_freestanding_symbols.py"
+                         --repo-root "${CMAKE_CURRENT_SOURCE_DIR}"
+                         --include-dir "${CMAKE_CURRENT_BINARY_DIR}"
+                         --cxx "${CMAKE_CXX_COMPILER}")
+        set_tests_properties(ProtocodusDSP.FreestandingSymbols PROPERTIES LABELS unit)
+    endif()
 endif()

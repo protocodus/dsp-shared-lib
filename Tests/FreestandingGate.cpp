@@ -1,0 +1,875 @@
+// Instantiated freestanding Rack/plug-in compilation & symbol gate.
+//
+// Includes every library header via the CMake-generated IncludeAll.h, enforces
+// compile-time Rack alignment invariants (alignof <= 8) across all stateful DSP
+// classes, and instantiates non-inline external-linkage entrypoints across all
+// 24 library domains so `-O2` emits real machine code for verification by
+// Tools/check_freestanding_symbols.py and ProtocodusDSP.NoLoadTimeGlobals.
+//
+// Must compile cleanly with:
+//   -std=c++17 -O2 -fno-builtin -fno-exceptions -fno-rtti
+//   -Wall -Wextra -Werror (-Wglobal-constructors -Wexit-time-destructors on Clang)
+// in both default SIMD and -DPROTOCODUSDSP_SCALAR_LANES configurations,
+// producing zero libm calls, zero 128-bit/complex compiler-rt helpers,
+// zero __cxa_guard_acquire guards, and zero load-time initializer entries.
+
+#include "IncludeAll.h"
+
+namespace protocodus::dsp::gate {
+
+// ---------------------------------------------------------------------------
+// 1. Comprehensive Rack heap alignment gate (alignof <= 8)
+// ---------------------------------------------------------------------------
+
+// Reverbs
+static_assert(alignof(reverbs::Church) <= 8);
+static_assert(alignof(reverbs::Church48k) <= 8);
+static_assert(alignof(reverbs::ConcertHall) <= 8);
+static_assert(alignof(reverbs::ConcertHall48k) <= 8);
+static_assert(alignof(reverbs::AcousticCaptureRoom) <= 8);
+static_assert(alignof(reverbs::MultirateCaptureRoom) <= 8);
+static_assert(alignof(reverbs::HouseholderRoom) <= 8);
+static_assert(alignof(reverbs::LongCaptureRoom) <= 8);
+static_assert(alignof(reverbs::DiffuseRoom) <= 8);
+static_assert(alignof(reverbs::SpringReverb) <= 8);
+static_assert(alignof(reverbs::Room) <= 8);
+static_assert(alignof(reverbs::DiffuseField) <= 8);
+
+// Modal (2ch and 4ch outputs; 1/4/8 coordinate/lane shapes)
+static_assert(alignof(modal::ModalBank<64, 4, 1, 2>) <= 8);
+static_assert(alignof(modal::ModalBank<64, 8, 4, 2>) <= 8);
+static_assert(alignof(modal::ModalBank<64, 8, 4, 4>) <= 8);
+static_assert(alignof(modal::BridgeMobility<16>) <= 8);
+static_assert(alignof(modal::BridgeResponse<16>) <= 8);
+static_assert(alignof(modal::detail::BodyPair) <= 8);
+static_assert(alignof(modal::BodyGeometry) <= 8);
+static_assert(alignof(modal::BodyShapeMorph) <= 8);
+static_assert(alignof(modal::FretboardAdmittance<4, 4>) <= 8);
+static_assert(alignof(modal::SympatheticBank<4, 4>) <= 8);
+
+// Rigs & Amps
+static_assert(alignof(rigs::AmpStage) <= 8);
+static_assert(alignof(rigs::AmpRig) <= 8);
+static_assert(alignof(amps::BritishPreamp) <= 8);
+static_assert(alignof(amps::CaliforniaPreamp) <= 8);
+static_assert(alignof(amps::HotRodPreamp) <= 8);
+static_assert(alignof(amps::BassAmplifier) <= 8);
+static_assert(alignof(amps::PushPullAmp) <= 8);
+static_assert(alignof(amps::TubeCircuit<8, 4, 2, 2>) <= 8);
+
+// Circuits & Pickups
+static_assert(alignof(circuits::PiezoPreamp) <= 8);
+static_assert(alignof(circuits::GatedPiezoPreamp) <= 8);
+static_assert(alignof(circuits::ReferenceChargeAmp) <= 8);
+static_assert(alignof(circuits::SwitchBusPickupNetwork<>) <= 8);
+static_assert(alignof(circuits::DualVolumePickupNetwork) <= 8);
+static_assert(alignof(circuits::CoverEddyFilter) <= 8);
+static_assert(alignof(pickups::MagneticPickup) <= 8);
+static_assert(alignof(pickups::GaussianPluck) <= 8);
+static_assert(alignof(pickups::PickRelease) <= 8);
+
+// Microphones, Speakers & Tape
+static_assert(alignof(microphones::Microphone) <= 8);
+static_assert(alignof(speakers::NonlinearSpeakerPair) <= 8);
+static_assert(alignof(speakers::KlippelDriverPair) <= 8);
+static_assert(alignof(tape::TapeMachine) <= 8);
+
+// Tubes & Semiconductors
+static_assert(alignof(tubes::TriodeModel) <= 8);
+static_assert(alignof(tubes::PentodeModel) <= 8);
+static_assert(alignof(semiconductors::DiodeModel) <= 8);
+
+// Oversampling
+static_assert(alignof(oversampling::Hiir19Halfband2x<math::Double2>) <= 8);
+static_assert(alignof(oversampling::Hiir19Halfband2x<float>) <= 8);
+static_assert(alignof(oversampling::Elliptic12Halfband2x<double>) <= 8);
+static_assert(alignof(oversampling::Fast2Decimator2x) <= 8);
+static_assert(alignof(oversampling::Hiir19Decimator2x) <= 8);
+static_assert(alignof(oversampling::PolyphaseResampler<math::Double2, 64, 64>) <= 8);
+static_assert(alignof(oversampling::PolyphaseResampler<double, 64, 64>) <= 8);
+static_assert(alignof(oversampling::PolyphaseResampler<float, 64, 64>) <= 8);
+
+// ---------------------------------------------------------------------------
+// 2. Non-inline external-linkage instantiation probes across all 24 domains
+// ---------------------------------------------------------------------------
+
+// Domain 1: Math (scalar + SIMD Float4/Double2 + Complex + Noise + LinearAlgebra)
+double ProbeMath(double x, double y, float fx, float fy,
+                 math::Random* rng, math::PinkNoise* pink,
+                 math::BrownNoise* brown, math::VelvetNoise* velvet,
+                 math::GivensQrSolver<4>* qr) noexcept
+{
+    double s = 0.0;
+    s += math::Exp(x) + math::Exp2(x) + math::Expm1(x) + math::Exp10(x);
+    s += math::Log(math::Abs(x) + 1.0) + math::Log2(math::Abs(x) + 1.0)
+       + math::Log2Fast(math::Abs(x) + 1.0) + math::Log1p(math::Abs(x))
+       + math::Log10(math::Abs(x) + 1.0);
+    s += math::Pow(math::Abs(x) + 0.5, y) + math::PowFast(math::Abs(x) + 0.5, y);
+    s += math::Softplus(x) + math::Tanh(x) + math::TanhFast(x) + math::TanhEstrin(x);
+    s += math::Sinh(x * 0.25) + math::Cosh(x * 0.25) + math::Asinh(x) + math::Atanh(math::Clamp(x, -0.9, 0.9));
+    s += math::Sin(x) + math::Cos(x) + math::Tan(x * 0.25) + math::Atan(x) + math::Atan2(y, x);
+    s += math::Asin(math::Clamp(x, -0.9, 0.9)) + math::Acos(math::Clamp(x, -0.9, 0.9));
+    s += math::SinTurns(x) + math::CosTurns(x) + math::SinTurnsFast(x) + math::CosTurnsFast(x);
+    s += math::Cbrt(x) + math::Hypot(x, y) + math::Erfc(x) + math::BesselI0(x * 0.5) + math::WrightOmega(x);
+    s += math::DecibelsToGain(x) + math::GainToDecibels(math::Abs(x) + 1.0e-3);
+    s += math::Floor(x) + math::Ceil(x) + math::Round(x) + math::Trunc(x) + static_cast<double>(math::Lround(x));
+
+    float fs = 0.0f, fc = 0.0f;
+    math::SinCos(fx, fs, fc);
+    s += static_cast<double>(math::Exp(fx) + math::Exp2(fx) + math::Log(math::Abs(fx) + 1.0f)
+                           + math::Log2(math::Abs(fx) + 1.0f) + math::Atan2(fy, fx) + fs + fc);
+
+    const math::Double2 d2x = math::Double2::Of(x, y);
+    const math::Double2 d2y = math::Double2::Of(math::Abs(y) + 0.5, math::Abs(x) + 0.5);
+    math::Double2 d2s {}, d2c {};
+    math::SinCos(d2x, d2s, d2c);
+    const math::Double2 d2acc = math::Exp(d2x) + math::Expm1(d2x) + math::Log(d2y) + math::Log2(d2y)
+                              + math::Log1p(d2y) + math::Pow(d2y, math::Double2::Splat(1.3))
+                              + math::Tanh(d2x) + math::TanhFast(d2x) + math::TanhEstrin(d2x)
+                              + math::Sinh(d2x * 0.25) + math::Cosh(d2x * 0.25)
+                              + math::Tan(d2x * 0.25) + math::Atan(d2x) + math::Atan2(d2x, d2y)
+                              + math::FlushTiny(d2s + d2c, 1.0e-100);
+    s += math::Sum(d2acc);
+
+    const math::Float4 f4x = math::Float4::Of(fx, fy, fx + 0.2f, fy - 0.3f);
+    const math::Float4 f4y = math::Float4::Of(math::Abs(fx) + 0.5f, math::Abs(fy) + 0.5f, 1.2f, 2.3f);
+    math::Float4 f4s {}, f4c {};
+    math::SinCos(f4x, f4s, f4c);
+    math::Float4 f4acc = math::Exp(f4x) + math::Log(f4y) + math::Pow(f4y, 1.4f)
+                       + math::Tanh(f4x * 0.2f) + math::Tan(f4x * 0.2f) + math::Atan2(f4x, f4y)
+                       + math::FlushTiny(f4s + f4c, 1.0e-18f);
+    f4acc = math::Hadamard4(f4acc);
+    s += static_cast<double>(math::Sum(f4acc));
+
+    const math::Complex z1 { x, y };
+    const math::Complex z2 { math::Abs(y) + 1.0, x };
+    const math::Complex zr = math::Exp(z1) + math::Sqrt(z2) + (z1 / z2);
+    s += zr.re + zr.im;
+
+    if (rng != nullptr)
+        s += rng->Uniform() + rng->Gaussian();
+    if (pink != nullptr)
+        s += pink->Next();
+    if (brown != nullptr)
+        s += brown->Next();
+    if (velvet != nullptr)
+        s += velvet->Next();
+    if (qr != nullptr)
+    {
+        const double row[4] = { x, y, 1.0, 0.5 };
+        qr->AddRow(row, x + y, 1.0);
+        double sol[4] {};
+        if (qr->Solve(sol))
+            s += sol[0];
+    }
+    return s;
+}
+
+// Domain 2: Filters (Biquad, IIR, FIR, ZeroPhase, SVF, OTA, Delay, Hilbert, Crossover, Median)
+double ProbeFilters(double sampleRate, double x,
+                    filters::BiquadCascade2* c2,
+                    filters::BiquadCascade4* c4,
+                    filters::IirCascade<filters::kIirMaxSections>* iir,
+                    filters::SymmetricFir<double, 65>* fir,
+                    filters::TptSvf<math::Double2>* svf,
+                    filters::OtaSvf* otaSvf,
+                    filters::OtaCascade* otaLadder,
+                    filters::DelayLine<math::Double2, 256>* delay,
+                    filters::HilbertTransformer* hilbert,
+                    filters::Lr4ThreeBandSplitter* xover,
+                    filters::MovingMedian<double, 15>* median,
+                    double* buf, float* fbuf, std::size_t n) noexcept
+{
+    double acc = 0.0;
+    const auto bq = filters::Design(filters::Shape::Peak, 1000.0, 1.2, 3.0, sampleRate);
+    if (c2 != nullptr && buf != nullptr && n > 0u)
+    {
+        c2->Set(0, bq);
+        c2->Set(1, bq);
+        c2->ProcessBlock(buf, buf, n);
+        acc += buf[0];
+    }
+    if (c4 != nullptr && fbuf != nullptr && n > 0u)
+    {
+        c4->Set(0, bq);
+        c4->ProcessBlock(fbuf, fbuf, n);
+        acc += static_cast<double>(fbuf[0]);
+    }
+    if (iir != nullptr)
+    {
+        const auto layout = filters::DesignElliptic(filters::IirResponse::LowPass, 4, 1500.0, sampleRate, 0.5, 60.0);
+        iir->SetLayout(layout, false);
+        acc += iir->Process(x);
+        if (buf != nullptr && n >= 16u)
+            (void)filters::FiltFilt(layout, buf, buf, n);
+    }
+    if (fir != nullptr && buf != nullptr && n > 0u)
+    {
+        double taps[33] {};
+        filters::DesignLowPass(taps, 33u, 6000.0, sampleRate, filters::FirWindow::Kaiser, 7.0);
+        fir->SetTaps(taps, 33u);
+        fir->ProcessBlock(buf, buf, n);
+        acc += buf[0];
+    }
+    if (svf != nullptr)
+    {
+        const auto sec = filters::TptSvfSection<math::Double2>::Design(
+            filters::TptSvfMode::LowPass, math::Double2::Splat(1200.0), math::Double2::Splat(0.707),
+            math::Double2::Splat(0.0), sampleRate);
+        svf->SetCoefficients(sec);
+        acc += math::Sum(svf->Process(math::Double2::Splat(x)));
+    }
+    if (otaSvf != nullptr)
+        acc += otaSvf->Process(x, 1200.0, 0.5, sampleRate, false);
+    if (otaLadder != nullptr)
+        acc += otaLadder->Process(x, 0.15, 0.5);
+    if (delay != nullptr)
+    {
+        delay->Write(math::Double2::Splat(x));
+        acc += math::Sum(delay->Read(12.35, filters::DelayInterpolation::Lagrange5));
+    }
+    if (hilbert != nullptr)
+    {
+        const auto a = hilbert->Process(x);
+        acc += a.inPhase + a.quadrature;
+    }
+    if (xover != nullptr)
+    {
+        xover->Prepare(sampleRate, 250.0, 2500.0);
+        const auto bands = xover->Process(math::Double2::Splat(x));
+        acc += math::Sum(bands.low + bands.mid + bands.high);
+    }
+    if (median != nullptr)
+    {
+        median->Prepare(7u);
+        acc += median->Process(x);
+    }
+    return acc;
+}
+
+// Domain 3: Oversampling (Hiir19, Elliptic12, Fast2, PolyphaseResampler, RateBridge, RateIsland, StereoFir)
+double ProbeOversampling(double sampleRate, math::Double2 x, float fx,
+                         oversampling::Hiir19Halfband2x<math::Double2>* hiirD2,
+                         oversampling::Hiir19Halfband2x<float>* hiirF,
+                         oversampling::Elliptic12Halfband2x<double>* ellipD,
+                         oversampling::Fast2Decimator2x* fast2,
+                         oversampling::Hiir19Decimator2x* hiirDec,
+                         oversampling::PolyphaseResampler<math::Double2, 64, 64>* resampler,
+                         oversampling::RateBridge<2, 48000u, 32>* bridge,
+                         oversampling::RateIsland<math::Double2, 16, 4>* island,
+                         oversampling::StereoFirOversampler* firOs,
+                         math::Double2* outBuf) noexcept
+{
+    double acc = 0.0;
+    if (hiirD2 != nullptr)
+    {
+        math::Double2 u0 {}, u1 {};
+        hiirD2->Upsample(x, u0, u1);
+        acc += math::Sum(hiirD2->Downsample(u0, u1));
+    }
+    if (hiirF != nullptr)
+    {
+        float u0 = 0.0f, u1 = 0.0f;
+        hiirF->Upsample(fx, u0, u1);
+        acc += static_cast<double>(hiirF->Downsample(u0, u1));
+    }
+    if (ellipD != nullptr)
+    {
+        double u0 = 0.0, u1 = 0.0;
+        ellipD->Upsample(x[0], u0, u1);
+        acc += ellipD->Downsample(u0, u1);
+    }
+    if (fast2 != nullptr)
+        acc += static_cast<double>(fast2->Decimate(fx, fx * 0.5f));
+    if (hiirDec != nullptr)
+        acc += static_cast<double>(hiirDec->Decimate(fx, fx * 0.5f));
+    if (resampler != nullptr && outBuf != nullptr)
+    {
+        resampler->Prepare(48000.0, sampleRate, oversampling::ResamplerQuality::High);
+        const auto counts = resampler->Process(&x, 1u, outBuf, 4u);
+        if (counts.produced > 0u)
+            acc += math::Sum(outBuf[0]);
+    }
+    if (bridge != nullptr)
+    {
+        bridge->Prepare(sampleRate);
+        float inL = fx, inR = -fx, outL = 0.0f, outR = 0.0f;
+        const float* inPtrs[2] = { &inL, &inR };
+        float* outPtrs[2] = { &outL, &outR };
+        bridge->Render(inPtrs, outPtrs, 2, 1, [](const float* const* in, float* const* out, int frames) noexcept {
+            for (int i = 0; i < frames; ++i)
+            {
+                out[0][i] = in[0][i];
+                out[1][i] = in[1][i];
+            }
+        });
+        acc += static_cast<double>(outL + outR);
+    }
+    if (island != nullptr)
+    {
+        const auto kernel = oversampling::RateIslandKernel<16, 4>::Prepare(sampleRate);
+        const math::Double2 y = island->Process(x, kernel, [](math::Double2 s, int) noexcept { return math::TanhFast(s); });
+        acc += math::Sum(y);
+    }
+    if (firOs != nullptr)
+    {
+        firOs->Reset();
+        acc += math::Sum(firOs->Process(x, 2, [](math::Double2 s) noexcept { return s; }));
+    }
+    return acc;
+}
+
+// Domain 4: Reverbs
+double ProbeReverbs(double sampleRate, float inL, float inR,
+                    reverbs::Church* church,
+                    reverbs::ConcertHall* hall,
+                    reverbs::MultirateCaptureRoom* capture,
+                    reverbs::HouseholderRoom* hh,
+                    reverbs::LongCaptureRoom* longCap,
+                    reverbs::DiffuseRoom* diffuse,
+                    reverbs::SpringReverb* spring,
+                    reverbs::DiffuseField* field,
+                    reverbs::AirAbsorption::Filter* air) noexcept
+{
+    double acc = 0.0;
+    if (church != nullptr)
+    {
+        church->SetSampleRate(sampleRate);
+        float rl = 0.0f, rr = 0.0f;
+        church->Process(inL, inR, rl, rr);
+        acc += static_cast<double>(rl + rr);
+    }
+    if (hall != nullptr)
+    {
+        hall->Prepare(sampleRate);
+        float ol = 0.0f, orr = 0.0f;
+        hall->ProcessBlock(&inL, &inR, &ol, &orr, 1);
+        acc += static_cast<double>(ol + orr);
+    }
+    if (capture != nullptr)
+    {
+        capture->Prepare(sampleRate);
+        float ol = 0.0f, orr = 0.0f;
+        capture->Process(inL, ol, orr);
+        acc += static_cast<double>(ol + orr);
+    }
+    if (hh != nullptr)
+    {
+        hh->Prepare(sampleRate);
+        double ol = 0.0, orr = 0.0;
+        hh->Process(static_cast<double>(inL), ol, orr);
+        acc += ol + orr;
+    }
+    if (longCap != nullptr)
+    {
+        longCap->Prepare(sampleRate);
+        double ol = 0.0, orr = 0.0;
+        longCap->Process(static_cast<double>(inL), ol, orr);
+        acc += ol + orr;
+    }
+    if (diffuse != nullptr)
+    {
+        diffuse->Prepare(reverbs::DiffuseRoomConfig {}, sampleRate);
+        float ol = 0.0f, orr = 0.0f;
+        diffuse->Process(inL, inR, ol, orr);
+        acc += static_cast<double>(ol + orr);
+    }
+    if (spring != nullptr)
+    {
+        spring->Prepare(sampleRate);
+        acc += spring->Process(static_cast<double>(inL));
+    }
+    if (field != nullptr)
+    {
+        field->Prepare(reverbs::kLivingRoom, sampleRate);
+        double f0 = 0.0, f1 = 0.0;
+        field->Process(static_cast<double>(inL), f0, f1);
+        acc += f0 + f1;
+    }
+    if (air != nullptr)
+    {
+        reverbs::AirAbsorption model(sampleRate);
+        reverbs::AirAbsorptionSections sections {};
+        model.Design(8.0, sections);
+        acc += static_cast<double>(air->Process(inL, sections));
+    }
+    return acc;
+}
+
+// Domains 5, 6, 7, 8: Amps, Tubes, Semiconductors, Rigs
+double ProbeAmpsTubesRigs(double sampleRate, double x, float fx,
+                          semiconductors::DiodeModel* diode,
+                          tubes::TriodeModel* triode,
+                          tubes::PentodeModel* pentode,
+                          amps::TubeCircuit<6, 3, 1, 1>* tubeCircuit,
+                          amps::HotRodPreamp* hotRod,
+                          amps::BritishPreamp* british,
+                          amps::CaliforniaPreamp* cali,
+                          amps::PushPullAmp* powerAmp,
+                          amps::BassAmplifier* bassAmp,
+                          rigs::AmpRig* rig,
+                          rigs::AmpStage* stage) noexcept
+{
+    double acc = 0.0;
+    if (diode != nullptr)
+    {
+        diode->Prepare(semiconductors::k1N4148, -2.0, 2.0);
+        acc += diode->Evaluate(x).current;
+    }
+    if (triode != nullptr)
+    {
+        triode->Prepare(tubes::k12AX7);
+        acc += triode->Evaluate(x, 180.0).plate;
+    }
+    if (pentode != nullptr)
+    {
+        pentode->Prepare(tubes::k6L6GC);
+        acc += pentode->Evaluate(-20.0 + x, 400.0, 380.0).plate;
+    }
+    if (tubeCircuit != nullptr)
+    {
+        tubeCircuit->Prepare(sampleRate);
+        tubeCircuit->Process();
+        acc += tubeCircuit->Output(0);
+    }
+    if (hotRod != nullptr)
+    {
+        hotRod->Prepare(sampleRate, 280.0);
+        acc += hotRod->Process(x);
+    }
+    if (british != nullptr)
+    {
+        british->Prepare(sampleRate, 280.0);
+        acc += british->Process(x);
+    }
+    if (cali != nullptr)
+    {
+        cali->Prepare(sampleRate, 280.0);
+        acc += cali->Process(x);
+    }
+    if (powerAmp != nullptr)
+    {
+        powerAmp->Prepare(sampleRate, 0.002);
+        acc += powerAmp->Process(x, 0.002);
+    }
+    if (bassAmp != nullptr)
+    {
+        bassAmp->Prepare(sampleRate);
+        acc += bassAmp->Process(x);
+    }
+    if (rig != nullptr)
+    {
+        rig->Prepare(sampleRate * 2.0, sampleRate);
+        double l = 0.0, r = 0.0;
+        rig->Process(x, l, r);
+        acc += l + r;
+    }
+    if (stage != nullptr)
+    {
+        stage->Prepare(sampleRate);
+        float ol = 0.0f, orr = 0.0f;
+        stage->Process(&fx, &ol, &orr, 1);
+        acc += static_cast<double>(ol + orr);
+    }
+    return acc;
+}
+
+// Domain 9: Tape
+double ProbeTape(double sampleRate, double x,
+                 tape::TapeMachine* machine,
+                 tape::WowFlutterAndAm* wow) noexcept
+{
+    double acc = 0.0;
+    if (machine != nullptr)
+    {
+        machine->Prepare(sampleRate);
+        double l = x, r = -x;
+        machine->ProcessStereo(&l, &r, 1);
+        acc += l + r;
+    }
+    if (wow != nullptr)
+    {
+        wow->Prepare(sampleRate);
+        acc += wow->Process(x, 0.3, 0.2);
+    }
+    return acc;
+}
+
+// Domains 10, 11, 12: Modal, Physics, Spatial
+double ProbeModalPhysicsSpatial(double sampleRate, double x, float fx,
+                                modal::ModalBank<16, 8, 4, 2>* modalBank,
+                                modal::BridgeMobility<8>* bridge,
+                                modal::FretboardAdmittance<4, 4>* fretAdm,
+                                modal::SympatheticBank<2, 4>* symp,
+                                physics::MalletContact* mallet,
+                                physics::StulovUnisonContact* stulov,
+                                physics::UnilateralFretObstacle* fretObs,
+                                spatial::NearField::Filter* nearField) noexcept
+{
+    double acc = 0.0;
+    if (modalBank != nullptr)
+    {
+        modalBank->Reset();
+        const double part[4] = { 1.0, 0.5, 0.25, 0.1 };
+        modalBank->ConfigureMode(0u, 220.0, 1.5, sampleRate, 1.0, part, 4u, 0.5, 0.5);
+        double forces[4] = { x, 0.0, 0.0, 0.0 };
+        double outL = 0.0, outR = 0.0;
+        modalBank->Process(forces, outL, outR);
+        acc += outL + outR;
+    }
+    if (bridge != nullptr)
+    {
+        bridge->Reset();
+        modal::BridgeDrive drive {};
+        drive.incidentHeave = fx;
+        drive.impedance0 = 1.0f;
+        bridge->Process(drive);
+        acc += static_cast<double>(bridge->displacement + bridge->rotation);
+    }
+    if (fretAdm != nullptr)
+    {
+        std::array<modal::NeckResonanceSpec, 4> specs {};
+        fretAdm->Prepare(sampleRate, specs);
+        fretAdm->Reset();
+    }
+    if (symp != nullptr)
+    {
+        symp->Reset();
+        modal::SympatheticBank<2, 4>::SlotParams params {};
+        params.frequencyHz = 440.0;
+        params.t60Seconds = 2.0;
+        symp->ConfigureSlot(0u, 0u, 0u, sampleRate, params);
+        math::Float4 outSum {}, outBack {};
+        symp->ProcessGroupCoast(0u, 1u, outSum, outBack);
+        acc += static_cast<double>(math::Sum(outSum + outBack));
+    }
+    if (mallet != nullptr)
+    {
+        mallet->Reset();
+        acc += mallet->Step(x);
+    }
+    if (stulov != nullptr)
+    {
+        stulov->Reset();
+        acc += stulov->Position();
+    }
+    if (fretObs != nullptr)
+    {
+        physics::UnilateralFretObstacle::Setup setup {};
+        setup.sampleRate = sampleRate;
+        fretObs->Prepare(setup);
+        acc += fretObs->Step(x, 0.0, 1.0);
+    }
+    if (nearField != nullptr)
+    {
+        nearField->Reset();
+        spatial::NearField nf(sampleRate);
+        const auto head = spatial::MakeHead(0.0875);
+        const auto path = spatial::ComputeEarPath(head, { 0.4, 0.5, 0.1 }, 0);
+        const auto cue = nf.Design(0.65, path.incidence);
+        acc += static_cast<double>(nearField->Process(fx, cue));
+    }
+    return acc;
+}
+
+// Domain 13: Spectral
+double ProbeSpectral(double sampleRate, double x, float fx,
+                     spectral::ArbitraryFft<double, 64>* arbFft,
+                     spectral::NonUniformConvolver<float, 32, 256>* conv,
+                     spectral::StereoWola<256>* wola,
+                     spectral::GoertzelDetectorPair* goertzel,
+                     spectral::Dct<double, 64>* dct,
+                     spectral::Mdct<double, 64>* mdct,
+                     double* re, double* im,
+                     math::Double2* wolaIn, math::Double2* wolaOut) noexcept
+{
+    double acc = 0.0;
+    if (arbFft != nullptr && re != nullptr && im != nullptr)
+    {
+        if (arbFft->Prepare(48u))
+        {
+            arbFft->Forward(re, im);
+            arbFft->Inverse(re, im);
+            acc += re[0] + im[0];
+        }
+    }
+    if (conv != nullptr)
+    {
+        conv->Prepare();
+        acc += static_cast<double>(conv->ProcessSample(fx));
+    }
+    if (wola != nullptr && wolaIn != nullptr && wolaOut != nullptr)
+    {
+        wola->Prepare(128u, 4u);
+        wola->ProcessBlockUnity(wolaIn, wolaOut, 16u);
+        acc += math::Sum(wolaOut[0]);
+    }
+    if (goertzel != nullptr)
+    {
+        goertzel->Prepare(sampleRate, 440.0, 880.0);
+        goertzel->ProcessSample(math::Double2::Splat(x));
+        acc += math::Sum(goertzel->Magnitude());
+    }
+    if (dct != nullptr && re != nullptr && im != nullptr)
+    {
+        dct->Prepare();
+        dct->Forward(re, im);
+        dct->Inverse(im, re);
+        acc += re[0];
+    }
+    if (mdct != nullptr && re != nullptr && im != nullptr)
+    {
+        mdct->Prepare(spectral::MdctWindow::Kbd);
+        mdct->Forward(re, im);
+        mdct->Inverse(im, re);
+        acc += re[0];
+    }
+    if (re != nullptr)
+    {
+        acc += spectral::BuildKaiserWindow(re, 32u, 6.0);
+        const auto moments = spectral::ComputeSpectralMoments(re, 32u, sampleRate);
+        acc += moments.centroidHz + spectral::HzToBark(440.0) + spectral::HzToMel(440.0);
+    }
+    return acc;
+}
+
+// Domains 14, 15, 16, 17: Circuits, Pickups, Speakers, Microphones
+double ProbeCircuitsPickupsSpeakersMics(double sampleRate, double x, float fx,
+                                        circuits::StateSpaceCircuit<4, 1, 1>* ss,
+                                        circuits::HysteresisPair* hyst,
+                                        circuits::IronPair* iron,
+                                        circuits::PiezoPreamp* piezo,
+                                        circuits::GatedPiezoPreamp* gatedPiezo,
+                                        circuits::ReferenceChargeAmp* chargeAmp,
+                                        circuits::SwitchBusPickupNetwork<>* switchNet,
+                                        circuits::DualVolumePickupNetwork* dualNet,
+                                        circuits::CoverEddyFilter* eddy,
+                                        pickups::MagneticPickup* magPickup,
+                                        speakers::KlippelDriverPair* klippel,
+                                        speakers::NonlinearSpeakerPair* nlSpeaker,
+                                        speakers::Cone* cone,
+                                        microphones::Microphone* mic,
+                                        microphones::ProximityMotion* prox) noexcept
+{
+    double acc = 0.0;
+    if (ss != nullptr)
+        acc += ss->Process(x);
+    if (hyst != nullptr)
+    {
+        circuits::HysteresisCoreSpec spec {};
+        hyst->Configure(spec);
+        acc += math::Sum(hyst->Process(math::Double2::Splat(x)));
+    }
+    if (iron != nullptr)
+    {
+        circuits::IronSpec spec {};
+        iron->Configure(spec, sampleRate, 0.0);
+        math::Double2 io = math::Double2::Splat(x);
+        double peak = 0.0;
+        iron->ProcessBlock(&io, 1, peak);
+        acc += math::Sum(io) + peak;
+    }
+    if (piezo != nullptr)
+    {
+        piezo->Prepare(sampleRate);
+        acc += piezo->Process(x);
+    }
+    if (gatedPiezo != nullptr)
+    {
+        gatedPiezo->Prepare(sampleRate);
+        acc += gatedPiezo->Process(x);
+    }
+    if (chargeAmp != nullptr)
+    {
+        circuits::ReferencePVDFPatch patch {};
+        circuits::ReferenceChargeAmp::Components parts {};
+        (void)chargeAmp->Configure(sampleRate, patch, parts);
+        acc += chargeAmp->ProcessCharge(x * 1.0e-12);
+    }
+    if (switchNet != nullptr)
+    {
+        const double emf[3] = { x, 0.0, 0.0 };
+        acc += switchNet->Process(emf);
+    }
+    if (dualNet != nullptr)
+        acc += dualNet->Process(x, -x);
+    if (eddy != nullptr)
+    {
+        eddy->Prepare(sampleRate);
+        acc += eddy->Process(x);
+    }
+    if (magPickup != nullptr)
+    {
+        magPickup->Prepare(sampleRate, 0.003, 0.0002, 5.0, 1.0, 0.2f);
+        float swing = 0.0f, swingTop = 0.0f;
+        acc += static_cast<double>(magPickup->Process(fx, 0.0f, 1.0f, 0.0f, 0.5f, swing, swingTop));
+    }
+    if (klippel != nullptr)
+    {
+        klippel->Prepare(sampleRate);
+        acc += math::Sum(klippel->ProcessSample(math::Double2::Splat(x)));
+    }
+    if (nlSpeaker != nullptr)
+    {
+        nlSpeaker->Prepare(sampleRate);
+        acc += math::Sum(nlSpeaker->ProcessSample(math::Double2::Splat(x)));
+    }
+    if (cone != nullptr)
+    {
+        cone->Prepare(speakers::kATypeCone, speakers::kCelestionAType, sampleRate);
+        cone->Process(x);
+    }
+    if (mic != nullptr)
+    {
+        mic->Prepare(microphones::kShureSm57, sampleRate);
+        acc += mic->Process(x);
+    }
+    if (prox != nullptr)
+    {
+        prox->Prepare(sampleRate);
+        acc += prox->Process(x);
+    }
+    acc += circuits::MuLawExpand(circuits::MuLawCompress(x))
+         + circuits::ALawExpand(circuits::ALawCompress(x));
+    return acc;
+}
+
+// Domains 18..24: Waveshapers, Dynamics, Effects, Envelopes, Oscillators, Timing, Control
+double ProbeRestOfDomains(double sampleRate, double x, float fx,
+                          waveshapers::AdaaTable<65>* adaaTable,
+                          waveshapers::Adaa1* adaa1,
+                          waveshapers::Adaa1Algebraic<double>* adaaAlg,
+                          dynamics::OutputStage<2>* outputStage,
+                          dynamics::FeedForwardCompressor* comp,
+                          dynamics::AnalogLimiter* limiter,
+                          dynamics::LoudnessMeter* lufs,
+                          dynamics::VuMeterPair* vu,
+                          dynamics::StereoPeakGuard<dynamics::PeakRecovery::Decay>* peakGuard,
+                          effects::BbdLine<64>* bbd,
+                          effects::StereoModDelay<256>* modDelay,
+                          effects::PingPongDelay<256>* pingPong,
+                          envelopes::AnalogAdsr* adsr,
+                          envelopes::RcSampleHold* sh,
+                          oscillators::SincStepBuffer<8, 32>* sincStep,
+                          oscillators::StringRub* rub,
+                          timing::RationalClock* clock,
+                          timing::ClockDivider* divider,
+                          control::Arpeggiator* arp,
+                          control::OnePoleSmoother* smoother,
+                          control::CubicSplineDrift* drift) noexcept
+{
+    double acc = 0.0;
+    if (adaaTable != nullptr && adaa1 != nullptr)
+    {
+        adaaTable->Build([](double u) noexcept { return math::Tanh(u); }, -8.0, 8.0);
+        adaa1->Reset(*adaaTable);
+        acc += adaa1->Process(*adaaTable, x);
+    }
+    if (adaaAlg != nullptr)
+        acc += adaaAlg->Process(x) + waveshapers::AlgebraicSoftClip4(x, 1.0);
+    if (outputStage != nullptr)
+    {
+        outputStage->Prepare(sampleRate);
+        std::array<float, 2> frame { fx, -fx };
+        outputStage->Process(frame);
+        acc += static_cast<double>(frame[0] + frame[1]);
+    }
+    if (comp != nullptr)
+    {
+        comp->Prepare(sampleRate);
+        math::Double2 io = math::Double2::Splat(x);
+        comp->Process(&io, 1);
+        acc += math::Sum(io);
+    }
+    if (limiter != nullptr)
+    {
+        limiter->Prepare(sampleRate);
+        float outL = 0.0f, outR = 0.0f;
+        limiter->Process(fx, -fx, outL, outR);
+        acc += static_cast<double>(outL + outR);
+    }
+    if (lufs != nullptr)
+    {
+        lufs->Prepare(sampleRate);
+        lufs->ProcessSample(x, -x);
+        acc += lufs->MomentaryLufs();
+    }
+    if (vu != nullptr)
+    {
+        vu->Prepare(sampleRate);
+        vu->Push(math::Double2::Splat(x));
+        acc += vu->Decibels(0);
+    }
+    if (peakGuard != nullptr)
+        acc += peakGuard->GainFor(x, -x, 0.95, 0.999);
+    if (bbd != nullptr)
+    {
+        bbd->Reset();
+        acc += bbd->Process(x, 40000.0, sampleRate);
+    }
+    if (modDelay != nullptr)
+    {
+        modDelay->Prepare(sampleRate);
+        acc += math::Sum(modDelay->ProcessMix(math::Double2::Splat(x)));
+    }
+    if (pingPong != nullptr)
+    {
+        pingPong->Prepare(sampleRate);
+        acc += math::Sum(pingPong->ProcessMix(math::Double2::Splat(x)));
+    }
+    if (adsr != nullptr)
+    {
+        const auto coeffs = envelopes::AnalogAdsrCoefficients::Design(sampleRate, 0.01, 0.2, 0.5, 0.3);
+        adsr->NoteOn();
+        acc += adsr->Advance(0.0, 1.0, 0.5, coeffs);
+    }
+    if (sh != nullptr)
+    {
+        envelopes::RcHoldTrajectory traj {};
+        traj.constant = 1.0;
+        traj.exponential = -1.0;
+        traj.tau = 0.01;
+        sh->Advance(traj, 1.0 / sampleRate);
+        acc += sh->Volts() + traj.ThroughOnePole(0.0, 0.001, 0.005);
+    }
+    if (sincStep != nullptr)
+    {
+        sincStep->Prepare();
+        sincStep->AddStep(0.35, x);
+        acc += sincStep->ProcessSample() + oscillators::PolyBlep(0.25, 0.01) + oscillators::PolyBlamp(0.25, 0.01);
+    }
+    if (rub != nullptr)
+    {
+        rub->Reset();
+        acc += static_cast<double>(rub->Process(0.15f, 0.0005, 0.5, 0.25));
+    }
+    if (clock != nullptr && divider != nullptr)
+    {
+        clock->Set(1000000, 1, static_cast<int>(sampleRate));
+        divider->Reset(0, 64);
+        acc += static_cast<double>(divider->CatchUp(clock->Position(1, 0)));
+    }
+    if (arp != nullptr)
+    {
+        arp->Prepare(sampleRate);
+        arp->NoteOn(60, 100);
+        acc += static_cast<double>(arp->TicksUntilEvent());
+    }
+    if (smoother != nullptr)
+    {
+        smoother->Prepare(sampleRate, 10.0, 0.0);
+        smoother->SetTarget(x);
+        acc += smoother->Next();
+    }
+    if (drift != nullptr)
+    {
+        drift->Prepare(sampleRate);
+        drift->Advance(1u);
+        acc += static_cast<double>(drift->Value()[0]);
+    }
+    const auto gains = control::EvaluateCrossfade(0.35, control::CrossfadeCurveType::EqualPower, 0.5, 0.5, 0.0, false);
+    acc += gains.a + gains.b + control::TemperamentCentsForMidiNote(control::HistoricalTemperament::Vallotti, 69);
+    return acc;
+}
+
+} // namespace protocodus::dsp::gate

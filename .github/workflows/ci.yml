@@ -33,16 +33,55 @@ jobs:
         run: build/ProtocodusDSPBenchmark
 
   sanitizers:
-    name: Unit tier under ASan and UBSan
-    runs-on: ubuntu-24.04
+    name: Unit tier under ASan and UBSan (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            cxx: g++
+          - os: macos-15
+            cxx: clang++
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Configure, build and run
         env:
-          CXX: g++
+          CXX: ${{ matrix.cxx }}
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           cmake -S . -B build-sanitized -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPROTOCODUSDSP_ENABLE_SANITIZERS=ON
           cmake --build build-sanitized --parallel
           ctest --test-dir build-sanitized --output-on-failure --no-tests=error -L unit
+
+  scalar-lanes:
+    name: Unit tier on scalar lanes (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            cxx: g++
+            build_type: RelWithDebInfo
+            sanitizers: ON
+          - os: macos-15
+            cxx: clang++
+            build_type: Release
+            sanitizers: OFF
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure, build and run
+        env:
+          CXX: ${{ matrix.cxx }}
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          cmake -S . -B build-scalar -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DPROTOCODUSDSP_USE_SCALAR_LANES=ON -DPROTOCODUSDSP_ENABLE_SANITIZERS=${{ matrix.sanitizers }}
+          cmake --build build-scalar --parallel
+          ctest --test-dir build-scalar --output-on-failure --no-tests=error -L unit
