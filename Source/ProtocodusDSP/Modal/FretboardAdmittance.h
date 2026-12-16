@@ -141,7 +141,7 @@ public:
     {
         if (slot >= StringSlots)
             return;
-        const float load = (math::IsFinite(z) && z > 0.0) ? static_cast<float>(z) : 0.0f;
+        const float load = (math::IsFinite(z) && z > 0.0) ? static_cast<float>(math::Min(z, 1.0e30)) : 0.0f;
         bool changed = (impedance_[slot] != load);
         impedance_[slot] = load;
         for (std::size_t k = 0; k < ModeCount; ++k)
@@ -269,6 +269,7 @@ public:
 
     void BeginContinuous() noexcept
     {
+        contActive_ = false;
         contPush_.fill(0.0);
         for (auto& row : contLoad_)
             row.fill(0.0);
@@ -278,6 +279,7 @@ public:
     {
         if (!math::IsFinite(impedance) || impedance <= 0.0f || !math::IsFinite(arrivingVelocity))
             return;
+        contActive_ = true;
         for (std::size_t k = 0; k < ModeCount; ++k)
         {
             const double ak = math::IsFinite(at[k]) ? static_cast<double>(at[k]) : 0.0;
@@ -293,21 +295,41 @@ public:
 
     void MoveContinuous() noexcept
     {
-        double m[ModeCount][ModeCount] {};
-        double rhs[ModeCount] {};
         double u[ModeCount] {};
-        for (std::size_t k = 0; k < ModeCount; ++k)
+        if (!contActive_)
         {
-            const ModeState& mode = modes_[k];
-            for (std::size_t l = 0; l < ModeCount; ++l)
+            for (std::size_t k = 0; k < ModeCount; ++k)
             {
-                const double loadKL = (k <= l) ? contLoad_[k][l] : contLoad_[l][k];
-                m[k][l] = mode.direct * loadKL + (k == l ? 1.0 : 0.0);
+                const ModeState& mode = modes_[k];
+                u[k] = mode.feedback * mode.band - mode.direct * mode.low;
             }
-            rhs[k] = mode.feedback * mode.band - mode.direct * mode.low + mode.direct * contPush_[k];
         }
-        if (!math::SolveLinearSystem(m, rhs, u, 1.0e-15))
-            return;
+        else
+        {
+            double m[ModeCount][ModeCount] {};
+            double rhs[ModeCount] {};
+            for (std::size_t k = 0; k < ModeCount; ++k)
+            {
+                const ModeState& mode = modes_[k];
+                for (std::size_t l = 0; l < ModeCount; ++l)
+                {
+                    const double loadKL = (k <= l) ? contLoad_[k][l] : contLoad_[l][k];
+                    m[k][l] = mode.direct * loadKL + (k == l ? 1.0 : 0.0);
+                }
+                rhs[k] = mode.feedback * mode.band - mode.direct * mode.low + mode.direct * contPush_[k];
+            }
+            if (!math::SolveLinearSystem(m, rhs, u, 1.0e-15))
+            {
+                for (ModeState& mode : modes_)
+                {
+                    mode.band = 0.0;
+                    mode.low = 0.0;
+                }
+                velocities_.fill(0.0);
+                peakVelocity_ = 0.0f;
+                return;
+            }
+        }
 
         float peak = 0.0f;
         for (std::size_t k = 0; k < ModeCount; ++k)
@@ -330,8 +352,11 @@ public:
     {
         float v = 0.0f;
         for (std::size_t k = 0; k < ModeCount; ++k)
-            v += at[k] * static_cast<float>(math::Clamp(velocities_[k], -1.0e18, 1.0e18));
-        return v;
+        {
+            const float ak = math::IsFinite(at[k]) ? at[k] : 0.0f;
+            v += ak * static_cast<float>(math::Clamp(velocities_[k], -1.0e18, 1.0e18));
+        }
+        return math::IsFinite(v) ? v : 0.0f;
     }
 
     double ModeVelocity(std::ptrdiff_t mode) const noexcept
@@ -364,6 +389,7 @@ private:
     std::array<std::array<double, ModeCount>, ModeCount> contLoad_ {};
     float peakVelocity_ = 0.0f;
     bool dirty_ = true;
+    bool contActive_ = false;
 };
 
 } // namespace protocodus::dsp::modal

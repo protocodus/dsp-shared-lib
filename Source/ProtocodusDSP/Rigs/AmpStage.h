@@ -531,6 +531,16 @@ public:
     {
         if (!input || !left || !right || samples <= 0)
             return;
+        if (!rig.built)
+        {
+            for (int i = 0; i < samples; ++i)
+            {
+                const float v = math::IsFinite(input[i]) ? input[i] : 0.0f;
+                taps.Bypass(i, v, v);
+                left[i] = right[i] = v;
+            }
+            return;
+        }
         PrimeOutputs();
         if (!Engaged())
         {
@@ -645,6 +655,18 @@ public:
         if (!dual)
         {
             Process(inL, outL, outR, samples, left, taps);
+            return;
+        }
+        if (!rig.built)
+        {
+            for (int i = 0; i < samples; ++i)
+            {
+                const float l = math::IsFinite(inL[i]) ? inL[i] : 0.0f;
+                const float r = math::IsFinite(inR[i]) ? inR[i] : 0.0f;
+                taps.Bypass(i, l, r);
+                outL[i] = l;
+                outR[i] = r;
+            }
             return;
         }
         PrimeOutputs();

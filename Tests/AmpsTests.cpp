@@ -1227,8 +1227,20 @@ void AdversarialAmpsRecoveryAndLifecycle()
         }
     }
 
-    // 4. BassAmplifier (TubeStudio, RockStack, SolidPunch): NaN / Inf / 1e7 / 1e15 / 1e20 recovery.
+    // 4. BassAmplifier (TubeStudio, RockStack, SolidPunch): pre-Build guards, NaN / Inf / 1e7 / 1e15 / 1e20 recovery.
     {
+        auto preBass = std::make_unique<amps::BassAmplifier>();
+        preBass->SetLoad(speakers::kBass15Driver, {1, 1, 0.16, 42.0, 5.5});
+        preBass->SetModel(amps::BassModel::RockStack);
+        preBass->SetChannel(amps::BassChannel::Overdrive);
+        preBass->SetControls({0.7, 0.6, 0.4, 0.7, 0.3, 0.8});
+        preBass->Reset();
+        double vSpkUnbuilt = 1.0;
+        CHECK(preBass->Process(0.5, &vSpkUnbuilt) == 0.0 && vSpkUnbuilt == 0.0);
+        preBass->Build(preampTube, invTube, p6l6, p6550, speakers::kBass15Driver, {1, 1, 0.16, 42.0, 5.5}, &t6sl7, &t12au7);
+        preBass->Prepare(48000.0);
+        CHECK(std::isfinite(preBass->Process(0.1, &vSpkUnbuilt)) && std::isfinite(vSpkUnbuilt));
+
         auto bass = std::make_unique<amps::BassAmplifier>();
         bass->Build(preampTube, invTube, p6l6, p6550, speakers::kBass15Driver, {1, 1, 0.16, 42.0, 5.5}, &t6sl7, &t12au7);
         bass->Prepare(48000.0);

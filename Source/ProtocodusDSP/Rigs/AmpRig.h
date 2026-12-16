@@ -257,12 +257,13 @@ public:
 
     // Control rate. A change of amp or channel fades the speakers out and
     // back in over it, as a change of cabinet does.
-    void SetAmp(Amp a, const AmpControls& c) noexcept
+    void SetAmp(Amp a, const AmpControls& rawControls) noexcept
     {
+        const AmpControls c = SanitizeControls(rawControls);
         if (!built)
         {
             amp = nextAmp = a;
-            activeChannel = math::Clamp(c.channel, 0, 2);
+            activeChannel = c.channel;
             controls = c;
             return;
         }
@@ -293,13 +294,14 @@ public:
     }
 
     // Immediate configuration when the rig is muted/bypassed (zero fade/hold).
-    void SnapState(Amp a, const AmpControls& c, Cabinet cab) noexcept
+    void SnapState(Amp a, const AmpControls& rawControls, Cabinet cab) noexcept
     {
+        const AmpControls c = SanitizeControls(rawControls);
         if (!built)
         {
             amp = nextAmp = a;
             controls = c;
-            activeChannel = math::Clamp(c.channel, 0, 2);
+            activeChannel = c.channel;
             ampCabinet = nextCabinet = roomCabinet = cab;
             return;
         }
@@ -307,7 +309,7 @@ public:
         const bool ampChanged = a != amp;
         amp = nextAmp = a;
         controls = c;
-        activeChannel = math::Clamp(c.channel, 0, 2);
+        activeChannel = c.channel;
         tightState = 0.0;
         recovery = {};
         ampCabinet = nextCabinet = cab;
@@ -335,6 +337,12 @@ public:
     // Legacy sign-only routing, excluding volume.
     void MicRoutingGains(int side, double& outL, double& outR) const noexcept
     {
+        if (side < 0 || side > 1)
+        {
+            outL = 0.0;
+            outR = 0.0;
+            return;
+        }
         const double sign = micLevel[side] < 0.0 ? -1.0 : 1.0;
         const double g = micGain[side] * sign;
         outL = panL[side] * g;
@@ -350,6 +358,8 @@ public:
 
     MicMix MicOutputGains(int side) const noexcept
     {
+        if (side < 0 || side > 1)
+            return {0.0, 0.0, 0.0};
         const double level = micGain[side] * micLevel[side];
         return {panL[side] * level, panR[side] * level, micGain[side]};
     }
@@ -420,6 +430,8 @@ public:
     // Control rate; side 0 is the left microphone.
     void SetMicrophone(int side, const MicPlacement& p) noexcept
     {
+        if (side < 0 || side > 1)
+            return;
         MicPlacement clean = p;
         clean.type = math::Clamp(clean.type, 0, kMicrophoneTypes - 1);
         clean.position = math::IsFinite(clean.position) ? math::Clamp(clean.position, 0.0, 0.15) : 0.0;
@@ -1092,6 +1104,23 @@ private:
         const double knee = u * u * (3.0 - 2.0 * u);
         e.pad += t.smooth * (knee * knee - e.pad);
         return input * (1.0 - recoveryDepth * (1.0 - e.pad));
+    }
+
+    static AmpControls SanitizeControls(const AmpControls& c) noexcept
+    {
+        const auto cleanUnit = [](double v) noexcept {
+            return math::IsFinite(v) ? math::Clamp(v, 0.0, 1.0) : 0.5;
+        };
+        AmpControls out;
+        out.channel = math::Clamp(c.channel, 0, 2);
+        out.gain = cleanUnit(c.gain);
+        out.bass = cleanUnit(c.bass);
+        out.middle = cleanUnit(c.middle);
+        out.treble = cleanUnit(c.treble);
+        out.presence = cleanUnit(c.presence);
+        out.master = cleanUnit(c.master);
+        out.contour = cleanUnit(c.contour);
+        return out;
     }
 
     void ApplyControls() noexcept

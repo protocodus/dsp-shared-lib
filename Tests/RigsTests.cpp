@@ -3121,6 +3121,28 @@ void AdversarialRigsAndTapsSafety()
         rig->SetAmp(rigs::Amp::HotRod, preControls);
         rig->Prepare(48000.0, 48000.0);
         rig->SetRoom(qnan);
+
+        // Out-of-bounds microphone side & NaN/out-of-range AmpControls must not OOB or poison output.
+        rig->SetMicrophone(-1, {});
+        rig->SetMicrophone(2, {});
+        double badL = 1.0, badR = 1.0;
+        rig->MicRoutingGains(-1, badL, badR);
+        CHECK(badL == 0.0 && badR == 0.0);
+        rig->MicRoutingGains(2, badL, badR);
+        CHECK(badL == 0.0 && badR == 0.0);
+        const auto badMix = rig->MicOutputGains(2);
+        CHECK(badMix.left == 0.0 && badMix.right == 0.0 && badMix.fade == 0.0);
+        rigs::AmpControls badControls { -5, qnan, pinf, -pinf, 2.5, qnan, qnan, -1.0 };
+        rig->SnapState(rigs::Amp::HotRod, badControls, rigs::Cabinet::OpenCombo);
+        rig->SetAmp(rigs::Amp::HotRod, badControls);
+        for (int n = 0; n < 32; ++n)
+        {
+            const double vel = rig->ProcessAmp(0.1 * std::sin(2.0 * kPi * 220.0 * n / 48000.0));
+            double l = 0.0, r = 0.0;
+            rig->Process(vel, l, r);
+            CHECK(std::isfinite(vel) && std::isfinite(l) && std::isfinite(r));
+        }
+        rig->SnapState(rigs::Amp::HotRod, preControls, rigs::Cabinet::OpenCombo);
         for (double bad : {qnan, pinf, -pinf, 1.0e20, -1.0e20})
         {
             double vSpk = 0.0;
@@ -3143,8 +3165,34 @@ void AdversarialRigsAndTapsSafety()
         CHECK(peak > 1.0e-4 && peak < 1.0e4);
     }
 
-    // 4. AmpStage: NaN / +-Inf / 1e20f injection + recovery on Process & ProcessDual.
+    // 4. AmpStage: SetSettings({.on=true}) before Prepare(), NaN / +-Inf / 1e20f injection + recovery on Process & ProcessDual.
     {
+        {
+            auto unbuiltStage = std::make_unique<rigs::AmpStage>();
+            rigs::AmpStageSettings preOn {};
+            preOn.on = true;
+            preOn.cabinetOn = true;
+            preOn.doubleMode = true;
+            unbuiltStage->SetSettings(preOn);
+            const float preInL[4] { 0.25f, fNan, -0.5f, fInf };
+            const float preInR[4] { -0.25f, fInf, 0.5f, fNan };
+            float preOutL[4] {}, preOutR[4] {};
+            unbuiltStage->Process(preInL, preOutL, preOutR, 4);
+            CHECK(preOutL[0] == 0.25f && preOutR[0] == 0.25f);
+            CHECK(preOutL[1] == 0.0f && preOutR[1] == 0.0f);
+            CHECK(preOutL[2] == -0.5f && preOutR[2] == -0.5f);
+            CHECK(preOutL[3] == 0.0f && preOutR[3] == 0.0f);
+            unbuiltStage->ProcessDual(preInL, preInR, preOutL, preOutR, 4);
+            CHECK(preOutL[0] == 0.25f && preOutR[0] == 0.25f);
+            CHECK(preOutL[1] == 0.0f && preOutR[1] == 0.0f);
+            rigs::AmpStageConfig preCfg {};
+            preCfg.enableDualMono = true;
+            unbuiltStage->Prepare(48000.0, preCfg);
+            unbuiltStage->ProcessDual(preInL, preInR, preOutL, preOutR, 4);
+            for (int i = 0; i < 4; ++i)
+                CHECK(std::isfinite(preOutL[i]) && std::isfinite(preOutR[i]));
+        }
+
         auto stage = std::make_unique<rigs::AmpStage>();
         rigs::AmpStageConfig cfg {};
         cfg.fastPowerAmp = false;

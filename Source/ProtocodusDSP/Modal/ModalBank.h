@@ -858,9 +858,10 @@ private:
                     forceF4[c] = math::Float4::Splat(static_cast<float>(math::Clamp(fc, -1.0e18, 1.0e18)));
             }
         }
-        const bool hasStrike = (strikeShape != nullptr && strikeForce != 0.0);
-        const math::Double2 strikeD2 = math::Double2::Splat(strikeForce);
-        const math::Float4 strikeF4 = math::Float4::Splat(static_cast<float>(math::Clamp(strikeForce, -1.0e18, 1.0e18)));
+        const double safeStrike = math::IsFinite(strikeForce) ? strikeForce : 0.0;
+        const bool hasStrike = (strikeShape != nullptr && safeStrike != 0.0);
+        const math::Double2 strikeD2 = math::Double2::Splat(safeStrike);
+        const math::Float4 strikeF4 = math::Float4::Splat(static_cast<float>(math::Clamp(safeStrike, -1.0e18, 1.0e18)));
 
         const std::size_t evenGroupEnd = parityPartitioned_ ? (evenEnd_ / Lanes) : 0;
         const std::size_t oddGroupEnd = parityPartitioned_ ? (oddEnd_ / Lanes) : 0;
@@ -932,8 +933,8 @@ private:
                             grp.a2.data() + offset, grp.s1.data() + offset, grp.s2.data() + offset);
                         const auto y = pair.output;
                         const auto next = pair.next;
-                        grp.s1Float[2 * v] = static_cast<float>(next[0]);
-                        grp.s1Float[2 * v + 1] = static_cast<float>(next[1]);
+                        grp.s1Float[2 * v] = static_cast<float>(math::Clamp(next[0], -1.0e30, 1.0e30));
+                        grp.s1Float[2 * v + 1] = static_cast<float>(math::Clamp(next[1], -1.0e30, 1.0e30));
 
                         if (sounding)
                         {
@@ -1143,9 +1144,10 @@ private:
                 }
             }
         }
-        const bool hasStrike = (strikeShape != nullptr && strikeForce != 0.0);
-        const Double4 strikeD { strikeForce, strikeForce, strikeForce, strikeForce };
-        const float strikeFf = static_cast<float>(math::Clamp(strikeForce, -1.0e18, 1.0e18));
+        const double safeStrike = math::IsFinite(strikeForce) ? strikeForce : 0.0;
+        const bool hasStrike = (strikeShape != nullptr && safeStrike != 0.0);
+        const Double4 strikeD { safeStrike, safeStrike, safeStrike, safeStrike };
+        const float strikeFf = static_cast<float>(math::Clamp(safeStrike, -1.0e18, 1.0e18));
         const Float4Vec strikeF { strikeFf, strikeFf, strikeFf, strikeFf };
 
         const std::size_t evenGroupEnd = parityPartitioned_ ? (evenEnd_ / Lanes) : 0;
@@ -1205,13 +1207,16 @@ private:
                         for (std::size_t v = 0; v < kD4; ++v)
                             sumD[v] += __builtin_convertvector(row[v], Double4) * strikeD;
                     }
+                    const Double4 s1Min { -1.0e30, -1.0e30, -1.0e30, -1.0e30 };
+                    const Double4 s1Max { 1.0e30, 1.0e30, 1.0e30, 1.0e30 };
                     for (std::size_t v = 0; v < kD4; ++v)
                     {
                         const Double4 y = sumD[v] + s1[v];
                         const Double4 next = s2[v] - a1[v] * y;
                         s2[v] = -sumD[v] - a2[v] * y;
                         s1[v] = next;
-                        s1f[v] = __builtin_convertvector(next, Float4Vec);
+                        const Double4 clampedNext = next < s1Min ? s1Min : (next > s1Max ? s1Max : next);
+                        s1f[v] = __builtin_convertvector(clampedNext, Float4Vec);
                         if (sounding)
                         {
                             accLeft[v] += toLeft[v] * y;
@@ -1261,6 +1266,8 @@ private:
                         for (std::size_t v = 0; v < kF4; ++v)
                             sumF[v] += row[v] * strikeF;
                     }
+                    const Double4 s1Min { -1.0e30, -1.0e30, -1.0e30, -1.0e30 };
+                    const Double4 s1Max { 1.0e30, 1.0e30, 1.0e30, 1.0e30 };
                     for (std::size_t v = 0; v < kD4; ++v)
                     {
                         const Double4 sum = __builtin_convertvector(sumF[v], Double4);
@@ -1268,7 +1275,8 @@ private:
                         const Double4 next = s2[v] - a1[v] * y;
                         s2[v] = -sum - a2[v] * y;
                         s1[v] = next;
-                        s1f[v] = __builtin_convertvector(next, Float4Vec);
+                        const Double4 clampedNext = next < s1Min ? s1Min : (next > s1Max ? s1Max : next);
+                        s1f[v] = __builtin_convertvector(clampedNext, Float4Vec);
                         if (sounding)
                         {
                             accLeft[v] += toLeft[v] * y;

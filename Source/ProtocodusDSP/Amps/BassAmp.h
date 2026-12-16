@@ -174,6 +174,8 @@ public:
 
     void SetLoad(const speakers::DriverParameters& driver, const speakers::Cabinet& cabinet) noexcept
     {
+        if (!built)
+            return;
         const auto load = speakers::Load(driver, cabinet);
         loadVelocityPerVolt = load.velocityPerVolt;
         speakers::SetLoudspeaker(speakerLoad, loadParts, load);
@@ -188,6 +190,8 @@ public:
         if (m == model)
             return;
         model = m;
+        if (!built)
+            return;
         UpdateSourceResistance();
         speakerLoad.Update();
         UpdateTopologyFilters();
@@ -199,6 +203,8 @@ public:
         if (ch == channel)
             return;
         channel = ch;
+        if (!built)
+            return;
         UpdateChannelParams();
     }
 
@@ -219,7 +225,7 @@ public:
         controls.contour = contour;
         controls.master = master;
         UpdateGainAndMaster();
-        if (eqChanged)
+        if (eqChanged && built)
             UpdateToneFilters();
     }
 
@@ -257,6 +263,12 @@ public:
     // One sample at `rate`: input volts into amp, returns radiating velocity (m/s).
     double Process(double inputVolts, double* speakerVoltage = nullptr) noexcept
     {
+        if (!built)
+        {
+            if (speakerVoltage)
+                *speakerVoltage = 0.0;
+            return 0.0;
+        }
         const double safeIn = math::IsFinite(inputVolts) ? math::Clamp(inputVolts, -kMaxInputVolts, kMaxInputVolts) : 0.0;
         const double clean = inputHpf.Process(safeIn);
         const double emphasized = preEmphasis.Process(clean);

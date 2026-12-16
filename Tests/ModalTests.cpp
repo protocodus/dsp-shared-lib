@@ -1651,6 +1651,14 @@ void ModalBankAndForceMomentNanRecovery()
         CHECK(std::isfinite(oL) && std::isfinite(oR));
         bank->RunModesPrecise(badF, oL, oR);
         CHECK(std::isfinite(oL) && std::isfinite(oR));
+        // Precise path while active with NaN/Inf/1e40 force & strikeForce must stay finite and UB-free.
+        const double extremeF[2] { 1.0e40, -1.0e40 };
+        bank->RunModesPrecise(extremeF, oL, oR, nullptr, strikeShape.data(), 1.0e40);
+        CHECK(std::isfinite(oL) && std::isfinite(oR));
+        bank->RunModesPrecise(badF, oL, oR, nullptr, strikeShape.data(), dNan);
+        CHECK(std::isfinite(oL) && std::isfinite(oR));
+        bank->RunModesPrecise(badF, oL, oR, nullptr, strikeShape.data(), dInf);
+        CHECK(std::isfinite(oL) && std::isfinite(oR));
 
         const double zeroF[2] { 0.0, 0.0 };
         for (int n = 0; n < 24000; ++n)
@@ -2469,15 +2477,54 @@ void FretboardAdmittanceLowMode384kAndAdversarial()
             for (float v : vel)
                 CHECK(std::isfinite(v));
         }
-        // Continuous NaN/Inf arrival recovery.
+        // Continuous NaN/Inf arrival recovery, bad-port VelocityAt, idle skip parity, and overflow recovery.
         reused6.BeginContinuous();
         reused6.Arrive(portBad, fNan, 1.0f);
         reused6.Arrive(portA, 0.6f, fInf);
         reused6.Arrive(portA, 0.6f, 1.0e20f);
         reused6.MoveContinuous();
         CHECK(std::isfinite(reused6.VelocityAt(portA)));
+        CHECK(std::isfinite(reused6.VelocityAt(portBad)));
         for (int m = 0; m < 4; ++m)
             CHECK(std::isfinite(reused6.ModeVelocity(m)));
+
+        // Extreme SetStringPort impedance (1e40) & extreme Arrive without float-cast-overflow UB or NaN.
+        {
+            FretboardAdmittance<4, 6> extreme6;
+            extreme6.Prepare(48000.0, specs);
+            extreme6.SetStringPort(0, portA, 1.0e40);
+            const float push0[6] { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+            float vel0[6] {};
+            extreme6.Move(push0, vel0);
+            for (float v : vel0)
+                CHECK(std::isfinite(v));
+            extreme6.BeginContinuous();
+            extreme6.Arrive({1.0e20f, 1.0e20f, 1.0e20f, 1.0e20f}, 1.0e38f, 1.0f);
+            extreme6.MoveContinuous();
+            CHECK(std::isfinite(extreme6.PeakVelocity()));
+            for (int m = 0; m < 4; ++m)
+                CHECK(std::isfinite(extreme6.ModeVelocity(m)));
+        }
+
+        // Idle BeginContinuous()+MoveContinuous() matches an active zero-impedance arrival bit-for-bit.
+        FretboardAdmittance<4, 6> idlePath, activeZeroPath;
+        idlePath.Prepare(48000.0, specs);
+        activeZeroPath.Prepare(48000.0, specs);
+        idlePath.BeginContinuous();
+        idlePath.Arrive(portA, 0.6f, 0.5f);
+        idlePath.MoveContinuous();
+        activeZeroPath.BeginContinuous();
+        activeZeroPath.Arrive(portA, 0.6f, 0.5f);
+        activeZeroPath.MoveContinuous();
+        for (int n = 0; n < 8; ++n)
+        {
+            idlePath.BeginContinuous();
+            idlePath.MoveContinuous();
+            activeZeroPath.BeginContinuous();
+            activeZeroPath.Arrive(portA, 1.0e-30f, 0.0f);
+            activeZeroPath.MoveContinuous();
+            CHECK(idlePath.VelocityAt(portA) == activeZeroPath.VelocityAt(portA));
+        }
 
         reused6.Reset();
         for (int n = 0; n < 32; ++n)
