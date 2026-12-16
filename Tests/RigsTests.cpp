@@ -3309,6 +3309,72 @@ void AdversarialRigsAndTapsSafety()
         for (int i = 0; i < 16; ++i)
             CHECK(std::isfinite(outL[i]) && std::isfinite(outR[i]));
     }
+    // 6. BassSolidPunch PolyADAA latency sync: AmpRig::LatencySamples(), AmpStage::DelaySamples(),
+    //    ampBlend dry alignment (1x=2, 2x=12, 4x=16), and TubeStudio <-> SolidPunch live switch.
+    {
+        auto rig = std::make_unique<rigs::AmpRig>();
+        rig->Prepare(96000.0, 48000.0);
+        rig->SnapState(rigs::Amp::BassTubeStudio, {}, rigs::Cabinet::Bass115);
+        CHECK(rig->LatencySamples() == 0);
+        rig->SnapState(rigs::Amp::BassSolidPunch, {}, rigs::Cabinet::Bass410);
+        CHECK(rig->LatencySamples() == 2);
+
+        const rigs::AmpStageConfig cfg {1.0, 1.0, true, 0.0, 0.01, 0.015};
+        for (const auto& [os, expectedDelay] : std::array<std::pair<int, int>, 3> {{{1, 2}, {2, 12}, {4, 16}}})
+        {
+            auto stage = std::make_unique<rigs::AmpStage>();
+            stage->Prepare(48000.0, cfg);
+            rigs::AmpStageSettings s;
+            s.on = true;
+            s.cabinetOn = false;
+            s.amp = rigs::Amp::BassSolidPunch;
+            s.oversampling = os;
+            s.ampBlend = 0.0;
+            stage->SetSettings(s);
+            stage->Reset();
+            CHECK(stage->DelaySamples() == expectedDelay);
+
+            constexpr int kLen = 256;
+            std::vector<float> in(kLen), outL(kLen), outR(kLen);
+            for (int i = 0; i < kLen; ++i)
+                in[static_cast<std::size_t>(i)] = static_cast<float>(0.3 * std::sin(2.0 * kPi * 196.0 * i / 48000.0));
+            stage->Process(in.data(), outL.data(), outR.data(), kLen);
+            for (int i = 0; i < kLen; ++i)
+            {
+                const float want = (i >= expectedDelay) ? in[static_cast<std::size_t>(i - expectedDelay)] : 0.0f;
+                CHECK(outL[static_cast<std::size_t>(i)] == want && outR[static_cast<std::size_t>(i)] == want);
+            }
+
+            // Straight-line ampBlend = 0.5 parity at 1x and 2x (exact integer host latency).
+            if (os <= 2)
+            {
+                auto runBlend = [&](double blend) {
+                    s.ampBlend = blend;
+                    s.cabinetOn = true;
+                    s.room = 0.0;
+                    stage->SetSettings(s);
+                    stage->Reset();
+                    constexpr int kN = 4800;
+                    std::vector<float> bIn(kN), bL(kN), bR(kN);
+                    for (int i = 0; i < kN; ++i)
+                        bIn[static_cast<std::size_t>(i)] = static_cast<float>(0.25 * std::sin(2.0 * kPi * 110.0 * i / 48000.0));
+                    stage->Process(bIn.data(), bL.data(), bR.data(), kN);
+                    return bL;
+                };
+                const auto lo = runBlend(0.0);
+                const auto hi = runBlend(1.0);
+                const auto mid = runBlend(0.5);
+                double peak = 0.0, worst = 0.0;
+                for (int i = 2400; i < 4800; ++i)
+                {
+                    const auto k = static_cast<std::size_t>(i);
+                    peak = std::max({peak, std::fabs(static_cast<double>(lo[k])), std::fabs(static_cast<double>(hi[k]))});
+                    worst = std::max(worst, std::fabs(static_cast<double>(mid[k]) - 0.5 * (lo[k] + hi[k])));
+                }
+                CHECK(peak > 0.0 && worst < 1.0e-5 * peak);
+            }
+        }
+    }
     std::printf("Adversarial Rigs, RoomSend, and InstrumentTaps safety checks passed\n");
 }
 

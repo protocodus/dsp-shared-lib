@@ -159,7 +159,7 @@ Reference guide for choosing, placing, and integrating the 174 headers across 24
 | British 50 W master-volume tube guitar preamp (2x `TubeCircuit`, cathode follower, FMV TMB) | `Amps/BritishPreamp.h` | `BritishPreamp` (`Channel::{Normal, Drive, MoreDrive}`) |
 | California 100 W high-gain tube guitar preamp (2x `TubeCircuit`, 39k cold clipper, CF, FMV TMB) | `Amps/CaliforniaPreamp.h` | `CaliforniaPreamp` (`Channel::{Normal, Drive, MoreDrive}`) |
 | Class-AB push-pull power stage with sagging rectifier supply, phase inverter, OT, and loudspeaker coupling | `Amps/PowerAmp.h` | `PushPullDesign`, `PushPullAmp`, `HotRodDeluxe()`, `British50()`, `California100()`, `BassTubeStudioDesign()`, `BassRockStackDesign()` |
-| Complete electric bass amplifier heads with Clean/Overdrive/Distortion, passive James EQ, Contour, and ADAA1 SolidPunch | `Amps/BassAmp.h` | `BassModel` (`TubeStudio` 6SL7 + 2x 6L6GC, `RockStack` 12AX7/12AU7 + 6x 6550, `SolidPunch`), `BassChannel`, `BassAmplifier` |
+| Complete electric bass amplifier heads with Clean/Overdrive/Distortion, passive James EQ, Contour, `ProcessBlock` (`ProcessCascade`), and PolyADAA SolidPunch | `Amps/BassAmp.h` | `BassModel` (`TubeStudio` 6SL7 + 2x 6L6GC, `RockStack` 12AX7/12AU7 + 6x 6550, `SolidPunch`), `BassChannel`, `BassAmplifier` |
 
 ### Pickups, Speakers, Microphones & Rigs (`pickups`, `speakers`, `microphones`, `rigs`)
 

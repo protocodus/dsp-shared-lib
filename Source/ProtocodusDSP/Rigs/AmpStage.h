@@ -519,7 +519,12 @@ public:
     }
     int DelaySamples() const noexcept
     {
-        return current.on ? OversamplingDelaySamples(EffectivePreampFactor(current.amp)) : 0;
+        if (!current.on)
+            return 0;
+        const int ampFactor = EffectivePreampFactor(current.amp);
+        const int osDelay = OversamplingDelaySamples(ampFactor);
+        const int ampInternal = config.buildBassAmps ? AmpRig::AmpLatencySamples(current.amp) : 0;
+        return osDelay + (ampInternal + ampFactor / 2) / ampFactor;
     }
 
     AmpRig& Rig() noexcept { return rig; }

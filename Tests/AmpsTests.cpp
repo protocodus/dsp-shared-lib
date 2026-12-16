@@ -13,6 +13,8 @@
 #include "ProtocodusDSP/Amps/HotRodPreamp.h"
 #include "ProtocodusDSP/Amps/PowerAmp.h"
 #include "ProtocodusDSP/Amps/TubeCircuit.h"
+#include "ProtocodusDSP/Spectral/Fft.h"
+#include "ProtocodusDSP/Waveshapers/AdaaShaper.h"
 
 #include <chrono>
 #include <cmath>
@@ -1285,6 +1287,207 @@ void AdversarialAmpsRecoveryAndLifecycle()
     std::printf("Adversarial amps NaN/Inf/1e20 recovery and lifecycle checks passed\n");
 }
 
+void SolidPunchPolyAdaaAndProcessBlockParity()
+{
+    static_assert(alignof(amps::BassAmplifier) <= 8, "Rack heap alignment");
+    tubes::TriodeModel preampTube, inverterTube, t6sl7, t12au7;
+    preampTube.Prepare(tubes::k12AX7EHX);
+    inverterTube.Prepare(tubes::k12AX7);
+    t6sl7.Prepare(tubes::k6SL7);
+    t12au7.Prepare(tubes::k12AU7);
+    tubes::PentodeModel p6l6, p6550;
+    p6l6.Prepare(tubes::k6L6GC);
+    p6550.Prepare(tubes::InParallel(tubes::k6550, 3));
+
+    // 1. LatencySamples() per model + O(1) Reset() bit-exact equivalence.
+    auto amp = std::make_unique<amps::BassAmplifier>();
+    auto fresh = std::make_unique<amps::BassAmplifier>();
+    amp->Build(preampTube, inverterTube, p6l6, p6550, speakers::kBass10StudioDriver, {2, 2, 0.042, 44.0, 3.5},
+               &t6sl7, &t12au7);
+    fresh->Build(preampTube, inverterTube, p6l6, p6550, speakers::kBass10StudioDriver, {2, 2, 0.042, 44.0, 3.5},
+                 &t6sl7, &t12au7);
+    amp->Prepare(96000.0);
+    fresh->Prepare(96000.0);
+
+    amp->SetModel(amps::BassModel::TubeStudio);
+    CHECK(amp->LatencySamples() == 0);
+    amp->SetModel(amps::BassModel::RockStack);
+    CHECK(amp->LatencySamples() == 0);
+    amp->SetModel(amps::BassModel::SolidPunch);
+    fresh->SetModel(amps::BassModel::SolidPunch);
+    CHECK(amp->LatencySamples() == 2);
+
+    amp->SetChannel(amps::BassChannel::Distortion);
+    fresh->SetChannel(amps::BassChannel::Distortion);
+    amp->SetControls({0.9, 0.6, 0.4, 0.7, 0.5, 0.8});
+    fresh->SetControls({0.9, 0.6, 0.4, 0.7, 0.5, 0.8});
+    for (int i = 0; i < 1024; ++i)
+        (void)amp->Process(0.6 * std::sin(2.0 * kPi * 110.0 * i / 96000.0));
+    amp->Reset();
+    for (int i = 0; i < 256; ++i)
+    {
+        const double x = 0.4 * std::sin(2.0 * kPi * 220.0 * i / 96000.0);
+        double vA = 0.0, vF = 0.0;
+        const double yA = amp->Process(x, &vA);
+        const double yF = fresh->Process(x, &vF);
+        CHECK(yA == yF && vA == vF);
+    }
+
+    // 2. SolidPunch audio-band aliasing reduction: PolyADAA vs legacy (Adaa1 + raw vAmp) at 96 kHz (2x host).
+    {
+        constexpr std::size_t kM = 4096;
+        constexpr std::size_t kSettle = 48000;
+        constexpr int kBin = 298; // 298 * 96000 / 4096 = 6984.375 Hz
+        constexpr double fs = 96000.0;
+        const double w = 2.0 * kPi * static_cast<double>(kBin) / static_cast<double>(kM);
+
+        auto solid = std::make_unique<amps::BassAmplifier>();
+        solid->Build(preampTube, inverterTube, p6l6, p6550, speakers::kBass10StudioDriver, {2, 2, 0.042, 44.0, 3.5},
+                     &t6sl7, &t12au7);
+        solid->Prepare(fs);
+        solid->SetModel(amps::BassModel::SolidPunch);
+        solid->SetChannel(amps::BassChannel::Distortion);
+        solid->SetControls({0.6, 0.5, 0.5, 0.5, 0.5, 0.7});
+
+        // Reconstruct legacy SolidPunch waveshaper path (Adaa1Algebraic x2 + raw vAmp) on comparable drive.
+        waveshapers::Adaa1Algebraic<double> legacyJfet {}, legacyPower {};
+        legacyJfet.Reset();
+        legacyPower.Reset();
+        const double taper = 0.6 * (0.28 + 0.72 * 0.6 * 0.6);
+        const double driveScale = 2.3 + 33.0 * taper;
+        const double masterDrive = (0.35 + 2.6 * 0.7 * 0.7) * 0.96;
+
+        std::vector<double> sigPoly(kM), sigLegacy(kM);
+        for (std::size_t i = 0; i < kSettle + kM; ++i)
+        {
+            const double xIn = 0.35 * std::sin(w * static_cast<double>(i));
+            double vTerm = 0.0;
+            (void)solid->Process(xIn, &vTerm);
+
+            const double x = xIn * driveScale;
+            const double asym = x + 0.28 * x * x / (1.0 + std::fabs(x));
+            const double s1 = legacyJfet.Process(asym);
+            const double s2 = legacyPower.Process(s1 * 2.1);
+            const double pwrDrive = s2 * 0.88 * masterDrive * 0.25;
+            const double asymPwr = pwrDrive + 0.04 * pwrDrive * pwrDrive / (1.0 + std::fabs(pwrDrive));
+            const double vLeg = 14.0 * asymPwr / std::sqrt(1.0 + asymPwr * asymPwr);
+            if (i >= kSettle)
+            {
+                sigPoly[i - kSettle] = vTerm;
+                sigLegacy[i - kSettle] = vLeg;
+            }
+        }
+
+        auto measureAudioAliasDb = [&](const std::vector<double>& sig) -> double {
+            spectral::RealFft<double, kM> fft;
+            std::vector<double> timeBuf(kM, 0.0), re(kM, 0.0), im(kM, 0.0);
+            for (std::size_t i = 0; i < kM; ++i)
+            {
+                const double win = 0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(i) / static_cast<double>(kM)));
+                timeBuf[i] = sig[i] * win;
+            }
+            fft.Forward(timeBuf.data(), re.data(), im.data());
+            double fundP = 0.0, aliasP = 0.0;
+            for (std::size_t b = 1; b < kM / 2; ++b)
+            {
+                const double f = static_cast<double>(b) * fs / static_cast<double>(kM);
+                if (f < 20.0 || f > 20000.0)
+                    continue;
+                const double p = re[b] * re[b] + im[b] * im[b];
+                if (std::abs(static_cast<int>(b) - kBin) <= 3)
+                {
+                    fundP += p;
+                    continue;
+                }
+                bool isHarm = false;
+                for (int h = 2; h * kBin < static_cast<int>(kM / 2); ++h)
+                {
+                    if (std::abs(static_cast<int>(b) - h * kBin) <= 3)
+                    {
+                        isHarm = true;
+                        break;
+                    }
+                }
+                if (!isHarm)
+                    aliasP += p;
+            }
+            return 10.0 * std::log10((aliasP + 1.0e-30) / (fundP + 1.0e-30));
+        };
+
+        const double polyAliasDb = measureAudioAliasDb(sigPoly);
+        const double legacyAliasDb = measureAudioAliasDb(sigLegacy);
+        std::printf("SolidPunch @ 6.98 kHz/96 kHz audio-band (<=20k) alias-to-fund: PolyADAA=%.1f dB vs legacy(Adaa1+raw)=%.1f dB\n",
+                    polyAliasDb, legacyAliasDb);
+        CHECK(polyAliasDb < legacyAliasDb - 6.0);
+        CHECK(polyAliasDb < -40.0);
+    }
+
+    // 3. ProcessBlock vs Process parity across all 3 models (variable block sizes, in-place, NaN recovery).
+    for (auto model : {amps::BassModel::TubeStudio, amps::BassModel::RockStack, amps::BassModel::SolidPunch})
+    {
+        auto single = std::make_unique<amps::BassAmplifier>();
+        auto block = std::make_unique<amps::BassAmplifier>();
+        auto inplace = std::make_unique<amps::BassAmplifier>();
+        for (auto* a : {single.get(), block.get(), inplace.get()})
+        {
+            a->Build(preampTube, inverterTube, p6l6, p6550, speakers::kBass15Driver, {1, 1, 0.14},
+                     &t6sl7, &t12au7);
+            a->Prepare(96000.0);
+            a->SetModel(model);
+            a->SetChannel(amps::BassChannel::Overdrive);
+            a->SetControls({0.75, 0.65, 0.35, 0.7, 0.8, 0.6});
+        }
+
+        constexpr int kTotal = 600;
+        std::vector<double> in(kTotal), velSingle(kTotal), spkSingle(kTotal);
+        std::vector<double> velBlock(kTotal), spkBlock(kTotal), bufInplace(kTotal);
+        for (int i = 0; i < kTotal; ++i)
+            in[static_cast<std::size_t>(i)] = 0.35 * std::sin(2.0 * kPi * 123.4 * i / 96000.0)
+                                            + 0.12 * std::cos(2.0 * kPi * 987.6 * i / 96000.0);
+        bufInplace = in;
+
+        for (int i = 0; i < kTotal; ++i)
+            velSingle[static_cast<std::size_t>(i)] =
+                single->Process(in[static_cast<std::size_t>(i)], &spkSingle[static_cast<std::size_t>(i)]);
+
+        const int chunks[] = { 1, 7, 64, 512, 16 };
+        int pos = 0;
+        int chunkIdx = 0;
+        while (pos < kTotal)
+        {
+            const int n = std::min(chunks[chunkIdx++ % 5], kTotal - pos);
+            block->ProcessBlock(in.data() + pos, velBlock.data() + pos, n, spkBlock.data() + pos);
+            inplace->ProcessBlock(bufInplace.data() + pos, bufInplace.data() + pos, n, nullptr);
+            pos += n;
+        }
+
+        double maxVelErr = 0.0, maxSpkErr = 0.0, maxInplaceErr = 0.0;
+        for (int i = 0; i < kTotal; ++i)
+        {
+            const auto k = static_cast<std::size_t>(i);
+            maxVelErr = std::fmax(maxVelErr, std::fabs(velBlock[k] - velSingle[k]));
+            maxSpkErr = std::fmax(maxSpkErr, std::fabs(spkBlock[k] - spkSingle[k]));
+            maxInplaceErr = std::fmax(maxInplaceErr, std::fabs(bufInplace[k] - velSingle[k]));
+        }
+        CHECK(maxVelErr < 1.0e-12);
+        CHECK(maxSpkErr < 1.0e-12);
+        CHECK(maxInplaceErr < 1.0e-12);
+
+        // NaN / Inf / 1e20 recovery in ProcessBlock
+        std::vector<double> bad(128, 0.0), outV(128, 0.0), outS(128, 0.0);
+        bad[0] = std::numeric_limits<double>::quiet_NaN();
+        bad[1] = std::numeric_limits<double>::infinity();
+        bad[2] = -std::numeric_limits<double>::infinity();
+        bad[3] = 1.0e20;
+        for (int i = 16; i < 128; ++i)
+            bad[static_cast<std::size_t>(i)] = 0.2 * std::sin(2.0 * kPi * 110.0 * i / 96000.0);
+        block->ProcessBlock(bad.data(), outV.data(), 128, outS.data());
+        for (int i = 0; i < 128; ++i)
+            CHECK(std::isfinite(outV[static_cast<std::size_t>(i)]) && std::isfinite(outS[static_cast<std::size_t>(i)]));
+    }
+    std::printf("SolidPunch PolyADAA aliasing & BassAmplifier ProcessBlock parity verified\n");
+}
+
 } // namespace
 
 int main()
@@ -1306,6 +1509,7 @@ int main()
     HotRodPreampResetRestoresSettledIdle();
     BritishAndCaliforniaAmpsWork();
     BassAmpEqSlewIsClickFree();
+    SolidPunchPolyAdaaAndProcessBlockParity();
     PowerAmpFastImplicitAndModeSwitch();
     AdversarialAmpsRecoveryAndLifecycle();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Amps");

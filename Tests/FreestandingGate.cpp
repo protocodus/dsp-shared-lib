@@ -813,14 +813,18 @@ double ProbeAmpsTubesRigs(double sampleRate, double x, float fx,
     if (bassAmp != nullptr)
     {
         bassAmp->Prepare(sampleRate);
-        acc += bassAmp->Process(x);
+        bassAmp->SetModel(amps::BassModel::SolidPunch);
+        double blkIn[4] { x, -x, 0.5 * x, -0.5 * x };
+        double blkV[4] {}, blkS[4] {};
+        bassAmp->ProcessBlock(blkIn, blkV, 4, blkS);
+        acc += bassAmp->Process(x) + blkV[3] + blkS[3] + static_cast<double>(bassAmp->LatencySamples());
     }
     if (rig != nullptr)
     {
         rig->Prepare(sampleRate * 2.0, sampleRate);
         double l = 0.0, r = 0.0;
         rig->Process(x, l, r);
-        acc += l + r;
+        acc += l + r + static_cast<double>(rig->LatencySamples());
     }
     if (stage != nullptr)
     {
