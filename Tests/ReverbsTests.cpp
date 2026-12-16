@@ -3618,6 +3618,44 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
             hiEnergy += f0 * f0 + f1 * f1;
         }
         CHECK(hiEnergy > 1.0e-3 && hiEnergy < 50.0);
+
+        // 6. HouseholderRoom default bit-exact FNV-1a hashes & late stereo decorrelation (guards arm64 & x86_64 FMA).
+        auto hhRun = [](double sr, bool lattice, bool scatter, double& tailDiff) -> std::uint64_t {
+            auto r = std::make_unique<reverbs::HouseholderRoom>();
+            r->SetUseComplementaryDiffuser(lattice);
+            r->SetUseParaunitaryScatter(scatter);
+            r->Prepare(sr);
+            std::uint64_t h = 14695981039346656037ULL;
+            tailDiff = 0.0;
+            for (int i = 0; i < 48000; ++i)
+            {
+                double l = 0.0, rr = 0.0;
+                const double x = (i == 0) ? 0.8 : ((i < 64) ? (0.003 * static_cast<double>(i) - 0.1) : 0.0);
+                r->Process(x, l, rr);
+                if (i >= 20000)
+                    tailDiff = std::max(tailDiff, std::abs(l - rr));
+                h = (h ^ math::BitsOf(l)) * 1099511628211ULL;
+                h = (h ^ math::BitsOf(rr)) * 1099511628211ULL;
+            }
+            return h;
+        };
+        double hhDiff44 = 0.0, hhDiff48 = 0.0, hhDiff96 = 0.0, hhDiff192 = 0.0;
+        const std::uint64_t h44 = hhRun(44100.0, false, false, hhDiff44);
+        const std::uint64_t h48 = hhRun(48000.0, false, false, hhDiff48);
+        const std::uint64_t h96 = hhRun(96000.0, false, false, hhDiff96);
+        const std::uint64_t h192 = hhRun(192000.0, false, false, hhDiff192);
+        CHECK(hhDiff44 > 5.0e-4 && hhDiff48 > 5.0e-4 && hhDiff96 > 5.0e-4 && hhDiff192 > 5.0e-4);
+#if defined(__clang__) && (defined(__aarch64__) || (defined(__x86_64__) && defined(__FMA__)))
+        CHECK(h44 == 0x6d6c204582a2b72cULL);
+        CHECK(h48 == 0x13cd774d3ce603b2ULL);
+        CHECK(h96 == 0x020319b2c349b34aULL);
+        CHECK(h192 == 0x32901f813d444546ULL);
+#endif
+        double dt = 0.0, ds = 0.0, db = 0.0;
+        (void)hhRun(48000.0, true, false, dt);
+        (void)hhRun(48000.0, false, true, ds);
+        (void)hhRun(48000.0, true, true, db);
+        CHECK(dt > 5.0e-4 && ds > 5.0e-4 && db > 5.0e-4);
     }
 }
 

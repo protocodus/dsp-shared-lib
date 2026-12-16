@@ -155,20 +155,36 @@ public:
             input = 0.0;
         else
             input = math::Clamp(input, -1.0e18, 1.0e18);
+        const bool useLattice = useComplementaryDiffuser_ && complementaryDiffuserPrepared_;
+        const bool useScatter = useParaunitaryScatter_ && paraunitaryScatterPrepared_;
         if (!(math::Abs(input) >= 1.0e-20))
         {
             if (silentWrites >= capacity) { left = right = 0.0; return; }
-            ProcessSample<true>(0.0, left, right);
+            DispatchProcessSample<true>(0.0, left, right, useLattice, useScatter);
         }
         else
         {
             silentWrites = 0;
-            ProcessSample<false>(input, left, right);
+            DispatchProcessSample<false>(input, left, right, useLattice, useScatter);
         }
     }
 
 private:
     template <bool Decaying>
+    void DispatchProcessSample(double input, double& left, double& right,
+                               bool useLattice, bool useScatter) noexcept
+    {
+        if (!useLattice && !useScatter)
+            ProcessSample<Decaying, false, false>(input, left, right);
+        else if (useLattice && !useScatter)
+            ProcessSample<Decaying, true, false>(input, left, right);
+        else if (!useLattice && useScatter)
+            ProcessSample<Decaying, false, true>(input, left, right);
+        else
+            ProcessSample<Decaying, true, true>(input, left, right);
+    }
+
+    template <bool Decaying, bool UseLattice, bool UseScatter>
     void ProcessSample(double input, double& left, double& right) noexcept
     {
         early[static_cast<std::size_t>(earlyPosition)] = static_cast<float>(input);
@@ -187,12 +203,10 @@ private:
             earlyLeft += earlyGainsLeft[tap] * earlyAt(earlyTapsLeft[tap]);
             earlyRight += earlyGainsRight[tap] * earlyAt(earlyTapsRight[tap]);
         }
-        const bool useLattice = useComplementaryDiffuser_ && complementaryDiffuserPrepared_;
-        const bool useScatter = useParaunitaryScatter_ && paraunitaryScatterPrepared_;
         double delayed = earlyAt(predelay);
         earlyPosition = (earlyPosition + 1) & (earlyCapacity - 1);
         float diffA = 0.0f, diffB = 0.0f;
-        if (useLattice)
+        if constexpr (UseLattice)
         {
             inputLattice_.ProcessMono(static_cast<float>(delayed), diffA, diffB, latticeStorage_.data());
             if constexpr (Decaying)
@@ -254,25 +268,26 @@ private:
             state.Store(&filterStates[index]);
             (math::Double2::Load(&gains[index]) * state).Store(&outputs[index]);
         }
-        std::array<double, lineCount> lineInput {};
-        if (useLattice)
+
+        std::array<double, lineCount> lineIn {};
+        if constexpr (UseLattice)
         {
             constexpr float kA = 1.15f;
             constexpr float kB = 0.82310388f; // sqrt(2 - 1.15^2) -> unit per-line power without stage-K cancellation
             for (std::size_t index = 0; index < lineCount; ++index)
             {
                 const float sgnB = (index & 1u) ? -kB : kB;
-                lineInput[index] = 0.35 * static_cast<double>(kA * diffA + sgnB * diffB);
+                lineIn[index] = 0.35 * static_cast<double>(kA * diffA + sgnB * diffB);
             }
         }
         else
         {
             const double inputShare = 0.35 * delayed;
-            lineInput.fill(inputShare);
+            lineIn.fill(inputShare);
         }
 
         const auto writePos = static_cast<std::size_t>(pos);
-        if (useScatter)
+        if constexpr (UseScatter)
         {
             float scatterWork[lineCount] {};
             for (std::size_t index = 0; index < lineCount; ++index)
@@ -282,7 +297,7 @@ private:
                 hasDiffuserState |= !paraunitaryScatter_.IsSilent();
             for (std::size_t index = 0; index < lineCount; ++index)
             {
-                const double val = static_cast<double>(scatterWork[index]) + lineInput[index];
+                const double val = static_cast<double>(scatterWork[index]) + lineIn[index];
                 const float stored = static_cast<float>(math::IsFinite(val) ? math::Clamp(val, -1.0e18, 1.0e18) : 0.0);
                 lines[index][writePos] = Decaying ? math::FlushTiny(stored, 1.0e-20f) : stored;
             }
@@ -301,7 +316,7 @@ private:
 #endif
             for (std::size_t index = 0; index < lineCount; ++index)
             {
-                const double val = (outputs[index] - householder) + lineInput[index];
+                const double val = (outputs[index] - householder) + lineIn[index];
                 const float stored = static_cast<float>(math::IsFinite(val) ? math::Clamp(val, -1.0e18, 1.0e18) : 0.0);
                 lines[index][writePos] = Decaying ? math::FlushTiny(stored, 1.0e-20f) : stored;
             }
@@ -310,7 +325,7 @@ private:
         {
             // A full ring of zero writes drains every feedback line, diffuser
             // and early tap. No hidden tail can wake a sleeping network.
-            const bool diffuserQuiet = useLattice
+            const bool diffuserQuiet = UseLattice
                 ? (diffA == 0.0f && diffB == 0.0f)
                 : (delayed == 0.0);
             const bool quiet = !hasDiffuserState && diffuserQuiet
