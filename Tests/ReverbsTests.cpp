@@ -3552,6 +3552,73 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         }
         CHECK(room->IsResting());
     }
+
+    // 5. MultirateCaptureRoom & LongCaptureRoom default paths match pre-Wave-3 arm64 bit-exact FNV-1a hashes,
+    //    ParaunitaryScatter sanitizes +-Inf/NaN, and high-rate DiffuseField (384 kHz) handles scatter cleanly.
+    {
+        auto hashMulti = [](double sr) -> std::uint64_t {
+            auto r = std::make_unique<reverbs::MultirateCaptureRoom>();
+            r->Prepare(sr, true, true);
+            std::uint64_t h = 14695981039346656037ULL;
+            for (int i = 0; i < 8192; ++i)
+            {
+                float l = 0.0f, rr = 0.0f;
+                const float x = (i == 0) ? 0.8f : ((i < 64) ? (0.003f * static_cast<float>(i) - 0.1f) : 0.0f);
+                r->Process(x, l, rr);
+                h = (h ^ static_cast<std::uint64_t>(math::BitsOf(l))) * 1099511628211ULL;
+                h = (h ^ static_cast<std::uint64_t>(math::BitsOf(rr))) * 1099511628211ULL;
+            }
+            return h;
+        };
+        auto l48 = std::make_unique<reverbs::LongCaptureRoom>();
+        l48->Prepare(48000.0);
+        std::uint64_t hl = 14695981039346656037ULL;
+        for (int i = 0; i < 8192; ++i)
+        {
+            double l = 0.0, rr = 0.0;
+            const double x = (i == 0) ? 0.8 : ((i < 64) ? (0.003 * static_cast<double>(i) - 0.1) : 0.0);
+            l48->Process(x, l, rr);
+            hl = (hl ^ static_cast<std::uint64_t>(math::BitsOf(static_cast<float>(l)))) * 1099511628211ULL;
+            hl = (hl ^ static_cast<std::uint64_t>(math::BitsOf(static_cast<float>(rr)))) * 1099511628211ULL;
+        }
+#if defined(__aarch64__) && defined(__clang__)
+        CHECK(hashMulti(44100.0) == 0x27889d6097ab39c3ULL);
+        CHECK(hashMulti(48000.0) == 0x513d56d3884bc239ULL);
+        CHECK(hashMulti(96000.0) == 0xc84f841c86324fbfULL);
+        CHECK(hashMulti(192000.0) == 0xf08837a50edaa6c5ULL);
+        CHECK(hl == 0xfd3caf34380c7bfaULL);
+#endif
+        CHECK(hashMulti(48000.0) != 0ULL && hl != 0ULL);
+
+        // ParaunitaryScatter +-Inf / NaN direct sanitization
+        reverbs::ParaunitaryScatter<8, 3> scatter;
+        std::array<float, 4096> mem {};
+        CHECK(scatter.PrepareColorless(mem.data(), mem.size(), 48000.0, 3));
+        const float badIn[8] {
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::quiet_NaN(),
+            0.5f, 0.0f, -0.5f, 0.0f, 0.0f
+        };
+        float badOut[8] {};
+        scatter.Process(badIn, badOut);
+        for (float v : badOut)
+            CHECK(std::isfinite(v));
+
+        // High-rate DiffuseField (384 kHz) with opt-in scatter remains coupled & bounded.
+        auto hiField = std::make_unique<reverbs::DiffuseField>();
+        hiField->SetUseParaunitaryScatter(true);
+        hiField->Prepare(reverbs::kLivingRoom, 384000.0);
+        double hiEnergy = 0.0;
+        for (int i = 0; i < 8192; ++i)
+        {
+            double f0 = 0.0, f1 = 0.0;
+            hiField->Process(i == 0 ? 1.0 : 0.0, f0, f1);
+            CHECK(std::isfinite(f0) && std::isfinite(f1));
+            hiEnergy += f0 * f0 + f1 * f1;
+        }
+        CHECK(hiEnergy > 1.0e-3 && hiEnergy < 50.0);
+    }
 }
 
 int main()

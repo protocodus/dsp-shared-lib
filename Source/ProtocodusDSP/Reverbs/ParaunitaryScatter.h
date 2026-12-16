@@ -254,7 +254,7 @@ public:
         float maxAbsIn = 0.0f;
         for (std::size_t c = 0; c < Channels; ++c)
         {
-            const float x = math::FlushTiny(in[c], 1.0e-24f);
+            const float x = math::IsFinite(in[c]) ? math::FlushTiny(in[c], 1.0e-24f) : 0.0f;
             work[c] = x;
             const float ax = math::Abs(x);
             if (ax > maxAbsIn)

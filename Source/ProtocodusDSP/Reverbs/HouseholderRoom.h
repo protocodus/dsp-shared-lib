@@ -50,13 +50,16 @@ class HouseholderRoom
     std::array<int, diffuserCount> diffuserLengths {};
     int diffuserPosition { 0 };
     bool useParaunitaryScatter_ { false };
+    bool paraunitaryScatterPrepared_ { false };
     bool useComplementaryDiffuser_ { false };
+    bool complementaryDiffuserPrepared_ { false };
     ParaunitaryScatter<lineCount, 3> paraunitaryScatter_ {};
     std::array<float, 4096> scatterStorage_ {};
     filters::ComplementaryLattice<8> inputLattice_ {};
     std::array<float, 6144> latticeStorage_ {};
 
 public:
+    // Opt-in paraunitary feedback scatter (adds internal delay; compensate line decay gains for exact T30 if enabled).
     void SetUseParaunitaryScatter(bool enabled) noexcept { useParaunitaryScatter_ = enabled; }
     bool UseParaunitaryScatter() const noexcept { return useParaunitaryScatter_; }
     void SetUseComplementaryDiffuser(bool enabled) noexcept { useComplementaryDiffuser_ = enabled; }
@@ -111,8 +114,16 @@ public:
         earlyReach = predelay;
         for (std::size_t tap = 0; tap < earlyTapsLeft.size(); ++tap)
             earlyReach = std::max({earlyReach, earlyTapsLeft[tap], earlyTapsRight[tap]});
-        paraunitaryScatter_.PrepareColorless(scatterStorage_.data(), scatterStorage_.size(), sampleRate, 3);
-        inputLattice_.SetGeometric(12.735e-3 * sampleRate, 0.5, 8);
+        paraunitaryScatterPrepared_ = paraunitaryScatter_.PrepareColorless(
+            scatterStorage_.data(), scatterStorage_.size(), sampleRate, 3);
+        int latticeDelays[8] {};
+        const int latticeStages = filters::ComplementaryLattice<8>::GeometricDelays(
+            12.735e-3 * sampleRate, 0.5, 8, latticeDelays);
+        const std::size_t latticeReq = filters::ComplementaryLattice<8>::RequiredSamples(
+            latticeDelays, latticeStages);
+        complementaryDiffuserPrepared_ = latticeReq <= latticeStorage_.size();
+        inputLattice_.SetGeometric(complementaryDiffuserPrepared_ ? 12.735e-3 * sampleRate : 1.0,
+                                   0.5, complementaryDiffuserPrepared_ ? 8 : 0);
         // Every readable history slot is cleared for the new tap lengths.
         Reset();
     }
@@ -176,14 +187,16 @@ private:
             earlyLeft += earlyGainsLeft[tap] * earlyAt(earlyTapsLeft[tap]);
             earlyRight += earlyGainsRight[tap] * earlyAt(earlyTapsRight[tap]);
         }
+        const bool useLattice = useComplementaryDiffuser_ && complementaryDiffuserPrepared_;
+        const bool useScatter = useParaunitaryScatter_ && paraunitaryScatterPrepared_;
         double delayed = earlyAt(predelay);
         earlyPosition = (earlyPosition + 1) & (earlyCapacity - 1);
         float diffA = 0.0f, diffB = 0.0f;
-        if (useComplementaryDiffuser_)
+        if (useLattice)
         {
             inputLattice_.ProcessMono(static_cast<float>(delayed), diffA, diffB, latticeStorage_.data());
             if constexpr (Decaying)
-                hasDiffuserState |= !inputLattice_.IsSilent();
+                hasDiffuserState |= (diffA != 0.0f || diffB != 0.0f || !inputLattice_.IsSilent());
         }
         else
         {
@@ -242,7 +255,7 @@ private:
             (math::Double2::Load(&gains[index]) * state).Store(&outputs[index]);
         }
         std::array<double, lineCount> lineInput {};
-        if (useComplementaryDiffuser_)
+        if (useLattice)
         {
             constexpr float kA = 1.15f;
             constexpr float kB = 0.82310388f; // sqrt(2 - 1.15^2) -> unit per-line power without stage-K cancellation
@@ -259,7 +272,7 @@ private:
         }
 
         const auto writePos = static_cast<std::size_t>(pos);
-        if (useParaunitaryScatter_)
+        if (useScatter)
         {
             float scatterWork[lineCount] {};
             for (std::size_t index = 0; index < lineCount; ++index)
@@ -297,10 +310,10 @@ private:
         {
             // A full ring of zero writes drains every feedback line, diffuser
             // and early tap. No hidden tail can wake a sleeping network.
-            const double residualIn = useComplementaryDiffuser_
-                ? (static_cast<double>(diffA) + static_cast<double>(diffB))
-                : delayed;
-            const bool quiet = !hasDiffuserState && residualIn == 0.0
+            const bool diffuserQuiet = useLattice
+                ? (diffA == 0.0f && diffB == 0.0f)
+                : (delayed == 0.0);
+            const bool quiet = !hasDiffuserState && diffuserQuiet
                 && std::all_of(outputs.begin(), outputs.end(), [](double sample) { return sample == 0.0; });
             silentWrites = quiet ? silentWrites + 1 : 0;
         }

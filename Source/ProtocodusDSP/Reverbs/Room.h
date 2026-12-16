@@ -1450,7 +1450,7 @@ struct DiffuseRoomConfig
     bool useMultiAnchor = false;
     std::array<double, 4> anchorHz { 125.0, 500.0, 2000.0, 8000.0 };
     std::array<double, 4> anchorRt60 { 1.03, 0.82, 0.64, 0.45 };
-    bool useParaunitaryScatter = false;
+    bool useParaunitaryScatter = false;    // Opt-in paraunitary feedback scatter (+~4% T30 without gain compensation)
     bool useComplementaryDiffuser = false;
 };
 
@@ -1564,8 +1564,16 @@ public:
         for (int p = 0; p < kLines / 2; ++p)
             absorptionPairs_[static_cast<std::size_t>(p)].Prepare(rate_, config_.anchorHz.data());
 
-        paraunitaryScatter_.PrepareColorless(scatterStorage_.data(), scatterStorage_.size(), rate_, 3);
-        inputLattice_.SetGeometric(0.00587 * config_.sizeScale * rate_, 0.5, 8);
+        paraunitaryScatterPrepared_ = paraunitaryScatter_.PrepareColorless(
+            scatterStorage_.data(), scatterStorage_.size(), rate_, 3);
+        int latticeDelays[8] {};
+        const int latticeStages = filters::ComplementaryLattice<8>::GeometricDelays(
+            0.00587 * config_.sizeScale * rate_, 0.5, 8, latticeDelays);
+        const std::size_t latticeReq = filters::ComplementaryLattice<8>::RequiredSamples(
+            latticeDelays, latticeStages);
+        complementaryDiffuserPrepared_ = latticeReq <= latticeStorage_.size();
+        inputLattice_.SetGeometric(complementaryDiffuserPrepared_ ? (0.00587 * config_.sizeScale * rate_) : 1.0,
+                                   0.5, complementaryDiffuserPrepared_ ? 8 : 0);
 
         ApplyDecayCoefficients();
         SetWidth(config_.width, true);
@@ -1796,12 +1804,14 @@ public:
         earlyL_ = math::IsFinite(earlyL_) ? math::FlushTiny(earlyL_, kSettled) : 0.0;
         earlyR_ = math::IsFinite(earlyR_) ? math::FlushTiny(earlyR_, kSettled) : 0.0;
 
+        const bool useLattice = config_.useComplementaryDiffuser && complementaryDiffuserPrepared_;
+        const bool useScatter = config_.useParaunitaryScatter && paraunitaryScatterPrepared_;
         late_ = input + latePole_ * (late_ - input);
         late_ = math::IsFinite(late_) ? math::FlushTiny(late_, kSettled) : 0.0;
         input = late_;
         float diffA = 0.0f, diffB = 0.0f;
         int diffuserWritten = 0;
-        if (config_.useComplementaryDiffuser)
+        if (useLattice)
         {
             inputLattice_.ProcessMono(static_cast<float>(input), diffA, diffB, latticeStorage_.data());
         }
@@ -1823,7 +1833,7 @@ public:
         }
 
         double sideField = 0.0;
-        if (config_.useParaunitaryScatter)
+        if (useScatter)
         {
             float scatterWork[kLines] {};
             for (int i = 0; i < kLines; ++i)
@@ -1837,7 +1847,7 @@ public:
             {
                 const std::size_t idx = static_cast<std::size_t>(i);
                 double excitation = input;
-                if (config_.useComplementaryDiffuser)
+                if (useLattice)
                 {
                     constexpr float kA = 1.15f;
                     constexpr float kB = 0.82310388f;
@@ -1855,7 +1865,7 @@ public:
             {
                 const std::size_t idx = static_cast<std::size_t>(i);
                 double excitation = input;
-                if (config_.useComplementaryDiffuser)
+                if (useLattice)
                 {
                     constexpr float kA = 1.15f;
                     constexpr float kB = 0.82310388f;
@@ -1886,9 +1896,9 @@ public:
             quietFor_ = 0;
             return;
         }
-        if (config_.useComplementaryDiffuser)
+        if (useLattice)
         {
-            if (!inputLattice_.IsSilent())
+            if (diffA != 0.0f || diffB != 0.0f || !inputLattice_.IsSilent())
             {
                 quietFor_ = 0;
                 return;
@@ -1899,7 +1909,7 @@ public:
             quietFor_ = 0;
             return;
         }
-        if (config_.useParaunitaryScatter && !paraunitaryScatter_.IsSilent())
+        if (useScatter && !paraunitaryScatter_.IsSilent())
         {
             quietFor_ = 0;
             return;
@@ -1912,7 +1922,7 @@ public:
                 return;
             }
         }
-        if (!config_.useComplementaryDiffuser)
+        if (!useLattice)
         {
             for (const Diffuser& d : diffusers_)
             {
@@ -2064,6 +2074,8 @@ private:
     std::array<float, 10240 * Capacity> scatterStorage_ {};
     filters::ComplementaryLattice<8> inputLattice_ {};
     std::array<float, 6144 * Capacity> latticeStorage_ {};
+    bool paraunitaryScatterPrepared_ = false;
+    bool complementaryDiffuserPrepared_ = false;
 };
 
 class DiffuseRoom : public DiffuseRoomSized<1> {};

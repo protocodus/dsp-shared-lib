@@ -116,6 +116,7 @@ public:
     // The longest line, 1.73 mean free paths, is 2287 samples at 192 kHz.
     static constexpr int kLength = 4096;
 
+    // Opt-in paraunitary feedback scatter (adds internal delay; compensate line decay gains for exact T30 if enabled).
     void SetUseParaunitaryScatter(bool enabled) noexcept { useParaunitaryScatter_ = enabled; }
     bool UseParaunitaryScatter() const noexcept { return useParaunitaryScatter_; }
 
@@ -154,7 +155,11 @@ public:
             gain[m] = math::Double2::Of(gainArr[m], gainArr[m + 4]);
             bass[m] = math::Double2::Of(lowArr[m], lowArr[m + 4]);
         }
-        paraunitaryScatter_.PrepareColorless(scatterStorage_.data(), scatterStorage_.size(), sampleRate, 3);
+        const double scatterRate = math::IsFinite(sampleRate)
+            ? math::Clamp(sampleRate, 8000.0, 256000.0)
+            : 48000.0;
+        paraunitaryScatterPrepared_ = paraunitaryScatter_.PrepareColorless(
+            scatterStorage_.data(), scatterStorage_.size(), scatterRate, 3);
         inputGain = 1.0;
         const double target = math::Sqrt((1.0 - room.MeanAbsorption()) * 16.0 * math::kPi / room.Constant());
         inputGain = target / math::Sqrt(BassEnergy(2.0 * room.reverberation));
@@ -266,7 +271,7 @@ private:
     void Mix(const math::Double2 (&p)[4], double input, double& first, double& second) noexcept
     {
         constexpr double kScale = 0.35355339059327376; // 1 / sqrt(8)
-        if (useParaunitaryScatter_)
+        if (useParaunitaryScatter_ && paraunitaryScatterPrepared_)
         {
             float work[kLines] {};
             for (int m = 0; m < 4; ++m)
@@ -340,6 +345,7 @@ private:
     double inputGain = 1.0;
     Coupling current, previous;
     bool useParaunitaryScatter_ = false;
+    bool paraunitaryScatterPrepared_ = false;
     ParaunitaryScatter<kLines, 3> paraunitaryScatter_ {};
     std::array<float, 4096> scatterStorage_ {};
 };
