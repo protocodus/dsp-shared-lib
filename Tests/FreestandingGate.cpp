@@ -278,10 +278,16 @@ double ProbeMath(double x, double y, float fx, float fy,
         const double cbC[2] { 1.0, 0.0 };
         double cbS[4] {}, cbSInv[4] {}, cbAOut[4] {}, cbBOut[2] {}, cbCOut[2] {};
         math::ContractiveBalanceReport cbRep {};
+        double fastNorm = 0.0;
+        const bool fastOk = math::detail::IsContractiveFast<4>(cbAOut, 2u, fastNorm);
+        if (fastOk)
+            s += fastNorm;
         if (math::ComputeContractiveBasis<4>(cbA, 2u, cbS, cbSInv, &cbRep)
             && math::ApplyStateSimilarity<4>(cbA, cbB, cbC, 2u, 1u, 1u, cbS, cbSInv, cbAOut, cbBOut, cbCOut))
         {
-            s += cbRep.balancedSpectralNorm + cbRep.conditionNumber + cbRep.numericalRadius + cbAOut[0] + cbBOut[0] + cbCOut[0];
+            const bool fastBal = math::detail::IsContractiveFast<4>(cbAOut, 2u, fastNorm);
+            s += cbRep.balancedSpectralNorm + cbRep.conditionNumber + cbRep.numericalRadius + cbAOut[0] + cbBOut[0] + cbCOut[0]
+                + (fastBal ? fastNorm : 0.0);
         }
     }
     return s;

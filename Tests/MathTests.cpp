@@ -4495,6 +4495,140 @@ int main()
         CHECK(!m::ComputeContractiveBasis<4>(nanMat, 2u, wS, wSInv, &wRep));
         CHECK(!m::ComputeContractiveBasis<4>(wMat, 0u, wS, wSInv, &wRep));
         CHECK(!m::ComputeContractiveBasis<4>(wMat, 5u, wS, wSInv, &wRep));
+
+        // Independent power-iteration spectral-norm verifier across 6x6, 9x9, and 16x16 random matrices
+        // (and 16x16 numerical radius 32x32 lift + extreme scale invariance).
+        const auto powerSpectralNorm = [](const double* mat, std::size_t n) {
+            double bestNorm = 0.0;
+            std::uint64_t seed = 0x9e3779b97f4a7c15ULL ^ static_cast<std::uint64_t>(n);
+            auto nextUnit = [&]() {
+                seed ^= seed >> 12;
+                seed ^= seed << 25;
+                seed ^= seed >> 27;
+                return static_cast<double>((seed * 0x2545F4914F6CDD1DULL) >> 11) * (1.0 / 9007199254740992.0) * 2.0 - 1.0;
+            };
+            for (int trial = 0; trial < 4; ++trial)
+            {
+                std::vector<double> v(n, 0.0), y(n, 0.0), z(n, 0.0);
+                double nrm = 0.0;
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    v[i] = nextUnit();
+                    nrm += v[i] * v[i];
+                }
+                nrm = std::sqrt(nrm);
+                if (nrm == 0.0)
+                    continue;
+                for (std::size_t i = 0; i < n; ++i)
+                    v[i] /= nrm;
+
+                double sigma = 0.0;
+                for (int iter = 0; iter < 500; ++iter)
+                {
+                    double ySq = 0.0;
+                    for (std::size_t i = 0; i < n; ++i)
+                    {
+                        double sum = 0.0;
+                        for (std::size_t j = 0; j < n; ++j)
+                            sum += mat[i * n + j] * v[j];
+                        y[i] = sum;
+                        ySq += sum * sum;
+                    }
+                    sigma = std::sqrt(ySq);
+                    double zSq = 0.0;
+                    for (std::size_t j = 0; j < n; ++j)
+                    {
+                        double sum = 0.0;
+                        for (std::size_t i = 0; i < n; ++i)
+                            sum += mat[i * n + j] * y[i];
+                        z[j] = sum;
+                        zSq += sum * sum;
+                    }
+                    const double zNorm = std::sqrt(zSq);
+                    if (zNorm == 0.0)
+                    {
+                        sigma = 0.0;
+                        break;
+                    }
+                    for (std::size_t j = 0; j < n; ++j)
+                        v[j] = z[j] / zNorm;
+                }
+                if (sigma > bestNorm)
+                    bestNorm = sigma;
+            }
+            return bestNorm;
+        };
+
+        std::uint64_t matRng = 0x123456789abcdef0ULL;
+        auto nextRand = [&]() {
+            matRng = matRng * 6364136223846793005ULL + 1442695040888963407ULL;
+            return static_cast<double>(static_cast<std::int64_t>(matRng >> 11)) * (1.0 / 4503599627370496.0);
+        };
+        for (const std::size_t dim : { std::size_t {6}, std::size_t {9}, std::size_t {16} })
+        {
+            for (int sample = 0; sample < 5; ++sample)
+            {
+                std::vector<double> mat(dim * dim, 0.0);
+                for (std::size_t i = 0; i < dim; ++i)
+                {
+                    for (std::size_t j = 0; j < dim; ++j)
+                    {
+                        const double scale = (sample == 4 && j >= i) ? 2.5 : 0.7;
+                        mat[i * dim + j] = scale * nextRand();
+                    }
+                }
+                const double jacobiNorm = m::detail::SpectralNorm2<16>(mat.data(), dim);
+                const double powerNorm = powerSpectralNorm(mat.data(), dim);
+                CHECK(std::abs(jacobiNorm - powerNorm) <= 1.0e-10 * std::max(1.0, powerNorm));
+            }
+        }
+
+        // Verify 16x16 numerical radius (32x32 symmetric lift) obeys 0.5*||A||_2 <= w(A) <= ||A||_2.
+        std::vector<double> mat16(16 * 16, 0.0);
+        for (std::size_t i = 0; i < 16; ++i)
+        {
+            mat16[i * 16 + i] = 0.35;
+            if (i + 1 < 16)
+                mat16[i * 16 + (i + 1)] = 0.6;
+        }
+        const double norm16 = m::detail::SpectralNorm2<16>(mat16.data(), 16);
+        const double numRad16 = m::EstimateNumericalRadius<16>(mat16.data(), 16, 32);
+        CHECK(numRad16 >= 0.5 * norm16 - 1.0e-12);
+        CHECK(numRad16 <= norm16 + 1.0e-12);
+        CHECK(numRad16 > 0.90 && numRad16 < 0.96);
+
+        // Extreme scaling: 1e-200 and 1e200 symmetric matrices must not underflow/overflow SymmetricJacobiEigen.
+        std::vector<double> tinySym(9 * 9, 0.0), hugeSym(9 * 9, 0.0);
+        for (std::size_t i = 0; i < 9; ++i)
+        {
+            for (std::size_t j = i; j < 9; ++j)
+            {
+                const double v = 0.25 * nextRand();
+                tinySym[i * 9 + j] = tinySym[j * 9 + i] = 1.0e-200 * v;
+                hugeSym[i * 9 + j] = hugeSym[j * 9 + i] = 1.0e200 * v;
+            }
+        }
+        std::array<double, 9> tinyEvals {}, hugeEvals {};
+        std::array<double, 81> tinyEvecs {}, hugeEvecs {};
+        std::vector<double> tinyCopy = tinySym, hugeCopy = hugeSym;
+        CHECK(m::detail::SymmetricJacobiEigen<9>(tinyCopy.data(), 9, tinyEvals.data(), tinyEvecs.data()));
+        CHECK(m::detail::SymmetricJacobiEigen<9>(hugeCopy.data(), 9, hugeEvals.data(), hugeEvecs.data()));
+        double tinyMaxEig = 0.0, hugeMaxEig = 0.0;
+        for (std::size_t i = 0; i < 9; ++i)
+        {
+            tinyMaxEig = std::max(tinyMaxEig, std::abs(tinyEvals[i]));
+            hugeMaxEig = std::max(hugeMaxEig, std::abs(hugeEvals[i]));
+        }
+        std::vector<double> unitTiny(9 * 9, 0.0), unitHuge(9 * 9, 0.0);
+        for (std::size_t i = 0; i < 81; ++i)
+        {
+            unitTiny[i] = tinySym[i] * 1.0e200;
+            unitHuge[i] = hugeSym[i] * 1.0e-200;
+        }
+        const double tinyPower = 1.0e-200 * powerSpectralNorm(unitTiny.data(), 9);
+        CHECK(std::abs(tinyMaxEig - tinyPower) <= 1.0e-10 * tinyPower);
+        const double hugePower = 1.0e200 * powerSpectralNorm(unitHuge.data(), 9);
+        CHECK(std::abs(hugeMaxEig - hugePower) <= 1.0e-10 * hugePower);
     }
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");

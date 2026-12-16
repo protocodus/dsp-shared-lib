@@ -53,11 +53,12 @@ inline bool SymmetricJacobiEigen(double* sym,
                                  std::size_t m,
                                  double* evals,
                                  double* evecs,
-                                 int maxSweeps = 64) noexcept
+                                 int maxSweeps = 16) noexcept
 {
-    if (sym == nullptr || evals == nullptr || evecs == nullptr || m == 0u || m > MaxM)
+    if (sym == nullptr || evals == nullptr || evecs == nullptr || m == 0u || m > MaxM || maxSweeps <= 0)
         return false;
 
+    double maxAbs = 0.0;
     for (std::size_t i = 0u; i < m; ++i)
     {
         for (std::size_t j = 0u; j < m; ++j)
@@ -65,68 +66,108 @@ inline bool SymmetricJacobiEigen(double* sym,
             const double val = sym[i * m + j];
             if (!IsFinite(val))
                 return false;
+            const double absVal = Abs(val);
+            if (absVal > maxAbs)
+                maxAbs = absVal;
             evecs[i * m + j] = (i == j) ? 1.0 : 0.0;
         }
     }
 
+    if (maxAbs == 0.0)
+    {
+        for (std::size_t i = 0u; i < m; ++i)
+            evals[i] = 0.0;
+        return true;
+    }
+
+    // Scaled Frobenius norm avoids overflow/underflow across the IEEE-754 range.
+    double sumSq = 0.0;
+    for (std::size_t i = 0u; i < m; ++i)
+    {
+        for (std::size_t j = 0u; j < m; ++j)
+        {
+            const double s = sym[i * m + j] / maxAbs;
+            sumSq += s * s;
+        }
+    }
+    const double scaledFrob = Sqrt(sumSq);
+    const double frobNorm = maxAbs * scaledFrob;
+    const double scaledStop = 1.0e-15 * scaledFrob;
+    const bool useDirectFrob = IsFinite(frobNorm) && (frobNorm > 0.0) && (1.0e-15 * frobNorm > 0.0);
+    const double directStop = useDirectFrob ? (1.0e-15 * frobNorm) : 0.0;
+
     for (int sweep = 0; sweep < maxSweeps; ++sweep)
     {
         double maxOff = 0.0;
-        std::size_t p = 0u;
-        std::size_t q = 0u;
         for (std::size_t i = 0u; i < m; ++i)
         {
             for (std::size_t j = i + 1u; j < m; ++j)
             {
                 const double v = Abs(sym[i * m + j]);
                 if (v > maxOff)
-                {
                     maxOff = v;
-                    p = i;
-                    q = j;
-                }
             }
         }
-        if (maxOff <= 1.0e-14)
+        if (useDirectFrob ? (maxOff <= directStop) : ((maxOff / maxAbs) <= scaledStop))
             break;
 
-        const double app = sym[p * m + p];
-        const double aqq = sym[q * m + q];
-        const double apq = sym[p * m + q];
-        if (!IsFinite(app) || !IsFinite(aqq) || !IsFinite(apq) || apq == 0.0)
-            continue;
-
-        const double tau = (aqq - app) / (2.0 * apq);
-        const double root = Sqrt(1.0 + tau * tau);
-        const double t = (tau >= 0.0) ? (1.0 / (tau + root)) : (-1.0 / (-tau + root));
-        const double c = 1.0 / Sqrt(1.0 + t * t);
-        const double s = t * c;
-
-        sym[p * m + p] = app - t * apq;
-        sym[q * m + q] = aqq + t * apq;
-        sym[p * m + q] = 0.0;
-        sym[q * m + p] = 0.0;
-
-        for (std::size_t r = 0u; r < m; ++r)
+        for (std::size_t p = 0u; p + 1u < m; ++p)
         {
-            if (r == p || r == q)
-                continue;
-            const double arp = sym[r * m + p];
-            const double arq = sym[r * m + q];
-            const double nrp = c * arp - s * arq;
-            const double nrq = s * arp + c * arq;
-            sym[r * m + p] = nrp;
-            sym[p * m + r] = nrp;
-            sym[r * m + q] = nrq;
-            sym[q * m + r] = nrq;
-        }
+            for (std::size_t q = p + 1u; q < m; ++q)
+            {
+                const double app = sym[p * m + p];
+                const double aqq = sym[q * m + q];
+                const double apq = sym[p * m + q];
+                if (!IsFinite(app) || !IsFinite(aqq) || !IsFinite(apq))
+                    return false;
+                const double absApq = Abs(apq);
+                if (absApq == 0.0)
+                    continue;
+                if (useDirectFrob ? (absApq <= 0.1 * directStop) : ((absApq / maxAbs) <= 0.1 * scaledStop))
+                    continue;
 
-        for (std::size_t r = 0u; r < m; ++r)
-        {
-            const double vrp = evecs[r * m + p];
-            const double vrq = evecs[r * m + q];
-            evecs[r * m + p] = c * vrp - s * vrq;
-            evecs[r * m + q] = s * vrp + c * vrq;
+                const double halfDiff = 0.5 * aqq - 0.5 * app;
+                double t = 0.0;
+                if (Abs(halfDiff) > 1.0e16 * absApq)
+                {
+                    t = 0.5 * apq / halfDiff;
+                }
+                else
+                {
+                    const double tau = halfDiff / apq;
+                    const double root = Sqrt(1.0 + tau * tau);
+                    t = (tau >= 0.0) ? (1.0 / (tau + root)) : (-1.0 / (-tau + root));
+                }
+                const double c = 1.0 / Sqrt(1.0 + t * t);
+                const double s = t * c;
+
+                sym[p * m + p] = app - t * apq;
+                sym[q * m + q] = aqq + t * apq;
+                sym[p * m + q] = 0.0;
+                sym[q * m + p] = 0.0;
+
+                for (std::size_t r = 0u; r < m; ++r)
+                {
+                    if (r == p || r == q)
+                        continue;
+                    const double arp = sym[r * m + p];
+                    const double arq = sym[r * m + q];
+                    const double nrp = c * arp - s * arq;
+                    const double nrq = s * arp + c * arq;
+                    sym[r * m + p] = nrp;
+                    sym[p * m + r] = nrp;
+                    sym[r * m + q] = nrq;
+                    sym[q * m + r] = nrq;
+                }
+
+                for (std::size_t r = 0u; r < m; ++r)
+                {
+                    const double vrp = evecs[r * m + p];
+                    const double vrq = evecs[r * m + q];
+                    evecs[r * m + p] = c * vrp - s * vrq;
+                    evecs[r * m + q] = s * vrp + c * vrq;
+                }
+            }
         }
     }
 
@@ -195,6 +236,137 @@ inline double SpectralNorm2(const double* a, std::size_t n) noexcept
     return Sqrt(maxEig);
 }
 
+// Fast contraction predicate: tests ||A||_2 <= maxAllowedNorm (< 1.0) while skipping
+// full Lyapunov solves. Uses Schur's bound (sqrt(||A||_1 * ||A||_inf)) when tight,
+// early-exits during 24-step power iteration on G = A^T A if Rayleigh quotient >= limit^2,
+// and verifies sub-threshold candidates with exact SymmetricJacobiEigen on G.
+template <std::size_t MaxN>
+inline bool IsContractiveFast(const double* a,
+                              std::size_t n,
+                              double& outNorm,
+                              double maxAllowedNorm = 0.99999999) noexcept
+{
+    outNorm = 0.0;
+    if (n == 0u || n > MaxN || !AllFinite(a, n * n)
+        || !IsFinite(maxAllowedNorm) || !(maxAllowedNorm > 0.0))
+    {
+        return false;
+    }
+
+    double oneNorm = 0.0;
+    double infNorm = 0.0;
+    std::array<double, MaxN> colSums {};
+    for (std::size_t i = 0u; i < n; ++i)
+    {
+        double rowSum = 0.0;
+        for (std::size_t j = 0u; j < n; ++j)
+        {
+            const double v = Abs(a[i * n + j]);
+            rowSum += v;
+            colSums[j] += v;
+        }
+        if (rowSum > infNorm)
+            infNorm = rowSum;
+    }
+    for (std::size_t j = 0u; j < n; ++j)
+    {
+        if (colSums[j] > oneNorm)
+            oneNorm = colSums[j];
+    }
+
+    const double limitSq = maxAllowedNorm * maxAllowedNorm;
+    const double schurSq = oneNorm * infNorm;
+    if (IsFinite(schurSq) && schurSq <= limitSq)
+    {
+        outNorm = Sqrt(schurSq);
+        return true;
+    }
+
+    std::array<double, MaxN * MaxN> gram {};
+    MatMulTransposeLeft(a, a, gram.data(), n);
+
+    std::size_t bestCol = 0u;
+    double maxDiag = gram[0];
+    for (std::size_t i = 1u; i < n; ++i)
+    {
+        const double d = gram[i * n + i];
+        if (d > maxDiag)
+        {
+            maxDiag = d;
+            bestCol = i;
+        }
+    }
+    if (!IsFinite(maxDiag))
+        return false;
+    if (maxDiag >= limitSq)
+    {
+        outNorm = Sqrt(maxDiag);
+        return false;
+    }
+
+    std::array<double, MaxN> v {};
+    std::array<double, MaxN> w {};
+    double vNormSq = 0.0;
+    for (std::size_t j = 0u; j < n; ++j)
+    {
+        const double alt = (j & 1u) ? -1.0 : 1.0;
+        const double vj = ((j == bestCol) ? 1.0 : 0.0) + 0.05 * alt / static_cast<double>(n);
+        v[j] = vj;
+        vNormSq += vj * vj;
+    }
+    const double invV0 = 1.0 / Sqrt(vNormSq);
+    for (std::size_t j = 0u; j < n; ++j)
+        v[j] *= invV0;
+
+    double mu = 0.0;
+    for (int iter = 0; iter < 24; ++iter)
+    {
+        double wNormSq = 0.0;
+        double dotVW = 0.0;
+        for (std::size_t i = 0u; i < n; ++i)
+        {
+            double sum = 0.0;
+            for (std::size_t j = 0u; j < n; ++j)
+                sum += gram[i * n + j] * v[j];
+            w[i] = sum;
+            wNormSq += sum * sum;
+            dotVW += v[i] * sum;
+        }
+        mu = dotVW;
+        if (!IsFinite(mu) || !IsFinite(wNormSq))
+            return false;
+        if (mu >= limitSq)
+        {
+            outNorm = Sqrt(mu);
+            return false;
+        }
+        if (!(wNormSq > 0.0))
+        {
+            mu = 0.0;
+            break;
+        }
+        const double invW = 1.0 / Sqrt(wNormSq);
+        for (std::size_t i = 0u; i < n; ++i)
+            v[i] = w[i] * invW;
+        const double resSq = wNormSq - mu * mu;
+        if (iter >= 4 && resSq <= 1.0e-20)
+            break;
+    }
+
+    std::array<double, MaxN> evals {};
+    std::array<double, MaxN * MaxN> evecs {};
+    if (!SymmetricJacobiEigen<MaxN>(gram.data(), n, evals.data(), evecs.data()))
+        return false;
+    double maxEig = 0.0;
+    for (std::size_t i = 0u; i < n; ++i)
+    {
+        if (evals[i] > maxEig)
+            maxEig = evals[i];
+    }
+    outNorm = Sqrt(maxEig);
+    return IsFinite(outNorm) && (outNorm <= maxAllowedNorm);
+}
+
 } // namespace detail
 
 // Estimates the numerical radius w(A) = sup_{||x||_2 = 1} |x^* A x| for a real
@@ -246,7 +418,7 @@ inline double EstimateNumericalRadius(const double* a, std::size_t n, int angles
             }
         }
 
-        if (!detail::SymmetricJacobiEigen<2u * MaxN>(lift.data(), dim2, evals.data(), evecs.data(), 48))
+        if (!detail::SymmetricJacobiEigen<2u * MaxN>(lift.data(), dim2, evals.data(), evecs.data()))
             return 0.0;
         for (std::size_t i = 0u; i < dim2; ++i)
         {

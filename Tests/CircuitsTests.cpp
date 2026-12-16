@@ -1687,13 +1687,98 @@ void ContractiveBalanceStateSpaceAndPickupTests()
     static_assert(alignof(circuits::SwitchBusPickupNetwork<>) <= 8, "Rack alignment");
     static_assert(alignof(circuits::DualVolumePickupNetwork) <= 8, "Rack alignment");
 
-    const auto packPhiNorm = [](const auto& solver, std::size_t n) {
+    // Independent power-iteration spectral-norm verifier (non-circular against ContractiveBalance Jacobi).
+    const auto powerSpectralNorm = [](const double* mat, std::size_t n) {
+        double bestNorm = 0.0;
+        std::uint64_t seed = 0x517cc1b727220a95ULL ^ static_cast<std::uint64_t>(n);
+        auto nextUnit = [&]() {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            return static_cast<double>((seed * 0x2545F4914F6CDD1DULL) >> 11) * (1.0 / 9007199254740992.0) * 2.0 - 1.0;
+        };
+        for (int trial = 0; trial < 4; ++trial)
+        {
+            std::array<double, 16> v {}, y {}, z {};
+            double nrm = 0.0;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                v[i] = nextUnit();
+                nrm += v[i] * v[i];
+            }
+            nrm = std::sqrt(nrm);
+            if (nrm == 0.0)
+                continue;
+            for (std::size_t i = 0; i < n; ++i)
+                v[i] /= nrm;
+
+            double sigma = 0.0;
+            double prevSigma = -1.0;
+            for (int iter = 0; iter < 4000; ++iter)
+            {
+                double ySq = 0.0;
+                for (std::size_t i = 0; i < n; ++i)
+                {
+                    double sum = 0.0;
+                    for (std::size_t j = 0; j < n; ++j)
+                        sum += mat[i * n + j] * v[j];
+                    y[i] = sum;
+                    ySq += sum * sum;
+                }
+                sigma = std::sqrt(ySq);
+                if (iter > 10 && std::fabs(sigma - prevSigma) <= 1.0e-15 * std::max(1.0, sigma))
+                    break;
+                prevSigma = sigma;
+                double zSq = 0.0;
+                for (std::size_t j = 0; j < n; ++j)
+                {
+                    double sum = 0.0;
+                    for (std::size_t i = 0; i < n; ++i)
+                        sum += mat[i * n + j] * y[i];
+                    z[j] = sum;
+                    zSq += sum * sum;
+                }
+                const double zNorm = std::sqrt(zSq);
+                if (zNorm == 0.0)
+                {
+                    sigma = 0.0;
+                    break;
+                }
+                for (std::size_t j = 0; j < n; ++j)
+                    v[j] = z[j] / zNorm;
+            }
+            if (sigma > bestNorm)
+                bestNorm = sigma;
+        }
+        return bestNorm;
+    };
+
+    const auto packPhiNorm = [&](const auto& solver, std::size_t n) {
         std::array<double, 16 * 16> phi {};
         for (std::size_t r = 0; r < n; ++r)
             for (std::size_t c = 0; c < n; ++c)
                 phi[r * n + c] = solver.Phi(r, c);
-        return math::detail::SpectralNorm2<16>(phi.data(), n);
+        return powerSpectralNorm(phi.data(), n);
     };
+
+    // 0. Non-circular 6x6, 9x9, and 16x16 random matrix norm check against independent power iteration.
+    {
+        std::mt19937_64 rng(0x7a129f33ULL);
+        std::uniform_real_distribution<double> dist(-1.0, 1.0);
+        for (const std::size_t dim : { std::size_t {6}, std::size_t {9}, std::size_t {16} })
+        {
+            for (int sample = 0; sample < 4; ++sample)
+            {
+                std::array<double, 16 * 16> mat {};
+                for (std::size_t i = 0; i < dim; ++i)
+                    for (std::size_t j = 0; j < dim; ++j)
+                        mat[i * dim + j] = ((sample == 3 && j >= i) ? 2.0 : 0.6) * dist(rng);
+                const double jacobiNorm = math::detail::SpectralNorm2<16>(mat.data(), dim);
+                const double powerNorm = powerSpectralNorm(mat.data(), dim);
+                CHECK(std::fabs(jacobiNorm - powerNorm) <= 1.0e-10 * std::max(1.0, powerNorm));
+            }
+        }
+    }
 
     // 1. Non-normal Schur-stable StateSpaceCircuit: ||Phi||_2 > 1 -> ||Phi_tilde||_2 < 1,
     //    impulse + multi-tone transfer-function equivalence (< 1e-11), D preserved,
@@ -1725,9 +1810,16 @@ void ContractiveBalanceStateSpaceAndPickupTests()
         CHECK(rep.converged);
         CHECK(rep.originalSpectralNorm > 1.0);
         CHECK(rep.balancedSpectralNorm < 1.0);
-        const double measuredNorm = packPhiNorm(bal, 3);
-        CHECK(measuredNorm < 1.0);
-        CHECK(std::fabs(measuredNorm - rep.balancedSpectralNorm) < 1.0e-12);
+        const double measuredPowerNorm = packPhiNorm(bal, 3);
+        std::array<double, 9> balPhi {};
+        for (std::size_t r = 0; r < 3; ++r)
+            for (std::size_t c = 0; c < 3; ++c)
+                balPhi[r * 3 + c] = bal.Phi(r, c);
+        const double measuredJacobiNorm = math::detail::SpectralNorm2<16>(balPhi.data(), 3);
+        CHECK(measuredJacobiNorm < 1.0);
+        CHECK(measuredPowerNorm < 1.0);
+        CHECK(std::fabs(measuredJacobiNorm - rep.balancedSpectralNorm) < 1.0e-12);
+        CHECK(std::fabs(measuredPowerNorm - rep.balancedSpectralNorm) < 1.0e-6);
 
         double maxErr = 0.0;
         for (int n = 0; n < 1024; ++n)
