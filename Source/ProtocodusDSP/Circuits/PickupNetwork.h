@@ -197,7 +197,10 @@ public:
     bool Prepare(double sampleRate, const Configuration& config) noexcept
     {
         const double prevRate = sampleRate_;
-        sampleRate_ = SanitizeRate(sampleRate);
+        const double nextRate = SanitizeRate(sampleRate);
+        if (nextRate != prevRate)
+            hasCachedBasis_ = false;
+        sampleRate_ = nextRate;
         if (!Configure(config))
         {
             sampleRate_ = prevRate;
@@ -292,6 +295,9 @@ public:
         for (std::size_t k = 0; k < MaxCoils; ++k)
         {
             connectedCoil_[k] = config.coilConnected[k];
+            const double w = math::Sqrt(config.coils[k].farads / load.cableFarads);
+            energyWeights_[k] = w;
+            energyWeights_[MaxCoils + k] = w;
             if (config.coilConnected[k])
             {
                 activeInputs[activeInputCount++] = k;
@@ -299,11 +305,15 @@ public:
                 activeStates[activeStateCount++] = MaxCoils + k;
             }
         }
+        const double wTone = math::Sqrt(load.toneFarads / load.cableFarads);
         for (std::size_t t = 0; t < MaxTones; ++t)
         {
+            connectedTone_[t] = config.toneConnected[t];
+            energyWeights_[2 * MaxCoils + t] = wTone;
             if (config.toneConnected[t])
                 activeStates[activeStateCount++] = 2 * MaxCoils + t;
         }
+        energyWeights_[kJackState] = 1.0;
         activeStates[activeStateCount++] = kJackState;
         solver_.SetActiveSubspace(activeStates.data(), activeStateCount, activeInputs.data(), activeInputCount);
         if (contractiveBalanced_)
@@ -427,24 +437,36 @@ private:
         if (activeCount == 0 || activeCount > kStateCount)
             return false;
 
-        if (activeCount == kStateCount)
-            return solver_.BalanceContractive(&balanceReport_);
+        bool sameTopology = hasCachedBasis_;
+        if (sameTopology)
+        {
+            for (std::size_t k = 0; k < MaxCoils; ++k)
+            {
+                if (prevCoilConnected_[k] != connectedCoil_[k])
+                {
+                    sameTopology = false;
+                    break;
+                }
+            }
+        }
+        if (sameTopology)
+        {
+            for (std::size_t t = 0; t < MaxTones; ++t)
+            {
+                if (prevToneConnected_[t] != connectedTone_[t])
+                {
+                    sameTopology = false;
+                    break;
+                }
+            }
+        }
 
         std::array<double, kStateCount * kStateCount> phiAct {};
-        std::array<double, kStateCount * kStateCount> sAct {};
-        std::array<double, kStateCount * kStateCount> sActInv {};
         for (std::size_t i = 0; i < activeCount; ++i)
         {
             const std::size_t r = solver_.ActiveRow(i);
             for (std::size_t j = 0; j < activeCount; ++j)
                 phiAct[i * activeCount + j] = solver_.Phi(r, solver_.ActiveRow(j));
-        }
-
-        if (!math::ComputeContractiveBasis<kStateCount>(phiAct.data(), activeCount,
-                                                        sAct.data(), sActInv.data(),
-                                                        &balanceReport_))
-        {
-            return false;
         }
 
         std::array<double, kStateCount * kStateCount> sFull {};
@@ -453,6 +475,169 @@ private:
         {
             sFull[i * kStateCount + i] = 1.0;
             sFullInv[i * kStateCount + i] = 1.0;
+        }
+
+        // Handle decoupled 2x2 disconnected-coil blocks (fast norm check / cache reuse / 2x2 basis).
+        for (std::size_t k = 0; k < MaxCoils; ++k)
+        {
+            if (connectedCoil_[k])
+                continue;
+            const std::size_t r0 = k;
+            const std::size_t r1 = MaxCoils + k;
+            const double phiCoil[4] = {
+                solver_.Phi(r0, r0), solver_.Phi(r0, r1),
+                solver_.Phi(r1, r0), solver_.Phi(r1, r1)
+            };
+            double coilNorm = 0.0;
+            if (math::detail::IsContractiveFast<2>(phiCoil, 2, coilNorm))
+                continue;
+
+            bool reusedCoil = false;
+            double sCoil[4] {};
+            double sCoilInv[4] {};
+            if (sameTopology)
+            {
+                sCoil[0] = cachedS_[r0 * kStateCount + r0];
+                sCoil[1] = cachedS_[r0 * kStateCount + r1];
+                sCoil[2] = cachedS_[r1 * kStateCount + r0];
+                sCoil[3] = cachedS_[r1 * kStateCount + r1];
+                sCoilInv[0] = cachedSInv_[r0 * kStateCount + r0];
+                sCoilInv[1] = cachedSInv_[r0 * kStateCount + r1];
+                sCoilInv[2] = cachedSInv_[r1 * kStateCount + r0];
+                sCoilInv[3] = cachedSInv_[r1 * kStateCount + r1];
+                double phiCoilTilde[4] {};
+                double coilTildeNorm = 0.0;
+                if (math::ApplyStateSimilarity<2>(phiCoil, nullptr, nullptr, 2, 0, 0,
+                                                  sCoil, sCoilInv, phiCoilTilde, nullptr, nullptr)
+                    && math::detail::IsContractiveFast<2>(phiCoilTilde, 2, coilTildeNorm))
+                {
+                    reusedCoil = true;
+                }
+            }
+            if (!reusedCoil && !math::ComputeContractiveBasis<2>(phiCoil, 2, sCoil, sCoilInv, nullptr))
+                continue;
+
+            sFull[r0 * kStateCount + r0] = sCoil[0];
+            sFull[r0 * kStateCount + r1] = sCoil[1];
+            sFull[r1 * kStateCount + r0] = sCoil[2];
+            sFull[r1 * kStateCount + r1] = sCoil[3];
+            sFullInv[r0 * kStateCount + r0] = sCoilInv[0];
+            sFullInv[r0 * kStateCount + r1] = sCoilInv[1];
+            sFullInv[r1 * kStateCount + r0] = sCoilInv[2];
+            sFullInv[r1 * kStateCount + r1] = sCoilInv[3];
+        }
+
+        // Fast path 1: physical active subspace is already contractive -> keep S_act = I.
+        double origNormEst = 0.0;
+        if (math::detail::IsContractiveFast<kStateCount>(phiAct.data(), activeCount, origNormEst))
+        {
+            balanceReport_.originalSpectralNorm = origNormEst;
+            balanceReport_.balancedSpectralNorm = origNormEst;
+            balanceReport_.conditionNumber = 1.0;
+            balanceReport_.numericalRadius = 0.0;
+            balanceReport_.converged = true;
+            if (!sameTopology)
+                hasCachedBasis_ = false;
+            return solver_.ApplySimilarityTransform(sFull.data(), sFullInv.data());
+        }
+
+        // Fast path 2: unchanged topology -> test cached (S, S^{-1}) on Phi_new,
+        // and if that misses on a large pot move, test the passive capacitance
+        // energy metric D = diag(sqrt(C_i / C_cable)) before full Lyapunov/Jacobi.
+        if (sameTopology)
+        {
+            std::array<double, kStateCount * kStateCount> sActCached {};
+            std::array<double, kStateCount * kStateCount> sActInvCached {};
+            for (std::size_t i = 0; i < activeCount; ++i)
+            {
+                const std::size_t r = solver_.ActiveRow(i);
+                for (std::size_t j = 0; j < activeCount; ++j)
+                {
+                    const std::size_t c = solver_.ActiveRow(j);
+                    sActCached[i * activeCount + j] = cachedS_[r * kStateCount + c];
+                    sActInvCached[i * activeCount + j] = cachedSInv_[r * kStateCount + c];
+                }
+            }
+            std::array<double, kStateCount * kStateCount> phiActTilde {};
+            double tildeNorm = 0.0;
+            if (math::ApplyStateSimilarity<kStateCount>(
+                    phiAct.data(), nullptr, nullptr, activeCount, 0, 0,
+                    sActCached.data(), sActInvCached.data(), phiActTilde.data(), nullptr, nullptr)
+                && math::detail::IsContractiveFast<kStateCount>(phiActTilde.data(), activeCount, tildeNorm))
+            {
+                for (std::size_t i = 0; i < activeCount; ++i)
+                {
+                    const std::size_t r = solver_.ActiveRow(i);
+                    for (std::size_t j = 0; j < activeCount; ++j)
+                    {
+                        const std::size_t c = solver_.ActiveRow(j);
+                        sFull[r * kStateCount + c] = sActCached[i * activeCount + j];
+                        sFullInv[r * kStateCount + c] = sActInvCached[i * activeCount + j];
+                    }
+                }
+                if (solver_.ApplySimilarityTransform(sFull.data(), sFullInv.data()))
+                {
+                    balanceReport_.originalSpectralNorm = origNormEst;
+                    balanceReport_.balancedSpectralNorm = tildeNorm;
+                    balanceReport_.conditionNumber = cachedConditionNumber_;
+                    balanceReport_.numericalRadius = cachedNumericalRadius_;
+                    balanceReport_.converged = true;
+                    return true;
+                }
+            }
+
+            double minW = 1.0e300;
+            double maxW = 0.0;
+            for (std::size_t i = 0; i < activeCount; ++i)
+            {
+                const double wi = energyWeights_[solver_.ActiveRow(i)];
+                if (wi < minW)
+                    minW = wi;
+                if (wi > maxW)
+                    maxW = wi;
+                for (std::size_t j = 0; j < activeCount; ++j)
+                {
+                    const double wj = energyWeights_[solver_.ActiveRow(j)];
+                    phiActTilde[i * activeCount + j] = (wi / wj) * phiAct[i * activeCount + j];
+                }
+            }
+            if (minW > 0.0
+                && math::detail::IsContractiveFast<kStateCount>(phiActTilde.data(), activeCount, tildeNorm))
+            {
+                for (std::size_t i = 0; i < activeCount; ++i)
+                {
+                    const std::size_t r = solver_.ActiveRow(i);
+                    for (std::size_t j = 0; j < activeCount; ++j)
+                    {
+                        const std::size_t c = solver_.ActiveRow(j);
+                        sFull[r * kStateCount + c] = (i == j) ? energyWeights_[r] : 0.0;
+                        sFullInv[r * kStateCount + c] = (i == j) ? (1.0 / energyWeights_[r]) : 0.0;
+                    }
+                }
+                if (solver_.ApplySimilarityTransform(sFull.data(), sFullInv.data()))
+                {
+                    cachedS_ = sFull;
+                    cachedSInv_ = sFullInv;
+                    cachedConditionNumber_ = maxW / minW;
+                    cachedNumericalRadius_ = 0.0;
+                    balanceReport_.originalSpectralNorm = origNormEst;
+                    balanceReport_.balancedSpectralNorm = tildeNorm;
+                    balanceReport_.conditionNumber = cachedConditionNumber_;
+                    balanceReport_.numericalRadius = 0.0;
+                    balanceReport_.converged = true;
+                    return true;
+                }
+            }
+        }
+
+        // Slow path: topology changed or cached basis did not contract Phi_new.
+        std::array<double, kStateCount * kStateCount> sAct {};
+        std::array<double, kStateCount * kStateCount> sActInv {};
+        if (!math::ComputeContractiveBasis<kStateCount>(phiAct.data(), activeCount,
+                                                        sAct.data(), sActInv.data(),
+                                                        &balanceReport_))
+        {
+            return false;
         }
         for (std::size_t i = 0; i < activeCount; ++i)
         {
@@ -465,32 +650,17 @@ private:
             }
         }
 
-        for (std::size_t k = 0; k < MaxCoils; ++k)
-        {
-            if (connectedCoil_[k])
-                continue;
-            const std::size_t r0 = k;
-            const std::size_t r1 = MaxCoils + k;
-            const double phiCoil[4] = {
-                solver_.Phi(r0, r0), solver_.Phi(r0, r1),
-                solver_.Phi(r1, r0), solver_.Phi(r1, r1)
-            };
-            double sCoil[4] {};
-            double sCoilInv[4] {};
-            if (math::ComputeContractiveBasis<2>(phiCoil, 2, sCoil, sCoilInv, nullptr))
-            {
-                sFull[r0 * kStateCount + r0] = sCoil[0];
-                sFull[r0 * kStateCount + r1] = sCoil[1];
-                sFull[r1 * kStateCount + r0] = sCoil[2];
-                sFull[r1 * kStateCount + r1] = sCoil[3];
-                sFullInv[r0 * kStateCount + r0] = sCoilInv[0];
-                sFullInv[r0 * kStateCount + r1] = sCoilInv[1];
-                sFullInv[r1 * kStateCount + r0] = sCoilInv[2];
-                sFullInv[r1 * kStateCount + r1] = sCoilInv[3];
-            }
-        }
+        if (!solver_.ApplySimilarityTransform(sFull.data(), sFullInv.data()))
+            return false;
 
-        return solver_.ApplySimilarityTransform(sFull.data(), sFullInv.data());
+        cachedS_ = sFull;
+        cachedSInv_ = sFullInv;
+        prevCoilConnected_ = connectedCoil_;
+        prevToneConnected_ = connectedTone_;
+        cachedConditionNumber_ = balanceReport_.conditionNumber;
+        cachedNumericalRadius_ = balanceReport_.numericalRadius;
+        hasCachedBasis_ = true;
+        return true;
     }
 
     static double SanitizeRate(double rate) noexcept
@@ -508,10 +678,19 @@ private:
     double sampleRate_ = 48000.0;
     bool prepared_ = false;
     bool contractiveBalanced_ = false;
+    bool hasCachedBasis_ = false;
+    double cachedConditionNumber_ = 1.0;
+    double cachedNumericalRadius_ = 0.0;
     math::ContractiveBalanceReport balanceReport_ {};
     StateSpaceCircuit<kStateCount, MaxCoils, 1> solver_;
     std::array<double, MaxCoils> lastInput_ {};
     std::array<bool, MaxCoils> connectedCoil_ {};
+    std::array<bool, MaxTones> connectedTone_ {};
+    std::array<bool, MaxCoils> prevCoilConnected_ {};
+    std::array<bool, MaxTones> prevToneConnected_ {};
+    std::array<double, kStateCount * kStateCount> cachedS_ {};
+    std::array<double, kStateCount * kStateCount> cachedSInv_ {};
+    std::array<double, kStateCount> energyWeights_ {};
 };
 
 // -----------------------------------------------------------------------------
@@ -551,9 +730,12 @@ public:
     bool Prepare(double sampleRate, const Configuration& config) noexcept
     {
         const double prevRate = sampleRate_;
-        sampleRate_ = (math::IsFinite(sampleRate) && sampleRate > 0.0)
+        const double nextRate = (math::IsFinite(sampleRate) && sampleRate > 0.0)
             ? math::Clamp(sampleRate, 8000.0, 1536000.0)
             : 48000.0;
+        if (nextRate != prevRate)
+            hasCachedBasis_ = false;
+        sampleRate_ = nextRate;
         if (!Configure(config))
         {
             sampleRate_ = prevRate;
@@ -613,8 +795,12 @@ public:
 
         const double c[n] = { 0.0, 0.0, 0.0, 0.0, 0.0, 1.0 };
         solver_.SetOutputMatrices(c, nullptr);
+        const double wNeck = math::Sqrt(config.neckCoil.farads / load.cableFarads);
+        const double wBridge = math::Sqrt(config.bridgeCoil.farads / load.cableFarads);
+        const double wTone = math::Sqrt(load.toneFarads / load.cableFarads);
+        energyWeights_ = { wNeck, wNeck, wBridge, wBridge, wTone, 1.0 };
         if (contractiveBalanced_)
-            (void)solver_.BalanceContractive(&balanceReport_);
+            (void)ApplyContractiveBalance();
         else
             balanceReport_ = math::ContractiveBalanceReport {};
         prepared_ = true;
@@ -628,7 +814,7 @@ public:
         if (!prepared_)
             return true;
         if (enabled)
-            return solver_.BalanceContractive(&balanceReport_);
+            return ApplyContractiveBalance();
         balanceReport_ = math::ContractiveBalanceReport {};
         return solver_.UnbalanceContractive();
     }
@@ -642,7 +828,7 @@ public:
                 *report = math::ContractiveBalanceReport {};
             return true;
         }
-        const bool ok = solver_.BalanceContractive(&balanceReport_);
+        const bool ok = ApplyContractiveBalance();
         if (report != nullptr)
             *report = balanceReport_;
         return ok;
@@ -677,11 +863,122 @@ public:
     double SampleRate() const noexcept { return sampleRate_; }
 
 private:
+    bool ApplyContractiveBalance() noexcept
+    {
+        if (solver_.IsContractiveBalanced() && !solver_.UnbalanceContractive())
+            return false;
+
+        std::array<double, kStateCount * kStateCount> phi {};
+        for (std::size_t r = 0; r < kStateCount; ++r)
+            for (std::size_t c = 0; c < kStateCount; ++c)
+                phi[r * kStateCount + c] = solver_.Phi(r, c);
+
+        // Fast path 1: physical Phi is already contractive -> keep S = I.
+        double origNormEst = 0.0;
+        if (math::detail::IsContractiveFast<kStateCount>(phi.data(), kStateCount, origNormEst))
+        {
+            std::array<double, kStateCount * kStateCount> id {};
+            for (std::size_t i = 0; i < kStateCount; ++i)
+                id[i * kStateCount + i] = 1.0;
+            balanceReport_.originalSpectralNorm = origNormEst;
+            balanceReport_.balancedSpectralNorm = origNormEst;
+            balanceReport_.conditionNumber = 1.0;
+            balanceReport_.numericalRadius = 0.0;
+            balanceReport_.converged = true;
+            return solver_.ApplySimilarityTransform(id.data(), id.data());
+        }
+
+        // Fast path 2: reuse cached (S, S^{-1}) if ||S_cached * Phi_new * S_cached^{-1}||_2 < 1.0;
+        // on pot moves that exit the previous Lyapunov ball, try the passive capacitance
+        // energy metric D = diag(sqrt(C_i / C_cable)) before running full Lyapunov/Jacobi.
+        if (hasCachedBasis_)
+        {
+            std::array<double, kStateCount * kStateCount> phiTilde {};
+            double tildeNorm = 0.0;
+            if (math::ApplyStateSimilarity<kStateCount>(
+                    phi.data(), nullptr, nullptr, kStateCount, 0, 0,
+                    cachedS_.data(), cachedSInv_.data(), phiTilde.data(), nullptr, nullptr)
+                && math::detail::IsContractiveFast<kStateCount>(phiTilde.data(), kStateCount, tildeNorm))
+            {
+                if (solver_.ApplySimilarityTransform(cachedS_.data(), cachedSInv_.data()))
+                {
+                    balanceReport_.originalSpectralNorm = origNormEst;
+                    balanceReport_.balancedSpectralNorm = tildeNorm;
+                    balanceReport_.conditionNumber = cachedConditionNumber_;
+                    balanceReport_.numericalRadius = cachedNumericalRadius_;
+                    balanceReport_.converged = true;
+                    return true;
+                }
+            }
+
+            double minW = 1.0e300;
+            double maxW = 0.0;
+            for (std::size_t i = 0; i < kStateCount; ++i)
+            {
+                const double wi = energyWeights_[i];
+                if (wi < minW)
+                    minW = wi;
+                if (wi > maxW)
+                    maxW = wi;
+                for (std::size_t j = 0; j < kStateCount; ++j)
+                    phiTilde[i * kStateCount + j] = (wi / energyWeights_[j]) * phi[i * kStateCount + j];
+            }
+            if (minW > 0.0
+                && math::detail::IsContractiveFast<kStateCount>(phiTilde.data(), kStateCount, tildeNorm))
+            {
+                std::array<double, kStateCount * kStateCount> dMat {};
+                std::array<double, kStateCount * kStateCount> dInv {};
+                for (std::size_t i = 0; i < kStateCount; ++i)
+                {
+                    dMat[i * kStateCount + i] = energyWeights_[i];
+                    dInv[i * kStateCount + i] = 1.0 / energyWeights_[i];
+                }
+                if (solver_.ApplySimilarityTransform(dMat.data(), dInv.data()))
+                {
+                    cachedS_ = dMat;
+                    cachedSInv_ = dInv;
+                    cachedConditionNumber_ = maxW / minW;
+                    cachedNumericalRadius_ = 0.0;
+                    balanceReport_.originalSpectralNorm = origNormEst;
+                    balanceReport_.balancedSpectralNorm = tildeNorm;
+                    balanceReport_.conditionNumber = cachedConditionNumber_;
+                    balanceReport_.numericalRadius = 0.0;
+                    balanceReport_.converged = true;
+                    return true;
+                }
+            }
+        }
+
+        // Slow path: compute full contractive basis and cache (S, S^{-1}).
+        std::array<double, kStateCount * kStateCount> sNew {};
+        std::array<double, kStateCount * kStateCount> sNewInv {};
+        if (!math::ComputeContractiveBasis<kStateCount>(phi.data(), kStateCount,
+                                                        sNew.data(), sNewInv.data(), &balanceReport_))
+        {
+            return false;
+        }
+        if (!solver_.ApplySimilarityTransform(sNew.data(), sNewInv.data()))
+            return false;
+
+        cachedS_ = sNew;
+        cachedSInv_ = sNewInv;
+        cachedConditionNumber_ = balanceReport_.conditionNumber;
+        cachedNumericalRadius_ = balanceReport_.numericalRadius;
+        hasCachedBasis_ = true;
+        return true;
+    }
+
     double sampleRate_ = 48000.0;
     bool prepared_ = false;
     bool contractiveBalanced_ = false;
+    bool hasCachedBasis_ = false;
+    double cachedConditionNumber_ = 1.0;
+    double cachedNumericalRadius_ = 0.0;
     math::ContractiveBalanceReport balanceReport_ {};
     StateSpaceCircuit<kStateCount, kInputCount, 1> solver_;
+    std::array<double, kStateCount * kStateCount> cachedS_ {};
+    std::array<double, kStateCount * kStateCount> cachedSInv_ {};
+    std::array<double, kStateCount> energyWeights_ {};
 };
 
 } // namespace protocodus::dsp::circuits

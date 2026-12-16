@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -2109,6 +2110,160 @@ void ContractiveBalanceStateSpaceAndPickupTests()
                                 std::numeric_limits<double>::infinity(),
                                 -std::numeric_limits<double>::infinity() };
         CHECK(std::isfinite(bal.Process(bad)));
+    }
+
+    // 5. Pot-sweep micro-benchmark & full-range contractiveness check (< 25 us on host in Release).
+    {
+        constexpr double fs = 48000.0;
+        constexpr int kSteps = 200;
+
+        // 5a. SwitchBusPickupNetwork standard 1-coil + 1-tone sweep (< 25 us total Configure()).
+        circuits::SwitchBusPickupNetwork<3, 2> sw;
+        circuits::SwitchBusPickupNetwork<3, 2>::Configuration swCfg {};
+        swCfg.coilConnected = { true, false, false };
+        swCfg.toneConnected = { true, false };
+        CHECK(sw.SetContractiveBalanced(true));
+        CHECK(sw.Prepare(fs, swCfg));
+
+        const auto swStart = std::chrono::steady_clock::now();
+        for (int i = 0; i < kSteps; ++i)
+        {
+            const double t = static_cast<double>(i) / static_cast<double>(kSteps - 1);
+            swCfg.volumeRotation = 1.0 - t;
+            swCfg.toneRotation = { t, 0.5 };
+            CHECK(sw.Configure(swCfg));
+            CHECK(sw.IsContractiveBalanced());
+        }
+        const double swUs = std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - swStart).count() / kSteps;
+        for (int i = 0; i < 11; ++i)
+        {
+            const double t = static_cast<double>(i) / 10.0;
+            swCfg.volumeRotation = t;
+            swCfg.toneRotation = { 1.0 - t, 0.5 };
+            CHECK(sw.Configure(swCfg));
+            CHECK(sw.IsContractiveBalanced());
+            CHECK(sw.ContractiveReport().balancedSpectralNorm < 1.0);
+        }
+
+        // 5b. SwitchBusPickupNetwork 3-coil + 2-tone sweep (balancing overhead < 25 us & full 9x9 norm < 1.0).
+        circuits::SwitchBusPickupNetwork<3, 2> sw3Unbal;
+        circuits::SwitchBusPickupNetwork<3, 2> sw3Bal;
+        circuits::SwitchBusPickupNetwork<3, 2>::Configuration sw3Cfg {};
+        sw3Cfg.coilConnected = { true, true, true };
+        sw3Cfg.toneConnected = { true, true };
+        CHECK(sw3Unbal.Prepare(fs, sw3Cfg));
+        CHECK(sw3Bal.SetContractiveBalanced(true));
+        CHECK(sw3Bal.Prepare(fs, sw3Cfg));
+
+        const auto sw3UnbalStart = std::chrono::steady_clock::now();
+        for (int i = 0; i < kSteps; ++i)
+        {
+            const double t = static_cast<double>(i) / static_cast<double>(kSteps - 1);
+            sw3Cfg.volumeRotation = 1.0 - t;
+            sw3Cfg.toneRotation = { t, 1.0 - 0.5 * t };
+            CHECK(sw3Unbal.Configure(sw3Cfg));
+        }
+        const double sw3UnbalUs = std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - sw3UnbalStart).count() / kSteps;
+
+        const auto sw3BalStart = std::chrono::steady_clock::now();
+        for (int i = 0; i < kSteps; ++i)
+        {
+            const double t = static_cast<double>(i) / static_cast<double>(kSteps - 1);
+            sw3Cfg.volumeRotation = 1.0 - t;
+            sw3Cfg.toneRotation = { t, 1.0 - 0.5 * t };
+            CHECK(sw3Bal.Configure(sw3Cfg));
+            CHECK(sw3Bal.IsContractiveBalanced());
+        }
+        const double sw3BalUs = std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - sw3BalStart).count() / kSteps;
+        const double sw3OverheadUs = sw3BalUs - sw3UnbalUs;
+
+        for (int i = 0; i < 11; ++i)
+        {
+            const double t = static_cast<double>(i) / 10.0;
+            sw3Cfg.volumeRotation = t;
+            sw3Cfg.toneRotation = { 1.0 - t, t };
+            CHECK(sw3Bal.Configure(sw3Cfg));
+            CHECK(sw3Bal.IsContractiveBalanced());
+            CHECK(packPhiNorm(sw3Bal.Solver(), 9) < 1.0);
+        }
+
+        // 5c. DualVolumePickupNetwork sweep (< 25 us total Configure() & full 6x6 norm < 1.0).
+        circuits::DualVolumePickupNetwork dv;
+        circuits::DualVolumePickupNetwork::Configuration dvCfg {};
+        CHECK(dv.SetContractiveBalanced(true));
+        CHECK(dv.Prepare(fs, dvCfg));
+
+        const auto dvStart = std::chrono::steady_clock::now();
+        for (int i = 0; i < kSteps; ++i)
+        {
+            const double t = static_cast<double>(i) / static_cast<double>(kSteps - 1);
+            dvCfg.neckVolume = 1.0 - t;
+            dvCfg.bridgeVolume = 0.1 + 0.9 * t;
+            dvCfg.toneRotation = t;
+            CHECK(dv.Configure(dvCfg));
+            CHECK(dv.IsContractiveBalanced());
+        }
+        const double dvUs = std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - dvStart).count() / kSteps;
+        CHECK(packPhiNorm(dv.Solver(), 6) < 1.0);
+        for (int i = 0; i < 11; ++i)
+        {
+            const double t = static_cast<double>(i) / 10.0;
+            dvCfg.neckVolume = t;
+            dvCfg.bridgeVolume = 1.0 - t;
+            dvCfg.toneRotation = 1.0 - t;
+            CHECK(dv.Configure(dvCfg));
+            CHECK(dv.IsContractiveBalanced());
+            CHECK(packPhiNorm(dv.Solver(), 6) < 1.0);
+        }
+
+        // 5d. Already-contractive physical Phi (||Phi||_2 < 1.0) keeps S = I (kappa == 1.0)
+        //     and remaps running state seamlessly back to physical coordinates.
+        {
+            circuits::DualVolumePickupNetwork eqRef;
+            circuits::DualVolumePickupNetwork eqBal;
+            circuits::DualVolumePickupNetwork::Configuration eqCfg {};
+            eqCfg.neckCoil = { 12000.0, 0.25, 100.0e-12, 50.0e3 };
+            eqCfg.bridgeCoil = { 12000.0, 0.25, 100.0e-12, 50.0e3 };
+            eqCfg.load.toneFarads = 100.0e-12;
+            eqCfg.load.cableFarads = 100.0e-12;
+            eqCfg.load.potOhms = 25.0e3;
+            eqCfg.load.ampInputOhms = 50.0e3;
+            eqCfg.load.contactOhms = 500.0;
+            eqCfg.load.potEndOhms = 500.0;
+            CHECK(eqBal.SetContractiveBalanced(true));
+            CHECK(eqRef.Prepare(fs, eqCfg));
+            CHECK(eqBal.Prepare(fs, eqCfg));
+            CHECK(eqBal.IsContractiveBalanced());
+            CHECK(eqBal.ContractiveReport().converged);
+            CHECK(std::fabs(eqBal.ContractiveReport().conditionNumber - 1.0) < 1.0e-12);
+            CHECK(eqBal.ContractiveReport().balancedSpectralNorm < 1.0);
+            for (int n = 0; n < 64; ++n)
+            {
+                const double e = std::sin(2.0 * 3.14159265358979323846 * 440.0 * n / fs);
+                CHECK(std::fabs(eqRef.Process(e, -0.5 * e) - eqBal.Process(e, -0.5 * e)) < 1.0e-12);
+            }
+        }
+
+        std::printf("PickupNetwork::Configure() pot-move mean: SwitchBus(1-coil)=%.2f us, "
+                    "SwitchBus(3-coil)=%.2f us (bal overhead=%.2f us), DualVolume=%.2f us\n",
+                    swUs, sw3BalUs, sw3OverheadUs, dvUs);
+#if defined(NDEBUG) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_UNDEFINED__)
+        bool isSanitized = false;
+#if defined(__has_feature)
+        if (__has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer))
+            isSanitized = true;
+#endif
+        if (!isSanitized)
+        {
+            CHECK(swUs < 25.0);
+            CHECK(sw3OverheadUs < 25.0);
+            CHECK(dvUs < 25.0);
+        }
+#endif
     }
 
     std::printf("Circuits: ContractiveBalance StateSpaceCircuit & PickupNetwork parity verified\n");
