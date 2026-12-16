@@ -171,7 +171,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Amps/BritishPreamp.h`: `BritishPreamp`.
   - `Amps/CaliforniaPreamp.h`: `CaliforniaPreamp`.
   - `Amps/PowerAmp.h`: `PushPullDesign`, `PushPullAmp`, `HotRodDeluxe()`, `British50()`, `California100()`, `BassTubeStudioDesign()`, `BassRockStackDesign()`.
-  - `Amps/BassAmp.h`: `BassModel` (`TubeStudio`, `RockStack`, `SolidPunch`), `BassChannel`, `BassAmplifier` (6SL7/12AU7 preamps, passive James tone circuit, 6-biquad `ProcessBlock`, PolyADAA Cubic4/Gauss4 SolidPunch with `LatencySamples() == 2`, ported speaker load).
+  - `Amps/BassAmp.h`: `BassModel` (`TubeStudio`, `RockStack`, `SolidPunch`), `BassChannel`, `BassAmplifier` (6SL7/12AU7 preamps, passive James tone circuit, 6-biquad `ProcessBlock`, residual PolyADAA Cubic4/Gauss4 SolidPunch with `LatencySamples() == 4`, ported speaker load).
 - **`Speakers/`** (`protocodus::dsp::speakers`)
   - `Speakers/Loudspeaker.h`: `DriverParameters`, `Cabinet` (with `portHz`/`portQ` Helmholtz tuning), `LoadElements`, `LoudspeakerParts`, `Load`, `AddLoudspeaker` (`portNode`), `SetLoudspeaker`, `kCelestionAType`, `kCelestionG12T75`, `kCelestionVintage30`, `kCelestionF12X200`, `kBass15Driver`, `kBass10SealedDriver`, `kBass10StudioDriver`, `kAirDensity`, `kSoundSpeed`.
   - `Speakers/NonlinearSpeaker.h`: `KlippelDriverConfig`, `KlippelDriverPair` (`Le(x)`, `Bl(x)`, energy-conserving midpoint Newton `K(x)`), `ConeDopplerCascade`, `HornThroatShock` (`Prepare`, non-resetting `SetFlareCutoff`), `NonlinearSpeakerPair`.

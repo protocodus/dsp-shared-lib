@@ -491,6 +491,11 @@ struct BehavioralSaturator
     waveshapers::PolyAdaaShaper         polyAtanShaper;
     math::Double2                       lfPrev1 = math::Double2::Splat(0.0);
     math::Double2                       lfPrev2 = math::Double2::Splat(0.0);
+    math::Double2                       hfDroopY1 = math::Double2::Splat(0.0);
+    math::Double2                       hfApX1 = math::Double2::Splat(0.0);
+    math::Double2                       hfApY1 = math::Double2::Splat(0.0);
+    math::Double2                       atanPrev1 = math::Double2::Splat(0.0);
+    math::Double2                       atanPrev2 = math::Double2::Splat(0.0);
     bool                                polyAdaaActive = true;
     double hfClipThreshold = 0.85;
     double saturationMs = 1.0;
@@ -550,20 +555,14 @@ struct BehavioralSaturator
                    int oversamplingFactor = 2) noexcept
     {
         polyAdaaActive = (oversamplingFactor <= 2);
-        const waveshapers::PolyAdaaConfig hfCfg {
+        const waveshapers::PolyAdaaConfig cfg {
             waveshapers::PolyAdaaOrder::Cubic4,
             waveshapers::PolyAdaaQuadrature::Gauss4,
             true,
             false
         };
-        const waveshapers::PolyAdaaConfig atanCfg {
-            waveshapers::PolyAdaaOrder::Cubic4,
-            waveshapers::PolyAdaaQuadrature::Gauss4,
-            true,
-            true
-        };
-        hfPolyShaper.Configure(hfCfg);
-        polyAtanShaper.Configure(atanCfg);
+        hfPolyShaper.Configure(cfg);
+        polyAtanShaper.Configure(cfg);
         const double speedFactor = SpeedFactor(speed);
         hfSplit.Prepare(fsOs, math::Clamp(3800.0 * speedFactor * (1.0 - 0.18 * bias), 1800.0, 8500.0));
         bpSplit1.Configure(fsOs, 950.0, 1.1);
@@ -600,6 +599,11 @@ struct BehavioralSaturator
         polyAtanShaper.Reset();
         lfPrev1 = math::Double2::Splat(0.0);
         lfPrev2 = math::Double2::Splat(0.0);
+        hfDroopY1 = math::Double2::Splat(0.0);
+        hfApX1 = math::Double2::Splat(0.0);
+        hfApY1 = math::Double2::Splat(0.0);
+        atanPrev1 = math::Double2::Splat(0.0);
+        atanPrev2 = math::Double2::Splat(0.0);
     }
 
     inline math::Double2 Process(math::Double2 x) noexcept
@@ -620,13 +624,21 @@ struct BehavioralSaturator
         math::Double2 y;
         if (polyAdaaActive)
         {
-            // Delay lf by 2 oversampled samples to match Bartlett-kernel hfPolyShaper (2.0-sample group delay).
+            // Delay lf by exact 2 samples; compensate hfPolyShaper's Bartlett droop with a
+            // 1-pole boost (r = 0.384) phase-matched back to exact 2.0-sample group delay
+            // via a 1st-order allpass (a = 0.630), avoiding unclipped HF bypass at +18 VU.
             const math::Double2 lfDelayed = lfPrev2;
             lfPrev2 = lfPrev1;
             lfPrev1 = lf;
-            const math::Double2 hfClipped = hfPolyShaper.ProcessPair(
+            const math::Double2 hfRaw = hfPolyShaper.ProcessPair(
                 hf, [hfThr](math::Double2 v) noexcept { return SoftClipP4(v, hfThr, 0.10); });
-            y = lfDelayed + hfClipped;
+            constexpr double r = 0.384;
+            constexpr double a = 0.630;
+            hfDroopY1 = math::FlushDenormal((1.0 + r) * hfRaw - r * hfDroopY1);
+            const math::Double2 hfComp = math::FlushDenormal(a * (hfDroopY1 - hfApY1) + hfApX1);
+            hfApX1 = hfDroopY1;
+            hfApY1 = hfComp;
+            y = lfDelayed + hfComp;
         }
         else
         {
@@ -642,12 +654,22 @@ struct BehavioralSaturator
         y = n2 + SoftClipP4(bp2, saturationMs * 0.85, 0.08);
 
         const double atanThr = saturationMs * 1.15;
-        const math::Double2 shaped = polyAdaaActive
-            ? polyAtanShaper.ProcessPair(
-                  y, [atanThr, c3 = polyC3, c5 = polyC5](math::Double2 v) noexcept {
-                      return PolyAtanClip(v, atanThr, c3, c5);
-                  })
-            : PolyAtanClip(y, atanThr, polyC3, polyC5);
+        math::Double2 shaped;
+        if (polyAdaaActive)
+        {
+            const math::Double2 yDelayed = atanPrev2;
+            atanPrev2 = atanPrev1;
+            atanPrev1 = y;
+            const math::Double2 atanResidual = polyAtanShaper.ProcessPair(
+                y, [atanThr, c3 = polyC3, c5 = polyC5](math::Double2 v) noexcept {
+                    return PolyAtanClip(v, atanThr, c3, c5) - v;
+                });
+            shaped = yDelayed + atanResidual;
+        }
+        else
+        {
+            shaped = PolyAtanClip(y, atanThr, polyC3, polyC5);
+        }
         return restPole.Low(shaped * outScale);
     }
 };

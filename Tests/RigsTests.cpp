@@ -3310,17 +3310,17 @@ void AdversarialRigsAndTapsSafety()
             CHECK(std::isfinite(outL[i]) && std::isfinite(outR[i]));
     }
     // 6. BassSolidPunch PolyADAA latency sync: AmpRig::LatencySamples(), AmpStage::DelaySamples(),
-    //    ampBlend dry alignment (1x=2, 2x=12, 4x=16), and TubeStudio <-> SolidPunch live switch.
+    //    true wet-path delay (1x=4, 2x=13, 4x=16), mid-blend comb-free alignment, and TubeStudio <-> SolidPunch switch.
     {
         auto rig = std::make_unique<rigs::AmpRig>();
         rig->Prepare(96000.0, 48000.0);
         rig->SnapState(rigs::Amp::BassTubeStudio, {}, rigs::Cabinet::Bass115);
         CHECK(rig->LatencySamples() == 0);
         rig->SnapState(rigs::Amp::BassSolidPunch, {}, rigs::Cabinet::Bass410);
-        CHECK(rig->LatencySamples() == 2);
+        CHECK(rig->LatencySamples() == 4);
 
         const rigs::AmpStageConfig cfg {1.0, 1.0, true, 0.0, 0.01, 0.015};
-        for (const auto& [os, expectedDelay] : std::array<std::pair<int, int>, 3> {{{1, 2}, {2, 12}, {4, 16}}})
+        for (const auto& [os, expectedDelay] : std::array<std::pair<int, int>, 3> {{{1, 4}, {2, 13}, {4, 16}}})
         {
             auto stage = std::make_unique<rigs::AmpStage>();
             stage->Prepare(48000.0, cfg);
@@ -3345,34 +3345,76 @@ void AdversarialRigsAndTapsSafety()
                 CHECK(outL[static_cast<std::size_t>(i)] == want && outR[static_cast<std::size_t>(i)] == want);
             }
 
-            // Straight-line ampBlend = 0.5 parity at 1x and 2x (exact integer host latency).
-            if (os <= 2)
+            // True wet path (ampBlend = 1.0, cabinetOn = false): at 1x impulse onset/peak is exact DelaySamples().
+            if (os == 1)
             {
-                auto runBlend = [&](double blend) {
-                    s.ampBlend = blend;
-                    s.cabinetOn = true;
-                    s.room = 0.0;
-                    stage->SetSettings(s);
-                    stage->Reset();
-                    constexpr int kN = 4800;
-                    std::vector<float> bIn(kN), bL(kN), bR(kN);
-                    for (int i = 0; i < kN; ++i)
-                        bIn[static_cast<std::size_t>(i)] = static_cast<float>(0.25 * std::sin(2.0 * kPi * 110.0 * i / 48000.0));
-                    stage->Process(bIn.data(), bL.data(), bR.data(), kN);
-                    return bL;
-                };
-                const auto lo = runBlend(0.0);
-                const auto hi = runBlend(1.0);
-                const auto mid = runBlend(0.5);
-                double peak = 0.0, worst = 0.0;
-                for (int i = 2400; i < 4800; ++i)
+                s.ampBlend = 1.0;
+                stage->SetSettings(s);
+                stage->Reset();
+                constexpr int kSettle = 1024; // finish 10 ms bypass fade-in so ampMix == 1.0
+                std::vector<float> impIn(kSettle + 32, 0.0f), impL(kSettle + 32, 0.0f), impR(kSettle + 32, 0.0f);
+                impIn[kSettle] = 1.0e-6f;
+                stage->Process(impIn.data(), impL.data(), impR.data(), kSettle + 32);
+                double peakAbs = -1.0;
+                int peakIdx = -1;
+                for (int i = 0; i < 32; ++i)
                 {
-                    const auto k = static_cast<std::size_t>(i);
-                    peak = std::max({peak, std::fabs(static_cast<double>(lo[k])), std::fabs(static_cast<double>(hi[k]))});
-                    worst = std::max(worst, std::fabs(static_cast<double>(mid[k]) - 0.5 * (lo[k] + hi[k])));
+                    const double v = std::fabs(static_cast<double>(impL[static_cast<std::size_t>(kSettle + i)]));
+                    if (i < expectedDelay)
+                        CHECK(v < 1.0e-10);
+                    if (v > peakAbs)
+                    {
+                        peakAbs = v;
+                        peakIdx = i;
+                    }
                 }
-                CHECK(peak > 0.0 && worst < 1.0e-5 * peak);
+                CHECK(peakIdx == expectedDelay);
             }
+
+            // True wet-vs-dry phase alignment and comb-free mid-blend (ampBlend = 0.5) at 5 kHz & 10 kHz.
+            auto measureToneComplex = [&](double blend, double freqHz) {
+                s.ampBlend = blend;
+                s.cabinetOn = false;
+                s.room = 0.0;
+                stage->SetSettings(s);
+                stage->Reset();
+                constexpr int kSettle = 2400;
+                constexpr int kWin = 960;
+                std::vector<float> bIn(kSettle + kWin), bL(kSettle + kWin), bR(kSettle + kWin);
+                const double w = 2.0 * kPi * freqHz / 48000.0;
+                for (int i = 0; i < kSettle + kWin; ++i)
+                    bIn[static_cast<std::size_t>(i)] = static_cast<float>(1.0e-3 * std::sin(w * i));
+                stage->Process(bIn.data(), bL.data(), bR.data(), kSettle + kWin);
+                std::complex<double> acc {0.0, 0.0};
+                for (int i = kSettle; i < kSettle + kWin; ++i)
+                    acc += static_cast<double>(bL[static_cast<std::size_t>(i)]) * std::polar(1.0, -w * i);
+                return acc * (2.0 / static_cast<double>(kWin));
+            };
+            for (double freqHz : { 5000.0, 10000.0 })
+            {
+                const std::complex<double> hLo = measureToneComplex(0.0, freqHz);
+                const std::complex<double> hHi = measureToneComplex(1.0, freqHz);
+                const std::complex<double> hMid = measureToneComplex(0.5, freqHz);
+                const double w = 2.0 * kPi * freqHz / 48000.0;
+                double dPhi = std::arg(hHi / hLo);
+                const double delayDiffSamples = -dPhi / w;
+                CHECK(std::fabs(delayDiffSamples) < 0.35);
+                const double magMid = std::abs(hMid);
+                const double magSum = 0.5 * (std::abs(hLo) + std::abs(hHi));
+                CHECK(magMid > 0.95 * magSum);
+            }
+
+            // Also verify BassTubeStudio <-> BassSolidPunch snap/switch updates DelaySamples() cleanly.
+            s.amp = rigs::Amp::BassTubeStudio;
+            s.ampBlend = 1.0;
+            stage->SetSettings(s);
+            stage->Reset();
+            const int tubeDelay = stage->DelaySamples();
+            CHECK(tubeDelay == rigs::AmpStage::OversamplingDelaySamples(os));
+            s.amp = rigs::Amp::BassSolidPunch;
+            stage->SetSettings(s);
+            stage->Reset();
+            CHECK(stage->DelaySamples() == expectedDelay);
         }
     }
     std::printf("Adversarial Rigs, RoomSend, and InstrumentTaps safety checks passed\n");

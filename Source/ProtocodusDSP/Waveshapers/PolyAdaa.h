@@ -240,9 +240,20 @@ public:
     // Nominal integer delay: the integrated interval spans [x[n-2], x[n-1]],
     // so Bartlett peaks at x[n-2] (exact 2.0-sample linear-phase delay when
     // useDroopCompensation == false; boxcar has 1.5-sample delay; enabling
-    // useDroopCompensation adds causal IIR filter phase on top).
+    // useDroopCompensation adds the causal two-pole DroopCompensator DC group
+    // delay -2r/(1+r) = 1/sqrt(3) - 1 ≈ -0.42264973 samples).
     int LatencySamples() const noexcept { return config_.useBartlettKernel ? 2 : 1; }
-    double GroupDelaySamples() const noexcept { return config_.useBartlettKernel ? 2.0 : 1.5; }
+    double GroupDelaySamples() const noexcept
+    {
+        const double kernelDelay = config_.useBartlettKernel ? 2.0 : 1.5;
+        if (!config_.useDroopCompensation)
+            return kernelDelay;
+        // H_droop(z) = ((1 + r) / (1 + r z^-1))^2 has phase phi(w) = 2 atan(r sin w / (1 + r cos w)),
+        // whose DC derivative -dphi/dw|_{w=0} = -2r / (1 + r) = 1/sqrt(3) - 1 (~ -0.42265 samples).
+        constexpr double r = DroopCompensator<double>::kPole;
+        constexpr double droopDcDelay = -2.0 * r / (1.0 + r);
+        return kernelDelay + droopDcDelay;
+    }
     bool IsSilent() const noexcept { return silent_; }
 
     // Scalar sample processing with an arbitrary callable `fn(double)`.
@@ -320,6 +331,7 @@ public:
         const bool active = (math::Abs(x1[0]) > 1.0e-15) || (math::Abs(x1[1]) > 1.0e-15)
                          || (math::Abs(pairX0_[0]) > 1.0e-15) || (math::Abs(pairX0_[1]) > 1.0e-15)
                          || (math::Abs(pairXm1_[0]) > 1.0e-15) || (math::Abs(pairXm1_[1]) > 1.0e-15)
+                         || (math::Abs(pairXm2_[0]) > 1.0e-15) || (math::Abs(pairXm2_[1]) > 1.0e-15)
                          || (math::Abs(pairPrevHalf_[0]) > 1.0e-15) || (math::Abs(pairPrevHalf_[1]) > 1.0e-15)
                          || (math::Abs(out[0]) > 1.0e-15) || (math::Abs(out[1]) > 1.0e-15);
         silent_ = !active;

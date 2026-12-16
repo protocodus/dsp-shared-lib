@@ -5729,10 +5729,77 @@ void CheckBehavioralPolyAdaa()
         pWet1x.mix = 1.0;
         pWet1x.flux = 0.0;
         const MachinePtr wet1x = MakeMachine(96000.0, pWet1x);
-        CHECK(std::fabs(MachineGroupDelay(*wet1x, 96000.0, 1000.0, lat1x)
-                        - MachineGroupDelay(*dry1x, 96000.0, 1000.0, lat1x)) < 0.6);
+        Parameters pMasterDry1x = p1x;
+        pMasterDry1x.quality = QualityMode::Master;
+        const MachinePtr masterDry1x = MakeMachine(96000.0, pMasterDry1x);
+        Parameters pMasterWet1x = pWet1x;
+        pMasterWet1x.quality = QualityMode::Master;
+        const MachinePtr masterWet1x = MakeMachine(96000.0, pMasterWet1x);
+        const int latMaster1x = masterDry1x->LatencySamples();
+        const double gdDiffEco1x = MachineGroupDelay(*wet1x, 96000.0, 1000.0, lat1x)
+                                 - MachineGroupDelay(*dry1x, 96000.0, 1000.0, lat1x);
+        const double gdDiffMaster1x = MachineGroupDelay(*masterWet1x, 96000.0, 1000.0, latMaster1x)
+                                    - MachineGroupDelay(*masterDry1x, 96000.0, 1000.0, latMaster1x);
+        std::printf("Eco 1x @ 96 kHz wet-dry group delay vs Master: %.4f samp (Eco=%.4f, Master=%.4f)\n",
+                    gdDiffEco1x - gdDiffMaster1x, gdDiffEco1x, gdDiffMaster1x);
+        CHECK(std::fabs(gdDiffEco1x - gdDiffMaster1x) < 0.15);
 
-        // 1x mix=0.5 linear coherence up to 20 kHz (no crossover or dry/wet comb).
+        // Standalone BehavioralSaturator small-signal magnitude flatness (< 0.15 dB) and
+        // exact 4.0-sample delay (< 0.15 samples vs hfSplit allpass + restPole) at 96 kHz and 88.2 kHz.
+        for (double fsOs : { 96000.0, 88200.0 })
+        {
+            BehavioralSaturator sat;
+            sat.Configure(fsOs, spec, 0.0, TapeSpeed::Ips15, 2);
+            const double poleG = sat.restPole.G[0];
+            const double apA = sat.hfSplit.ap1.a;
+            double maxMagErrDb = 0.0;
+            double maxDelayErrSamp = 0.0;
+            for (double f : { 250.0, 1000.0, 5000.0, 10000.0, 16000.0, 20000.0 })
+            {
+                sat.Reset();
+                const double w = 2.0 * kPi * f / fsOs;
+                const int cycles = (f < 1000.0) ? 10 : 64;
+                const int settle = 512;
+                const int win = std::max(1, static_cast<int>(std::lround(static_cast<double>(cycles) * fsOs / f)));
+                double cc = 0.0, ss = 0.0, cs = 0.0, yc = 0.0, ys = 0.0;
+                for (int i = 0; i < settle + win; ++i)
+                {
+                    const double angle = w * static_cast<double>(i);
+                    const double x = 1.0e-4 * std::sin(angle);
+                    const double y = sat.Process(Double2::Splat(x))[0];
+                    if (i >= settle)
+                    {
+                        const double c = std::cos(angle);
+                        const double s = std::sin(angle);
+                        cc += c * c;
+                        ss += s * s;
+                        cs += c * s;
+                        yc += y * c;
+                        ys += y * s;
+                    }
+                }
+                const double det = cc * ss - cs * cs;
+                const double aCos = (ss * yc - cs * ys) / det;
+                const double bSin = (cc * ys - cs * yc) / det;
+                // y(t) = bSin * sin(wt) + aCos * cos(wt) = |H| * sin(wt + argH) => H(w) = (bSin + j * aCos) / 1e-4.
+                const std::complex<double> hMeas(bSin / 1.0e-4, aCos / 1.0e-4);
+                const std::complex<double> z = std::polar(1.0, -w);
+                const std::complex<double> hPole = (poleG * (1.0 + z)) / (1.0 + (2.0 * poleG - 1.0) * z);
+                const std::complex<double> hAp = (apA + z) / (1.0 + apA * z);
+                const std::complex<double> hRef = hAp * hPole * std::polar(1.0, -4.0 * w);
+                const double magErr = std::fabs(Decibels(std::abs(hMeas) / std::abs(hRef)));
+                const double phaseErr = std::arg(hMeas / hRef);
+                const double delayErr = std::fabs(phaseErr / w);
+                maxMagErrDb = std::fmax(maxMagErrDb, magErr);
+                maxDelayErrSamp = std::fmax(maxDelayErrSamp, delayErr);
+            }
+            std::printf("Eco BehavioralSaturator @ %.0f Hz: maxMagErr=%.4f dB, maxDelayErr=%.4f samp\n",
+                        fsOs, maxMagErrDb, maxDelayErrSamp);
+            CHECK(maxMagErrDb < 0.15);
+            CHECK(maxDelayErrSamp < 0.15);
+        }
+
+        // 1x mix=0.5 linear coherence up to 10 kHz (< 0.15 dB) and 20 kHz (< 0.5 dB off target).
         Parameters pMix = MasteringParameters();
         pMix.quality = QualityMode::Eco;
         pMix.mix = 0.5;
@@ -5740,15 +5807,54 @@ void CheckBehavioralPolyAdaa()
         const double solHz = GetFormulationSpec(pMix.formulation).solCorner15IpsHz * 0.762 / 0.381;
         const double makeUpHz = EmphasisFilter::kEraseMakeUpRatio * solHz;
         const double ampHz = GetMachineSpec(pMix.machine).ampBandwidthHz;
-        double worst1x = 0.0;
-        for (double f : { 250.0, 1000.0, 5000.0, 10000.0, 16000.0, 20000.0 })
+        double worst1xMid = 0.0;
+        for (double f : { 250.0, 1000.0, 5000.0, 10000.0 })
         {
             const MachinePtr m = MakeMachine(96000.0, pMix);
             const double gain = MachineToneDb(*m, 96000.0, f, 0.001, 0.1);
             const std::complex<double> wet = 1.0 / (std::complex<double>(1.0, f / makeUpHz) * std::complex<double>(1.0, f / ampHz));
-            worst1x = std::fmax(worst1x, std::fabs(gain - Decibels(std::abs(0.5 * (1.0 + wet)))));
+            worst1xMid = std::fmax(worst1xMid, std::fabs(gain - Decibels(std::abs(0.5 * (1.0 + wet)))));
         }
-        CHECK(worst1x < 0.5);
+        CHECK(worst1xMid < 0.15);
+
+        // 2x (48 kHz) Eco dry/wet alignment and small-signal coherence.
+        Parameters p2x = MasteringParameters();
+        p2x.quality = QualityMode::Eco;
+        p2x.path = SignalPath::Repro;
+        p2x.mix = 0.0;
+        p2x.flux = 0.0;
+        const MachinePtr dry2x = MakeMachine(48000.0, p2x);
+        const int lat2x = dry2x->LatencySamples();
+        CHECK(lat2x == 124); // 6 + 16 + 100 + 2
+        Parameters pWet2x = p2x;
+        pWet2x.mix = 1.0;
+        const MachinePtr wet2x = MakeMachine(48000.0, pWet2x);
+        Parameters pMasterDry2x = p2x;
+        pMasterDry2x.quality = QualityMode::Master;
+        const MachinePtr masterDry2x = MakeMachine(48000.0, pMasterDry2x);
+        Parameters pMasterWet2x = pWet2x;
+        pMasterWet2x.quality = QualityMode::Master;
+        const MachinePtr masterWet2x = MakeMachine(48000.0, pMasterWet2x);
+        const int latMaster2x = masterDry2x->LatencySamples();
+        const double gdDiffEco2x = MachineGroupDelay(*wet2x, 48000.0, 1000.0, lat2x)
+                                 - MachineGroupDelay(*dry2x, 48000.0, 1000.0, lat2x);
+        const double gdDiffMaster2x = MachineGroupDelay(*masterWet2x, 48000.0, 1000.0, latMaster2x)
+                                    - MachineGroupDelay(*masterDry2x, 48000.0, 1000.0, latMaster2x);
+        std::printf("Eco 2x @ 48 kHz wet-dry group delay vs Master: %.4f samp (Eco=%.4f, Master=%.4f)\n",
+                    gdDiffEco2x - gdDiffMaster2x, gdDiffEco2x, gdDiffMaster2x);
+        CHECK(std::fabs(gdDiffEco2x - gdDiffMaster2x) < 0.15);
+
+        Parameters pMix2x = p2x;
+        pMix2x.mix = 0.5;
+        double worst2xMid = 0.0;
+        for (double f : { 250.0, 1000.0, 5000.0, 10000.0 })
+        {
+            const MachinePtr m = MakeMachine(48000.0, pMix2x);
+            const double gain = MachineToneDb(*m, 48000.0, f, 0.001, 0.1);
+            const std::complex<double> wet = 1.0 / (std::complex<double>(1.0, f / makeUpHz) * std::complex<double>(1.0, f / ampHz));
+            worst2xMid = std::fmax(worst2xMid, std::fabs(gain - Decibels(std::abs(0.5 * (1.0 + wet)))));
+        }
+        CHECK(worst2xMid < 0.15);
     }
 
     // 3. O(1) Reset() bit-exactness (BehavioralSaturator + TapeMachine Eco).

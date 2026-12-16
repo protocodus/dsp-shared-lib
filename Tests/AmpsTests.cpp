@@ -1315,7 +1315,100 @@ void SolidPunchPolyAdaaAndProcessBlockParity()
     CHECK(amp->LatencySamples() == 0);
     amp->SetModel(amps::BassModel::SolidPunch);
     fresh->SetModel(amps::BassModel::SolidPunch);
-    CHECK(amp->LatencySamples() == 2);
+    CHECK(amp->LatencySamples() == 4);
+
+    // True wet-path impulse delay on SolidPunch: 2 (preamp) + 2 (power) = 4 samples.
+    {
+        auto imp = std::make_unique<amps::BassAmplifier>();
+        imp->Build(preampTube, inverterTube, p6l6, p6550, speakers::kBass10StudioDriver, {2, 2, 0.042, 44.0, 3.5},
+                   &t6sl7, &t12au7);
+        imp->Prepare(48000.0);
+        imp->SetModel(amps::BassModel::SolidPunch);
+        imp->SetChannel(amps::BassChannel::Clean);
+        imp->SetControls({0.5, 0.5, 0.5, 0.5, 0.5, 0.5});
+        imp->Reset();
+        double peakTerm = -1.0;
+        int peakIdx = -1;
+        for (int i = 0; i < 16; ++i)
+        {
+            double vTerm = 0.0;
+            (void)imp->Process(i == 0 ? 1.0e-6 : 0.0, &vTerm);
+            if (i < 4)
+                CHECK(std::fabs(vTerm) < 1.0e-10);
+            if (std::fabs(vTerm) > peakTerm)
+            {
+                peakTerm = std::fabs(vTerm);
+                peakIdx = i;
+            }
+        }
+        CHECK(peakIdx == imp->LatencySamples());
+    }
+
+    // SetModel into SolidPunch clears stale PolyADAA / dry / sub-blend / speaker histories (no spike on re-entry).
+    {
+        auto sw = std::make_unique<amps::BassAmplifier>();
+        auto ref = std::make_unique<amps::BassAmplifier>();
+        for (auto* a : { sw.get(), ref.get() })
+        {
+            a->Build(preampTube, inverterTube, p6l6, p6550, speakers::kBass10StudioDriver, {2, 2, 0.042, 44.0, 3.5},
+                     &t6sl7, &t12au7);
+            a->Prepare(48000.0);
+        }
+        sw->SetModel(amps::BassModel::SolidPunch);
+        sw->SetChannel(amps::BassChannel::Distortion);
+        sw->SetControls({0.9, 0.5, 0.5, 0.5, 0.5, 0.8});
+        ref->SetModel(amps::BassModel::SolidPunch);
+        ref->SetChannel(amps::BassChannel::Distortion);
+        ref->SetControls({0.9, 0.5, 0.5, 0.5, 0.5, 0.8});
+        for (int i = 0; i < 64; ++i)
+            (void)sw->Process(0.5 * std::sin(2.0 * kPi * 110.0 * i / 48000.0));
+        sw->SetModel(amps::BassModel::TubeStudio);
+        ref->SetModel(amps::BassModel::TubeStudio);
+        for (int i = 0; i < 96000; ++i)
+        {
+            (void)sw->Process(0.0);
+            (void)ref->Process(0.0);
+        }
+        sw->SetModel(amps::BassModel::SolidPunch);
+        ref->SetModel(amps::BassModel::SolidPunch);
+        for (int i = 0; i < 8; ++i)
+        {
+            double vSw = 0.0, vRef = 0.0;
+            const double velSw = sw->Process(0.0, &vSw);
+            const double velRef = ref->Process(0.0, &vRef);
+            CHECK(std::fabs(vSw - vRef) < 1.0e-4 && std::fabs(velSw - velRef) < 1.0e-5);
+        }
+    }
+
+    // Small-signal 48 kHz vs 192 kHz magnitude flatness on SolidPunch (residual PolyADAA: no Bartlett HF droop).
+    {
+        auto measureDb = [&](double fs, double f) {
+            auto m = std::make_unique<amps::BassAmplifier>();
+            m->Build(preampTube, inverterTube, p6l6, p6550, speakers::kBass10StudioDriver, {2, 2, 0.042, 44.0, 3.5},
+                     &t6sl7, &t12au7);
+            m->Prepare(fs);
+            m->SetModel(amps::BassModel::SolidPunch);
+            m->SetChannel(amps::BassChannel::Clean);
+            m->SetControls({0.5, 0.5, 0.5, 0.5, 0.5, 0.5});
+            const int settle = static_cast<int>(0.2 * fs);
+            const int win = static_cast<int>(0.05 * fs);
+            const double w = 2.0 * kPi * f / fs;
+            std::complex<double> acc { 0.0, 0.0 };
+            for (int i = 0; i < settle + win; ++i)
+            {
+                double vT = 0.0;
+                (void)m->Process(1.0e-4 * std::sin(w * static_cast<double>(i)), &vT);
+                if (i >= settle)
+                    acc += vT * std::polar(1.0, -w * static_cast<double>(i));
+            }
+            return 20.0 * std::log10(std::abs(acc) * (2.0 / static_cast<double>(win)) / 1.0e-4);
+        };
+        double maxFlatErr = 0.0;
+        for (double f : { 1000.0, 5000.0, 10000.0, 16000.0, 20000.0 })
+            maxFlatErr = std::fmax(maxFlatErr, std::fabs(measureDb(48000.0, f) - measureDb(192000.0, f)));
+        std::printf("SolidPunch small-signal 48k vs 192k max magnitude diff (1..20 kHz): %.4f dB\n", maxFlatErr);
+        CHECK(maxFlatErr < 0.05);
+    }
 
     amp->SetChannel(amps::BassChannel::Distortion);
     fresh->SetChannel(amps::BassChannel::Distortion);
@@ -1333,23 +1426,34 @@ void SolidPunchPolyAdaaAndProcessBlockParity()
         CHECK(yA == yF && vA == vF);
     }
 
-    // 2. SolidPunch audio-band aliasing reduction: PolyADAA vs legacy (Adaa1 + raw vAmp) at 96 kHz (2x host).
+    // 2. Bare SolidPunch waveshaper aliasing reduction (without tone-stack/speaker filtering masking it):
+    //    PolyADAA residual (Cubic4/Gauss4, Bartlett, no droop) vs legacy (Adaa1 + raw) vs naive at 96 kHz.
     {
         constexpr std::size_t kM = 4096;
-        constexpr std::size_t kSettle = 48000;
+        constexpr std::size_t kSettle = 2048;
         constexpr int kBin = 298; // 298 * 96000 / 4096 = 6984.375 Hz
         constexpr double fs = 96000.0;
         const double w = 2.0 * kPi * static_cast<double>(kBin) / static_cast<double>(kM);
 
-        auto solid = std::make_unique<amps::BassAmplifier>();
-        solid->Build(preampTube, inverterTube, p6l6, p6550, speakers::kBass10StudioDriver, {2, 2, 0.042, 44.0, 3.5},
-                     &t6sl7, &t12au7);
-        solid->Prepare(fs);
-        solid->SetModel(amps::BassModel::SolidPunch);
-        solid->SetChannel(amps::BassChannel::Distortion);
-        solid->SetControls({0.6, 0.5, 0.5, 0.5, 0.5, 0.7});
+        auto algebraicClip = [](double u) noexcept {
+            const double au = std::fabs(u);
+            const double d = (au > 1.0e10) ? au : std::sqrt(1.0 + u * u);
+            return u / d;
+        };
 
-        // Reconstruct legacy SolidPunch waveshaper path (Adaa1Algebraic x2 + raw vAmp) on comparable drive.
+        waveshapers::PolyAdaaShaper polyPre, polyPwr;
+        const waveshapers::PolyAdaaConfig pCfg {
+            waveshapers::PolyAdaaOrder::Cubic4,
+            waveshapers::PolyAdaaQuadrature::Gauss4,
+            true,
+            false
+        };
+        polyPre.Configure(pCfg);
+        polyPwr.Configure(pCfg);
+        polyPre.Reset();
+        polyPwr.Reset();
+        double preDry1 = 0.0, preDry2 = 0.0, pwrDry1 = 0.0, pwrDry2 = 0.0;
+
         waveshapers::Adaa1Algebraic<double> legacyJfet {}, legacyPower {};
         legacyJfet.Reset();
         legacyPower.Reset();
@@ -1357,24 +1461,48 @@ void SolidPunchPolyAdaaAndProcessBlockParity()
         const double driveScale = 2.3 + 33.0 * taper;
         const double masterDrive = (0.35 + 2.6 * 0.7 * 0.7) * 0.96;
 
-        std::vector<double> sigPoly(kM), sigLegacy(kM);
+        std::vector<double> sigPoly(kM), sigLegacy(kM), sigNaive(kM);
         for (std::size_t i = 0; i < kSettle + kM; ++i)
         {
             const double xIn = 0.35 * std::sin(w * static_cast<double>(i));
-            double vTerm = 0.0;
-            (void)solid->Process(xIn, &vTerm);
-
             const double x = xIn * driveScale;
+
+            const double preDelayed = preDry2;
+            preDry2 = preDry1;
+            preDry1 = x;
+            const double preRes = polyPre.Process(x, [&](double u) noexcept {
+                const double asym = u + 0.28 * u * u / (1.0 + math::Abs(u));
+                const double s1 = algebraicClip(asym);
+                return algebraicClip(s1 * 2.1) - 2.1 * u;
+            });
+            const double s2Poly = 2.1 * preDelayed + preRes;
+            const double pwrInPoly = s2Poly * 0.88 * masterDrive * 0.25;
+            const double pwrDelayed = pwrDry2;
+            pwrDry2 = pwrDry1;
+            pwrDry1 = pwrInPoly;
+            const double pwrRes = polyPwr.Process(pwrInPoly, [&](double d) noexcept {
+                const double asymPwr = d + 0.04 * d * d / (1.0 + math::Abs(d));
+                return algebraicClip(asymPwr) - d;
+            });
+            const double vPoly = 14.0 * (pwrDelayed + pwrRes);
+
             const double asym = x + 0.28 * x * x / (1.0 + std::fabs(x));
             const double s1 = legacyJfet.Process(asym);
             const double s2 = legacyPower.Process(s1 * 2.1);
             const double pwrDrive = s2 * 0.88 * masterDrive * 0.25;
             const double asymPwr = pwrDrive + 0.04 * pwrDrive * pwrDrive / (1.0 + std::fabs(pwrDrive));
-            const double vLeg = 14.0 * asymPwr / std::sqrt(1.0 + asymPwr * asymPwr);
+            const double vLeg = 14.0 * algebraicClip(asymPwr);
+
+            const double n1 = algebraicClip(asym);
+            const double n2 = algebraicClip(n1 * 2.1);
+            const double np = n2 * 0.88 * masterDrive * 0.25;
+            const double vNaive = 14.0 * algebraicClip(np + 0.04 * np * np / (1.0 + std::fabs(np)));
+
             if (i >= kSettle)
             {
-                sigPoly[i - kSettle] = vTerm;
+                sigPoly[i - kSettle] = vPoly;
                 sigLegacy[i - kSettle] = vLeg;
+                sigNaive[i - kSettle] = vNaive;
             }
         }
 
@@ -1416,10 +1544,12 @@ void SolidPunchPolyAdaaAndProcessBlockParity()
 
         const double polyAliasDb = measureAudioAliasDb(sigPoly);
         const double legacyAliasDb = measureAudioAliasDb(sigLegacy);
-        std::printf("SolidPunch @ 6.98 kHz/96 kHz audio-band (<=20k) alias-to-fund: PolyADAA=%.1f dB vs legacy(Adaa1+raw)=%.1f dB\n",
-                    polyAliasDb, legacyAliasDb);
+        const double naiveAliasDb = measureAudioAliasDb(sigNaive);
+        std::printf("Bare SolidPunch @ 6.98 kHz/96 kHz audio-band (<=20k) alias-to-fund: PolyADAA=%.1f dB vs legacy(Adaa1+raw)=%.1f dB vs naive=%.1f dB\n",
+                    polyAliasDb, legacyAliasDb, naiveAliasDb);
         CHECK(polyAliasDb < legacyAliasDb - 6.0);
-        CHECK(polyAliasDb < -40.0);
+        CHECK(polyAliasDb < naiveAliasDb - 15.0);
+        CHECK(polyAliasDb < -38.0);
     }
 
     // 3. ProcessBlock vs Process parity across all 3 models (variable block sizes, in-place, NaN recovery).

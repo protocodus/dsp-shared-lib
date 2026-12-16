@@ -651,6 +651,66 @@ void PolyAdaaSuppressesAliasingAndParity()
                           false });
     CHECK(boxShaper.LatencySamples() == 1);
     CHECK(std::fabs(boxShaper.GroupDelaySamples() - 1.5) < 1.0e-12);
+
+    // 5. GroupDelaySamples() with useDroopCompensation == true matches measured DC phase delay,
+    //    and ProcessPair silence check keeps pairXm2_ active through the full Bartlett stencil.
+    const double expectedDroopShift = -2.0 * (2.0 - std::sqrt(3.0)) / (3.0 - std::sqrt(3.0));
+    for (bool bartlett : { true, false })
+    {
+        waveshapers::PolyAdaaShaper droopShaper;
+        droopShaper.Configure({ waveshapers::PolyAdaaOrder::Cubic4,
+                                waveshapers::PolyAdaaQuadrature::Gauss8,
+                                bartlett,
+                                true });
+        const double expectedGd = (bartlett ? 2.0 : 1.5) + expectedDroopShift;
+        CHECK(std::fabs(droopShaper.GroupDelaySamples() - expectedGd) < 1.0e-12);
+
+        droopShaper.Reset();
+        constexpr int kSettle = 256;
+        constexpr int kWin = 960;
+        const double wLow = 2.0 * 3.14159265358979323846 * 200.0 / 48000.0;
+        std::complex<double> acc { 0.0, 0.0 };
+        for (int i = 0; i < kSettle + kWin; ++i)
+        {
+            const double x = 1.0e-3 * std::sin(wLow * i);
+            const double y = droopShaper.Process(x, [](double u) noexcept { return u; });
+            if (i >= kSettle)
+                acc += y * std::polar(1.0, -wLow * i);
+        }
+        // Input sin(w*i) has phase -pi/2 relative to cos(w*i); output sin(w*(i-d)) has phase -pi/2 - w*d.
+        const double measuredPhase = std::arg(acc);
+        double lagRad = -0.5 * 3.14159265358979323846 - measuredPhase;
+        while (lagRad < 0.0)
+            lagRad += 2.0 * 3.14159265358979323846;
+        const double measuredGd = lagRad / wLow;
+        CHECK(std::fabs(measuredGd - droopShaper.GroupDelaySamples()) < 0.01);
+    }
+
+    {
+        waveshapers::PolyAdaaShaper scalarShaper, pairShaper;
+        const waveshapers::PolyAdaaConfig cfg {
+            waveshapers::PolyAdaaOrder::Cubic4,
+            waveshapers::PolyAdaaQuadrature::Gauss4,
+            true,
+            false
+        };
+        scalarShaper.Configure(cfg);
+        pairShaper.Configure(cfg);
+        scalarShaper.Reset();
+        pairShaper.Reset();
+        for (int i = 0; i < 8; ++i)
+        {
+            const double x = (i == 0) ? 1.0e-12 : 0.0;
+            const double ys = scalarShaper.Process(x, [](double u) noexcept { return u; });
+            const math::Double2 yp = pairShaper.ProcessPair(math::Double2::Of(x, 0.0),
+                [](math::Double2 u) noexcept { return u; });
+            CHECK(std::fabs(yp[0] - ys) < 1.0e-24);
+            CHECK(yp[1] == 0.0);
+            if (i == 3)
+                CHECK(std::fabs(yp[0]) > 1.0e-14 && !pairShaper.IsSilent());
+        }
+        CHECK(scalarShaper.IsSilent() && pairShaper.IsSilent());
+    }
 }
 
 int main()

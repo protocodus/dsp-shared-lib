@@ -333,7 +333,7 @@ public:
     Cabinet ActiveCabinet() const noexcept { return ampCabinet; }
     const AmpRigOptions& Options() const noexcept { return heads->options; }
     amps::PowerAmpMode GuitarPowerAmpMode() const noexcept { return heads->hotRodPower.Mode(); }
-    static constexpr int AmpLatencySamples(Amp a) noexcept { return a == Amp::BassSolidPunch ? 2 : 0; }
+    static constexpr int AmpLatencySamples(Amp a) noexcept { return a == Amp::BassSolidPunch ? 4 : 0; }
     int LatencySamples() const noexcept
     {
         return (amp == Amp::BassSolidPunch && heads->bassAmp) ? heads->bassAmp->LatencySamples() : 0;
