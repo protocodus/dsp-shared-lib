@@ -266,7 +266,9 @@ public:
 
     int LatencySamples() const noexcept
     {
-        return model == BassModel::SolidPunch ? 4 : 0;
+        return model == BassModel::SolidPunch
+            ? (preampPolyShaper.LatencySamples() + powerPolyShaper.LatencySamples())
+            : 0;
     }
 
     // One sample at `rate`: input volts into amp, returns radiating velocity (m/s).
@@ -429,7 +431,8 @@ private:
             waveshapers::PolyAdaaOrder::Cubic4,
             waveshapers::PolyAdaaQuadrature::Gauss4,
             true,
-            false
+            false,
+            waveshapers::PolyAdaaDroopMode::LinearPhaseFir5
         };
         preampPolyShaper.Configure(cfg);
         powerPolyShaper.Configure(cfg);
@@ -440,12 +443,7 @@ private:
         preampPolyShaper.Reset();
         powerPolyShaper.Reset();
         speakerLoad.Reset();
-        subLowPrev1_ = 0.0;
-        subLowPrev2_ = 0.0;
-        solidPreDryPrev1_ = 0.0;
-        solidPreDryPrev2_ = 0.0;
-        solidPwrDryPrev1_ = 0.0;
-        solidPwrDryPrev2_ = 0.0;
+        subLowHist_.fill(0.0);
         sagEnv = 0.0;
         compEnv = 0.0;
     }
@@ -456,10 +454,12 @@ private:
         const double clean = inputHpf.Process(safeIn);
         const double emphasized = preEmphasis.Process(clean);
         const double subLow = subSplitLp.Process(clean);
-        // Delay subLow by 2 samples to match preampPolyShaper's exact 2.0-sample Bartlett delay.
-        const double subLowDelayed = subLowPrev2_;
-        subLowPrev2_ = subLowPrev1_;
-        subLowPrev1_ = subLow;
+        // Delay subLow by 4 samples to match preampPolyShaper's exact 4.0-sample (Bartlett + FIR5) delay.
+        const double subLowDelayed = subLowHist_[3];
+        subLowHist_[3] = subLowHist_[2];
+        subLowHist_[2] = subLowHist_[1];
+        subLowHist_[1] = subLowHist_[0];
+        subLowHist_[0] = subLow;
 
         // RMS optical/VCA pre-leveling preserves crisp pick/finger attack without muddying lows.
         const double sq = clean * clean;
@@ -468,18 +468,14 @@ private:
         const double compRms = math::Sqrt(math::Max(compEnv, 0.0));
         const double compGain = 1.0 / (1.0 + 0.45 * math::Max(compRms - 0.35, 0.0));
 
-        // Fused memoryless (x -> asym -> jfet -> * chS2Drive -> power) cascade in 1 PolyADAA shaper,
-        // decomposed into exact z^-2 linear passband + nonlinear-residual PolyADAA (2.0-sample delay).
+        // Fused memoryless (x -> asym -> jfet -> * chS2Drive -> power) cascade in 1 bounded direct
+        // PolyADAA shaper with 5-tap linear-phase droop compensation (4.0-sample delay).
         const double x = emphasized * compGain * driveScale;
-        const double preDryDelayed = solidPreDryPrev2_;
-        solidPreDryPrev2_ = solidPreDryPrev1_;
-        solidPreDryPrev1_ = x;
-        const double s2Residual = preampPolyShaper.Process(x, [asymCoeff = chAsym, s2Drive = chS2Drive](double u) noexcept {
+        const double s2 = preampPolyShaper.Process(x, [asymCoeff = chAsym, s2Drive = chS2Drive](double u) noexcept {
             const double asym = u + asymCoeff * u * u / (1.0 + math::Abs(u));
             const double s1 = AlgebraicClip(asym);
-            return AlgebraicClip(s1 * s2Drive) - s2Drive * u;
+            return AlgebraicClip(s1 * s2Drive);
         });
-        const double s2 = chS2Drive * preDryDelayed + s2Residual;
 
         double pre = s2;
         if (chSubShare > 0.0)
@@ -497,14 +493,11 @@ private:
         sagEnv = math::FlushDenormal(sagEnv + sagCoeff * (absPwrIn - sagEnv));
         const double sagDrop = 1.0 / (1.0 + chSagCoeffScale * sagEnv);
         const double pwrDrive = pwrIn / (1.0 + 0.12 * sagEnv) * 0.25;
-        const double pwrDryDelayed = solidPwrDryPrev2_;
-        solidPwrDryPrev2_ = solidPwrDryPrev1_;
-        solidPwrDryPrev1_ = pwrDrive;
-        const double pwrResidual = powerPolyShaper.Process(pwrDrive, [](double d) noexcept {
+        const double pwrShaped = powerPolyShaper.Process(pwrDrive, [](double d) noexcept {
             const double asymPwr = d + 0.04 * d * d / (1.0 + math::Abs(d));
-            return AlgebraicClip(asymPwr) - d;
+            return AlgebraicClip(asymPwr);
         });
-        const double vAmp = 14.0 * sagDrop * (pwrDryDelayed + pwrResidual);
+        const double vAmp = 14.0 * sagDrop * pwrShaped;
 
         toneStack.Ready();
         const double passiveOut = toneStack.Output(toneOut, &vAmp) * 2.15;
@@ -804,12 +797,7 @@ private:
     filters::Biquad inputHpf {}, subSplitLp {}, subDriveLp {}, subDriveHp {}, preEmphasis {};
     std::array<filters::BiquadCascade2, 3> toneCascade {};
     waveshapers::PolyAdaaShaper preampPolyShaper {}, powerPolyShaper {};
-    double subLowPrev1_ = 0.0;
-    double subLowPrev2_ = 0.0;
-    double solidPreDryPrev1_ = 0.0;
-    double solidPreDryPrev2_ = 0.0;
-    double solidPwrDryPrev1_ = 0.0;
-    double solidPwrDryPrev2_ = 0.0;
+    std::array<double, 4> subLowHist_ {};
 
     PreampStage studioStage1 {}, studioStage2 {};
     PreampStage rockStage1 {}, rockStage2 {};

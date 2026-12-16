@@ -174,12 +174,21 @@ enum class PolyAdaaQuadrature
     Gauss8
 };
 
+enum class PolyAdaaDroopMode
+{
+    Auto,           // Resolve from legacy useDroopCompensation bool (IirTwoPole or None)
+    None,           // Raw boxcar/Bartlett kernel droop (exact 1.5 / 2.0 sample linear phase)
+    IirTwoPole,     // Causal 2-pole boost (-0.42265 sample DC shift)
+    LinearPhaseFir5 // 5-tap symmetric inverse FIR (+2.0 sample exact linear phase, bounded heavy-drive peaks)
+};
+
 struct PolyAdaaConfig
 {
     PolyAdaaOrder order = PolyAdaaOrder::Cubic4;
     PolyAdaaQuadrature quadrature = PolyAdaaQuadrature::Gauss8;
     bool useBartlettKernel = true;
     bool useDroopCompensation = true;
+    PolyAdaaDroopMode droopMode = PolyAdaaDroopMode::Auto;
 };
 
 namespace detail {
@@ -228,26 +237,49 @@ public:
         xm1_ = 0.0;
         x0_ = 0.0;
         prevHalfScalar_ = 0.0;
+        fir5X1_ = 0.0;
+        fir5X2_ = 0.0;
+        fir5X3_ = 0.0;
+        fir5X4_ = 0.0;
         pairXm2_ = math::Double2::Splat(0.0);
         pairXm1_ = math::Double2::Splat(0.0);
         pairX0_ = math::Double2::Splat(0.0);
         pairPrevHalf_ = math::Double2::Splat(0.0);
+        pairFir5X1_ = math::Double2::Splat(0.0);
+        pairFir5X2_ = math::Double2::Splat(0.0);
+        pairFir5X3_ = math::Double2::Splat(0.0);
+        pairFir5X4_ = math::Double2::Splat(0.0);
         droopScalar_.Reset();
         droopPair_.Reset();
         silent_ = true;
     }
 
+    PolyAdaaDroopMode EffectiveDroopMode() const noexcept
+    {
+        if (config_.droopMode != PolyAdaaDroopMode::Auto)
+            return config_.droopMode;
+        return config_.useDroopCompensation ? PolyAdaaDroopMode::IirTwoPole : PolyAdaaDroopMode::None;
+    }
+
     // Nominal integer delay: the integrated interval spans [x[n-2], x[n-1]],
-    // so Bartlett peaks at x[n-2] (exact 2.0-sample linear-phase delay when
-    // useDroopCompensation == false; boxcar has 1.5-sample delay; enabling
-    // useDroopCompensation adds the causal two-pole DroopCompensator DC group
-    // delay -2r/(1+r) = 1/sqrt(3) - 1 ≈ -0.42264973 samples).
-    int LatencySamples() const noexcept { return config_.useBartlettKernel ? 2 : 1; }
+    // so Bartlett peaks at x[n-2] (exact 2.0-sample linear-phase delay with
+    // None; +2.0 samples for symmetric LinearPhaseFir5 -> exact 4.0 samples;
+    // IirTwoPole adds the causal two-pole DroopCompensator DC group delay
+    // -2r/(1+r) = 1/sqrt(3) - 1 ≈ -0.42264973 samples).
+    int LatencySamples() const noexcept
+    {
+        const int kernel = config_.useBartlettKernel ? 2 : 1;
+        const int fir = (EffectiveDroopMode() == PolyAdaaDroopMode::LinearPhaseFir5) ? 2 : 0;
+        return kernel + fir;
+    }
     double GroupDelaySamples() const noexcept
     {
         const double kernelDelay = config_.useBartlettKernel ? 2.0 : 1.5;
-        if (!config_.useDroopCompensation)
+        const PolyAdaaDroopMode mode = EffectiveDroopMode();
+        if (mode == PolyAdaaDroopMode::None)
             return kernelDelay;
+        if (mode == PolyAdaaDroopMode::LinearPhaseFir5)
+            return kernelDelay + 2.0;
         // H_droop(z) = ((1 + r) / (1 + r z^-1))^2 has phase phi(w) = 2 atan(r sin w / (1 + r cos w)),
         // whose DC derivative -dphi/dw|_{w=0} = -2r / (1 + r) = 1/sqrt(3) - 1 (~ -0.42265 samples).
         constexpr double r = DroopCompensator<double>::kPole;
@@ -284,11 +316,26 @@ public:
         IntegrateInterval(xm2, xm1, x0, x1, fn, box, ramp);
         const double y = config_.useBartlettKernel ? (prevHalfScalar_ + ramp) : box;
         prevHalfScalar_ = box - ramp;
-        const double out = config_.useDroopCompensation ? droopScalar_.Process(y) : y;
+        const PolyAdaaDroopMode mode = EffectiveDroopMode();
+        double out = y;
+        if (mode == PolyAdaaDroopMode::LinearPhaseFir5)
+        {
+            out = kFir5C2 * (y + fir5X4_) + kFir5C1 * (fir5X1_ + fir5X3_) + kFir5C0 * fir5X2_;
+            fir5X4_ = fir5X3_;
+            fir5X3_ = fir5X2_;
+            fir5X2_ = fir5X1_;
+            fir5X1_ = y;
+        }
+        else if (mode == PolyAdaaDroopMode::IirTwoPole)
+        {
+            out = droopScalar_.Process(y);
+        }
 
         const bool active = (math::Abs(x1) > 1.0e-15) || (math::Abs(x0_) > 1.0e-15)
                          || (math::Abs(xm1_) > 1.0e-15) || (math::Abs(xm2_) > 1.0e-15)
                          || (math::Abs(prevHalfScalar_) > 1.0e-15)
+                         || (math::Abs(fir5X1_) > 1.0e-15) || (math::Abs(fir5X2_) > 1.0e-15)
+                         || (math::Abs(fir5X3_) > 1.0e-15) || (math::Abs(fir5X4_) > 1.0e-15)
                          || (math::Abs(out) > 1.0e-15);
         silent_ = !active;
         return math::FlushTiny(out);
@@ -326,13 +373,32 @@ public:
         IntegrateIntervalPair(xm2, xm1, x0, x1, fn, box, ramp);
         const math::Double2 y = config_.useBartlettKernel ? (pairPrevHalf_ + ramp) : box;
         pairPrevHalf_ = box - ramp;
-        const math::Double2 out = config_.useDroopCompensation ? droopPair_.Process(y) : y;
+        const PolyAdaaDroopMode mode = EffectiveDroopMode();
+        math::Double2 out = y;
+        if (mode == PolyAdaaDroopMode::LinearPhaseFir5)
+        {
+            out = math::Double2::Splat(kFir5C2) * (y + pairFir5X4_)
+                + math::Double2::Splat(kFir5C1) * (pairFir5X1_ + pairFir5X3_)
+                + math::Double2::Splat(kFir5C0) * pairFir5X2_;
+            pairFir5X4_ = pairFir5X3_;
+            pairFir5X3_ = pairFir5X2_;
+            pairFir5X2_ = pairFir5X1_;
+            pairFir5X1_ = y;
+        }
+        else if (mode == PolyAdaaDroopMode::IirTwoPole)
+        {
+            out = droopPair_.Process(y);
+        }
 
         const bool active = (math::Abs(x1[0]) > 1.0e-15) || (math::Abs(x1[1]) > 1.0e-15)
                          || (math::Abs(pairX0_[0]) > 1.0e-15) || (math::Abs(pairX0_[1]) > 1.0e-15)
                          || (math::Abs(pairXm1_[0]) > 1.0e-15) || (math::Abs(pairXm1_[1]) > 1.0e-15)
                          || (math::Abs(pairXm2_[0]) > 1.0e-15) || (math::Abs(pairXm2_[1]) > 1.0e-15)
                          || (math::Abs(pairPrevHalf_[0]) > 1.0e-15) || (math::Abs(pairPrevHalf_[1]) > 1.0e-15)
+                         || (math::Abs(pairFir5X1_[0]) > 1.0e-15) || (math::Abs(pairFir5X1_[1]) > 1.0e-15)
+                         || (math::Abs(pairFir5X2_[0]) > 1.0e-15) || (math::Abs(pairFir5X2_[1]) > 1.0e-15)
+                         || (math::Abs(pairFir5X3_[0]) > 1.0e-15) || (math::Abs(pairFir5X3_[1]) > 1.0e-15)
+                         || (math::Abs(pairFir5X4_[0]) > 1.0e-15) || (math::Abs(pairFir5X4_[1]) > 1.0e-15)
                          || (math::Abs(out[0]) > 1.0e-15) || (math::Abs(out[1]) > 1.0e-15);
         silent_ = !active;
         return math::FlushTiny(out);
@@ -451,15 +517,28 @@ private:
                                     math::IsFinite(accRamp[1]) ? accRamp[1] : 0.0);
     }
 
+    // 5-tap symmetric inverse FIR compensating Bartlett Cubic4 droop over [0, 0.375 * fs].
+    static constexpr double kFir5C2 = 0.072874;
+    static constexpr double kFir5C1 = -0.318596;
+    static constexpr double kFir5C0 = 1.0 - 2.0 * kFir5C1 - 2.0 * kFir5C2;
+
     PolyAdaaConfig config_ {};
     double xm2_ = 0.0;
     double xm1_ = 0.0;
     double x0_ = 0.0;
     double prevHalfScalar_ = 0.0;
+    double fir5X1_ = 0.0;
+    double fir5X2_ = 0.0;
+    double fir5X3_ = 0.0;
+    double fir5X4_ = 0.0;
     math::Double2 pairXm2_ = math::Double2::Splat(0.0);
     math::Double2 pairXm1_ = math::Double2::Splat(0.0);
     math::Double2 pairX0_ = math::Double2::Splat(0.0);
     math::Double2 pairPrevHalf_ = math::Double2::Splat(0.0);
+    math::Double2 pairFir5X1_ = math::Double2::Splat(0.0);
+    math::Double2 pairFir5X2_ = math::Double2::Splat(0.0);
+    math::Double2 pairFir5X3_ = math::Double2::Splat(0.0);
+    math::Double2 pairFir5X4_ = math::Double2::Splat(0.0);
     DroopCompensator<double> droopScalar_ {};
     DroopCompensator<math::Double2> droopPair_ {};
     bool silent_ = true;

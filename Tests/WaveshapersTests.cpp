@@ -711,6 +711,121 @@ void PolyAdaaSuppressesAliasingAndParity()
         }
         CHECK(scalarShaper.IsSilent() && pairShaper.IsSilent());
     }
+
+    // 6. LinearPhaseFir5 droop mode: exact 4-sample latency/group delay, <= 0.25 dB small-signal
+    //    flatness up to 16 kHz, IsSilent() FIR5 flush, and heavy-drive 5-10 kHz peak + fundamental
+    //    parity against a 16x oversampled brickwall reference.
+    {
+        waveshapers::PolyAdaaShaper firShaper, firPair;
+        const waveshapers::PolyAdaaConfig firCfg {
+            waveshapers::PolyAdaaOrder::Cubic4,
+            waveshapers::PolyAdaaQuadrature::Gauss6,
+            true,
+            false,
+            waveshapers::PolyAdaaDroopMode::LinearPhaseFir5
+        };
+        firShaper.Configure(firCfg);
+        firPair.Configure(firCfg);
+        CHECK(firShaper.LatencySamples() == 4);
+        CHECK(std::fabs(firShaper.GroupDelaySamples() - 4.0) < 1.0e-12);
+        CHECK(firPair.LatencySamples() == 4);
+
+        // Linear impulse peak at sample 4 and silence flush through the 5-tap FIR.
+        firShaper.Reset();
+        firPair.Reset();
+        int peakIdx = -1;
+        double peakVal = -1.0;
+        for (int i = 0; i < 16; ++i)
+        {
+            const double x = (i == 0) ? 1.0e-12 : 0.0;
+            const double ys = firShaper.Process(x, [](double u) noexcept { return u; });
+            const math::Double2 yp = firPair.ProcessPair(math::Double2::Of(x, 0.0),
+                [](math::Double2 u) noexcept { return u; });
+            CHECK(std::fabs(yp[0] - ys) < 1.0e-24 && yp[1] == 0.0);
+            if (ys > peakVal)
+            {
+                peakVal = ys;
+                peakIdx = i;
+            }
+            if (i >= 1 && i <= 6)
+                CHECK(!firShaper.IsSilent() && !firPair.IsSilent());
+        }
+        CHECK(peakIdx == firShaper.LatencySamples());
+        CHECK(firShaper.IsSilent() && firPair.IsSilent());
+
+        // Small-signal flatness across 1..16 kHz at 48 kHz and exact 4.0-sample phase delay.
+        for (double f : { 1000.0, 5000.0, 10000.0, 16000.0 })
+        {
+            firShaper.Reset();
+            const double w = 2.0 * kPi * f / 48000.0;
+            const int settle = 256;
+            const int win = 960;
+            std::complex<double> acc { 0.0, 0.0 };
+            for (int i = 0; i < settle + win; ++i)
+            {
+                const double x = 1.0e-4 * std::sin(w * i);
+                const double y = firShaper.Process(x, [](double u) noexcept { return u; });
+                if (i >= settle)
+                    acc += y * std::polar(1.0, -w * i);
+            }
+            const std::complex<double> H = (acc * (2.0 / static_cast<double>(win)) / 1.0e-4)
+                                         * std::complex<double>(0.0, 1.0); // sin(wt) phase compensation
+            const double magDb = 20.0 * std::log10(std::abs(H));
+            const double phaseErr = std::arg(H / std::polar(1.0, -4.0 * w));
+            CHECK(std::fabs(magDb) < 0.25);
+            CHECK(std::fabs(phaseErr / w) < 0.02);
+        }
+
+        // Heavy-drive 5-10 kHz test against 16x oversampled brickwall reference (Bounded direct form).
+        constexpr int kOs = 16;
+        constexpr int kHalf = 64;
+        std::vector<double> kernel(2 * kHalf + 1);
+        double kSum = 0.0;
+        for (int i = -kHalf; i <= kHalf; ++i)
+        {
+            const double t = static_cast<double>(i) / static_cast<double>(kOs);
+            const double sinc = (i == 0) ? 1.0 : std::sin(kPi * t) / (kPi * t);
+            const double u = static_cast<double>(i + kHalf) / static_cast<double>(2 * kHalf);
+            const double w = 0.35875 - 0.48829 * std::cos(2.0 * kPi * u)
+                           + 0.14128 * std::cos(4.0 * kPi * u) - 0.01168 * std::cos(6.0 * kPi * u);
+            kernel[static_cast<std::size_t>(i + kHalf)] = sinc * w;
+            kSum += kernel[static_cast<std::size_t>(i + kHalf)];
+        }
+        for (double& v : kernel) v /= kSum;
+
+        auto checkHeavyDrive = [&](double freqHz, double amp, double rail, auto fn) {
+            firShaper.Reset();
+            const double w = 2.0 * kPi * freqHz / 48000.0;
+            constexpr int kN = 4096, kS = 1024;
+            double pk = 0.0, cY = 0.0, sY = 0.0, cI = 0.0, sI = 0.0;
+            for (int n = 0; n < kN; ++n)
+            {
+                const double x = amp * std::sin(w * n);
+                const double y = firShaper.Process(x, fn);
+                if (n >= kS)
+                {
+                    double yi = 0.0;
+                    for (int k = -kHalf; k <= kHalf; ++k)
+                        yi += kernel[static_cast<std::size_t>(k + kHalf)] * fn(amp * std::sin(w * (n + k / double(kOs))));
+                    pk = std::fmax(pk, std::fabs(y));
+                    const double c = std::cos(w * n), s = std::sin(w * n);
+                    cY += y * c; sY += y * s;
+                    cI += yi * c; sI += yi * s;
+                }
+            }
+            const double fundDb = 20.0 * std::log10(std::hypot(cY, sY) / std::hypot(cI, sI));
+            CHECK(pk <= rail * 1.25);
+            CHECK(std::fabs(fundDb) < 1.0);
+        };
+
+        auto pressDrive = [](double u) noexcept { return math::Tanh(16.0 * u) / 16.0; };
+        auto softAtan = [](double u) noexcept { return (2.0 / kPi) * math::Atan(0.5 * kPi * u); };
+        for (double freqHz : { 5000.0, 10000.0 })
+        {
+            checkHeavyDrive(freqHz, 0.5, 1.0 / 16.0, pressDrive);
+            checkHeavyDrive(freqHz, 5.0, 1.0, softAtan);
+        }
+    }
 }
 
 int main()

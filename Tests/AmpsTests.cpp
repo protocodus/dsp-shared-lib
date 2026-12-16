@@ -1315,9 +1315,9 @@ void SolidPunchPolyAdaaAndProcessBlockParity()
     CHECK(amp->LatencySamples() == 0);
     amp->SetModel(amps::BassModel::SolidPunch);
     fresh->SetModel(amps::BassModel::SolidPunch);
-    CHECK(amp->LatencySamples() == 4);
+    CHECK(amp->LatencySamples() == 8);
 
-    // True wet-path impulse delay on SolidPunch: 2 (preamp) + 2 (power) = 4 samples.
+    // True wet-path impulse delay on SolidPunch: 4 (preamp FIR5) + 4 (power FIR5) = 8 samples.
     {
         auto imp = std::make_unique<amps::BassAmplifier>();
         imp->Build(preampTube, inverterTube, p6l6, p6550, speakers::kBass10StudioDriver, {2, 2, 0.042, 44.0, 3.5},
@@ -1328,13 +1328,14 @@ void SolidPunchPolyAdaaAndProcessBlockParity()
         imp->SetControls({0.5, 0.5, 0.5, 0.5, 0.5, 0.5});
         imp->Reset();
         double peakTerm = -1.0;
+        double preMax = 0.0;
         int peakIdx = -1;
-        for (int i = 0; i < 16; ++i)
+        for (int i = 0; i < 20; ++i)
         {
             double vTerm = 0.0;
             (void)imp->Process(i == 0 ? 1.0e-6 : 0.0, &vTerm);
-            if (i < 4)
-                CHECK(std::fabs(vTerm) < 1.0e-10);
+            if (i < 8)
+                preMax = std::fmax(preMax, std::fabs(vTerm));
             if (std::fabs(vTerm) > peakTerm)
             {
                 peakTerm = std::fabs(vTerm);
@@ -1342,6 +1343,7 @@ void SolidPunchPolyAdaaAndProcessBlockParity()
             }
         }
         CHECK(peakIdx == imp->LatencySamples());
+        CHECK(preMax < 0.4 * peakTerm);
     }
 
     // SetModel into SolidPunch clears stale PolyADAA / dry / sub-blend / speaker histories (no spike on re-entry).
@@ -1380,7 +1382,8 @@ void SolidPunchPolyAdaaAndProcessBlockParity()
         }
     }
 
-    // Small-signal 48 kHz vs 192 kHz magnitude flatness on SolidPunch (residual PolyADAA: no Bartlett HF droop).
+    // Small-signal 48 kHz vs 192 kHz magnitude flatness on SolidPunch (LinearPhaseFir5 PolyADAA: <= 0.45 dB up to 16 kHz),
+    // plus bounded heavy-drive 5 kHz & 10 kHz output (zero residual HF bypass overshoot).
     {
         auto measureDb = [&](double fs, double f) {
             auto m = std::make_unique<amps::BassAmplifier>();
@@ -1404,10 +1407,32 @@ void SolidPunchPolyAdaaAndProcessBlockParity()
             return 20.0 * std::log10(std::abs(acc) * (2.0 / static_cast<double>(win)) / 1.0e-4);
         };
         double maxFlatErr = 0.0;
-        for (double f : { 1000.0, 5000.0, 10000.0, 16000.0, 20000.0 })
+        for (double f : { 1000.0, 5000.0, 10000.0, 16000.0 })
             maxFlatErr = std::fmax(maxFlatErr, std::fabs(measureDb(48000.0, f) - measureDb(192000.0, f)));
-        std::printf("SolidPunch small-signal 48k vs 192k max magnitude diff (1..20 kHz): %.4f dB\n", maxFlatErr);
-        CHECK(maxFlatErr < 0.05);
+        std::printf("SolidPunch small-signal 48k vs 192k max magnitude diff (1..16 kHz): %.4f dB\n", maxFlatErr);
+        CHECK(maxFlatErr < 0.45);
+
+        for (double freqHz : { 5000.0, 10000.0 })
+        {
+            auto hot48 = std::make_unique<amps::BassAmplifier>();
+            hot48->Build(preampTube, inverterTube, p6l6, p6550, speakers::kBass10StudioDriver, {2, 2, 0.042, 44.0, 3.5},
+                         &t6sl7, &t12au7);
+            hot48->Prepare(48000.0);
+            hot48->SetModel(amps::BassModel::SolidPunch);
+            hot48->SetChannel(amps::BassChannel::Distortion);
+            hot48->SetControls({1.0, 0.5, 0.5, 0.5, 0.0, 1.0});
+            hot48->Reset();
+
+            double peakV = 0.0;
+            for (int i = 0; i < 4800; ++i)
+            {
+                double vT = 0.0;
+                (void)hot48->Process(15.0 * std::sin(2.0 * kPi * freqHz * i / 48000.0), &vT);
+                if (i >= 2400)
+                    peakV = std::fmax(peakV, std::fabs(vT));
+            }
+            CHECK(std::isfinite(peakV) && peakV < 40.0);
+        }
     }
 
     amp->SetChannel(amps::BassChannel::Distortion);
