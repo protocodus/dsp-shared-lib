@@ -15,8 +15,10 @@
 //     M_2 = (S H_2) (x) (D_1 F_3), satisfying |<u_i, v_j>| = 1/sqrt(6) for
 //     every basis pair from distinct bases.
 //
-// [reported] Tao (2004); Moorhouse (2001); Zauner / Matolcsi-Ruzsa-Weiner MUB6
-// certificates in openai/math family 266 (2026) proving N(6) = 3.
+// [reported] Source: https://github.com/openai/math (family 266:
+// https://github.com/openai/math/blob/main/CONTENTS.md#family-266).
+// T. Tao (2004), Math. Res. Lett. 11; G. E. Moorhouse (2001); G. Zauner (1999) /
+// M. Matolcsi, I. Z. Ruzsa, M. Weiner (N(6) = 3 MUBs in C^6).
 //
 // Contract: raw SIMD unitary mixer primitive (caller-sanitized on audio streams,
 // matching Hadamard4/Hadamard8/Hadamard16 in Math/Simd.h).

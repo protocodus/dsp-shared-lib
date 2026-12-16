@@ -14,9 +14,12 @@
 // (replaying the passes in reverse order with the same seed recovers the exact
 // input index).
 //
-// [reported] Thorp (1973); optimal O(log N) full-permutation total-variation
-// mixing established in openai/math family 238 (2026) (lower bound 2d - O(1),
-// upper bound O(d) passes; ThorpRecommendedPasses(d) returns 4 * d).
+// [reported] Source: https://github.com/openai/math (family 238:
+// https://github.com/openai/math/blob/main/CONTENTS.md#family-238).
+// E. O. Thorp (1973), "Nonrandom shuffling with applications to the game of
+// Faro", J. Amer. Statist. Assoc. 68(344); optimal O(log N) full-permutation
+// total-variation mixing (lower bound 2d - O(1), upper bound O(d) passes;
+// ThorpRecommendedPasses(d) returns 4 * d).
 //
 // Header-only C++17, zero <cmath>/<cstring>, zero load-time globals, alignof <= 8.
 

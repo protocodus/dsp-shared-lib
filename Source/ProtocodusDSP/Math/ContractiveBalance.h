@@ -17,8 +17,11 @@
 // open unit disk, there exists such a metric with condition number kappa(S) <= 2
 // (at most 6.02 dB state rescaling).
 //
-// [reported] Crouzeix (2007); complete matrix-valued Crouzeix theorem with
-// optimal similarity condition number <= 2 proved in openai/math family 325 (2026).
+// [reported] Source: https://github.com/openai/math (family 325:
+// https://github.com/openai/math/blob/main/CONTENTS.md#family-325).
+// M. Crouzeix (2007), "Numerical range and functional calculus in Hilbert space",
+// J. Funct. Anal. 244(2); complete matrix-valued Crouzeix theorem proving
+// optimal similarity condition number kappa(S) <= 2.
 //
 // Setup-time only: stack-allocated, template-bounded (MaxN <= 16), zero heap
 // allocations, zero <cmath>/<cstring>, zero load-time globals, alignof <= 8.

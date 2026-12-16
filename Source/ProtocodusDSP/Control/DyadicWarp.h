@@ -11,9 +11,11 @@
 // form a group under composition and inversion, Invert(phi) or Inverse(y)
 // algebraically un-warps any signal or trajectory back to its original timeline.
 //
-// [reported] Thompson's group F (canonical piecewise-linear realization on
-// [0, 1] with generators x_0, x_1); non-amenability established in openai/math
-// family 248 (2026), confirming exponential word growth with zero collapse.
+// [reported] Source: https://github.com/openai/math (family 248:
+// https://github.com/openai/math/blob/main/CONTENTS.md#family-248).
+// R. J. Thompson (1965); J. W. Cannon, W. J. Floyd, W. R. Parry (1996),
+// "Introductory notes on Richard Thompson's groups", Enseign. Math. 42
+// (non-amenability established in family 248, exponential word diversity).
 //
 // Header-only C++17, zero <cmath>/<cstring>, zero RT allocations, alignof <= 8.
 

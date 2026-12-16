@@ -11,9 +11,12 @@
 // the mesh maximizes echo-density buildup per hop at O(V) cost without
 // bipartite alternating-sign flutter.
 //
-// [reported] Deterministic nonbipartite Ramanujan graphs in every fixed
-// degree (openai/math family 178, 2026); embedded V = 8, 12, 16 topologies
-// verified to max|lambda_nontrivial| = 2.7321, 2.5648, 2.8111 < 2*sqrt(3).
+// [reported] Source: https://github.com/openai/math (family 178:
+// https://github.com/openai/math/blob/main/CONTENTS.md#family-178).
+// A. Lubotzky, R. Phillips, P. Sarnak (1988), Combinatorica 8; A. Marcus,
+// D. A. Spielman, N. Srivastava (2015); deterministic nonbipartite d-regular
+// Ramanujan graphs (2026); embedded V = 8, 12, 16 topologies verified to
+// max|lambda_nontrivial| = 2.7321, 2.5648, 2.8111 < 2*sqrt(3).
 //
 // Real-time invariants:
 //   - Caller-supplied flat float storage (zero heap allocations).
