@@ -9,6 +9,7 @@
 #include "ProtocodusDSP/Filters/AxialStretch.h"
 #include "ProtocodusDSP/Filters/AxialWave.h"
 #include "ProtocodusDSP/Filters/Biquad.h"
+#include "ProtocodusDSP/Filters/ComplementaryLattice.h"
 #include "ProtocodusDSP/Filters/Crossover.h"
 #include "ProtocodusDSP/Filters/DelayLine.h"
 #include "ProtocodusDSP/Filters/FirDesign.h"
@@ -5007,6 +5008,264 @@ void Wave1FilterExtensions()
     }
 }
 
+
+// ComplementaryLattice.h against closed forms: the Rudin-Shapiro signs at
+// doubling delays, |A|^2 + |B|^2 = 1 by direct Fourier sums at any delays,
+// the Golay autocorrelation identity, and energy in equal to energy out.
+void CheckComplementaryLattice()
+{
+    using Lattice = filters::ComplementaryLattice<12>;
+    static_assert(alignof(Lattice) <= 8);
+    static_assert(alignof(filters::ComplementaryLattice<20>) <= 8);
+
+    const auto impulse = [](Lattice& lattice, std::vector<float>& memory, std::vector<double>& a, std::vector<double>& b)
+    {
+        const int length = static_cast<int>(lattice.Span()) + 1;
+        a.assign(static_cast<std::size_t>(length), 0.0);
+        b.assign(static_cast<std::size_t>(length), 0.0);
+        for (int n = 0; n < length; ++n)
+        {
+            float outA = 0.0f, outB = 0.0f;
+            lattice.ProcessMono(n == 0 ? 1.0f : 0.0f, outA, outB, memory.data());
+            a[static_cast<std::size_t>(n)] = outA;
+            b[static_cast<std::size_t>(n)] = outB;
+        }
+    };
+
+    // Delays 1, 2, 4 ... 128: 256 evenly spaced echoes whose signs are the
+    // Rudin-Shapiro sequence, (-1)^(pairs of adjacent ones in n), and its
+    // Golay partner, the same with the second half turned over.
+    {
+        const int delays[8] { 1, 2, 4, 8, 16, 32, 64, 128 };
+        Lattice lattice;
+        lattice.Prepare(delays, 8);
+        CHECK(lattice.Stages() == 8 && lattice.Span() == 255 && lattice.TotalSamples() == 255u);
+        CHECK(Lattice::RequiredSamples(delays, 8) == 255u);
+        std::vector<float> memory(255, 0.0f);
+        std::vector<double> a, b;
+        impulse(lattice, memory, a, b);
+        const double tap = std::pow(2.0, -4.5);
+        for (int n = 0; n < 256; ++n)
+        {
+            int pairs = 0;
+            for (int bit = 0; bit < 8; ++bit)
+                pairs += ((n >> bit) & 3) == 3 ? 1 : 0;
+            const double sign = (pairs & 1) ? -1.0 : 1.0;
+            CHECK(std::abs(a[static_cast<std::size_t>(n)] - sign * tap) < 1.0e-6);
+            CHECK(std::abs(b[static_cast<std::size_t>(n)] - (n < 128 ? sign : -sign) * tap) < 1.0e-6);
+        }
+    }
+
+    // Any delays at all: the two outputs' power adds up to the input's at
+    // every frequency, and (the same fact in time) their autocorrelations
+    // cancel at every lag but zero.
+    const double golden = 0.6180339887498949;
+    for (const double ratio : { 0.5, 0.5437, golden, 0.7071, 0.8 })
+    {
+        Lattice lattice;
+        lattice.SetGeometric(377.0, ratio, 10);
+        CHECK(lattice.Stages() == 10 && lattice.StageDelay(0) == 377 && lattice.StageDelay(10) == 0);
+        std::vector<float> memory(lattice.TotalSamples(), 0.0f);
+        std::vector<double> a, b;
+        impulse(lattice, memory, a, b);
+
+        double energy = 0.0;
+        for (std::size_t n = 0; n < a.size(); ++n)
+            energy += a[n] * a[n] + b[n] * b[n];
+        CHECK(std::abs(energy - 1.0) < 1.0e-5);
+
+        double worst = 0.0;
+        double loudest = 0.0;
+        for (int k = 0; k < 97; ++k)
+        {
+            const double w = 3.141592653589793 * (static_cast<double>(k) + 0.37) / 97.0;
+            double ar = 0.0, ai = 0.0, br = 0.0, bi = 0.0;
+            for (std::size_t n = 0; n < a.size(); ++n)
+            {
+                const double c = std::cos(w * static_cast<double>(n));
+                const double s = std::sin(w * static_cast<double>(n));
+                ar += a[n] * c;
+                ai -= a[n] * s;
+                br += b[n] * c;
+                bi -= b[n] * s;
+            }
+            const double powerA = ar * ar + ai * ai;
+            const double powerB = br * br + bi * bi;
+            worst = std::max(worst, std::abs(powerA + powerB - 1.0));
+            loudest = std::max(loudest, std::max(powerA, powerB));
+        }
+        CHECK(worst < 2.0e-5);
+        CHECK(loudest <= 1.0 + 2.0e-5); // neither output above the input anywhere
+
+        double lagSum = 0.0;
+        for (std::size_t lag = 1; lag < a.size(); lag += 7)
+        {
+            double r = 0.0;
+            for (std::size_t n = 0; n + lag < a.size(); ++n)
+                r += a[n] * a[n + lag] + b[n] * b[n + lag];
+            lagSum = std::max(lagSum, std::abs(r));
+        }
+        CHECK(lagSum < 1.0e-5);
+        std::printf("ComplementaryLattice: ratio %.4f, 10 stages, span %lld samples, |A|^2 + |B|^2 - 1 within %.1e\n",
+                    ratio, static_cast<long long>(lattice.Span()), worst);
+    }
+
+    // Two in, two out keeps the energy of any signal; Reset() on dirty
+    // memory equals a fresh instance on clean memory, bit for bit.
+    {
+        const int delays[6] { 113, 71, 43, 29, 17, 7 };
+        Lattice lattice, fresh;
+        lattice.Prepare(delays, 6);
+        fresh.Prepare(delays, 6);
+        std::vector<float> memory(lattice.TotalSamples(), 0.0f);
+        std::vector<float> cleanMemory(lattice.TotalSamples(), 0.0f);
+        std::uint32_t word = 0x1234567u;
+        const auto noise = [&word]()
+        {
+            word = word * 1664525u + 1013904223u;
+            return static_cast<float>(static_cast<std::int32_t>(word)) * (1.0f / 2147483648.0f);
+        };
+        double in = 0.0, out = 0.0;
+        const int length = 4000 + static_cast<int>(lattice.Span());
+        for (int n = 0; n < length; ++n)
+        {
+            float x = n < 4000 ? noise() : 0.0f;
+            float y = n < 4000 ? noise() : 0.0f;
+            in += static_cast<double>(x) * x + static_cast<double>(y) * y;
+            lattice.Process(x, y, memory.data());
+            out += static_cast<double>(x) * x + static_cast<double>(y) * y;
+        }
+        CHECK(std::abs(out / in - 1.0) < 1.0e-5);
+        CHECK(lattice.IsSilent());
+
+        // Dirty the state and the memory, then Reset().
+        for (int n = 0; n < 500; ++n)
+        {
+            float x = noise(), y = noise();
+            lattice.Process(x, y, memory.data());
+        }
+        CHECK(!lattice.IsSilent());
+        for (std::size_t i = 0; i < memory.size(); i += 3)
+            memory[i] = (i % 2u) ? 1.0e30f : std::numeric_limits<float>::quiet_NaN();
+        lattice.Reset();
+        CHECK(lattice.IsSilent());
+        word = 99u;
+        std::uint32_t wordB = 99u;
+        bool same = true;
+        for (int n = 0; n < 1000; ++n)
+        {
+            float x = noise(), y = noise();
+            std::swap(word, wordB);
+            float fx = noise(), fy = noise();
+            std::swap(word, wordB);
+            lattice.Process(x, y, memory.data());
+            fresh.Process(fx, fy, cleanMemory.data());
+            same = same && math::BitsOf(x) == math::BitsOf(fx) && math::BitsOf(y) == math::BitsOf(fy);
+        }
+        CHECK(same);
+    }
+
+    // NaN, infinities and a hot bus: nothing latches, and once the last
+    // echo has left, the lattice answers exactly as a fresh one does.
+    {
+        const int delays[5] { 61, 37, 23, 13, 5 };
+        Lattice lattice, fresh;
+        lattice.Prepare(delays, 5);
+        fresh.Prepare(delays, 5);
+        std::vector<float> memory(lattice.TotalSamples(), 0.0f);
+        std::vector<float> cleanMemory(lattice.TotalSamples(), 0.0f);
+        const float inf = std::numeric_limits<float>::infinity();
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float bad[6] { nan, inf, -inf, 1.0e20f, nan, -1.0e20f }; // ends on a real sample, so the echo count starts there
+        bool finite = true;
+        for (int n = 0; n < 6; ++n)
+        {
+            float a = bad[n], b = bad[5 - n];
+            lattice.Process(a, b, memory.data());
+            finite = finite && std::isfinite(a) && std::isfinite(b);
+            lattice.ProcessMono(bad[n], a, b, memory.data());
+            finite = finite && std::isfinite(a) && std::isfinite(b);
+        }
+        CHECK(finite);
+        CHECK(!lattice.IsSilent());
+        for (std::int64_t n = 0; n < lattice.Span(); ++n)
+        {
+            CHECK(!lattice.IsSilent());
+            float a = 0.0f, b = 0.0f;
+            lattice.Process(a, b, memory.data());
+            finite = finite && std::isfinite(a) && std::isfinite(b);
+        }
+        CHECK(finite);
+        CHECK(lattice.IsSilent()); // silence re-entered, on the sample it becomes true
+        bool same = true;
+        for (int n = 0; n < 400; ++n)
+        {
+            const float in = n == 0 ? 1.0f : (n == 150 ? -0.5f : 0.0f);
+            float a = 0.0f, b = 0.0f, fa = 0.0f, fb = 0.0f;
+            lattice.ProcessMono(in, a, b, memory.data());
+            fresh.ProcessMono(in, fa, fb, cleanMemory.data());
+            same = same && math::BitsOf(a) == math::BitsOf(fa) && math::BitsOf(b) == math::BitsOf(fb);
+        }
+        CHECK(same);
+
+        // Twenty stages of a full-scale 1e20 bus stay finite.
+        filters::ComplementaryLattice<20> tall;
+        tall.SetGeometric(4.0, 1.0, 20);
+        std::vector<float> tallMemory(tall.TotalSamples(), 0.0f);
+        bool tallFinite = tall.Stages() == 20 && tall.Span() == 80;
+        for (int n = 0; n < 400; ++n)
+        {
+            float a = 1.0e20f, b = (n & 1) ? -1.0e20f : 1.0e20f;
+            tall.Process(a, b, tallMemory.data());
+            tallFinite = tallFinite && std::isfinite(a) && std::isfinite(b);
+        }
+        CHECK(tallFinite);
+    }
+
+    // Lifecycle and argument edges: use before Prepare(), no memory, and the
+    // delay helper at 8 kHz and 192 kHz and with nonsense arguments.
+    {
+        Lattice lattice;
+        CHECK(lattice.IsSilent() && lattice.Stages() == 0 && lattice.Span() == 0);
+        float a = 0.25f, b = -0.5f;
+        float scratch[4] {};
+        lattice.Process(a, b, scratch);
+        CHECK(a == 0.25f && b == -0.5f);
+        lattice.ProcessMono(1.0f, a, b, nullptr);
+        CHECK(std::abs(a - 0.70710678f) < 1.0e-7f && a == b);
+        lattice.Reset();
+        lattice.Clear(nullptr);
+        lattice.Prepare(nullptr, 5);
+        CHECK(lattice.Stages() == 0 && Lattice::RequiredSamples(nullptr, 5) == 0u);
+
+        for (const double sampleRate : { 8000.0, 192000.0 })
+        {
+            int delays[16] {};
+            const int stages = Lattice::GeometricDelays(0.05 * sampleRate, 0.5437, 16, delays);
+            CHECK(stages == 12); // kept to MaxStages
+            CHECK(delays[0] == static_cast<int>(0.05 * sampleRate));
+            std::size_t total = 0;
+            for (int i = 0; i < stages; ++i)
+            {
+                CHECK(delays[i] >= 1 && (i == 0 || delays[i] <= delays[i - 1]));
+                total += static_cast<std::size_t>(delays[i]);
+            }
+            CHECK(Lattice::RequiredSamples(delays, stages) == total);
+        }
+        int delays[12] {};
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        CHECK(Lattice::GeometricDelays(nan, nan, 3, delays) == 3 && delays[0] == 1 && delays[2] == 1);
+        CHECK(Lattice::GeometricDelays(1.0e30, 2.0, 2, delays) == 2
+              && delays[0] == Lattice::kMaxStageDelay && delays[1] == Lattice::kMaxStageDelay / 2);
+        CHECK(Lattice::GeometricDelays(64.0, 0.5, -4, delays) == 0);
+        CHECK(Lattice::GeometricDelays(64.0, 0.5, 4, nullptr) == 0);
+        const int wild[3] { -7, 0, 1 << 30 };
+        CHECK(Lattice::RequiredSamples(wild, 3) == 2u + static_cast<std::size_t>(Lattice::kMaxStageDelay));
+        lattice.Prepare(wild, 2);
+        CHECK(lattice.StageDelay(0) == 1 && lattice.StageDelay(1) == 1 && lattice.Span() == 2);
+    }
+}
+
 } // namespace
 
 int main()
@@ -8992,6 +9251,7 @@ int main()
             }
         }
     }
+    CheckComplementaryLattice();
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");
 }

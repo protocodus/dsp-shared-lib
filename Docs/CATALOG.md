@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.98.6`)
+# Protocodus DSP Catalog (`v0.99.0`)
 
-Reference guide for choosing, placing, and integrating the 158 headers across 24 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 161 headers across 24 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -24,6 +24,7 @@ Reference guide for choosing, placing, and integrating the 158 headers across 24
 | Deterministic SplitMix64 uniform/bipolar PRNG + decoupled ziggurat Gaussian noise with O(1) `Skip(n)` | `Math/Random.h` | `Random`, `BoundedGaussianOf`, `Ziggurat` (`Gaussian`, `Sample`), `ZigguratProposal` |
 | Stack-allocated streaming Givens-QR least-squares solver (`alignof <= 8`) with weights and `AddRidge` | `Math/LinearAlgebra.h` | `GivensQrSolver<MaxCols>` (`Reset`, `AddRow`, `AddRidge`, `Solve`, `ResidualRms`) |
 | Reproduce bounded continuous variation at arbitrary times | `Math/NoiseCurve.h` | `NoiseCurve` and `Sample(axis)` |
+| A bank of modes, partials, taps or unison voices whose sum peaks too high: choose each one's polarity at setup (inaudible alone, free at run time) | `Math/SignBalance.h` | `BalanceSigns` |
 | Colored & sparse noise generators (−3 dB/oct pink, −6 dB/oct brown, sparse ±1 velvet) | `Math/ColoredNoise.h` | `PinkNoise` (Accurate/Economy), `BrownNoise`, `VelvetNoise`, `NoisePrng`, `PinkMode` |
 | Solve a small square real system with partial pivoting | `Math/LinearAlgebra.h` | `math::SolveLinearSystem(matrix, rhs, result, minPivot)` uses fixed-size double arrays and an absolute pivot floor. Failure leaves the output untouched. |
 | Invert a finite nonsingular real or complex matrix at setup (or pivot-floored `bool` overload) | `Math/LinearAlgebra.h` | `math::Inverse(matrix)` for guaranteed nonsingular inputs, or `math::Inverse(matrix, out, minPivot = 1e-18)` returning `false` cleanly on singular/near-singular/non-finite matrices without modifying `out`. |
@@ -39,6 +40,7 @@ Reference guide for choosing, placing, and integrating the 158 headers across 24
 | Integrate squared transverse slopes along a string | `Filters/AxialStretch.h` | `AxialStretch`, `AxialCellTable`, `AxialReduction` |
 | Static or live-modulated RBJ EQ / filter stages (`Biquad`, stereo `BiquadPair` on `Double2`, or staggered-wavefront serial cascades `BiquadCascade2` / `BiquadCascade4`) | `Filters/Biquad.h` | `Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `Shape` (`HighPass`, `LowPass`, `BandPass`, `BandPassConstSkirt`, `Peak`, `HighShelf`, `LowShelf`), `Section`, `Design`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `DesignResonator`, `SetCoefficients`, `SetBoth`, `Retune`, `RetuneBoth`, `Clear`, `FlushDenormals` |
 | Phase-coherent 24 dB/oct 3-band Linkwitz-Riley stereo `Double2` crossover (exact 0.000 dB flat sum + DC `Prime()`) and zero-latency 12 dB/oct 3-band dynamic shelf EQ | `Filters/Crossover.h` | `Lr4ThreeBandSplitter` (`Prepare`, `PrepareCharacter`, `SetCrossoverFrequencies`, `UpdateCrossovers`, `Prime`, `Process`, `Settle`, `Reset`), `DynamicThreeBandEq` (`Prepare`, `SetCrossoverFrequencies`, `Prime`, `Process`, `Settle`, `Reset`) |
+| Many equal echoes for few delays, or a mono-to-stereo spread, with the outputs' power summing exactly to the input's at every frequency (no colouration of the total, no ringing) | `Filters/ComplementaryLattice.h` | `ComplementaryLattice<MaxStages>` (`RequiredSamples`, `GeometricDelays`, `Prepare`, `SetGeometric`, `Process`, `ProcessMono`, `Reset`, `Clear`, `IsSilent`, `Span`) |
 | Fixed-storage fractional delay line (`float`, `double`, `Double2`), O(1)-reset `LazyRing`, `TransportDelay` (stereo Hermite / 16- / 32-tap Kaiser-sinc modulated delay), polynomial & Kaiser-sinc interpolation + smoothstep tap crossfader | `Filters/DelayLine.h` | `DelayLine<T, Capacity>`, `LazyRing<T, Capacity>`, `TransportDelay`, `DelayInterpolation`, `InterpolateLinear`, `InterpolateHermite3`, `InterpolateBSpline3`, `InterpolateLagrange3`, `InterpolateLagrange5`, `InterpolateLagrange7`, `Lagrange3Weights`, `Lagrange7Weights`, `Lagrange7TapPair`, `KaiserSincTable<Taps, Phases>`, `CrossfadeTap` (`Read` over `DelayLine` or `LazyRing`) |
 | General windowed-sinc linear-phase FIR designer (LP/HP/BP/BS/Differentiator/Hilbert, 6 self-contained windows, Kaiser 1974 estimators) + halved-multiply mirrored-ring symmetric/antisymmetric FIR processors | `Filters/FirDesign.h` | `FirWindow`, `FirSymmetry`, `EvaluateFirWindow`, `EstimateKaiserBeta`, `EstimateKaiserTaps`, `EvaluateFirResponse`, `DesignLowPass`, `DesignHighPass`, `DesignBandPass`, `DesignBandStop`, `DesignDifferentiator`, `DesignHilbert`, `SymmetricFir<Sample, MaxTaps>`, `SymmetricFirPair<MaxTaps>` |
 | Difference over a reference period at varying sample rates | `Filters/FixedDerivative.h` | `FixedDerivative<MaxDelaySamples>` takes the sample rate divided by the reference rate. Use `ProcessAcrossRelease` for a level change or `ProcessAcrossStep` to preserve the preceding slope. |
@@ -85,6 +87,7 @@ Reference guide for choosing, placing, and integrating the 158 headers across 24
 
 | When to choose | Header | Key symbols |
 |---|---|---|
+| Accents, round robins, orders or slow modulation that must never loop yet stay organised and repeatable, with no random generator and no state | `Control/AperiodicPattern.h` | `AperiodicStep`, `AperiodicPattern`, `AperiodicLfo<Outputs>` (`SetBase`, `SetGlide`, `SetWeight`, `SetInvert`, `Raw`, `Evaluate`) |
 | Zero-allocation fractional-tick tempo-synced arpeggiator (Up/Down/UpDown/Random/Played, 1–4 octaves, hold/sustain/gate, `TicksUntilEvent`) | `Control/Arpeggiator.h` | `ArpMode`, `ArpParams`, `ArpEvent`, `Arpeggiator` |
 | Normalized `0..1` <-> physical unit mapping (`Linear`, `Log`, `Stepped`, `Sigmoid`) | `Control/ControlCurve.h` | `ControlCurve`, `ControlRange`, `Sigmoid`, `InverseSigmoid`, `FromNormalized`, `ToNormalized` |
 | Symmetrical & shaped crossfade laws, skew/tension warp, constant-power/gain normalization, and Fritsch-Carlson PCHIP curve morphing | `Control/CrossfadeCurves.h` | `CrossfadeGains`, `CrossfadeMixMode`, `CrossfadeCurveType`, `ApplySkewWarp`, `ApplyTension`, `InterpolateMorphCurve`, `NormalizeCrossfadeGains`, `EvaluateShapedCrossfade`, `EvaluateCrossfade` |

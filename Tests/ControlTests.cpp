@@ -4,6 +4,7 @@
 
 #include "Check.h"
 
+#include "ProtocodusDSP/Control/AperiodicPattern.h"
 #include "ProtocodusDSP/Control/Arpeggiator.h"
 #include "ProtocodusDSP/Control/ControlCurve.h"
 #include "ProtocodusDSP/Control/CrossfadeCurves.h"
@@ -1514,6 +1515,212 @@ void CheckPassAHardeningRegressions()
     }
 }
 
+
+// AperiodicPattern.h against the digits written out the long way, and the
+// three properties it is used for: self-similar, evenly spread, never periodic.
+void CheckAperiodicPattern()
+{
+    static_assert(control::AperiodicPattern(0u, 3u).digit == 0u && control::AperiodicPattern(0u, 3u).level == 0);
+    static_assert(control::AperiodicPattern(7u, 1u).digit == 0u && control::AperiodicPattern(7u, 0u).level == 0);
+    static_assert(control::AperiodicPattern(1u, 3u).digit == 1u && control::AperiodicPattern(1u, 3u).level == 0);
+    static_assert(control::AperiodicPattern(6u, 3u).digit == 2u && control::AperiodicPattern(6u, 3u).level == 1);
+    static_assert(control::AperiodicPattern(54u, 3u).digit == 2u && control::AperiodicPattern(54u, 3u).level == 3);
+    static_assert(control::AperiodicPattern(1ull << 63, 2u).digit == 1u && control::AperiodicPattern(1ull << 63, 2u).level == 63);
+    // 2^64 - 1 = (2^32 - 1) * (2^32 + 1), and 2^32 + 1 leaves 2.
+    static_assert(control::AperiodicPattern(0xffffffffffffffffull, 0xffffffffu).digit == 2u
+                  && control::AperiodicPattern(0xffffffffffffffffull, 0xffffffffu).level == 1);
+
+    // The opening of base 3, as the header quotes it.
+    const std::uint32_t opening[15] { 1, 2, 1, 1, 2, 2, 1, 2, 1, 1, 2, 1, 1, 2, 2 };
+    for (std::uint64_t n = 1; n <= 15; ++n)
+        CHECK(control::AperiodicPattern(n, 3u).digit == opening[n - 1]);
+
+    for (const std::uint32_t base : { 2u, 3u, 5u, 7u, 10u, 12u })
+    {
+        std::vector<std::uint64_t> seen(base, 0);
+        std::uint64_t span = 1;
+        for (int k = 0; k < 4; ++k)
+            span *= base;
+        for (std::uint64_t n = 1; n < span * 3u; ++n)
+        {
+            // The long way: every digit, least significant first.
+            std::vector<std::uint32_t> digits;
+            for (std::uint64_t rest = n; rest != 0u; rest /= base)
+                digits.push_back(static_cast<std::uint32_t>(rest % base));
+            int zeros = 0;
+            while (digits[static_cast<std::size_t>(zeros)] == 0u)
+                ++zeros;
+            const control::AperiodicStep step = control::AperiodicPattern(n, base);
+            CHECK(step.level == zeros);
+            CHECK(step.digit == digits[static_cast<std::size_t>(zeros)]);
+            CHECK(step.digit >= 1u && step.digit < base);
+
+            // One level up, the same pattern.
+            const control::AperiodicStep up = control::AperiodicPattern(n * base, base);
+            CHECK(up.digit == step.digit && up.level == step.level + 1);
+            if (n < span)
+                ++seen[step.digit];
+        }
+        // Over 1 .. base^4 - 1 every digit turns up equally often.
+        for (std::uint32_t d = 1; d < base; ++d)
+            CHECK(seen[d] == (span - 1u) / (base - 1u));
+    }
+
+    // A prime base keeps the digit multiplicative.
+    for (const std::uint32_t prime : { 3u, 5u, 7u })
+        for (std::uint64_t a = 1; a < 200; ++a)
+            for (std::uint64_t b = 1; b < 200; b += 7)
+                CHECK(control::AperiodicPattern(a * b, prime).digit
+                      == (control::AperiodicPattern(a, prime).digit * control::AperiodicPattern(b, prime).digit) % prime);
+
+    // No period: for every candidate period there is a step it breaks. The
+    // digit breaks it in base 3 and up; base 2 has the one digit, so its
+    // level (the ruler sequence) is what never repeats.
+    for (const std::uint32_t base : { 2u, 3u, 5u, 12u })
+    {
+        for (std::uint64_t period = 1; period <= 3000; ++period)
+        {
+            bool broken = false;
+            for (std::uint64_t n = 1; n <= 4u * period + 64u && !broken; ++n)
+            {
+                const control::AperiodicStep here = control::AperiodicPattern(n, base);
+                const control::AperiodicStep there = control::AperiodicPattern(n + period, base);
+                broken = (base == 2u) ? (here.level != there.level) : (here.digit != there.digit);
+            }
+            CHECK(broken);
+        }
+    }
+}
+
+
+// AperiodicLfo: every output is the first one slowed by a power of the base,
+// weight and invert act on each output alone, Glide joins the steps without
+// a jump, and the whole thing is a function of the position and nothing else.
+void CheckAperiodicLfo()
+{
+    static_assert(alignof(control::AperiodicLfo<8>) <= 8 && alignof(control::AperiodicLfo<16>) <= 8);
+    control::AperiodicLfo<8> lfo;
+    CHECK(lfo.Base() == 3u && lfo.Glide() == 0.0f && lfo.Weight(0) == 1.0f && !lfo.Invert(7));
+
+    for (const std::uint32_t base : { 3u, 5u, 8u })
+    {
+        lfo.SetBase(base);
+        std::uint64_t scale[8];
+        scale[0] = 1;
+        for (int k = 1; k < 8; ++k)
+            scale[k] = scale[k - 1] * base;
+        for (std::uint64_t n = 0; n < 5000; ++n)
+        {
+            float out[8] {};
+            lfo.Evaluate(static_cast<double>(n) + 0.5, out);
+            for (int k = 0; k < 8; ++k)
+            {
+                const std::uint32_t digit = control::AperiodicPattern(n / scale[k], base).digit;
+                const float expected = digit == 0u
+                    ? 0.0f
+                    : static_cast<float>((2.0 * static_cast<double>(digit) - static_cast<double>(base)) / (static_cast<double>(base) - 2.0));
+                CHECK(out[k] == expected);
+                CHECK(out[k] >= -1.0f && out[k] <= 1.0f);
+            }
+        }
+        // The canon: output k at step n * base^k is output 0 at step n.
+        for (std::uint64_t n = 1; n < 400; ++n)
+            for (int k = 1; k < 8; ++k)
+                CHECK(lfo.Raw(k, static_cast<double>(n * scale[k])) == lfo.Raw(0, static_cast<double>(n)));
+    }
+
+    // Base 3 has two levels, base 5 four, evenly spread.
+    lfo.SetBase(5u);
+    CHECK(lfo.Raw(0, 1.0) == -1.0f && std::abs(lfo.Raw(0, 2.0) + 1.0f / 3.0f) < 1.0e-7f
+          && std::abs(lfo.Raw(0, 3.0) - 1.0f / 3.0f) < 1.0e-7f && lfo.Raw(0, 4.0) == 1.0f);
+    lfo.SetBase(2u);
+    CHECK(lfo.Base() == 3u);
+    lfo.SetBase(99u);
+    CHECK(lfo.Base() == 16u);
+    lfo.SetBase(3u);
+
+    // Weight and invert, each output on its own.
+    {
+        float plain[8] {}, shaped[8] {};
+        lfo.Evaluate(1234.25, plain);
+        lfo.SetWeight(2, 0.25f);
+        lfo.SetInvert(2, true);
+        lfo.SetInvert(5, true);
+        lfo.SetWeight(6, std::numeric_limits<float>::quiet_NaN());
+        lfo.SetWeight(7, 9.0f);
+        lfo.SetWeight(8, 0.5f); // no such output
+        lfo.SetWeight(-1, 0.5f);
+        lfo.SetInvert(8, true);
+        lfo.Evaluate(1234.25, shaped);
+        for (int k = 0; k < 8; ++k)
+        {
+            const float expected = k == 2 ? -0.25f * plain[k] : (k == 5 ? -plain[k] : (k == 6 ? 0.0f : plain[k]));
+            CHECK(shaped[k] == expected);
+        }
+        CHECK(lfo.Weight(7) == 1.0f && lfo.Weight(6) == 0.0f && lfo.Weight(8) == 0.0f && !lfo.Invert(8));
+        float again[8] {};
+        lfo.Evaluate(1234.25, again);
+        for (int k = 0; k < 8; ++k)
+            CHECK(math::BitsOf(again[k]) == math::BitsOf(shaped[k]));
+        lfo.Evaluate(1234.25, nullptr);
+    }
+
+    // Glide: no jump anywhere (smoothstep between levels 2 apart climbs at
+    // most 3 a step at full glide), and with half the step gliding the second
+    // half rests on the step's own level.
+    {
+        control::AperiodicLfo<4> smooth;
+        smooth.SetBase(5u);
+        smooth.SetGlide(1.0f);
+        const double dt = 1.0 / 256.0;
+        float worst = 0.0f;
+        for (int k = 0; k < 4; ++k)
+        {
+            float last = smooth.Raw(k, 1.0);
+            for (int i = 1; i < 256 * 700; ++i)
+            {
+                const float now = smooth.Raw(k, 1.0 + dt * i);
+                worst = std::max(worst, std::abs(now - last));
+                last = now;
+            }
+        }
+        CHECK(worst <= 3.0f / 256.0f + 1.0e-5f);
+        smooth.SetGlide(0.5f);
+        for (std::uint64_t n = 1; n < 300; ++n)
+        {
+            control::AperiodicLfo<4> stepped;
+            stepped.SetBase(5u);
+            CHECK(smooth.Raw(0, static_cast<double>(n) + 0.75) == stepped.Raw(0, static_cast<double>(n)));
+            CHECK(std::abs(smooth.Raw(0, static_cast<double>(n)) - stepped.Raw(0, static_cast<double>(n - 1))) < 1.0e-6f);
+        }
+        smooth.SetGlide(std::numeric_limits<float>::quiet_NaN());
+        CHECK(smooth.Glide() == 0.0f);
+        smooth.SetGlide(7.0f);
+        CHECK(smooth.Glide() == 1.0f);
+    }
+
+    // Positions that are not positions.
+    {
+        control::AperiodicLfo<8> wild;
+        const double inf = std::numeric_limits<double>::infinity();
+        for (const double position : { -5.0, 0.0, 0.999, std::numeric_limits<double>::quiet_NaN(), -inf })
+        {
+            float out[8] { 9, 9, 9, 9, 9, 9, 9, 9 };
+            wild.Evaluate(position, out);
+            for (float v : out)
+                CHECK(v == 0.0f);
+        }
+        wild.SetGlide(0.3f);
+        for (const double position : { 1.0e300, 9007199254740992.0, 4.0e15 + 0.5 })
+        {
+            float out[8] {};
+            wild.Evaluate(position, out);
+            for (float v : out)
+                CHECK(std::isfinite(v) && v >= -1.0f && v <= 1.0f);
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1534,5 +1741,7 @@ int main()
     CheckStereoRouter();
     CheckArpeggiator();
     CheckPassAHardeningRegressions();
+    CheckAperiodicPattern();
+    CheckAperiodicLfo();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Control");
 }

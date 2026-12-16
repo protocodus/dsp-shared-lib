@@ -93,6 +93,9 @@ static_assert(alignof(oversampling::PolyphaseResampler<float, 64, 64>) <= 8);
 
 // Filters & Math (Pass C)
 static_assert(alignof(filters::OtaCascade) <= 8);
+static_assert(alignof(filters::ComplementaryLattice<12>) <= 8);
+static_assert(alignof(filters::ComplementaryLattice<20>) <= 8);
+static_assert(alignof(control::AperiodicLfo<8>) <= 8);
 static_assert(sizeof(filters::OtaCascade) <= 504);
 static_assert(alignof(math::WrightOmegaCache) <= 8);
 static_assert(alignof(math::WrightOmegaTable<2048>) <= 8);
@@ -214,6 +217,11 @@ double ProbeMath(double x, double y, float fx, float fy,
         math::Double2 st {}, ct {};
         math::SinCosTurns(math::Double2::Of(x, y), st, ct);
         s += math::Sum(st + ct);
+        const float balanceRows[8] { fx, fy, -fx, fy, fy, fx, fx, -fy };
+        std::int8_t balanceSigns[4] {};
+        float balanceSum[2] {};
+        s += static_cast<double>(math::BalanceSigns(balanceRows, 4, 2, balanceSigns, balanceSum))
+           + static_cast<double>(balanceSigns[3]);
     }
     return s;
 }
@@ -380,6 +388,18 @@ double ProbeFilters(double sampleRate, double x,
         const auto loss = filters::DesignConstantLoss(2.5e-4, 0.012, 3.0e-4, 220.0, sampleRate);
         udc2.Design(loss);
         acc += math::Sum(udc2.Process(math::Double2::Splat(x)));
+    }
+    {
+        filters::ComplementaryLattice<12> lattice;
+        float latticeMemory[64] {};
+        lattice.SetGeometric(0.0005 * sampleRate, 0.5437, 4);
+        float la = 0.0f, lb = 0.0f;
+        lattice.ProcessMono(static_cast<float>(x), la, lb, latticeMemory);
+        lattice.Process(la, lb, latticeMemory);
+        lattice.Reset();
+        lattice.Clear(latticeMemory);
+        acc += static_cast<double>(la + lb) + static_cast<double>(lattice.Span())
+             + (lattice.IsSilent() ? 1.0 : 0.0);
     }
     return acc;
 }
@@ -1201,6 +1221,16 @@ double ProbeRestOfDomains(double sampleRate, double x, float fx,
     acc += gains.a + gains.b + control::TemperamentCentsForMidiNote(control::HistoricalTemperament::Vallotti, 69);
     acc += static_cast<double>(control::SettlingGlide(fx, 0.5f, 0.05f))
          + control::SettlingGlide(x, 0.5, 0.05);
+    const control::AperiodicStep step = control::AperiodicPattern(static_cast<std::uint64_t>(math::RoundToInt64(sampleRate)), 3u);
+    acc += static_cast<double>(step.level) + static_cast<double>(step.digit);
+    control::AperiodicLfo<8> aperiodic;
+    aperiodic.SetBase(5u);
+    aperiodic.SetGlide(fx);
+    aperiodic.SetWeight(1, fx);
+    aperiodic.SetInvert(2, true);
+    float aperiodicOut[8] {};
+    aperiodic.Evaluate(x * sampleRate, aperiodicOut);
+    acc += static_cast<double>(aperiodicOut[0] + aperiodicOut[7]) + static_cast<double>(aperiodic.Raw(3, x));
     return acc;
 }
 

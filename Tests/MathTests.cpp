@@ -14,6 +14,7 @@
 #include "ProtocodusDSP/Math/NoiseCurve.h"
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/RandomBits.h"
+#include "ProtocodusDSP/Math/SignBalance.h"
 #include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Math/WrightOmega.h"
 
@@ -3409,6 +3410,169 @@ void SimdTranscendentals()
     }
 }
 
+
+// SignBalance.h against independent arithmetic: the returned peak recomputed
+// in double from the signs, exhaustive search on small sets, and the property
+// the sweeps promise (no single flip lowers the peak).
+void CheckSignBalance()
+{
+    const auto peakOf = [](const std::vector<float>& rows, int count, int dims, const std::int8_t* signs)
+    {
+        double peak = 0.0;
+        for (int d = 0; d < dims; ++d)
+        {
+            double sum = 0.0;
+            for (int i = 0; i < count; ++i)
+            {
+                const float v = rows[static_cast<std::size_t>(i) * static_cast<std::size_t>(dims) + static_cast<std::size_t>(d)];
+                sum += static_cast<double>(signs[i]) * (std::isfinite(v) ? static_cast<double>(v) : 0.0);
+            }
+            peak = std::max(peak, std::abs(sum));
+        }
+        return peak;
+    };
+
+    // A modal bank's attack: 96 decaying cosines all struck in phase, loudest
+    // first, a quarter of a second seen at 12 kHz.
+    {
+        constexpr int count = 96;
+        constexpr int dims = 3000;
+        std::uint64_t seed = 0x5EEDBA1Aull;
+        const auto unit = [&seed]()
+        {
+            seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+            return static_cast<double>(seed >> 11) * (1.0 / 9007199254740992.0);
+        };
+        std::vector<float> rows(static_cast<std::size_t>(count) * dims);
+        for (int i = 0; i < count; ++i)
+        {
+            const double hz = 80.0 * std::pow(100.0, unit());
+            const double t60 = 0.2 + 1.8 * unit();
+            const double level = 1.0 - 0.5 * static_cast<double>(i) / count;
+            for (int d = 0; d < dims; ++d)
+            {
+                const double t = static_cast<double>(d) / 12000.0;
+                rows[static_cast<std::size_t>(i) * dims + static_cast<std::size_t>(d)] = static_cast<float>(
+                    level * std::exp(-6.907755 * t / t60) * std::cos(6.283185307179586 * hz * t));
+            }
+        }
+        std::vector<std::int8_t> signs(count, 0);
+        std::vector<float> sum(dims);
+        const float balanced = m::BalanceSigns(rows.data(), count, dims, signs.data(), sum.data(), 64);
+
+        for (const std::int8_t s : signs)
+            CHECK(s == 1 || s == -1);
+        const double recomputed = peakOf(rows, count, dims, signs.data());
+        CHECK(std::abs(static_cast<double>(balanced) - recomputed) <= 1.0e-4 * recomputed);
+
+        std::vector<std::int8_t> trial(count, 1);
+        const double allPositive = peakOf(rows, count, dims, trial.data());
+        CHECK(std::abs(allPositive - 72.25) < 0.5); // every cosine starts at its level: sum of 1 - i/192
+        CHECK(recomputed <= allPositive);
+
+        // No single flip does better (1e-4 covers the float running sum).
+        for (int i = 0; i < count; ++i)
+        {
+            trial = signs;
+            trial[static_cast<std::size_t>(i)] = static_cast<std::int8_t>(-trial[static_cast<std::size_t>(i)]);
+            CHECK(peakOf(rows, count, dims, trial.data()) >= recomputed * (1.0 - 1.0e-4));
+        }
+
+        // Against signs drawn at random, which is what an unplanned bank gets.
+        std::vector<double> random;
+        for (int draw = 0; draw < 101; ++draw)
+        {
+            for (auto& s : trial)
+                s = unit() < 0.5 ? std::int8_t { -1 } : std::int8_t { 1 };
+            random.push_back(peakOf(rows, count, dims, trial.data()));
+        }
+        std::sort(random.begin(), random.end());
+        const double gainDb = 20.0 * std::log10(random[50] / recomputed);
+        const double inPhaseDb = 20.0 * std::log10(allPositive / recomputed);
+        std::printf("BalanceSigns: 96 in-phase modes peak %.2f, random signs %.2f (median of 101), balanced %.2f "
+                    "(%.1f dB under random, %.1f dB under in-phase)\n",
+                    allPositive, random[50], recomputed, gainDb, inPhaseDb);
+        // 2 dB is the floor for this fixed bank: lower than what it measures,
+        // above what rounding or a reordered sweep could move it by.
+        CHECK(gainDb > 2.0);
+        CHECK(recomputed < random.front()); // better than the best of 101 random draws
+    }
+
+    // Exhaustive search on small sets: never below the true optimum, never
+    // above every-sign-positive, and a single-flip optimum every time.
+    {
+        constexpr int count = 12;
+        constexpr int dims = 16;
+        std::uint64_t seed = 0xC0FFEEull;
+        double worstRatio = 1.0;
+        for (int round = 0; round < 60; ++round)
+        {
+            std::vector<float> rows(static_cast<std::size_t>(count) * dims);
+            for (auto& v : rows)
+            {
+                seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+                v = static_cast<float>(static_cast<double>(seed >> 11) * (2.0 / 9007199254740992.0) - 1.0);
+            }
+            std::int8_t signs[count] {};
+            float sum[dims] {};
+            const double got = static_cast<double>(m::BalanceSigns(rows.data(), count, dims, signs, sum, 64));
+
+            std::int8_t trial[count];
+            double best = 1.0e30;
+            for (int mask = 0; mask < (1 << (count - 1)); ++mask) // the last sign is free: the peak is even in it
+            {
+                for (int i = 0; i < count; ++i)
+                    trial[i] = ((mask >> i) & 1) ? std::int8_t { -1 } : std::int8_t { 1 };
+                best = std::min(best, peakOf(rows, count, dims, trial));
+            }
+            for (int i = 0; i < count; ++i)
+                trial[i] = 1;
+            CHECK(got >= best * (1.0 - 1.0e-5));
+            CHECK(got <= peakOf(rows, count, dims, trial) * (1.0 + 1.0e-5));
+            CHECK(std::abs(got - peakOf(rows, count, dims, signs)) <= 1.0e-5 * got);
+            worstRatio = std::max(worstRatio, got / best);
+        }
+        std::printf("BalanceSigns: worst peak over the exhaustive optimum on 60 sets of 12: %.3f\n", worstRatio);
+    }
+
+    // Non-finite samples count as silence: the same answer as the row with
+    // them zeroed, bit for bit, and a hot bus stays finite.
+    {
+        constexpr int count = 5;
+        constexpr int dims = 4;
+        const float inf = std::numeric_limits<float>::infinity();
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> dirty { 1.0f, nan, 0.5f, -0.25f,
+                                   inf, 0.75f, -inf, 0.5f,
+                                   -0.5f, 0.25f, 1.0f, nan,
+                                   0.9f, 0.9f, 0.9f, 0.9f,
+                                   nan, nan, nan, nan };
+        std::vector<float> clean = dirty;
+        for (auto& v : clean)
+            v = std::isfinite(v) ? v : 0.0f;
+        std::int8_t a[count] {}, b[count] {};
+        float sa[dims] {}, sb[dims] {};
+        const float pa = m::BalanceSigns(dirty.data(), count, dims, a, sa);
+        const float pb = m::BalanceSigns(clean.data(), count, dims, b, sb);
+        CHECK(m::BitsOf(pa) == m::BitsOf(pb) && std::isfinite(pa));
+        for (int i = 0; i < count; ++i)
+            CHECK(a[i] == b[i] && (a[i] == 1 || a[i] == -1));
+
+        std::vector<float> hot(static_cast<std::size_t>(count) * dims, 1.0e20f);
+        const float ph = m::BalanceSigns(hot.data(), count, dims, a, sa);
+        CHECK(std::isfinite(ph) && ph == 1.0e20f); // five equal rows cancel down to one
+
+        // Nothing to balance, and missing arguments.
+        CHECK(m::BalanceSigns(nullptr, count, dims, a, sa) == 0.0f);
+        CHECK(m::BalanceSigns(clean.data(), 0, dims, a, sa) == 0.0f);
+        CHECK(m::BalanceSigns(clean.data(), count, dims, nullptr, sa) == 0.0f);
+        a[0] = a[1] = 0;
+        CHECK(m::BalanceSigns(clean.data(), count, 0, a, sa) == 0.0f && a[0] == 1 && a[1] == 1);
+        a[0] = a[1] = 0;
+        CHECK(m::BalanceSigns(clean.data(), count, dims, a, nullptr) == 0.0f && a[0] == 1 && a[1] == 1);
+    }
+}
+
 } // namespace
 
 int main()
@@ -4110,5 +4274,6 @@ int main()
             }
         }
     }
+    CheckSignBalance();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }
