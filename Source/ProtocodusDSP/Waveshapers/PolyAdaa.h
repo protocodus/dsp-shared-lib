@@ -16,11 +16,14 @@
 //   when adjacent samples are nearly equal.
 //   PolyADAA uses:
 //     1) Higher-order local Lagrange interpolation p(t) over t in [0, 1]
-//        (Quadratic3 or centered Cubic4 stencil, 1-sample lookahead latency),
+//        (Quadratic3 or centered Cubic4 stencil, integrating [x[n-2], x[n-1]]),
 //     2) Optional Chebyshev polynomial surrogate f_N(x) evaluated by Clenshaw
 //        recurrence (branchless, libm-free, SIMD-friendly),
 //     3) Exact Gauss-Legendre quadrature (4-, 6-, or 8-point) over [0, 1]
-//        integrating f(p(t)) against a boxcar or triangular Bartlett kernel.
+//        integrating f(p(t)) against a boxcar (1.5-sample group delay) or
+//        triangular Bartlett kernel centered on x[n-2] (exact 2.0-sample
+//        linear-phase delay when useDroopCompensation == false; additional
+//        causal IIR phase when useDroopCompensation == true).
 //   Because quadrature never divides by (x[n] - x[n-1]), there is zero
 //   numerical singularity on DC or flat segments, and cubic reconstruction
 //   drastically lowers the aliasing floor at 1x or 2x oversampling.
@@ -160,8 +163,8 @@ private:
 
 enum class PolyAdaaOrder
 {
-    Quadratic3, // 3-point Lagrange over [-1, 0, 1], 1-sample latency (centered on x[n-1])
-    Cubic4      // 4-point centered Lagrange over [-1, 0, 1, 2], 1-sample latency
+    Quadratic3, // 3-point Lagrange over [-1, 0, 1] (lookahead 1, interval [x[n-2], x[n-1]])
+    Cubic4      // 4-point centered Lagrange over [-1, 0, 1, 2] (lookahead 1, interval [x[n-2], x[n-1]])
 };
 
 enum class PolyAdaaQuadrature
@@ -234,7 +237,12 @@ public:
         silent_ = true;
     }
 
-    int LatencySamples() const noexcept { return 1; }
+    // Nominal integer delay: the integrated interval spans [x[n-2], x[n-1]],
+    // so Bartlett peaks at x[n-2] (exact 2.0-sample linear-phase delay when
+    // useDroopCompensation == false; boxcar has 1.5-sample delay; enabling
+    // useDroopCompensation adds causal IIR filter phase on top).
+    int LatencySamples() const noexcept { return config_.useBartlettKernel ? 2 : 1; }
+    double GroupDelaySamples() const noexcept { return config_.useBartlettKernel ? 2.0 : 1.5; }
     bool IsSilent() const noexcept { return silent_; }
 
     // Scalar sample processing with an arbitrary callable `fn(double)`.

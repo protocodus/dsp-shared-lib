@@ -620,6 +620,37 @@ void PolyAdaaSuppressesAliasingAndParity()
         [](double u) noexcept { return math::Tanh(u); });
     CHECK(std::isfinite(afterNan) && afterNan == 0.0);
     CHECK(polyAdaa.IsSilent());
+
+    // 4. LatencySamples() and GroupDelaySamples() match actual Bartlett (2.0) / boxcar (1.5) delay.
+    waveshapers::PolyAdaaShaper impulseShaper;
+    impulseShaper.Configure({ waveshapers::PolyAdaaOrder::Cubic4,
+                              waveshapers::PolyAdaaQuadrature::Gauss6,
+                              true,
+                              false });
+    CHECK(impulseShaper.LatencySamples() == 2);
+    CHECK(std::fabs(impulseShaper.GroupDelaySamples() - 2.0) < 1.0e-12);
+    impulseShaper.Reset();
+    double peakVal = -1.0;
+    int peakIdx = -1;
+    for (int i = 0; i < 8; ++i)
+    {
+        const double x = (i == 0) ? 1.0e-3 : 0.0;
+        const double y = impulseShaper.Process(x, [](double u) noexcept { return u; });
+        if (y > peakVal)
+        {
+            peakVal = y;
+            peakIdx = i;
+        }
+    }
+    CHECK(peakIdx == impulseShaper.LatencySamples());
+
+    waveshapers::PolyAdaaShaper boxShaper;
+    boxShaper.Configure({ waveshapers::PolyAdaaOrder::Cubic4,
+                          waveshapers::PolyAdaaQuadrature::Gauss6,
+                          false,
+                          false });
+    CHECK(boxShaper.LatencySamples() == 1);
+    CHECK(std::fabs(boxShaper.GroupDelaySamples() - 1.5) < 1.0e-12);
 }
 
 int main()
