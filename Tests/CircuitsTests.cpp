@@ -13,6 +13,7 @@
 #include "ProtocodusDSP/Circuits/RosenbrockSolver.h"
 #include "ProtocodusDSP/Circuits/StateSpaceCircuit.h"
 #include "ProtocodusDSP/Circuits/Transformer.h"
+#include "ProtocodusDSP/Math/ContractiveBalance.h"
 #include "PiezoPreampTestAccess.h"
 
 #include <algorithm>
@@ -1675,6 +1676,310 @@ void RosenbrockAndExponentialSolverChecks()
     std::printf("Circuits: Rosenbrock23 & ExponentialRosenbrockStep verified\n");
 }
 
+void ContractiveBalanceStateSpaceAndPickupTests()
+{
+    namespace circuits = protocodus::dsp::circuits;
+    namespace math = protocodus::dsp::math;
+
+    static_assert(alignof(circuits::StateSpaceCircuit<6, 2, 1>) <= 8, "Rack alignment");
+    static_assert(alignof(circuits::StateSpaceCircuit<9, 3, 1>) <= 8, "Rack alignment");
+    static_assert(alignof(circuits::StateSpaceCircuit<20, 1, 1>) <= 8, "Rack alignment");
+    static_assert(alignof(circuits::SwitchBusPickupNetwork<>) <= 8, "Rack alignment");
+    static_assert(alignof(circuits::DualVolumePickupNetwork) <= 8, "Rack alignment");
+
+    const auto packPhiNorm = [](const auto& solver, std::size_t n) {
+        std::array<double, 16 * 16> phi {};
+        for (std::size_t r = 0; r < n; ++r)
+            for (std::size_t c = 0; c < n; ++c)
+                phi[r * n + c] = solver.Phi(r, c);
+        return math::detail::SpectralNorm2<16>(phi.data(), n);
+    };
+
+    // 1. Non-normal Schur-stable StateSpaceCircuit: ||Phi||_2 > 1 -> ||Phi_tilde||_2 < 1,
+    //    impulse + multi-tone transfer-function equivalence (< 1e-11), D preserved,
+    //    and MaxStates > 16 guard.
+    {
+        constexpr double fs = 48000.0;
+        const double a[9] = {
+            -1200.0, 24000.0, 0.0,
+            0.0,    -1500.0,  24000.0,
+            0.0,     0.0,   -1800.0
+        };
+        const double b[3] = { 10.0, -5.0, 40.0 };
+        const double c[3] = { 0.8, -0.35, 0.6 };
+        const double d[1] = { 0.25 };
+
+        circuits::StateSpaceCircuit<3, 1, 1> ref;
+        circuits::StateSpaceCircuit<3, 1, 1> bal;
+        CHECK(ref.Discretize(fs, a, b, 3, 1, 1));
+        CHECK(bal.Discretize(fs, a, b, 3, 1, 1));
+        ref.SetOutputMatrices(c, d);
+        bal.SetOutputMatrices(c, d);
+
+        const double origNorm = packPhiNorm(ref, 3);
+        CHECK(origNorm > 1.0);
+
+        math::ContractiveBalanceReport rep {};
+        CHECK(bal.BalanceContractive(&rep));
+        CHECK(bal.IsContractiveBalanced());
+        CHECK(rep.converged);
+        CHECK(rep.originalSpectralNorm > 1.0);
+        CHECK(rep.balancedSpectralNorm < 1.0);
+        const double measuredNorm = packPhiNorm(bal, 3);
+        CHECK(measuredNorm < 1.0);
+        CHECK(std::fabs(measuredNorm - rep.balancedSpectralNorm) < 1.0e-12);
+
+        double maxErr = 0.0;
+        for (int n = 0; n < 1024; ++n)
+        {
+            const double u = (n == 0) ? 1.0
+                : 0.4 * std::sin(2.0 * 3.14159265358979323846 * 620.0 * n / fs)
+                + 0.2 * std::cos(2.0 * 3.14159265358979323846 * 3100.0 * n / fs);
+            const double yRef = ref.Process(u);
+            const double yBal = bal.Process(u);
+            maxErr = std::max(maxErr, std::fabs(yRef - yBal));
+        }
+        CHECK(maxErr < 1.0e-11);
+
+        // SetOutputMatrices called AFTER BalanceContractive preserves equivalence.
+        const double c2[3] = { -0.2, 1.1, 0.4 };
+        const double d2[1] = { -0.15 };
+        ref.SetOutputMatrices(c2, d2);
+        bal.SetOutputMatrices(c2, d2);
+        double maxAfterC = 0.0;
+        for (int n = 0; n < 256; ++n)
+        {
+            const double u = std::sin(2.0 * 3.14159265358979323846 * 880.0 * n / fs);
+            maxAfterC = std::max(maxAfterC, std::fabs(ref.Process(u) - bal.Process(u)));
+        }
+        CHECK(maxAfterC < 1.0e-11);
+
+        // UnbalanceContractive restores physical matrices and preserves state seamlessly.
+        CHECK(bal.UnbalanceContractive());
+        CHECK(!bal.IsContractiveBalanced());
+        double maxUnbal = 0.0;
+        for (int n = 0; n < 256; ++n)
+        {
+            const double u = std::sin(2.0 * 3.14159265358979323846 * 440.0 * n / fs);
+            maxUnbal = std::max(maxUnbal, std::fabs(ref.Process(u) - bal.Process(u)));
+        }
+        CHECK(maxUnbal < 1.0e-11);
+
+        // numStates > 16 is rejected cleanly without mutating circuit state.
+        circuits::StateSpaceCircuit<20, 1, 1> big;
+        std::array<double, 18 * 18> bigA {};
+        std::array<double, 18> bigB {};
+        for (std::size_t i = 0; i < 18; ++i)
+        {
+            bigA[i * 18 + i] = -500.0;
+            bigB[i] = 500.0;
+        }
+        CHECK(big.Discretize(fs, bigA.data(), bigB.data(), 18, 1, 1));
+        math::ContractiveBalanceReport bigRep {};
+        CHECK(!big.BalanceContractive(&bigRep));
+        CHECK(!big.IsContractiveBalanced());
+        CHECK(!bigRep.converged);
+        CHECK(std::isfinite(big.Process(1.0)));
+    }
+
+    // 2. Click-free live pot sweeps across repeated Discretize() + BalanceContractive().
+    {
+        constexpr double fs = 48000.0;
+        circuits::StateSpaceCircuit<4, 1, 1> ref;
+        circuits::StateSpaceCircuit<4, 1, 1> bal;
+
+        auto configurePot = [&](double potAlpha, bool rebalance) {
+            const double damping = 80.0 + 900.0 * potAlpha;
+            const double coupling = 18000.0 + 12000.0 * (1.0 - potAlpha);
+            const double a[16] = {
+                -damping,  coupling, 0.0,      0.0,
+                -200.0,   -140.0,    coupling, 0.0,
+                0.0,      -180.0,   -160.0,    coupling * 0.5,
+                0.0,       0.0,     -120.0,   -220.0 - 400.0 * potAlpha
+            };
+            const double b[4] = { 200.0 + 100.0 * potAlpha, 0.0, 50.0, 0.0 };
+            const double c[4] = { 0.4, 0.3, -0.2, 0.7 };
+            const double d[1] = { 0.05 };
+            CHECK(ref.Discretize(fs, a, b, 4, 1, 1));
+            CHECK(bal.Discretize(fs, a, b, 4, 1, 1));
+            ref.SetOutputMatrices(c, d);
+            bal.SetOutputMatrices(c, d);
+            if (rebalance)
+            {
+                math::ContractiveBalanceReport rep {};
+                CHECK(bal.BalanceContractive(&rep));
+                CHECK(rep.balancedSpectralNorm < 1.0);
+            }
+        };
+
+        configurePot(0.0, true);
+        // Repeated BalanceContractive() without Discretize() is also seamless.
+        CHECK(bal.BalanceContractive());
+
+        double maxSweepErr = 0.0;
+        double maxBoundaryStepDiff = 0.0;
+        double prevRefY = 0.0;
+        double prevBalY = 0.0;
+        int sample = 0;
+        for (int step = 0; step < 8; ++step)
+        {
+            const double alpha = static_cast<double>(step) / 7.0;
+            if (step > 0)
+                configurePot(alpha, true);
+
+            for (int i = 0; i < 128; ++i, ++sample)
+            {
+                const double u = std::sin(2.0 * 3.14159265358979323846 * 440.0 * sample / fs);
+                const double yRef = ref.Process(u);
+                const double yBal = bal.Process(u);
+                maxSweepErr = std::max(maxSweepErr, std::fabs(yRef - yBal));
+                if (i == 0 && step > 0)
+                    maxBoundaryStepDiff = std::max(maxBoundaryStepDiff, std::fabs((yBal - prevBalY) - (yRef - prevRefY)));
+                prevRefY = yRef;
+                prevBalY = yBal;
+            }
+        }
+        CHECK(maxSweepErr < 1.0e-11);
+        CHECK(maxBoundaryStepDiff < 1.0e-11);
+    }
+
+    // 3. DualVolumePickupNetwork: ||Phi_tilde||_2 < 1.0, output & state parity, live pot sweeps.
+    {
+        constexpr double fs = 48000.0;
+        circuits::DualVolumePickupNetwork ref;
+        circuits::DualVolumePickupNetwork bal;
+        circuits::DualVolumePickupNetwork::Configuration cfg {};
+        cfg.neckVolume = 0.85;
+        cfg.bridgeVolume = 0.65;
+        cfg.toneRotation = 0.75;
+
+        CHECK(bal.SetContractiveBalanced(true));
+        CHECK(ref.Prepare(fs, cfg));
+        CHECK(bal.Prepare(fs, cfg));
+        CHECK(bal.IsContractiveBalanced());
+        CHECK(bal.ContractiveReport().converged);
+        CHECK(bal.ContractiveReport().balancedSpectralNorm < 1.0);
+        CHECK(packPhiNorm(bal.Solver(), 6) < 1.0);
+
+        double maxDualErr = 0.0;
+        int sample = 0;
+        for (int seg = 0; seg < 6; ++seg)
+        {
+            if (seg > 0)
+            {
+                cfg.neckVolume = 0.2 + 0.15 * seg;
+                cfg.bridgeVolume = 1.0 - 0.12 * seg;
+                cfg.toneRotation = 0.1 + 0.15 * seg;
+                CHECK(ref.Configure(cfg));
+                CHECK(bal.Configure(cfg));
+                CHECK(bal.IsContractiveBalanced());
+                CHECK(packPhiNorm(bal.Solver(), 6) < 1.0);
+            }
+            for (int i = 0; i < 256; ++i, ++sample)
+            {
+                const double e0 = (sample == 0) ? 1.0
+                    : 0.5 * std::sin(2.0 * 3.14159265358979323846 * 330.0 * sample / fs);
+                const double e1 = 0.35 * std::sin(2.0 * 3.14159265358979323846 * 1760.0 * sample / fs);
+                const double yRef = ref.Process(e0, e1);
+                const double yBal = bal.Process(e0, e1);
+                maxDualErr = std::max(maxDualErr, std::fabs(yRef - yBal));
+            }
+        }
+        CHECK(maxDualErr < 1.0e-11);
+        for (std::size_t s = 0; s < 6; ++s)
+            CHECK(std::fabs(ref.Solver().State(s) - bal.State(s)) < 1.0e-11);
+
+        // Runtime toggle false -> true stays matched.
+        CHECK(bal.SetContractiveBalanced(false));
+        CHECK(!bal.IsContractiveBalanced());
+        for (int i = 0; i < 128; ++i, ++sample)
+        {
+            const double e0 = 0.4 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * sample / fs);
+            CHECK(std::fabs(ref.Process(e0, -0.5 * e0) - bal.Process(e0, -0.5 * e0)) < 1.0e-11);
+        }
+        CHECK(bal.BalanceContractive());
+        CHECK(bal.IsContractiveBalanced());
+        for (int i = 0; i < 128; ++i, ++sample)
+        {
+            const double e0 = 0.4 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * sample / fs);
+            CHECK(std::fabs(ref.Process(e0, -0.5 * e0) - bal.Process(e0, -0.5 * e0)) < 1.0e-11);
+        }
+    }
+
+    // 4. SwitchBusPickupNetwork: disconnected coil tracking, selector switching, all-connected norm < 1.0.
+    {
+        constexpr double fs = 48000.0;
+        circuits::SwitchBusPickupNetwork<3, 2> ref;
+        circuits::SwitchBusPickupNetwork<3, 2> bal;
+        circuits::SwitchBusPickupNetwork<3, 2>::Configuration cfg {};
+        cfg.coilConnected = { true, false, false };
+        cfg.toneConnected = { true, false };
+        cfg.volumeRotation = 0.9;
+        cfg.toneRotation = { 0.8, 0.5 };
+
+        CHECK(bal.SetContractiveBalanced(true));
+        CHECK(ref.Prepare(fs, cfg));
+        CHECK(bal.Prepare(fs, cfg));
+        CHECK(bal.IsContractiveBalanced());
+        CHECK(bal.ContractiveReport().converged);
+        CHECK(bal.ContractiveReport().balancedSpectralNorm < 1.0);
+
+        // Drive disconnected coil 1 while coil 0 is active.
+        double maxSwErr = 0.0;
+        for (int i = 0; i < 200; ++i)
+        {
+            const double s = std::sin(2.0 * 3.14159265358979323846 * 440.0 * i / fs);
+            const double emf[3] = { 0.25 * s, s, -0.4 * s };
+            const double yRef = ref.Process(emf);
+            const double yBal = bal.Process(emf);
+            maxSwErr = std::max(maxSwErr, std::fabs(yRef - yBal));
+        }
+        CHECK(maxSwErr < 1.0e-11);
+        CHECK(std::fabs(bal.State(4)) > 0.2);
+        CHECK(std::fabs(ref.State(4) - bal.State(4)) < 1.0e-11);
+
+        // Switch mid-note across selector positions & tone pots, ending with all coils + tones active.
+        const std::array<std::array<bool, 3>, 4> positions {{
+            {{ true, true, false }},
+            {{ false, true, true }},
+            {{ false, false, false }},
+            {{ true, true, true }}
+        }};
+        int sample = 200;
+        for (std::size_t p = 0; p < positions.size(); ++p)
+        {
+            cfg.coilConnected = positions[p];
+            cfg.toneConnected = { true, p == 3 };
+            cfg.toneRotation = { 0.3 + 0.2 * static_cast<double>(p), 0.7 };
+            CHECK(ref.Configure(cfg));
+            CHECK(bal.Configure(cfg));
+            CHECK(bal.IsContractiveBalanced());
+            CHECK(bal.ContractiveReport().balancedSpectralNorm < 1.0);
+            if (p == 3)
+                CHECK(packPhiNorm(bal.Solver(), 9) < 1.0);
+
+            for (int i = 0; i < 256; ++i, ++sample)
+            {
+                const double e0 = 0.4 * std::sin(2.0 * 3.14159265358979323846 * 329.63 * sample / fs);
+                const double e1 = 0.3 * std::sin(2.0 * 3.14159265358979323846 * 659.25 * sample / fs);
+                const double e2 = 0.2 * std::sin(2.0 * 3.14159265358979323846 * 1318.5 * sample / fs);
+                const double emf[3] = { e0, e1, e2 };
+                maxSwErr = std::max(maxSwErr, std::fabs(ref.Process(emf) - bal.Process(emf)));
+            }
+        }
+        CHECK(maxSwErr < 1.0e-11);
+
+        // O(1) Reset & NaN recovery on balanced SwitchBusPickupNetwork.
+        bal.Reset();
+        const double bad[3] = { std::numeric_limits<double>::quiet_NaN(),
+                                std::numeric_limits<double>::infinity(),
+                                -std::numeric_limits<double>::infinity() };
+        CHECK(std::isfinite(bal.Process(bad)));
+    }
+
+    std::printf("Circuits: ContractiveBalance StateSpaceCircuit & PickupNetwork parity verified\n");
+}
+
 int main()
 {
     LowPassMatchesBilinear();
@@ -1703,5 +2008,6 @@ int main()
     CompanderG711Checks();
     PassACircuitsHardeningRegressions();
     RosenbrockAndExponentialSolverChecks();
+    ContractiveBalanceStateSpaceAndPickupTests();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Circuits");
 }

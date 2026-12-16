@@ -306,9 +306,52 @@ public:
         }
         activeStates[activeStateCount++] = kJackState;
         solver_.SetActiveSubspace(activeStates.data(), activeStateCount, activeInputs.data(), activeInputCount);
+        if (contractiveBalanced_)
+            (void)ApplyContractiveBalance();
+        else
+            balanceReport_ = math::ContractiveBalanceReport {};
         prepared_ = true;
         return true;
     }
+
+    // Opt-in setup-time Crouzeix / Lyapunov contractive balancing.
+    // Balances the active connected subspace and each decoupled 2x2 disconnected
+    // coil block separately (leaving inactive tone caps at identity), so
+    // mid-note selector switching and disconnected-coil tracking stay exact
+    // and click-free.
+    bool SetContractiveBalanced(bool enabled) noexcept
+    {
+        contractiveBalanced_ = enabled;
+        if (!prepared_)
+            return true;
+        if (enabled)
+            return ApplyContractiveBalance();
+        balanceReport_ = math::ContractiveBalanceReport {};
+        return solver_.UnbalanceContractive();
+    }
+
+    bool BalanceContractive(math::ContractiveBalanceReport* report = nullptr) noexcept
+    {
+        contractiveBalanced_ = true;
+        if (!prepared_)
+        {
+            if (report != nullptr)
+                *report = math::ContractiveBalanceReport {};
+            return true;
+        }
+        const bool ok = ApplyContractiveBalance();
+        if (report != nullptr)
+            *report = balanceReport_;
+        return ok;
+    }
+
+    bool IsContractiveBalanced() const noexcept
+    {
+        return contractiveBalanced_ && solver_.IsContractiveBalanced();
+    }
+
+    const math::ContractiveBalanceReport& ContractiveReport() const noexcept { return balanceReport_; }
+    const StateSpaceCircuit<kStateCount, MaxCoils, 1>& Solver() const noexcept { return solver_; }
 
     // O(1) audio-thread-safe reset.
     void Reset() noexcept
@@ -370,11 +413,86 @@ public:
         return out;
     }
 
-    double State(std::size_t index) const noexcept { return solver_.State(index); }
+    double State(std::size_t index) const noexcept { return solver_.PhysicalState(index); }
     bool IsPrepared() const noexcept { return prepared_; }
     double SampleRate() const noexcept { return sampleRate_; }
 
 private:
+    bool ApplyContractiveBalance() noexcept
+    {
+        if (solver_.IsContractiveBalanced() && !solver_.UnbalanceContractive())
+            return false;
+
+        const std::size_t activeCount = solver_.ActiveStateCount();
+        if (activeCount == 0 || activeCount > kStateCount)
+            return false;
+
+        if (activeCount == kStateCount)
+            return solver_.BalanceContractive(&balanceReport_);
+
+        std::array<double, kStateCount * kStateCount> phiAct {};
+        std::array<double, kStateCount * kStateCount> sAct {};
+        std::array<double, kStateCount * kStateCount> sActInv {};
+        for (std::size_t i = 0; i < activeCount; ++i)
+        {
+            const std::size_t r = solver_.ActiveRow(i);
+            for (std::size_t j = 0; j < activeCount; ++j)
+                phiAct[i * activeCount + j] = solver_.Phi(r, solver_.ActiveRow(j));
+        }
+
+        if (!math::ComputeContractiveBasis<kStateCount>(phiAct.data(), activeCount,
+                                                        sAct.data(), sActInv.data(),
+                                                        &balanceReport_))
+        {
+            return false;
+        }
+
+        std::array<double, kStateCount * kStateCount> sFull {};
+        std::array<double, kStateCount * kStateCount> sFullInv {};
+        for (std::size_t i = 0; i < kStateCount; ++i)
+        {
+            sFull[i * kStateCount + i] = 1.0;
+            sFullInv[i * kStateCount + i] = 1.0;
+        }
+        for (std::size_t i = 0; i < activeCount; ++i)
+        {
+            const std::size_t r = solver_.ActiveRow(i);
+            for (std::size_t j = 0; j < activeCount; ++j)
+            {
+                const std::size_t c = solver_.ActiveRow(j);
+                sFull[r * kStateCount + c] = sAct[i * activeCount + j];
+                sFullInv[r * kStateCount + c] = sActInv[i * activeCount + j];
+            }
+        }
+
+        for (std::size_t k = 0; k < MaxCoils; ++k)
+        {
+            if (connectedCoil_[k])
+                continue;
+            const std::size_t r0 = k;
+            const std::size_t r1 = MaxCoils + k;
+            const double phiCoil[4] = {
+                solver_.Phi(r0, r0), solver_.Phi(r0, r1),
+                solver_.Phi(r1, r0), solver_.Phi(r1, r1)
+            };
+            double sCoil[4] {};
+            double sCoilInv[4] {};
+            if (math::ComputeContractiveBasis<2>(phiCoil, 2, sCoil, sCoilInv, nullptr))
+            {
+                sFull[r0 * kStateCount + r0] = sCoil[0];
+                sFull[r0 * kStateCount + r1] = sCoil[1];
+                sFull[r1 * kStateCount + r0] = sCoil[2];
+                sFull[r1 * kStateCount + r1] = sCoil[3];
+                sFullInv[r0 * kStateCount + r0] = sCoilInv[0];
+                sFullInv[r0 * kStateCount + r1] = sCoilInv[1];
+                sFullInv[r1 * kStateCount + r0] = sCoilInv[2];
+                sFullInv[r1 * kStateCount + r1] = sCoilInv[3];
+            }
+        }
+
+        return solver_.ApplySimilarityTransform(sFull.data(), sFullInv.data());
+    }
+
     static double SanitizeRate(double rate) noexcept
     {
         if (!math::IsFinite(rate) || rate <= 0.0)
@@ -389,6 +507,8 @@ private:
 
     double sampleRate_ = 48000.0;
     bool prepared_ = false;
+    bool contractiveBalanced_ = false;
+    math::ContractiveBalanceReport balanceReport_ {};
     StateSpaceCircuit<kStateCount, MaxCoils, 1> solver_;
     std::array<double, MaxCoils> lastInput_ {};
     std::array<bool, MaxCoils> connectedCoil_ {};
@@ -493,9 +613,49 @@ public:
 
         const double c[n] = { 0.0, 0.0, 0.0, 0.0, 0.0, 1.0 };
         solver_.SetOutputMatrices(c, nullptr);
+        if (contractiveBalanced_)
+            (void)solver_.BalanceContractive(&balanceReport_);
+        else
+            balanceReport_ = math::ContractiveBalanceReport {};
         prepared_ = true;
         return true;
     }
+
+    // Opt-in setup-time Crouzeix / Lyapunov contractive balancing (all 6 states active).
+    bool SetContractiveBalanced(bool enabled) noexcept
+    {
+        contractiveBalanced_ = enabled;
+        if (!prepared_)
+            return true;
+        if (enabled)
+            return solver_.BalanceContractive(&balanceReport_);
+        balanceReport_ = math::ContractiveBalanceReport {};
+        return solver_.UnbalanceContractive();
+    }
+
+    bool BalanceContractive(math::ContractiveBalanceReport* report = nullptr) noexcept
+    {
+        contractiveBalanced_ = true;
+        if (!prepared_)
+        {
+            if (report != nullptr)
+                *report = math::ContractiveBalanceReport {};
+            return true;
+        }
+        const bool ok = solver_.BalanceContractive(&balanceReport_);
+        if (report != nullptr)
+            *report = balanceReport_;
+        return ok;
+    }
+
+    bool IsContractiveBalanced() const noexcept
+    {
+        return contractiveBalanced_ && solver_.IsContractiveBalanced();
+    }
+
+    const math::ContractiveBalanceReport& ContractiveReport() const noexcept { return balanceReport_; }
+    const StateSpaceCircuit<kStateCount, kInputCount, 1>& Solver() const noexcept { return solver_; }
+    double State(std::size_t index) const noexcept { return solver_.PhysicalState(index); }
 
     // O(1) audio-thread-safe reset.
     void Reset() noexcept { solver_.Reset(); }
@@ -519,6 +679,8 @@ public:
 private:
     double sampleRate_ = 48000.0;
     bool prepared_ = false;
+    bool contractiveBalanced_ = false;
+    math::ContractiveBalanceReport balanceReport_ {};
     StateSpaceCircuit<kStateCount, kInputCount, 1> solver_;
 };
 

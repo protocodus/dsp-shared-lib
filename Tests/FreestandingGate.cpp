@@ -65,6 +65,8 @@ static_assert(alignof(circuits::GatedPiezoPreamp) <= 8);
 static_assert(alignof(circuits::ReferenceChargeAmp) <= 8);
 static_assert(alignof(circuits::SwitchBusPickupNetwork<>) <= 8);
 static_assert(alignof(circuits::DualVolumePickupNetwork) <= 8);
+static_assert(alignof(circuits::StateSpaceCircuit<6, 2, 1>) <= 8);
+static_assert(alignof(circuits::StateSpaceCircuit<20, 1, 1>) <= 8);
 static_assert(alignof(circuits::CoverEddyFilter) <= 8);
 static_assert(alignof(pickups::MagneticPickup) <= 8);
 static_assert(alignof(pickups::GaussianPluck) <= 8);
@@ -1146,7 +1148,17 @@ double ProbeCircuitsPickupsSpeakersMics(double sampleRate, double x, float fx,
 {
     double acc = 0.0;
     if (ss != nullptr)
-        acc += ss->Process(x);
+    {
+        const double a[4] { -10.0, 2000.0, 0.0, -10.0 };
+        const double b[2] { 0.0, 10.0 };
+        if (ss->Discretize(sampleRate, a, b, 2, 1, 1))
+        {
+            math::ContractiveBalanceReport ssRep {};
+            (void)ss->BalanceContractive(&ssRep);
+            acc += ss->Process(x) + ss->PhysicalState(0) + ssRep.balancedSpectralNorm;
+            (void)ss->UnbalanceContractive();
+        }
+    }
     if (hyst != nullptr)
     {
         circuits::HysteresisCoreSpec spec {};
@@ -1181,11 +1193,25 @@ double ProbeCircuitsPickupsSpeakersMics(double sampleRate, double x, float fx,
     }
     if (switchNet != nullptr)
     {
-        const double emf[3] = { x, 0.0, 0.0 };
-        acc += switchNet->Process(emf);
+        circuits::SwitchBusPickupNetwork<>::Configuration swCfg {};
+        (void)switchNet->SetContractiveBalanced(true);
+        if (switchNet->Prepare(sampleRate, swCfg))
+        {
+            const double emf[3] = { x, 0.0, 0.0 };
+            acc += switchNet->Process(emf) + switchNet->State(4);
+            (void)switchNet->SetContractiveBalanced(false);
+        }
     }
     if (dualNet != nullptr)
-        acc += dualNet->Process(x, -x);
+    {
+        circuits::DualVolumePickupNetwork::Configuration dvCfg {};
+        (void)dualNet->SetContractiveBalanced(true);
+        if (dualNet->Prepare(sampleRate, dvCfg))
+        {
+            acc += dualNet->Process(x, -x) + dualNet->State(5);
+            (void)dualNet->SetContractiveBalanced(false);
+        }
+    }
     if (eddy != nullptr)
     {
         eddy->Prepare(sampleRate);

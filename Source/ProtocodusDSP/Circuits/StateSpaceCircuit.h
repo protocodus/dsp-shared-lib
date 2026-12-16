@@ -11,6 +11,7 @@
 // bilinear-transform Nyquist ringing. Zero cmath/cstring/vector, alignof <= 8.
 
 #include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/ContractiveBalance.h"
 #include "ProtocodusDSP/Math/Simd.h"
 
 #include <array>
@@ -225,6 +226,7 @@ public:
     static constexpr std::size_t kMaxInputs = MaxInputs;
     static constexpr std::size_t kMaxOutputs = MaxOutputs;
     static constexpr std::size_t kMaxAugmented = MaxStates + 2 * MaxInputs;
+    static constexpr std::size_t kMaxContractiveStates = 16;
 
     void Reset() noexcept
     {
@@ -238,6 +240,8 @@ public:
     // row-major; `B` is numStates x numInputs row-major.
     // Defaults C = [I | 0] and D = 0 for `numOutputs` outputs; call SetOutputMatrices
     // to install custom C and D matrices.
+    // If previously balanced via BalanceContractive(), unmaps `state_` back to
+    // physical coordinates and clears the cached similarity transform.
     bool Discretize(double sampleRate,
                     const double* a, const double* b,
                     std::size_t numStates = MaxStates,
@@ -249,10 +253,6 @@ public:
         if (numStates == 0 || numStates > MaxStates || numInputs == 0 || numInputs > MaxInputs
             || numOutputs == 0 || numOutputs > MaxOutputs)
             return false;
-
-        numStates_ = numStates;
-        numInputs_ = numInputs;
-        numOutputs_ = numOutputs;
 
         const std::size_t augN = numStates + 2 * numInputs;
         const double h = 1.0 / sampleRate;
@@ -270,6 +270,21 @@ public:
 
         if (!expm_.Compute(augmented_.data(), augN, expmOut_.data()))
             return false;
+
+        const std::size_t prevStates = numStates_;
+        if (balanced_)
+        {
+            MapStateVector(sInv_.data(), prevStates);
+            balanced_ = false;
+            s_.fill(0.0);
+            sInv_.fill(0.0);
+        }
+        for (std::size_t i = numStates; i < MaxStates; ++i)
+            state_[i] = 0.0;
+
+        numStates_ = numStates;
+        numInputs_ = numInputs;
+        numOutputs_ = numOutputs;
 
         phi_.fill(0.0);
         prevInput_.fill(0.0);
@@ -306,7 +321,8 @@ public:
         return true;
     }
 
-    // Installs output mapping y = C x + D u.
+    // Installs output mapping y = C x + D u (in physical coordinates; if already
+    // contractive-balanced, C is mapped to the balanced basis as C * S^{-1}).
     // `c` is numOutputs_ x numStates_ row-major (optional, nullptr keeps identity);
     // `d` is numOutputs_ x numInputs_ row-major (optional, nullptr keeps zero).
     void SetOutputMatrices(const double* c, const double* d = nullptr) noexcept
@@ -323,6 +339,22 @@ public:
             const std::size_t diagCount = math::Min(numOutputs_, numStates_);
             for (std::size_t i = 0; i < diagCount; ++i)
                 c_[i * MaxStates + i] = 1.0;
+        }
+
+        if (balanced_ && numStates_ > 0 && numStates_ <= kMaxContractiveStates)
+        {
+            std::array<double, MaxOutputs * MaxStates> transformed {};
+            for (std::size_t o = 0; o < numOutputs_; ++o)
+            {
+                for (std::size_t j = 0; j < numStates_; ++j)
+                {
+                    double sum = 0.0;
+                    for (std::size_t k = 0; k < numStates_; ++k)
+                        sum += c_[o * MaxStates + k] * sInv_[k * numStates_ + j];
+                    transformed[o * MaxStates + j] = sum;
+                }
+            }
+            c_ = transformed;
         }
 
         d_.fill(0.0);
@@ -364,25 +396,111 @@ public:
         for (std::size_t c = 0; c < activeInputCount; ++c)
             activeInputs_[c] = activeInputs[c];
 
-        for (std::size_t j = 0; j < activeStateCount; ++j)
+        RebuildActiveSubspaceMatrices();
+        return true;
+    }
+
+    // Opt-in setup-time Crouzeix / Lyapunov contractive balancing on the full
+    // `numStates_ x numStates_` system (requires `1 <= numStates_ <= 16`).
+    // Transforms (Phi, G_prev, G_curr, C) via S = H^(1/2) while preserving D
+    // and the exact impulse/transfer function, remaps any existing `state_`
+    // cleanly across live parameter re-discretizations (x_new = S_new * x_phys),
+    // and rebuilds the active subspace cache.
+    bool BalanceContractive(math::ContractiveBalanceReport* report = nullptr) noexcept
+    {
+        constexpr std::size_t kBalMax = MaxStates <= kMaxContractiveStates ? MaxStates : kMaxContractiveStates;
+        if (numStates_ == 0 || numStates_ > kMaxContractiveStates)
         {
-            const std::size_t col = activeRows_[j];
-            for (std::size_t i = 0; i < activeStateCount; ++i)
-            {
-                const std::size_t row = activeRows_[i];
-                activePhiCol_[j][i] = phi_[row * MaxStates + col];
-            }
+            if (report != nullptr)
+                *report = math::ContractiveBalanceReport {};
+            return false;
         }
-        for (std::size_t c = 0; c < activeInputCount; ++c)
+
+        const std::size_t n = numStates_;
+        std::array<double, kBalMax * kBalMax> physPhi {};
+        std::array<double, kBalMax * MaxInputs> physPrev {};
+        std::array<double, kBalMax * MaxInputs> physCurr {};
+        std::array<double, MaxOutputs * kBalMax> physC {};
+        std::array<double, kBalMax> physState {};
+        ExtractPhysicalSystem<kBalMax>(physPhi.data(), physPrev.data(), physCurr.data(),
+                                       physC.data(), physState.data());
+
+        std::array<double, kBalMax * kBalMax> sNew {};
+        std::array<double, kBalMax * kBalMax> sNewInv {};
+        if (!math::ComputeContractiveBasis<kBalMax>(physPhi.data(), n, sNew.data(), sNewInv.data(), report))
+            return false;
+
+        return CommitSimilarityTransform<kBalMax>(
+            physPhi.data(), physPrev.data(), physCurr.data(), physC.data(), physState.data(),
+            sNew.data(), sNewInv.data());
+    }
+
+    // Applies a caller-supplied invertible similarity basis (S, S^{-1}) of size
+    // `numStates_ x numStates_` (row-major), remapping any existing `state_` via
+    // physical coordinates so mid-stream updates are click-free.
+    bool ApplySimilarityTransform(const double* s, const double* sInv) noexcept
+    {
+        constexpr std::size_t kBalMax = MaxStates <= kMaxContractiveStates ? MaxStates : kMaxContractiveStates;
+        if (s == nullptr || sInv == nullptr || numStates_ == 0 || numStates_ > kMaxContractiveStates)
+            return false;
+        const std::size_t nn = numStates_ * numStates_;
+        for (std::size_t i = 0; i < nn; ++i)
         {
-            const std::size_t k = activeInputs_[c];
-            for (std::size_t i = 0; i < activeStateCount; ++i)
-            {
-                const std::size_t row = activeRows_[i];
-                activePrevCol_[c][i] = prevInput_[row * MaxInputs + k];
-                activeCurrCol_[c][i] = currInput_[row * MaxInputs + k];
-            }
+            if (!math::IsFinite(s[i]) || !math::IsFinite(sInv[i]))
+                return false;
         }
+
+        std::array<double, kBalMax * kBalMax> physPhi {};
+        std::array<double, kBalMax * MaxInputs> physPrev {};
+        std::array<double, kBalMax * MaxInputs> physCurr {};
+        std::array<double, MaxOutputs * kBalMax> physC {};
+        std::array<double, kBalMax> physState {};
+        ExtractPhysicalSystem<kBalMax>(physPhi.data(), physPrev.data(), physCurr.data(),
+                                       physC.data(), physState.data());
+
+        return CommitSimilarityTransform<kBalMax>(
+            physPhi.data(), physPrev.data(), physCurr.data(), physC.data(), physState.data(),
+            s, sInv);
+    }
+
+    // Restores physical state-space coordinates from a balanced basis without
+    // losing running state.
+    bool UnbalanceContractive() noexcept
+    {
+        if (!balanced_)
+            return true;
+        constexpr std::size_t kBalMax = MaxStates <= kMaxContractiveStates ? MaxStates : kMaxContractiveStates;
+        if (numStates_ == 0 || numStates_ > kMaxContractiveStates)
+            return false;
+
+        const std::size_t n = numStates_;
+        std::array<double, kBalMax * kBalMax> physPhi {};
+        std::array<double, kBalMax * MaxInputs> physPrev {};
+        std::array<double, kBalMax * MaxInputs> physCurr {};
+        std::array<double, MaxOutputs * kBalMax> physC {};
+        std::array<double, kBalMax> physState {};
+        ExtractPhysicalSystem<kBalMax>(physPhi.data(), physPrev.data(), physCurr.data(),
+                                       physC.data(), physState.data());
+
+        for (std::size_t r = 0; r < n; ++r)
+        {
+            for (std::size_t c = 0; c < n; ++c)
+                phi_[r * MaxStates + c] = physPhi[r * n + c];
+            for (std::size_t k = 0; k < numInputs_; ++k)
+            {
+                prevInput_[r * MaxInputs + k] = physPrev[r * numInputs_ + k];
+                currInput_[r * MaxInputs + k] = physCurr[r * numInputs_ + k];
+            }
+            state_[r] = math::FlushDenormal(physState[r]);
+        }
+        for (std::size_t o = 0; o < numOutputs_; ++o)
+            for (std::size_t s = 0; s < n; ++s)
+                c_[o * MaxStates + s] = physC[o * n + s];
+
+        balanced_ = false;
+        s_.fill(0.0);
+        sInv_.fill(0.0);
+        RebuildActiveSubspaceMatrices();
         return true;
     }
 
@@ -521,19 +639,226 @@ public:
     }
 
     double State(std::size_t index) const noexcept { return index < numStates_ ? state_[index] : 0.0; }
+    double PhysicalState(std::size_t index) const noexcept
+    {
+        if (index >= numStates_)
+            return 0.0;
+        if (!balanced_)
+            return state_[index];
+        double sum = 0.0;
+        for (std::size_t j = 0; j < numStates_; ++j)
+            sum += sInv_[index * numStates_ + j] * state_[j];
+        return sum;
+    }
     const std::array<double, MaxStates>& States() const noexcept { return state_; }
     bool IsIdle() const noexcept { return idle_; }
+    bool IsContractiveBalanced() const noexcept { return balanced_; }
     std::size_t StateCount() const noexcept { return numStates_; }
     std::size_t InputCount() const noexcept { return numInputs_; }
     std::size_t OutputCount() const noexcept { return numOutputs_; }
+    std::size_t ActiveStateCount() const noexcept { return activeStateCount_; }
+    std::size_t ActiveRow(std::size_t index) const noexcept { return index < activeStateCount_ ? activeRows_[index] : 0; }
 
 private:
+    void RebuildActiveSubspaceMatrices() noexcept
+    {
+        for (std::size_t j = 0; j < activeStateCount_; ++j)
+        {
+            const std::size_t col = activeRows_[j];
+            for (std::size_t i = 0; i < activeStateCount_; ++i)
+            {
+                const std::size_t row = activeRows_[i];
+                activePhiCol_[j][i] = phi_[row * MaxStates + col];
+            }
+        }
+        for (std::size_t c = 0; c < activeInputCount_; ++c)
+        {
+            const std::size_t k = activeInputs_[c];
+            for (std::size_t i = 0; i < activeStateCount_; ++i)
+            {
+                const std::size_t row = activeRows_[i];
+                activePrevCol_[c][i] = prevInput_[row * MaxInputs + k];
+                activeCurrCol_[c][i] = currInput_[row * MaxInputs + k];
+            }
+        }
+    }
+
+    void MapStateVector(const double* mat, std::size_t n) noexcept
+    {
+        std::array<double, MaxStates> mapped {};
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            double sum = 0.0;
+            for (std::size_t j = 0; j < n; ++j)
+                sum += mat[i * n + j] * state_[j];
+            mapped[i] = math::FlushDenormal(sum);
+        }
+        for (std::size_t i = 0; i < n; ++i)
+            state_[i] = mapped[i];
+        for (std::size_t i = n; i < MaxStates; ++i)
+            state_[i] = 0.0;
+    }
+
+    template <std::size_t BalMax>
+    void ExtractPhysicalSystem(double* physPhi,
+                               double* physPrev,
+                               double* physCurr,
+                               double* physC,
+                               double* physState) const noexcept
+    {
+        const std::size_t n = numStates_;
+        std::array<double, BalMax * BalMax> curPhi {};
+        std::array<double, BalMax * MaxInputs> curPrev {};
+        std::array<double, BalMax * MaxInputs> curCurr {};
+        std::array<double, MaxOutputs * BalMax> curC {};
+
+        for (std::size_t r = 0; r < n; ++r)
+        {
+            for (std::size_t c = 0; c < n; ++c)
+                curPhi[r * n + c] = phi_[r * MaxStates + c];
+            for (std::size_t k = 0; k < numInputs_; ++k)
+            {
+                curPrev[r * numInputs_ + k] = prevInput_[r * MaxInputs + k];
+                curCurr[r * numInputs_ + k] = currInput_[r * MaxInputs + k];
+            }
+        }
+        for (std::size_t o = 0; o < numOutputs_; ++o)
+            for (std::size_t s = 0; s < n; ++s)
+                curC[o * n + s] = c_[o * MaxStates + s];
+
+        if (!balanced_)
+        {
+            for (std::size_t i = 0; i < n * n; ++i)
+                physPhi[i] = curPhi[i];
+            for (std::size_t i = 0; i < n * numInputs_; ++i)
+            {
+                physPrev[i] = curPrev[i];
+                physCurr[i] = curCurr[i];
+            }
+            for (std::size_t i = 0; i < numOutputs_ * n; ++i)
+                physC[i] = curC[i];
+            for (std::size_t i = 0; i < n; ++i)
+                physState[i] = state_[i];
+            return;
+        }
+
+        // Unmap: S_old^{-1} * curPhi * S_old, S_old^{-1} * curB, curC * S_old, S_old^{-1} * state_.
+        (void)math::ApplyStateSimilarity<BalMax>(
+            curPhi.data(), curPrev.data(), curC.data(),
+            n, numInputs_, numOutputs_,
+            sInv_.data(), s_.data(),
+            physPhi, physPrev, physC);
+
+        for (std::size_t r = 0; r < n; ++r)
+        {
+            for (std::size_t k = 0; k < numInputs_; ++k)
+            {
+                double sum = 0.0;
+                for (std::size_t j = 0; j < n; ++j)
+                    sum += sInv_[r * n + j] * curCurr[j * numInputs_ + k];
+                physCurr[r * numInputs_ + k] = sum;
+            }
+            double sumState = 0.0;
+            for (std::size_t j = 0; j < n; ++j)
+                sumState += sInv_[r * n + j] * state_[j];
+            physState[r] = sumState;
+        }
+    }
+
+    template <std::size_t BalMax>
+    bool CommitSimilarityTransform(const double* physPhi,
+                                   const double* physPrev,
+                                   const double* physCurr,
+                                   const double* physC,
+                                   const double* physState,
+                                   const double* sNew,
+                                   const double* sNewInv) noexcept
+    {
+        const std::size_t n = numStates_;
+        std::array<double, BalMax * BalMax> balPhi {};
+        std::array<double, BalMax * MaxInputs> balPrev {};
+        std::array<double, BalMax * MaxInputs> balCurr {};
+        std::array<double, MaxOutputs * BalMax> balC {};
+        std::array<double, BalMax> balState {};
+
+        if (!math::ApplyStateSimilarity<BalMax>(
+                physPhi, physPrev, physC,
+                n, numInputs_, numOutputs_,
+                sNew, sNewInv,
+                balPhi.data(), balPrev.data(), balC.data()))
+        {
+            return false;
+        }
+
+        for (std::size_t r = 0; r < n; ++r)
+        {
+            for (std::size_t k = 0; k < numInputs_; ++k)
+            {
+                double sum = 0.0;
+                for (std::size_t j = 0; j < n; ++j)
+                    sum += sNew[r * n + j] * physCurr[j * numInputs_ + k];
+                if (!math::IsFinite(sum))
+                    return false;
+                balCurr[r * numInputs_ + k] = sum;
+            }
+            double sumState = 0.0;
+            for (std::size_t j = 0; j < n; ++j)
+                sumState += sNew[r * n + j] * physState[j];
+            if (!math::IsFinite(sumState))
+                return false;
+            balState[r] = math::FlushDenormal(sumState);
+        }
+
+        for (std::size_t i = 0; i < n * n; ++i)
+        {
+            if (!math::IsFinite(balPhi[i]))
+                return false;
+        }
+        for (std::size_t i = 0; i < n * numInputs_; ++i)
+        {
+            if (!math::IsFinite(balPrev[i]))
+                return false;
+        }
+        for (std::size_t i = 0; i < numOutputs_ * n; ++i)
+        {
+            if (!math::IsFinite(balC[i]))
+                return false;
+        }
+
+        for (std::size_t r = 0; r < n; ++r)
+        {
+            for (std::size_t c = 0; c < n; ++c)
+                phi_[r * MaxStates + c] = balPhi[r * n + c];
+            for (std::size_t k = 0; k < numInputs_; ++k)
+            {
+                prevInput_[r * MaxInputs + k] = balPrev[r * numInputs_ + k];
+                currInput_[r * MaxInputs + k] = balCurr[r * numInputs_ + k];
+            }
+            state_[r] = balState[r];
+        }
+        for (std::size_t o = 0; o < numOutputs_; ++o)
+            for (std::size_t s = 0; s < n; ++s)
+                c_[o * MaxStates + s] = balC[o * n + s];
+
+        s_.fill(0.0);
+        sInv_.fill(0.0);
+        for (std::size_t i = 0; i < n * n; ++i)
+        {
+            s_[i] = sNew[i];
+            sInv_[i] = sNewInv[i];
+        }
+        balanced_ = true;
+        RebuildActiveSubspaceMatrices();
+        return true;
+    }
+
     std::size_t numStates_ = 0;
     std::size_t numInputs_ = 0;
     std::size_t numOutputs_ = 0;
     std::size_t activeStateCount_ = 0;
     std::size_t activeInputCount_ = 0;
     bool idle_ = true;
+    bool balanced_ = false;
 
     std::array<double, MaxStates * MaxStates> phi_ {};
     std::array<double, MaxStates * MaxInputs> prevInput_ {};
@@ -542,6 +867,8 @@ private:
     std::array<double, MaxOutputs * MaxInputs> d_ {};
     std::array<double, MaxStates> state_ {};
     std::array<double, MaxInputs> lastInput_ {};
+    std::array<double, MaxStates * MaxStates> s_ {};
+    std::array<double, MaxStates * MaxStates> sInv_ {};
 
     std::array<std::size_t, MaxStates> activeRows_ {};
     std::array<std::size_t, MaxInputs> activeInputs_ {};
