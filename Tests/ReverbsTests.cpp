@@ -3419,6 +3419,141 @@ void CheckRamanujanMesh()
     }
 }
 
+void ReverbsOptInParaunitaryAndComplementaryChecks()
+{
+    // 1. HouseholderRoom: default bit-identical + opt-in flags valid/finite/resettable/silent.
+    {
+        auto a = std::make_unique<reverbs::HouseholderRoom>();
+        auto b = std::make_unique<reverbs::HouseholderRoom>();
+        a->Prepare(kRate);
+        b->Prepare(kRate);
+        for (int i = 0; i < 2048; ++i)
+        {
+            const double x = (i == 0) ? 0.8 : ((i < 32) ? 0.1 * std::sin(0.17 * i) : 0.0);
+            double al = 0.0, ar = 0.0, bl = 0.0, br = 0.0;
+            a->Process(x, al, ar);
+            b->Process(x, bl, br);
+            CHECK(math::BitsOf(al) == math::BitsOf(bl) && math::BitsOf(ar) == math::BitsOf(br));
+        }
+
+        a->SetUseComplementaryDiffuser(true);
+        a->SetUseParaunitaryScatter(true);
+        a->Prepare(kRate);
+        double energy = 0.0;
+        std::vector<double> firstRunL(4096), firstRunR(4096);
+        for (int i = 0; i < 4096; ++i)
+        {
+            const double x = (i == 0) ? 1.0 : 0.0;
+            a->Process(x, firstRunL[static_cast<std::size_t>(i)], firstRunR[static_cast<std::size_t>(i)]);
+            CHECK(std::isfinite(firstRunL[static_cast<std::size_t>(i)]) && std::isfinite(firstRunR[static_cast<std::size_t>(i)]));
+            energy += firstRunL[static_cast<std::size_t>(i)] * firstRunL[static_cast<std::size_t>(i)]
+                    + firstRunR[static_cast<std::size_t>(i)] * firstRunR[static_cast<std::size_t>(i)];
+        }
+        CHECK(energy > 0.01 && energy < 10.0);
+        a->Reset();
+        for (int i = 0; i < 512; ++i)
+        {
+            const double x = (i == 0) ? 1.0 : 0.0;
+            double l = 0.0, r = 0.0;
+            a->Process(x, l, r);
+            CHECK(math::BitsOf(l) == math::BitsOf(firstRunL[static_cast<std::size_t>(i)]));
+            CHECK(math::BitsOf(r) == math::BitsOf(firstRunR[static_cast<std::size_t>(i)]));
+        }
+        double nanL = 0.0, nanR = 0.0;
+        a->Process(std::numeric_limits<double>::quiet_NaN(), nanL, nanR);
+        CHECK(std::isfinite(nanL) && std::isfinite(nanR));
+    }
+
+    // 2. StudioRoom::DiffuseField: opt-in paraunitary scatter maintains Sabine energy & decay.
+    {
+        auto field = std::make_unique<reverbs::DiffuseField>();
+        field->SetUseParaunitaryScatter(true);
+        field->Prepare(reverbs::kLivingRoom, kRate);
+        double energy = 0.0;
+        double tailPeak = 0.0;
+        for (int i = 0; i < static_cast<int>(kRate); ++i)
+        {
+            double f0 = 0.0, f1 = 0.0;
+            field->Process(i == 0 ? 1.0 : 0.0, f0, f1);
+            CHECK(std::isfinite(f0) && std::isfinite(f1));
+            energy += 0.5 * (f0 * f0 + f1 * f1);
+            if (i >= static_cast<int>(0.8 * kRate))
+                tailPeak = std::max(tailPeak, std::max(std::abs(f0), std::abs(f1)));
+        }
+        CHECK(energy > 1.0e-3 && energy < 10.0);
+        CHECK(tailPeak < 0.05);
+    }
+
+    // 3. MultirateCaptureRoom: opt-in ComplementaryLattice + ParaunitaryScatter.
+    {
+        auto cap = std::make_unique<reverbs::MultirateCaptureRoom>();
+        cap->SetUseComplementaryDiffuser(true);
+        cap->SetUseParaunitaryScatter(true);
+        cap->Prepare(kRate, true, true);
+        double energy = 0.0;
+        std::vector<float> refL(2048), refR(2048);
+        for (int i = 0; i < 2048; ++i)
+        {
+            cap->Process(i == 0 ? 0.8f : 0.0f, refL[static_cast<std::size_t>(i)], refR[static_cast<std::size_t>(i)]);
+            CHECK(std::isfinite(refL[static_cast<std::size_t>(i)]) && std::isfinite(refR[static_cast<std::size_t>(i)]));
+            energy += static_cast<double>(refL[static_cast<std::size_t>(i)]) * refL[static_cast<std::size_t>(i)]
+                    + static_cast<double>(refR[static_cast<std::size_t>(i)]) * refR[static_cast<std::size_t>(i)];
+        }
+        CHECK(energy > 1.0e-3 && energy < 20.0);
+        cap->Reset();
+        for (int i = 0; i < 512; ++i)
+        {
+            float l = 0.0f, r = 0.0f;
+            cap->Process(i == 0 ? 0.8f : 0.0f, l, r);
+            CHECK(math::BitsOf(l) == math::BitsOf(refL[static_cast<std::size_t>(i)]));
+            CHECK(math::BitsOf(r) == math::BitsOf(refR[static_cast<std::size_t>(i)]));
+        }
+        float nl = 0.0f, nr = 0.0f;
+        cap->Process(std::numeric_limits<float>::infinity(), nl, nr);
+        CHECK(std::isfinite(nl) && std::isfinite(nr));
+    }
+
+    // 4. DiffuseRoom: opt-in ComplementaryLattice + ParaunitaryScatter sleep & Reset parity.
+    {
+        auto room = std::make_unique<reverbs::DiffuseRoom>();
+        reverbs::DiffuseRoomConfig cfg {};
+        cfg.rt60 = 0.25;
+        cfg.useParaunitaryScatter = true;
+        cfg.useComplementaryDiffuser = true;
+        room->Prepare(cfg, kRate);
+        CHECK(room->IsResting());
+        double energy = 0.0;
+        std::vector<float> refL(2048), refR(2048);
+        for (int i = 0; i < 2048; ++i)
+        {
+            const float x = (i == 0) ? 0.7f : 0.0f;
+            room->Process(x, x, refL[static_cast<std::size_t>(i)], refR[static_cast<std::size_t>(i)]);
+            CHECK(std::isfinite(refL[static_cast<std::size_t>(i)]) && std::isfinite(refR[static_cast<std::size_t>(i)]));
+            energy += static_cast<double>(refL[static_cast<std::size_t>(i)]) * refL[static_cast<std::size_t>(i)]
+                    + static_cast<double>(refR[static_cast<std::size_t>(i)]) * refR[static_cast<std::size_t>(i)];
+        }
+        CHECK(energy > 1.0e-3 && energy < 20.0);
+        room->Reset();
+        CHECK(room->IsResting());
+        for (int i = 0; i < 512; ++i)
+        {
+            const float x = (i == 0) ? 0.7f : 0.0f;
+            float l = 0.0f, r = 0.0f;
+            room->Process(x, x, l, r);
+            CHECK(math::BitsOf(l) == math::BitsOf(refL[static_cast<std::size_t>(i)]));
+            CHECK(math::BitsOf(r) == math::BitsOf(refR[static_cast<std::size_t>(i)]));
+        }
+        for (int i = 0; i < static_cast<int>(kRate * 3.0); ++i)
+        {
+            float l = 0.0f, r = 0.0f;
+            room->Process(0.0f, 0.0f, l, r);
+            if (room->IsResting())
+                break;
+        }
+        CHECK(room->IsResting());
+    }
+}
+
 int main()
 {
     ImagesAreTheReflectedPaths();
@@ -3452,5 +3587,6 @@ int main()
     ReverbsPassCW8ResetAndHardeningTests();
     ParaunitaryScatterAndShimmerFdnChecks();
     CheckRamanujanMesh();
+    ReverbsOptInParaunitaryAndComplementaryChecks();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");
 }

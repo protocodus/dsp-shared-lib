@@ -46,6 +46,7 @@
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Reverbs/ParaunitaryScatter.h"
 #include "ProtocodusDSP/Speakers/Loudspeaker.h"
 
 namespace protocodus::dsp::reverbs {
@@ -115,6 +116,9 @@ public:
     // The longest line, 1.73 mean free paths, is 2287 samples at 192 kHz.
     static constexpr int kLength = 4096;
 
+    void SetUseParaunitaryScatter(bool enabled) noexcept { useParaunitaryScatter_ = enabled; }
+    bool UseParaunitaryScatter() const noexcept { return useParaunitaryScatter_; }
+
     // Not real time: it runs the network for twice the reverberation time.
     void Prepare(const Room& room, double sampleRate) noexcept
     {
@@ -150,6 +154,7 @@ public:
             gain[m] = math::Double2::Of(gainArr[m], gainArr[m + 4]);
             bass[m] = math::Double2::Of(lowArr[m], lowArr[m + 4]);
         }
+        paraunitaryScatter_.PrepareColorless(scatterStorage_.data(), scatterStorage_.size(), sampleRate, 3);
         inputGain = 1.0;
         const double target = math::Sqrt((1.0 - room.MeanAbsorption()) * 16.0 * math::kPi / room.Constant());
         inputGain = target / math::Sqrt(BassEnergy(2.0 * room.reverberation));
@@ -187,6 +192,7 @@ public:
         samplesWritten = 0;
         current.in = current.out = 0.0;
         previous = current;
+        paraunitaryScatter_.Reset();
     }
 
     // `input`: the pressure an omni of the source's power gives 1 m away,
@@ -260,6 +266,26 @@ private:
     void Mix(const math::Double2 (&p)[4], double input, double& first, double& second) noexcept
     {
         constexpr double kScale = 0.35355339059327376; // 1 / sqrt(8)
+        if (useParaunitaryScatter_)
+        {
+            float work[kLines] {};
+            for (int m = 0; m < 4; ++m)
+            {
+                work[m] = static_cast<float>(p[m][0]);
+                work[m + 4] = static_cast<float>(p[m][1]);
+            }
+            paraunitaryScatter_.Process(work, work);
+            first = static_cast<double>(work[1]);
+            second = static_cast<double>(work[2]);
+            constexpr double kSign[kLines] = { 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0 };
+            for (int m = 0; m < 4; ++m)
+            {
+                lines[head][m] = math::Double2::Of(
+                    static_cast<double>(work[m]) + kSign[m] * kScale * input,
+                    static_cast<double>(work[m + 4]) + kSign[m + 4] * kScale * input);
+            }
+            return;
+        }
         math::Double2 p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
         math::Hadamard8Unscaled(p0, p1, p2, p3);
         first = p1[0] * kScale;
@@ -313,6 +339,9 @@ private:
     int samplesWritten = 0;
     double inputGain = 1.0;
     Coupling current, previous;
+    bool useParaunitaryScatter_ = false;
+    ParaunitaryScatter<kLines, 3> paraunitaryScatter_ {};
+    std::array<float, 4096> scatterStorage_ {};
 };
 
 } // namespace protocodus::dsp::reverbs

@@ -4,9 +4,11 @@
 // Aculele. Ten image paths reach a spaced cardioid pair. Eight prime-length
 // feedback lines and four allpasses describe the diffuse field. MultirateCaptureRoom
 // handles the host conversion around the energy-normalised wet processor.
+#include "ProtocodusDSP/Filters/ComplementaryLattice.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Reverbs/ParaunitaryScatter.h"
 
 #include <algorithm>
 #include <array>
@@ -263,6 +265,11 @@ public:
     bool active { false };
     float currentLeft { 0.0f }, currentRight { 0.0f };
 
+    void SetUseParaunitaryScatter(bool enabled) noexcept { useParaunitaryScatter_ = enabled; }
+    bool UseParaunitaryScatter() const noexcept { return useParaunitaryScatter_; }
+    void SetUseComplementaryDiffuser(bool enabled) noexcept { useComplementaryDiffuser_ = enabled; }
+    bool UseComplementaryDiffuser() const noexcept { return useComplementaryDiffuser_; }
+
     void prepareWet(double hostRate, double rate, int conversionDelay,
                     bool directionalReflections, bool correctedRateConversion) noexcept
     {
@@ -321,6 +328,12 @@ private:
     std::array<float, earlyCapacity + 3> early {};
     std::array<std::array<float, capacityScale * RoomDesign::kDiffuserCapacity>, 4> diffusers {};
     std::array<std::array<float, capacityScale * RoomDesign::kLineCapacity>, RoomDesign::kLineCount> lines {};
+    bool useParaunitaryScatter_ { false };
+    bool useComplementaryDiffuser_ { false };
+    ParaunitaryScatter<RoomDesign::kLineCount, 3> paraunitaryScatter_ {};
+    std::array<float, capacityScale * 2048> scatterStorage_ {};
+    filters::ComplementaryLattice<8> inputLattice_ {};
+    std::array<float, capacityScale * 1536> latticeStorage_ {};
 
     template<typename T>
     static T magnitude(T value) noexcept
@@ -377,6 +390,8 @@ inline void AcousticCaptureRoomCore<LongDecay>::prepareWetCalibrated(double host
     absorptionGain = design.absorptionGain;
     inputCoefficient = design.inputCoefficient;
     earlyCoefficient = design.earlyCoefficient;
+    paraunitaryScatter_.PrepareColorless(scatterStorage_.data(), scatterStorage_.size(), rate, 3);
+    inputLattice_.SetGeometric(5.3e-3 * rate, 0.5, 8);
     prepared = true;
     if constexpr (LongDecay)
     {
@@ -459,6 +474,8 @@ inline void AcousticCaptureRoomCore<LongDecay>::resetWet() noexcept
     quietSamples = 0;
     wetWritten = 0;
     active = false;
+    paraunitaryScatter_.Reset();
+    inputLattice_.Reset();
 }
 
 template<bool LongDecay>
@@ -479,6 +496,8 @@ inline void AcousticCaptureRoomCore<LongDecay>::clearWet() noexcept
         else
             diffusers[i].fill(0.0f);
     }
+    scatterStorage_.fill(0.0f);
+    latticeStorage_.fill(0.0f);
     resetWet();
 }
 
@@ -622,18 +641,36 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
     earlyLeft += earlyCoefficient * (reflectedLeft - earlyLeft);
     earlyRight += earlyCoefficient * (reflectedRight - earlyRight);
 
-    for (std::size_t diffuser = 0; diffuser < diffusers.size(); ++diffuser)
+    float diffA = 0.0f, diffB = 0.0f;
+    if (useComplementaryDiffuser_)
     {
-        auto& line = diffusers[diffuser];
-        int& head = diffuserHeads[diffuser];
-        const float stored = (wetWritten >= diffuserLengths[diffuser])
-            ? line[static_cast<std::size_t>(head)] : 0.0f;
-        float written = late + RoomDesign::kDiffusion * stored;
-        written = flushFinite(written, 1.0e-20f);
-        line[static_cast<std::size_t>(head)] = written;
-        head = head + 1 == diffuserLengths[diffuser] ? 0 : head + 1;
-        late = stored - RoomDesign::kDiffusion * written;
+        inputLattice_.ProcessMono(late, diffA, diffB, latticeStorage_.data());
     }
+    else
+    {
+        for (std::size_t diffuser = 0; diffuser < diffusers.size(); ++diffuser)
+        {
+            auto& line = diffusers[diffuser];
+            int& head = diffuserHeads[diffuser];
+            const float stored = (wetWritten >= diffuserLengths[diffuser])
+                ? line[static_cast<std::size_t>(head)] : 0.0f;
+            float written = late + RoomDesign::kDiffusion * stored;
+            written = flushFinite(written, 1.0e-20f);
+            line[static_cast<std::size_t>(head)] = written;
+            head = head + 1 == diffuserLengths[diffuser] ? 0 : head + 1;
+            late = stored - RoomDesign::kDiffusion * written;
+        }
+    }
+    const auto diffusedInput = [this, late, diffA, diffB](std::size_t line) noexcept -> float
+    {
+        const float sign = ((line >> 1u) & 1u) == 0u ? 1.0f : -1.0f;
+        if (!useComplementaryDiffuser_)
+            return sign * 0.35355339f * late;
+        constexpr float kA = 1.15f;
+        constexpr float kB = 0.82310388f;
+        const float mixed = kA * diffA + ((line & 1u) ? -kB : kB) * diffB;
+        return sign * 0.35355339f * mixed;
+    };
     float lateLeft = 0.0f, lateRight = 0.0f;
     bool silent;
 #if defined(PROTOCODUSDSP_CAPTURE_SHUFFLE)
@@ -676,7 +713,8 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
                    wetWritten >= lengths[5] ? lines[5][static_cast<std::size_t>(heads[5])] : 0.0f,
                    wetWritten >= lengths[6] ? lines[6][static_cast<std::size_t>(heads[6])] : 0.0f,
                    wetWritten >= lengths[7] ? lines[7][static_cast<std::size_t>(heads[7])] : 0.0f };
-    silent = input == 0.0f && late == 0.0f
+    const bool diffuserQuiet = useComplementaryDiffuser_ ? inputLattice_.IsSilent() : (late == 0.0f);
+    silent = input == 0.0f && diffuserQuiet
         && stored0[0] == 0.0f && stored0[1] == 0.0f
         && stored0[2] == 0.0f && stored0[3] == 0.0f
         && stored1[0] == 0.0f && stored1[1] == 0.0f
@@ -692,25 +730,40 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
     lateRight += s0[0]; lateRight -= s0[1]; lateRight += s0[2]; lateRight -= s0[3];
     lateRight += s1[0]; lateRight -= s1[1]; lateRight += s1[2]; lateRight -= s1[3];
 
-    math::Float4 h0{s0}, h1{s1};
-    math::Hadamard8(h0, h1);
-    const Vector signScale = { 0.35355339f, 0.35355339f, -0.35355339f, -0.35355339f };
-    const Vector lateV = { late, late, late, late };
-    const Vector written0 = flush20(h0.v + signScale * lateV);
-    const Vector written1 = flush20(h1.v + signScale * lateV);
-    lines[0][static_cast<std::size_t>(heads[0])] = written0[0];
-    lines[1][static_cast<std::size_t>(heads[1])] = written0[1];
-    lines[2][static_cast<std::size_t>(heads[2])] = written0[2];
-    lines[3][static_cast<std::size_t>(heads[3])] = written0[3];
-    lines[4][static_cast<std::size_t>(heads[4])] = written1[0];
-    lines[5][static_cast<std::size_t>(heads[5])] = written1[1];
-    lines[6][static_cast<std::size_t>(heads[6])] = written1[2];
-    lines[7][static_cast<std::size_t>(heads[7])] = written1[3];
+    if (useParaunitaryScatter_)
+    {
+        float scatterWork[RoomDesign::kLineCount] {
+            s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3]
+        };
+        paraunitaryScatter_.Process(scatterWork, scatterWork);
+        silent = silent && paraunitaryScatter_.IsSilent();
+        for (std::size_t line = 0; line < RoomDesign::kLineCount; ++line)
+            lines[line][static_cast<std::size_t>(heads[line])]
+                = flushFinite(scatterWork[line] + diffusedInput(line), 1.0e-20f);
+    }
+    else
+    {
+        math::Float4 h0{s0}, h1{s1};
+        math::Hadamard8(h0, h1);
+        const Vector in0 = { diffusedInput(0), diffusedInput(1), diffusedInput(2), diffusedInput(3) };
+        const Vector in1 = { diffusedInput(4), diffusedInput(5), diffusedInput(6), diffusedInput(7) };
+        const Vector written0 = flush20(h0.v + in0);
+        const Vector written1 = flush20(h1.v + in1);
+        lines[0][static_cast<std::size_t>(heads[0])] = written0[0];
+        lines[1][static_cast<std::size_t>(heads[1])] = written0[1];
+        lines[2][static_cast<std::size_t>(heads[2])] = written0[2];
+        lines[3][static_cast<std::size_t>(heads[3])] = written0[3];
+        lines[4][static_cast<std::size_t>(heads[4])] = written1[0];
+        lines[5][static_cast<std::size_t>(heads[5])] = written1[1];
+        lines[6][static_cast<std::size_t>(heads[6])] = written1[2];
+        lines[7][static_cast<std::size_t>(heads[7])] = written1[3];
+    }
     for (std::size_t line = 0; line < RoomDesign::kLineCount; ++line)
         heads[line] = heads[line] + 1 == lengths[line] ? 0 : heads[line] + 1;
 #else
     float outputs[RoomDesign::kLineCount] {};
-    silent = input == 0.0f && late == 0.0f;
+    const bool diffuserQuiet = useComplementaryDiffuser_ ? inputLattice_.IsSilent() : (late == 0.0f);
+    silent = input == 0.0f && diffuserQuiet;
     for (std::size_t line = 0; line < RoomDesign::kLineCount; ++line)
     {
         const float stored = (wetWritten >= lengths[line])
@@ -723,12 +776,18 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
         lateLeft += line < 4 ? state : -state;
         lateRight += (line & 1u) == 0u ? state : -state;
     }
-    math::Hadamard8(outputs);
+    if (useParaunitaryScatter_)
+    {
+        paraunitaryScatter_.Process(outputs, outputs);
+        silent = silent && paraunitaryScatter_.IsSilent();
+    }
+    else
+    {
+        math::Hadamard8(outputs);
+    }
     for (std::size_t line = 0; line < RoomDesign::kLineCount; ++line)
     {
-        // The input enters every line with its own sign (a third pattern).
-        const float sign = ((line >> 1u) & 1u) == 0u ? 1.0f : -1.0f;
-        float written = flushFinite(outputs[line] + sign * 0.35355339f * late, 1.0e-20f);
+        float written = flushFinite(outputs[line] + diffusedInput(line), 1.0e-20f);
         lines[line][static_cast<std::size_t>(heads[line])] = written;
         heads[line] = heads[line] + 1 == lengths[line] ? 0 : heads[line] + 1;
     }

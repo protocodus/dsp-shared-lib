@@ -638,6 +638,8 @@ double ProbeReverbs(double sampleRate, float inL, float inR,
     }
     if (capture != nullptr)
     {
+        capture->SetUseParaunitaryScatter(true);
+        capture->SetUseComplementaryDiffuser(true);
         capture->Prepare(sampleRate);
         float ol = 0.0f, orr = 0.0f;
         capture->Process(inL, ol, orr);
@@ -645,6 +647,8 @@ double ProbeReverbs(double sampleRate, float inL, float inR,
     }
     if (hh != nullptr)
     {
+        hh->SetUseParaunitaryScatter(true);
+        hh->SetUseComplementaryDiffuser(true);
         hh->Prepare(sampleRate);
         double ol = 0.0, orr = 0.0;
         hh->Process(static_cast<double>(inL), ol, orr);
@@ -659,7 +663,10 @@ double ProbeReverbs(double sampleRate, float inL, float inR,
     }
     if (diffuse != nullptr)
     {
-        diffuse->Prepare(reverbs::DiffuseRoomConfig {}, sampleRate);
+        reverbs::DiffuseRoomConfig optCfg {};
+        optCfg.useParaunitaryScatter = true;
+        optCfg.useComplementaryDiffuser = true;
+        diffuse->Prepare(optCfg, sampleRate);
         float ol = 0.0f, orr = 0.0f;
         diffuse->Process(inL, inR, ol, orr);
         acc += static_cast<double>(ol + orr);
@@ -675,6 +682,7 @@ double ProbeReverbs(double sampleRate, float inL, float inR,
     }
     if (field != nullptr)
     {
+        field->SetUseParaunitaryScatter(true);
         field->Prepare(reverbs::kLivingRoom, sampleRate);
         double f0 = 0.0, f1 = 0.0;
         field->Process(static_cast<double>(inL), f0, f1);

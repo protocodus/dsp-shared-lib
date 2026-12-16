@@ -13,12 +13,14 @@
 // Header-only, zero libm/cstring/vector includes, zero load-time globals,
 // alignof <= 8 throughout.
 
+#include "ProtocodusDSP/Filters/ComplementaryLattice.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/RandomBits.h"
 #include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Oscillators/Quadrature.h"
+#include "ProtocodusDSP/Reverbs/ParaunitaryScatter.h"
 
 #include <array>
 #include <cstddef>
@@ -1448,6 +1450,8 @@ struct DiffuseRoomConfig
     bool useMultiAnchor = false;
     std::array<double, 4> anchorHz { 125.0, 500.0, 2000.0, 8000.0 };
     std::array<double, 4> anchorRt60 { 1.03, 0.82, 0.64, 0.45 };
+    bool useParaunitaryScatter = false;
+    bool useComplementaryDiffuser = false;
 };
 
 // Parameterized 16-line Householder FDN + golden-angle drift + 4 Schroeder
@@ -1560,6 +1564,9 @@ public:
         for (int p = 0; p < kLines / 2; ++p)
             absorptionPairs_[static_cast<std::size_t>(p)].Prepare(rate_, config_.anchorHz.data());
 
+        paraunitaryScatter_.PrepareColorless(scatterStorage_.data(), scatterStorage_.size(), rate_, 3);
+        inputLattice_.SetGeometric(0.00587 * config_.sizeScale * rate_, 0.5, 8);
+
         ApplyDecayCoefficients();
         SetWidth(config_.width, true);
         Reset();
@@ -1644,6 +1651,8 @@ public:
         resting_ = true;
         quietFor_ = 0;
         skipped_ = 0;
+        paraunitaryScatter_.Reset();
+        inputLattice_.Reset();
         TakeWidthTargets();
     }
 
@@ -1790,29 +1799,73 @@ public:
         late_ = input + latePole_ * (late_ - input);
         late_ = math::IsFinite(late_) ? math::FlushTiny(late_, kSettled) : 0.0;
         input = late_;
-        const double dGain = config_.diffuserGain;
-        for (Diffuser& d : diffusers_)
+        float diffA = 0.0f, diffB = 0.0f;
+        int diffuserWritten = 0;
+        if (config_.useComplementaryDiffuser)
         {
-            const int read = (diffuserWrite_ - d.length) & (kMaxDiffuser - 1);
-            const double delayed = (d.length <= samplesWritten_)
-                ? static_cast<double>(d.buffer[static_cast<std::size_t>(read)])
-                : 0.0;
-            const double v = input + dGain * delayed;
-            d.buffer[static_cast<std::size_t>(diffuserWrite_)] = Settled(v);
-            input = delayed - dGain * v;
+            inputLattice_.ProcessMono(static_cast<float>(input), diffA, diffB, latticeStorage_.data());
         }
-        const int diffuserWritten = diffuserWrite_;
-        diffuserWrite_ = (diffuserWrite_ + 1) & (kMaxDiffuser - 1);
-
-        const double feedback = (2.0 / static_cast<double>(kLines)) * sum;
-        const double scaledIn = input * 0.7071067811865476;
-        double sideField = 0.0;
-        for (int i = 0; i < kLines; ++i)
+        else
         {
-            const std::size_t idx = static_cast<std::size_t>(i);
-            lineBuffer_[idx][static_cast<std::size_t>(lineWrite_)] =
-                Settled(out[idx] - feedback + kInputSign[idx] * scaledIn);
-            sideField += kSideSign[idx] * out[idx];
+            const double dGain = config_.diffuserGain;
+            for (Diffuser& d : diffusers_)
+            {
+                const int read = (diffuserWrite_ - d.length) & (kMaxDiffuser - 1);
+                const double delayed = (d.length <= samplesWritten_)
+                    ? static_cast<double>(d.buffer[static_cast<std::size_t>(read)])
+                    : 0.0;
+                const double v = input + dGain * delayed;
+                d.buffer[static_cast<std::size_t>(diffuserWrite_)] = Settled(v);
+                input = delayed - dGain * v;
+            }
+            diffuserWritten = diffuserWrite_;
+            diffuserWrite_ = (diffuserWrite_ + 1) & (kMaxDiffuser - 1);
+        }
+
+        double sideField = 0.0;
+        if (config_.useParaunitaryScatter)
+        {
+            float scatterWork[kLines] {};
+            for (int i = 0; i < kLines; ++i)
+            {
+                const std::size_t idx = static_cast<std::size_t>(i);
+                scatterWork[idx] = static_cast<float>(out[idx]);
+                sideField += kSideSign[idx] * out[idx];
+            }
+            paraunitaryScatter_.Process(scatterWork, scatterWork);
+            for (int i = 0; i < kLines; ++i)
+            {
+                const std::size_t idx = static_cast<std::size_t>(i);
+                double excitation = input;
+                if (config_.useComplementaryDiffuser)
+                {
+                    constexpr float kA = 1.15f;
+                    constexpr float kB = 0.82310388f;
+                    excitation = static_cast<double>(kA * diffA + ((i & 1) ? -kB : kB) * diffB);
+                }
+                const double scaledIn = excitation * 0.7071067811865476;
+                lineBuffer_[idx][static_cast<std::size_t>(lineWrite_)] =
+                    Settled(static_cast<double>(scatterWork[idx]) + kInputSign[idx] * scaledIn);
+            }
+        }
+        else
+        {
+            const double feedback = (2.0 / static_cast<double>(kLines)) * sum;
+            for (int i = 0; i < kLines; ++i)
+            {
+                const std::size_t idx = static_cast<std::size_t>(i);
+                double excitation = input;
+                if (config_.useComplementaryDiffuser)
+                {
+                    constexpr float kA = 1.15f;
+                    constexpr float kB = 0.82310388f;
+                    excitation = static_cast<double>(kA * diffA + ((i & 1) ? -kB : kB) * diffB);
+                }
+                const double scaledIn = excitation * 0.7071067811865476;
+                lineBuffer_[idx][static_cast<std::size_t>(lineWrite_)] =
+                    Settled(out[idx] - feedback + kInputSign[idx] * scaledIn);
+                sideField += kSideSign[idx] * out[idx];
+            }
         }
         lineWrite_ = (lineWrite_ + 1) & (kMaxLine - 1);
         if (samplesWritten_ < kMaxLine)
@@ -1828,8 +1881,25 @@ public:
         roomLeft = earlyL_ + lateLeft;
         roomRight = earlyR_ + lateRight;
 
-        if (left != 0.0 || right != 0.0 || scaledIn != 0.0 || late_ != 0.0
-            || earlyL_ != 0.0 || earlyR_ != 0.0)
+        if (left != 0.0 || right != 0.0 || late_ != 0.0 || earlyL_ != 0.0 || earlyR_ != 0.0)
+        {
+            quietFor_ = 0;
+            return;
+        }
+        if (config_.useComplementaryDiffuser)
+        {
+            if (!inputLattice_.IsSilent())
+            {
+                quietFor_ = 0;
+                return;
+            }
+        }
+        else if (input != 0.0)
+        {
+            quietFor_ = 0;
+            return;
+        }
+        if (config_.useParaunitaryScatter && !paraunitaryScatter_.IsSilent())
         {
             quietFor_ = 0;
             return;
@@ -1842,12 +1912,15 @@ public:
                 return;
             }
         }
-        for (const Diffuser& d : diffusers_)
+        if (!config_.useComplementaryDiffuser)
         {
-            if (d.buffer[static_cast<std::size_t>(diffuserWritten)] != 0.0f)
+            for (const Diffuser& d : diffusers_)
             {
-                quietFor_ = 0;
-                return;
+                if (d.buffer[static_cast<std::size_t>(diffuserWritten)] != 0.0f)
+                {
+                    quietFor_ = 0;
+                    return;
+                }
             }
         }
         if (++quietFor_ >= kMaxLine)
@@ -1987,6 +2060,10 @@ private:
     bool resting_ = true;
     int quietFor_ = 0;
     long long skipped_ = 0;
+    ParaunitaryScatter<kLines, 3> paraunitaryScatter_ {};
+    std::array<float, 10240 * Capacity> scatterStorage_ {};
+    filters::ComplementaryLattice<8> inputLattice_ {};
+    std::array<float, 6144 * Capacity> latticeStorage_ {};
 };
 
 class DiffuseRoom : public DiffuseRoomSized<1> {};

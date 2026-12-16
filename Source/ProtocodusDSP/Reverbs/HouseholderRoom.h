@@ -1,8 +1,10 @@
 #pragma once
 
+#include "ProtocodusDSP/Filters/ComplementaryLattice.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Reverbs/ParaunitaryScatter.h"
 
 #include <algorithm>
 #include <array>
@@ -47,8 +49,19 @@ class HouseholderRoom
     std::array<std::array<float, diffuserCapacity>, diffuserCount> diffusers {};
     std::array<int, diffuserCount> diffuserLengths {};
     int diffuserPosition { 0 };
+    bool useParaunitaryScatter_ { false };
+    bool useComplementaryDiffuser_ { false };
+    ParaunitaryScatter<lineCount, 3> paraunitaryScatter_ {};
+    std::array<float, 4096> scatterStorage_ {};
+    filters::ComplementaryLattice<8> inputLattice_ {};
+    std::array<float, 6144> latticeStorage_ {};
 
 public:
+    void SetUseParaunitaryScatter(bool enabled) noexcept { useParaunitaryScatter_ = enabled; }
+    bool UseParaunitaryScatter() const noexcept { return useParaunitaryScatter_; }
+    void SetUseComplementaryDiffuser(bool enabled) noexcept { useComplementaryDiffuser_ = enabled; }
+    bool UseComplementaryDiffuser() const noexcept { return useComplementaryDiffuser_; }
+
     // The delay storage covers the instruments' 22.05 to 192 kHz engine rates.
     void Prepare(double sampleRate) noexcept
     {
@@ -98,6 +111,8 @@ public:
         earlyReach = predelay;
         for (std::size_t tap = 0; tap < earlyTapsLeft.size(); ++tap)
             earlyReach = std::max({earlyReach, earlyTapsLeft[tap], earlyTapsRight[tap]});
+        paraunitaryScatter_.PrepareColorless(scatterStorage_.data(), scatterStorage_.size(), sampleRate, 3);
+        inputLattice_.SetGeometric(12.735e-3 * sampleRate, 0.5, 8);
         // Every readable history slot is cleared for the new tap lengths.
         Reset();
     }
@@ -120,6 +135,8 @@ public:
         for (std::size_t index = 0; index < diffuserCount; ++index)
             clearBefore(diffusers[index].data(), diffuserCapacity, diffuserLengths[index]);
         diffuserPosition = 0;
+        paraunitaryScatter_.Reset();
+        inputLattice_.Reset();
     }
     void Process(double input, double& left, double& right) noexcept
     {
@@ -161,26 +178,36 @@ private:
         }
         double delayed = earlyAt(predelay);
         earlyPosition = (earlyPosition + 1) & (earlyCapacity - 1);
-        constexpr double diffuserGains[diffuserCount] { 0.75, 0.75, 0.625, 0.625 };
+        float diffA = 0.0f, diffB = 0.0f;
+        if (useComplementaryDiffuser_)
+        {
+            inputLattice_.ProcessMono(static_cast<float>(delayed), diffA, diffB, latticeStorage_.data());
+            if constexpr (Decaying)
+                hasDiffuserState |= !inputLattice_.IsSilent();
+        }
+        else
+        {
+            constexpr double diffuserGains[diffuserCount] { 0.75, 0.75, 0.625, 0.625 };
 #if defined(__clang__)
 #pragma unroll
 #endif
-        for (std::size_t index = 0; index < diffuserCount; ++index)
-        {
-            auto& line = diffusers[index];
-            const double past = line[static_cast<std::size_t>(
-                (diffuserPosition - diffuserLengths[index]) & (diffuserCapacity - 1))];
-            const double fed = delayed + diffuserGains[index] * past;
-            float stored = static_cast<float>(math::IsFinite(fed) ? math::Clamp(fed, -1.0e18, 1.0e18) : 0.0);
-            if constexpr (Decaying)
+            for (std::size_t index = 0; index < diffuserCount; ++index)
             {
-                stored = math::FlushTiny(stored, 1.0e-20f);
-                hasDiffuserState |= stored != 0.0f;
+                auto& line = diffusers[index];
+                const double past = line[static_cast<std::size_t>(
+                    (diffuserPosition - diffuserLengths[index]) & (diffuserCapacity - 1))];
+                const double fed = delayed + diffuserGains[index] * past;
+                float stored = static_cast<float>(math::IsFinite(fed) ? math::Clamp(fed, -1.0e18, 1.0e18) : 0.0);
+                if constexpr (Decaying)
+                {
+                    stored = math::FlushTiny(stored, 1.0e-20f);
+                    hasDiffuserState |= stored != 0.0f;
+                }
+                line[static_cast<std::size_t>(diffuserPosition)] = stored;
+                delayed = past - diffuserGains[index] * fed;
             }
-            line[static_cast<std::size_t>(diffuserPosition)] = stored;
-            delayed = past - diffuserGains[index] * fed;
+            diffuserPosition = (diffuserPosition + 1) & (diffuserCapacity - 1);
         }
-        diffuserPosition = (diffuserPosition + 1) & (diffuserCapacity - 1);
 
         const int pos = position;
         alignas(16) std::array<double, lineCount> values;
@@ -214,29 +241,66 @@ private:
             state.Store(&filterStates[index]);
             (math::Double2::Load(&gains[index]) * state).Store(&outputs[index]);
         }
-        double sum = 0.0;
-#if defined(__clang__)
-#pragma unroll
-#endif
-        for (std::size_t index = 0; index < lineCount; ++index)
-            sum += outputs[index];
-        const double householder = 2.0 / lineCount * sum;
-        const double inputShare = 0.35 * delayed;
-        const auto writePos = static_cast<std::size_t>(pos);
-#if defined(__clang__)
-#pragma unroll
-#endif
-        for (std::size_t index = 0; index < lineCount; ++index)
+        std::array<double, lineCount> lineInput {};
+        if (useComplementaryDiffuser_)
         {
-            const double val = (outputs[index] - householder) + inputShare;
-            const float stored = static_cast<float>(math::IsFinite(val) ? math::Clamp(val, -1.0e18, 1.0e18) : 0.0);
-            lines[index][writePos] = Decaying ? math::FlushTiny(stored, 1.0e-20f) : stored;
+            constexpr float kA = 1.15f;
+            constexpr float kB = 0.82310388f; // sqrt(2 - 1.15^2) -> unit per-line power without stage-K cancellation
+            for (std::size_t index = 0; index < lineCount; ++index)
+            {
+                const float sgnB = (index & 1u) ? -kB : kB;
+                lineInput[index] = 0.35 * static_cast<double>(kA * diffA + sgnB * diffB);
+            }
+        }
+        else
+        {
+            const double inputShare = 0.35 * delayed;
+            lineInput.fill(inputShare);
+        }
+
+        const auto writePos = static_cast<std::size_t>(pos);
+        if (useParaunitaryScatter_)
+        {
+            float scatterWork[lineCount] {};
+            for (std::size_t index = 0; index < lineCount; ++index)
+                scatterWork[index] = static_cast<float>(outputs[index]);
+            paraunitaryScatter_.Process(scatterWork, scatterWork);
+            if constexpr (Decaying)
+                hasDiffuserState |= !paraunitaryScatter_.IsSilent();
+            for (std::size_t index = 0; index < lineCount; ++index)
+            {
+                const double val = static_cast<double>(scatterWork[index]) + lineInput[index];
+                const float stored = static_cast<float>(math::IsFinite(val) ? math::Clamp(val, -1.0e18, 1.0e18) : 0.0);
+                lines[index][writePos] = Decaying ? math::FlushTiny(stored, 1.0e-20f) : stored;
+            }
+        }
+        else
+        {
+            double sum = 0.0;
+#if defined(__clang__)
+#pragma unroll
+#endif
+            for (std::size_t index = 0; index < lineCount; ++index)
+                sum += outputs[index];
+            const double householder = 2.0 / lineCount * sum;
+#if defined(__clang__)
+#pragma unroll
+#endif
+            for (std::size_t index = 0; index < lineCount; ++index)
+            {
+                const double val = (outputs[index] - householder) + lineInput[index];
+                const float stored = static_cast<float>(math::IsFinite(val) ? math::Clamp(val, -1.0e18, 1.0e18) : 0.0);
+                lines[index][writePos] = Decaying ? math::FlushTiny(stored, 1.0e-20f) : stored;
+            }
         }
         if constexpr (Decaying)
         {
             // A full ring of zero writes drains every feedback line, diffuser
             // and early tap. No hidden tail can wake a sleeping network.
-            const bool quiet = !hasDiffuserState && delayed == 0.0
+            const double residualIn = useComplementaryDiffuser_
+                ? (static_cast<double>(diffA) + static_cast<double>(diffB))
+                : delayed;
+            const bool quiet = !hasDiffuserState && residualIn == 0.0
                 && std::all_of(outputs.begin(), outputs.end(), [](double sample) { return sample == 0.0; });
             silentWrites = quiet ? silentWrites + 1 : 0;
         }
