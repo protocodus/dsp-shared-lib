@@ -1997,6 +1997,89 @@ void SpringReverbProcessBlockAndParityTests()
         for (int i = 0; i < 512; ++i)
             CHECK(outReset[static_cast<std::size_t>(i)] == outFresh[static_cast<std::size_t>(i)]);
     }
+
+    // 4. Mid-stream SetConfig() stress test: live drip and tankScale sweeps/jumps on a ringing tank
+    //    must stay bounded, finite, non-explosive across DF-IIT dispersion states and ring offsets.
+    {
+        for (const double rate : { 48000.0, 96000.0 })
+        {
+            auto tank = std::make_unique<reverbs::SpringReverb>();
+            reverbs::SpringReverbConfig cfg;
+            cfg.decaySeconds = 3.5;
+            cfg.drip = 0.9;
+            cfg.tankScale = 1.0;
+            cfg.drive = 0.5;
+            cfg.shimmer = 0.15;
+            tank->Prepare(cfg, rate);
+
+            // Excite the tank with a multi-frequency burst so all 3 springs and DF-IIT sections ring strongly.
+            constexpr int kBurst = 2048;
+            std::vector<float> burst(kBurst, 0.0f), out(kBurst, 0.0f);
+            for (int i = 0; i < kBurst; ++i)
+            {
+                const double env = std::exp(-4.0 * static_cast<double>(i) / static_cast<double>(kBurst));
+                const double sig = 0.8 * std::sin(2.0 * kPi * 3750.0 * i / rate)
+                    + 0.5 * std::sin(2.0 * kPi * 620.0 * i / rate);
+                burst[static_cast<std::size_t>(i)] = static_cast<float>(env * sig);
+            }
+            tank->ProcessBlock(burst.data(), out.data(), kBurst);
+
+            // Sweep and jump drip [0.0..1.0] and tankScale [0.65..1.35] every 64 samples while ringing.
+            double maxPeak = 0.0;
+            constexpr int kBlock = 64;
+            std::vector<float> zeros(kBlock, 0.0f), blockOut(kBlock, 0.0f);
+            for (int step = 0; step < 256; ++step)
+            {
+                const double phase = static_cast<double>(step) / 255.0;
+                cfg.drip = (step & 1) ? (1.0 - 0.85 * phase) : (0.05 + 0.95 * phase);
+                cfg.tankScale = (step % 3 == 0) ? 0.65 : ((step % 3 == 1) ? 1.35 : 1.0 + 0.3 * std::sin(6.0 * phase));
+                cfg.toneHz = 1800.0 + 4000.0 * (step % 2);
+                tank->SetConfig(cfg);
+                tank->ProcessBlock(zeros.data(), blockOut.data(), kBlock);
+                for (float v : blockOut)
+                {
+                    CHECK(std::isfinite(v));
+                    maxPeak = std::max(maxPeak, std::fabs(static_cast<double>(v)));
+                }
+            }
+            CHECK(maxPeak > 0.01 && maxPeak < 10.0);
+
+            // Hold a shorter RT60 and verify monotonic late tail decay and auto-sleep re-entry.
+            cfg.decaySeconds = 0.45;
+            cfg.drip = 0.78;
+            cfg.tankScale = 1.0;
+            tank->SetConfig(cfg);
+
+            double earlySq = 0.0;
+            for (int i = 0; i < 4096; ++i)
+            {
+                const double y = tank->Process(0.0);
+                CHECK(std::isfinite(y));
+                CHECK(std::fabs(y) < 10.0);
+                earlySq += y * y;
+            }
+            std::vector<float> drainIn(4096, 0.0f), drainOut(4096, 0.0f);
+            bool slept = false;
+            double lateSq = 0.0;
+            for (int round = 0; round < 96; ++round)
+            {
+                tank->ProcessBlock(drainIn.data(), drainOut.data(), 4096);
+                for (float v : drainOut)
+                {
+                    CHECK(std::isfinite(v));
+                    if (round == 8)
+                        lateSq += static_cast<double>(v) * static_cast<double>(v);
+                }
+                if (tank->IsResting())
+                {
+                    slept = true;
+                    break;
+                }
+            }
+            CHECK(lateSq < earlySq);
+            CHECK(slept);
+        }
+    }
 }
 
 void HighRateReverbTailsAndReset()

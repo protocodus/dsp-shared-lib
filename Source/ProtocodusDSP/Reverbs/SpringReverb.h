@@ -15,6 +15,13 @@
 //   - Passive 3x3 mechanical end-bar coupling (spectral norm = 1.0)
 //   - Output recovery pickup coil shaping (+2 dB @ 2.2 kHz, 2nd-order LPF @ 4.6 kHz)
 //   - Zero-input auto-sleep and strictly O(1) Reset() via horizon tracking
+//   - Live SetConfig() semantics: updates coefficients in place without resetting
+//     delay rings or DF-IIT dispersion states (`BiquadCascade2` z1/z2). Because
+//     every 1st/2nd-order dispersion allpass has unit magnitude gain and pole
+//     radius r < 1 (bwHz >= 200 Hz, |lfDispCoeff_| <= 0.55) and `tankScale`
+//     clamps read offsets inside the preallocated rings, changing `drip` or
+//     `tankScale` mid-tail stays strictly bounded and non-explosive (with at
+//     most a brief step-proportional phase/delay jump, no runaway or heap ops).
 //
 // Large (~200 KB): heap-allocate via std::make_unique; alignof <= 8. Zero
 // <cmath> or allocations after Prepare().
@@ -87,7 +94,8 @@ public:
         Reset();
     }
 
-    // Live control-rate parameter update: preserves running delay tails cleanly.
+    // Live control-rate parameter update: preserves running delay tails and
+    // DF-IIT dispersion allpass states cleanly (pole radii stay strictly < 1).
     void SetConfig(const SpringReverbConfig& config) noexcept
     {
         config_ = SanitizeConfig(config);
@@ -233,7 +241,7 @@ public:
             }
 
             const int n = math::Min(maxChunk, samples - pos);
-            std::array<double, kMaxChunk> driveBuf {};
+            std::array<double, kMaxChunk> driveBuf;
             std::uint64_t zeroMask = 0;
             for (int i = 0; i < n; ++i)
             {
@@ -246,8 +254,8 @@ public:
 
             inBiquads_.ProcessBlock(driveBuf.data(), driveBuf.data(), static_cast<std::size_t>(n));
 
-            std::array<double, kMaxChunk> satBuf {};
-            std::array<double, kMaxChunk> longBuf {};
+            std::array<double, kMaxChunk> satBuf;
+            std::array<double, kMaxChunk> longBuf;
             const double driveAmt = config_.drive;
             for (int i = 0; i < n; ++i)
             {
@@ -269,7 +277,7 @@ public:
                 longBuf[ui] = longFiltered;
             }
 
-            std::array<std::array<double, kMaxChunk>, kSprings> springOuts {};
+            std::array<std::array<double, kMaxChunk>, kSprings> springOuts;
             for (int s = 0; s < kSprings; ++s)
             {
                 auto& sp = springs_[static_cast<std::size_t>(s)];
@@ -294,7 +302,7 @@ public:
                 }
             }
 
-            std::array<double, kMaxChunk> wetBuf {};
+            std::array<double, kMaxChunk> wetBuf;
             const double shimmer = config_.shimmer;
             for (int i = 0; i < n; ++i)
             {
