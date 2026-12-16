@@ -6,7 +6,7 @@
 //     asymmetric magnetic driver saturation
 //   - Three unequal helical steel springs (~33.1 / 37.9 / 43.3 ms @ tankScale=1),
 //     each loaded with:
-//       * 12 cascaded 2nd-order dispersive allpass sections (`SecondOrderAllpass`)
+//       * 12 cascaded 2nd-order dispersive allpass sections (`BiquadCascade2`)
 //         staggered near the helical cutoff transition (~3.5-4.3 kHz), yielding
 //         sample-rate-invariant downward laser/drip chirp across 8-192 kHz
 //       * 4 cascaded 1st-order LF spring splash allpasses (~0.3 ms LF smear)
@@ -21,12 +21,12 @@
 
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
-#include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 
 namespace protocodus::dsp::reverbs {
 
@@ -50,8 +50,11 @@ public:
     static constexpr int kSprings = 3;
     static constexpr int kDispSections = 12;
     static constexpr int kLfDispSections = 4;
+    static constexpr int kTotalDispSections = kLfDispSections + kDispSections;
+    static constexpr int kDispStages = (kTotalDispSections + 1) / 2;
     static constexpr int kMaxDelay = 16384 * Capacity;
     static constexpr int kMaxLongDelay = 4096 * Capacity;
+    static constexpr int kMaxChunk = 64;
 
     void Prepare(double sampleRate) noexcept
     {
@@ -66,18 +69,18 @@ public:
         config_ = SanitizeConfig(config);
 
         const double maxCorner = 0.42 * rate_;
-        inHpf_.SetCoefficients(
-            filters::Design(filters::Shape::HighPass, math::Min(140.0, maxCorner), 0.7071067811865475, 0.0, rate_));
-        inPeak_.SetCoefficients(
-            filters::Design(filters::Shape::Peak, math::Min(2400.0, maxCorner), 0.75, 3.0, rate_));
+        inBiquads_.Set(
+            0, filters::Design(filters::Shape::HighPass, math::Min(140.0, maxCorner), 0.7071067811865475, 0.0, rate_));
+        inBiquads_.Set(
+            1, filters::Design(filters::Shape::Peak, math::Min(2400.0, maxCorner), 0.75, 3.0, rate_));
         inLpf_.Set(math::Min(5400.0, maxCorner), rate_);
 
         longHpf_.Set(math::Min(3800.0, maxCorner), rate_);
 
-        outPeak_.SetCoefficients(
-            filters::Design(filters::Shape::Peak, math::Min(2200.0, maxCorner), 1.0, 2.0, rate_));
-        outLpf_.SetCoefficients(
-            filters::Design(filters::Shape::LowPass, math::Min(4600.0, maxCorner), 0.7071067811865475, 0.0, rate_));
+        outBiquads_.Set(
+            0, filters::Design(filters::Shape::Peak, math::Min(2200.0, maxCorner), 1.0, 2.0, rate_));
+        outBiquads_.Set(
+            1, filters::Design(filters::Shape::LowPass, math::Min(4600.0, maxCorner), 0.7071067811865475, 0.0, rate_));
 
         ApplyConfigCoefficients();
         sleepLimitSamples_ = math::RoundToInt(0.35 * rate_);
@@ -96,21 +99,18 @@ public:
     // Strictly O(1) audio-thread-safe reset via horizon tracking.
     void Reset() noexcept
     {
-        inHpf_.Clear();
-        inPeak_.Clear();
+        inBiquads_.Clear();
         inLpf_.Reset();
         longHpf_.Reset();
-        outPeak_.Clear();
-        outLpf_.Clear();
+        outBiquads_.Clear();
         longWrite_ = 0;
         longPrev_ = 0.0;
         for (auto& sp : springs_)
         {
             sp.write = 0;
             sp.feedbackVal = 0.0;
-            for (auto& sec : sp.disp)
-                sec.Reset();
-            sp.lfState.fill(0.0);
+            for (auto& stage : sp.dispCascade)
+                stage.Clear();
             sp.dampLpf.Reset();
             sp.dcHpf.Reset();
         }
@@ -133,7 +133,7 @@ public:
         }
 
         // Input driver: 140 Hz transformer HPF + 2.4 kHz bright-cap peak + coil saturation.
-        const double bp = inLpf_.Low(inPeak_.Process(inHpf_.Process(x)));
+        const double bp = inLpf_.Low(inBiquads_.Process(x));
         const double driveAmt = config_.drive;
         const double sat = BoundDelayWrite(bp / (1.0 + driveAmt * (0.95 * math::Abs(bp) + 0.24 * bp)));
 
@@ -149,7 +149,6 @@ public:
 
         std::array<double, kSprings> outs {};
         double springSum = 0.0;
-        const double lfA = lfDispCoeff_;
         for (int s = 0; s < kSprings; ++s)
         {
             auto& sp = springs_[static_cast<std::size_t>(s)];
@@ -162,22 +161,10 @@ public:
             sp.delay[static_cast<std::size_t>(sp.write)] = static_cast<float>(BoundDelayWrite(sat + sp.feedbackVal));
             sp.write = (sp.write + 1) & (kMaxDelay - 1);
 
-            // Sample-rate-invariant LF spring splash dispersion (4 1st-order allpasses).
-            for (int k = 0; k < kLfDispSections; ++k)
-            {
-                const std::size_t ki = static_cast<std::size_t>(k);
-                const double z = sp.lfState[ki];
-                const double y = lfA * sig + z;
-                sp.lfState[ki] = math::FlushTiny(sig - lfA * y, 1.0e-24);
-                sig = y;
-            }
-
-            // Sample-rate-invariant helical cutoff dispersion (12 2nd-order allpasses).
-            for (int k = 0; k < kDispSections; ++k)
-            {
-                const std::size_t ki = static_cast<std::size_t>(k);
-                sig = sp.disp[ki].Process(sig, sp.dispA1[ki], sp.dispA2[ki]);
-            }
+            // Sample-rate-invariant LF spring splash (4 1st-order allpasses) +
+            // helical cutoff dispersion (12 2nd-order allpasses) as 8 BiquadCascade2 stages.
+            for (int k = 0; k < kDispStages; ++k)
+                sig = sp.dispCascade[static_cast<std::size_t>(k)].Process(sig);
             sig = math::FlushTiny(sig, 1.0e-24);
 
             // Per-spring steel HF damping + DC blocker.
@@ -198,7 +185,7 @@ public:
             ++samplesWritten_;
 
         const double tankMix = (0.40 * outs[0] - 0.35 * outs[1] + 0.37 * outs[2]) + config_.shimmer * longPrev_;
-        const double wet = kOutputTrim * outLpf_.Process(outPeak_.Process(tankMix));
+        const double wet = kOutputTrim * outBiquads_.Process(tankMix);
 
         if (x == 0.0 && !(math::Abs(wet) >= 1.0e-8) && !(math::Abs(longPrev_) >= 1.0e-8))
         {
@@ -217,8 +204,149 @@ public:
     {
         if (!input || !output || samples <= 0)
             return;
-        for (int i = 0; i < samples; ++i)
-            output[i] = static_cast<float>(Process(static_cast<double>(input[i])));
+
+        int minSpringDelay = springs_[0].delaySamples;
+        for (int s = 1; s < kSprings; ++s)
+            minSpringDelay = math::Min(minSpringDelay, springs_[static_cast<std::size_t>(s)].delaySamples);
+        const int maxChunk = math::Clamp(minSpringDelay, 1, kMaxChunk);
+
+        int pos = 0;
+        while (pos < samples)
+        {
+            if (resting_)
+            {
+                int silentCount = 0;
+                while (pos + silentCount < samples)
+                {
+                    const double raw = static_cast<double>(input[pos + silentCount]);
+                    const double x = math::IsFinite(raw) ? math::Clamp(raw, -1.0e100, 1.0e100) : 0.0;
+                    if (x != 0.0)
+                        break;
+                    output[pos + silentCount] = 0.0f;
+                    ++silentCount;
+                }
+                pos += silentCount;
+                if (pos >= samples)
+                    break;
+                resting_ = false;
+                quietFor_ = 0;
+            }
+
+            const int n = math::Min(maxChunk, samples - pos);
+            std::array<double, kMaxChunk> driveBuf {};
+            std::uint64_t zeroMask = 0;
+            for (int i = 0; i < n; ++i)
+            {
+                const double raw = static_cast<double>(input[pos + i]);
+                const double x = math::IsFinite(raw) ? math::Clamp(raw, -1.0e100, 1.0e100) : 0.0;
+                driveBuf[static_cast<std::size_t>(i)] = x;
+                if (x == 0.0)
+                    zeroMask |= (std::uint64_t {1} << i);
+            }
+
+            inBiquads_.ProcessBlock(driveBuf.data(), driveBuf.data(), static_cast<std::size_t>(n));
+
+            std::array<double, kMaxChunk> satBuf {};
+            std::array<double, kMaxChunk> longBuf {};
+            const double driveAmt = config_.drive;
+            for (int i = 0; i < n; ++i)
+            {
+                const std::size_t ui = static_cast<std::size_t>(i);
+                const double bp = inLpf_.Low(driveBuf[ui]);
+                const double sat = BoundDelayWrite(bp / (1.0 + driveAmt * (0.95 * math::Abs(bp) + 0.24 * bp)));
+                satBuf[ui] = sat;
+
+                const int written = samplesWritten_ + i;
+                const int longRead = (longWrite_ - longDelaySamples_) & (kMaxLongDelay - 1);
+                const double longDelayed = (longDelaySamples_ <= written)
+                    ? static_cast<double>(longBuffer_[static_cast<std::size_t>(longRead)])
+                    : 0.0;
+                const double longFiltered = longHpf_.High(longDelayed);
+                longBuffer_[static_cast<std::size_t>(longWrite_)] =
+                    static_cast<float>(BoundDelayWrite(sat + 0.38 * longFiltered));
+                longWrite_ = (longWrite_ + 1) & (kMaxLongDelay - 1);
+                longPrev_ = longFiltered;
+                longBuf[ui] = longFiltered;
+            }
+
+            std::array<std::array<double, kMaxChunk>, kSprings> springOuts {};
+            for (int s = 0; s < kSprings; ++s)
+            {
+                auto& sp = springs_[static_cast<std::size_t>(s)];
+                auto& outArr = springOuts[static_cast<std::size_t>(s)];
+                for (int i = 0; i < n; ++i)
+                {
+                    const int written = samplesWritten_ + i;
+                    const int readPos = (sp.write + i - sp.delaySamples) & (kMaxDelay - 1);
+                    outArr[static_cast<std::size_t>(i)] = (sp.delaySamples <= written)
+                        ? static_cast<double>(sp.delay[static_cast<std::size_t>(readPos)])
+                        : 0.0;
+                }
+
+                filters::ProcessCascade(sp.dispCascade.data(), static_cast<std::size_t>(kTotalDispSections),
+                                        outArr.data(), outArr.data(), static_cast<std::size_t>(n));
+
+                for (int i = 0; i < n; ++i)
+                {
+                    const std::size_t ui = static_cast<std::size_t>(i);
+                    const double sig = math::FlushTiny(outArr[ui], 1.0e-24);
+                    outArr[ui] = sp.dcHpf.High(sp.dampLpf.Low(sig));
+                }
+            }
+
+            std::array<double, kMaxChunk> wetBuf {};
+            const double shimmer = config_.shimmer;
+            for (int i = 0; i < n; ++i)
+            {
+                const std::size_t ui = static_cast<std::size_t>(i);
+                const double o0 = springOuts[0][ui];
+                const double o1 = springOuts[1][ui];
+                const double o2 = springOuts[2][ui];
+                const double springSum = o0 + o1 + o2;
+                const std::array<double, kSprings> outs {{ o0, o1, o2 }};
+                for (int s = 0; s < kSprings; ++s)
+                {
+                    const std::size_t idx = static_cast<std::size_t>(s);
+                    auto& sp = springs_[idx];
+                    sp.delay[static_cast<std::size_t>(sp.write)] =
+                        static_cast<float>(BoundDelayWrite(satBuf[ui] + sp.feedbackVal));
+                    sp.write = (sp.write + 1) & (kMaxDelay - 1);
+                    const double coupled = 0.86 * outs[idx] + 0.07 * (springSum - outs[idx]);
+                    sp.feedbackVal = math::FlushTiny(sp.feedback * coupled, 1.0e-24);
+                }
+                wetBuf[ui] = (0.40 * o0 - 0.35 * o1 + 0.37 * o2) + shimmer * longBuf[ui];
+            }
+
+            samplesWritten_ = math::Min(kMaxDelay, samplesWritten_ + n);
+
+            outBiquads_.ProcessBlock(wetBuf.data(), wetBuf.data(), static_cast<std::size_t>(n));
+
+            bool sleptEarly = false;
+            for (int i = 0; i < n; ++i)
+            {
+                const std::size_t ui = static_cast<std::size_t>(i);
+                const double wet = kOutputTrim * wetBuf[ui];
+                output[pos + i] = static_cast<float>(wet);
+
+                const bool zeroIn = ((zeroMask >> i) & std::uint64_t {1}) != 0ULL;
+                if (zeroIn && !(math::Abs(wet) >= 1.0e-8) && !(math::Abs(longBuf[ui]) >= 1.0e-8))
+                {
+                    if (++quietFor_ >= sleepLimitSamples_)
+                    {
+                        Reset();
+                        pos += (i + 1);
+                        sleptEarly = true;
+                        break;
+                    }
+                }
+                else
+                {
+                    quietFor_ = 0;
+                }
+            }
+            if (!sleptEarly)
+                pos += n;
+        }
     }
 
 private:
@@ -262,6 +390,15 @@ private:
         const double lfBase = math::Exp(-math::kTwoPi * 480.0 / rate_);
         lfDispCoeff_ = -lfBase * (0.20 + 0.35 * config_.drip);
 
+        // DF-II transposed equivalent of y = lfA*x + z, z = x - lfA*y:
+        // b0 = lfA, b1 = 1, b2 = 0, a1 = lfA, a2 = 0.
+        filters::Biquad lfBiquad {};
+        lfBiquad.b0 = lfDispCoeff_;
+        lfBiquad.b1 = 1.0;
+        lfBiquad.b2 = 0.0;
+        lfBiquad.a1 = lfDispCoeff_;
+        lfBiquad.a2 = 0.0;
+
         for (int s = 0; s < kSprings; ++s)
         {
             const std::size_t idx = static_cast<std::size_t>(s);
@@ -270,16 +407,27 @@ private:
             sp.delaySamples = math::Clamp(
                 math::RoundToInt(kBaseDelaySec[idx] * config_.tankScale * rate_), 4, kMaxDelay - 1);
 
+            for (int k = 0; k < kLfDispSections; ++k)
+                sp.dispCascade[static_cast<std::size_t>(k / 2)].Set(k & 1, lfBiquad);
+
             // Stagger the 12 sections smoothly across [0.92*fc, 1.06*fc] around the helical cutoff.
+            // DF-II transposed equivalent of H(z) = (a2 + a1 z^-1 + z^-2) / (1 + a1 z^-1 + a2 z^-2).
             const double fc = kDispCutoffHz[idx];
             for (int k = 0; k < kDispSections; ++k)
             {
-                const std::size_t ki = static_cast<std::size_t>(k);
                 const double t = static_cast<double>(k) / static_cast<double>(kDispSections - 1);
                 const double fk = math::Clamp(fc * (0.92 + 0.14 * t), 300.0, maxCorner);
                 const double omega = math::kTwoPi * fk / rate_;
-                sp.dispA1[ki] = -2.0 * r * math::Cos(omega);
-                sp.dispA2[ki] = r2;
+                const double a1 = -2.0 * r * math::Cos(omega);
+                const double a2 = r2;
+                filters::Biquad dispBiquad {};
+                dispBiquad.b0 = a2;
+                dispBiquad.b1 = a1;
+                dispBiquad.b2 = 1.0;
+                dispBiquad.a1 = a1;
+                dispBiquad.a2 = a2;
+                const int sec = kLfDispSections + k;
+                sp.dispCascade[static_cast<std::size_t>(sec / 2)].Set(sec & 1, dispBiquad);
             }
 
             const double roundTripSec = static_cast<double>(sp.delaySamples) / rate_;
@@ -292,29 +440,22 @@ private:
 
     struct SpringLine
     {
-        std::array<float, kMaxDelay> delay {};
-        std::array<filters::SecondOrderAllpass<double>, kDispSections> disp {};
-        std::array<double, kDispSections> dispA1 {};
-        std::array<double, kDispSections> dispA2 {};
-        std::array<double, kLfDispSections> lfState {};
+        std::array<filters::BiquadCascade2, kDispStages> dispCascade {};
         filters::OnePole dampLpf {};
         filters::OnePole dcHpf {};
         double feedback = 0.85;
         double feedbackVal = 0.0;
         int delaySamples = 1600;
         int write = 0;
+        std::array<float, kMaxDelay> delay {};
     };
 
     double rate_ = 48000.0;
     SpringReverbConfig config_ {};
-    std::array<SpringLine, kSprings> springs_ {};
-    std::array<float, kMaxLongDelay> longBuffer_ {};
-    filters::Biquad inHpf_ {};
-    filters::Biquad inPeak_ {};
+    filters::BiquadCascade2 inBiquads_ {};
     filters::OnePole inLpf_ {};
     filters::OnePole longHpf_ {};
-    filters::Biquad outPeak_ {};
-    filters::Biquad outLpf_ {};
+    filters::BiquadCascade2 outBiquads_ {};
     double lfDispCoeff_ = -0.35;
     double longPrev_ = 0.0;
     int longDelaySamples_ = 562;
@@ -323,6 +464,8 @@ private:
     int sleepLimitSamples_ = 16800;
     bool resting_ = true;
     int quietFor_ = 0;
+    std::array<SpringLine, kSprings> springs_ {};
+    std::array<float, kMaxLongDelay> longBuffer_ {};
 };
 
 class SpringReverb : public SpringReverbSized<1> {};

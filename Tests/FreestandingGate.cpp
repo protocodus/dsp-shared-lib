@@ -660,6 +660,10 @@ double ProbeReverbs(double sampleRate, float inL, float inR,
     {
         spring->Prepare(sampleRate);
         acc += spring->Process(static_cast<double>(inL));
+        float springIn[8] { inL, inR, inL, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        float springOut[8] {};
+        spring->ProcessBlock(springIn, springOut, 8);
+        acc += static_cast<double>(springOut[7]);
     }
     if (field != nullptr)
     {

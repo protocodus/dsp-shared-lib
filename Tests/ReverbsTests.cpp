@@ -1830,6 +1830,175 @@ void SpringReverbDispersionAndStability()
     CHECK(tank->IsResting());
 }
 
+void SpringReverbProcessBlockAndParityTests()
+{
+    static_assert(alignof(reverbs::SpringReverb) <= 8, "Rack heap alignment");
+    static_assert(alignof(reverbs::SpringReverbSized<2>) <= 8, "Rack heap alignment");
+
+    // 1. SetConfig before Prepare is safe; block parity across rates and block sizes.
+    for (double rate : {8000.0, 48000.0, 192000.0})
+    {
+        const int total = 4096;
+        std::vector<float> input(static_cast<std::size_t>(total), 0.0f);
+        for (int i = 0; i < 256; ++i)
+            input[static_cast<std::size_t>(i)] = static_cast<float>(0.35 * std::sin(2.0 * kPi * 740.0 * i / rate));
+        for (int i = 2000; i < 2100; ++i)
+            input[static_cast<std::size_t>(i)] = static_cast<float>(0.25 * std::sin(2.0 * kPi * 2900.0 * i / rate));
+
+        auto ref = std::make_unique<reverbs::SpringReverb>();
+        reverbs::SpringReverbConfig cfg;
+        cfg.drip = 0.85;
+        cfg.decaySeconds = 1.6;
+        ref->SetConfig(cfg);
+        ref->Prepare(cfg, rate);
+        std::vector<float> refOut(static_cast<std::size_t>(total), 0.0f);
+        for (int i = 0; i < total; ++i)
+            refOut[static_cast<std::size_t>(i)] = static_cast<float>(ref->Process(static_cast<double>(input[static_cast<std::size_t>(i)])));
+
+        for (int blockSize : {1, 3, 7, 63, 64, 65, 512, 4096})
+        {
+            auto blk = std::make_unique<reverbs::SpringReverb>();
+            blk->Prepare(cfg, rate);
+            std::vector<float> blkOut(static_cast<std::size_t>(total), 0.0f);
+            for (int pos = 0; pos < total; pos += blockSize)
+            {
+                const int n = std::min(blockSize, total - pos);
+                blk->ProcessBlock(input.data() + pos, blkOut.data() + pos, n);
+            }
+
+            double maxDiff = 0.0;
+            for (int i = 0; i < total; ++i)
+            {
+                CHECK(std::isfinite(blkOut[static_cast<std::size_t>(i)]));
+                const double diff = std::fabs(static_cast<double>(refOut[static_cast<std::size_t>(i)])
+                                              - static_cast<double>(blkOut[static_cast<std::size_t>(i)]));
+                maxDiff = std::max(maxDiff, diff);
+            }
+            CHECK(maxDiff < 1.0e-6);
+        }
+
+        // In-place ProcessBlock parity.
+        auto inPlace = std::make_unique<reverbs::SpringReverb>();
+        inPlace->Prepare(cfg, rate);
+        std::vector<float> buf = input;
+        inPlace->ProcessBlock(buf.data(), buf.data(), total);
+        double maxInPlaceDiff = 0.0;
+        for (int i = 0; i < total; ++i)
+            maxInPlaceDiff = std::max(maxInPlaceDiff,
+                                      std::fabs(static_cast<double>(refOut[static_cast<std::size_t>(i)])
+                                                - static_cast<double>(buf[static_cast<std::size_t>(i)])));
+        CHECK(maxInPlaceDiff < 1.0e-6);
+    }
+
+    // 2. Mid-stream switching between Process() and ProcessBlock() matches pure Process().
+    {
+        constexpr double rate = 48000.0;
+        constexpr int total = 2048;
+        std::vector<float> input(total, 0.0f);
+        for (int i = 0; i < 300; ++i)
+            input[static_cast<std::size_t>(i)] = static_cast<float>(0.4 * std::sin(2.0 * kPi * 1100.0 * i / rate));
+
+        auto pure = std::make_unique<reverbs::SpringReverb>();
+        auto mixed = std::make_unique<reverbs::SpringReverb>();
+        reverbs::SpringReverbConfig cfg;
+        cfg.drip = 0.9;
+        pure->Prepare(cfg, rate);
+        mixed->Prepare(cfg, rate);
+
+        std::vector<float> pureOut(total, 0.0f), mixedOut(total, 0.0f);
+        for (int i = 0; i < total; ++i)
+            pureOut[static_cast<std::size_t>(i)] = static_cast<float>(pure->Process(static_cast<double>(input[static_cast<std::size_t>(i)])));
+
+        int pos = 0;
+        const int pattern[] = { 1, 5, 17, 64, 3, 129, 2, 71 };
+        int pIdx = 0;
+        while (pos < total)
+        {
+            const int n = std::min(pattern[pIdx % 8], total - pos);
+            if ((pIdx % 2) == 0)
+            {
+                for (int k = 0; k < n; ++k)
+                    mixedOut[static_cast<std::size_t>(pos + k)] =
+                        static_cast<float>(mixed->Process(static_cast<double>(input[static_cast<std::size_t>(pos + k)])));
+            }
+            else
+            {
+                mixed->ProcessBlock(input.data() + pos, mixedOut.data() + pos, n);
+            }
+            pos += n;
+            ++pIdx;
+        }
+
+        double maxDiff = 0.0;
+        for (int i = 0; i < total; ++i)
+            maxDiff = std::max(maxDiff, std::fabs(static_cast<double>(pureOut[static_cast<std::size_t>(i)])
+                                                  - static_cast<double>(mixedOut[static_cast<std::size_t>(i)])));
+        CHECK(maxDiff < 1.0e-6);
+    }
+
+    // 3. ProcessBlock auto-sleep (IsResting), mid-chunk wake after sleep, O(1) Reset equivalence, and NaN/Inf recovery.
+    {
+        constexpr double rate = 48000.0;
+        auto blk = std::make_unique<reverbs::SpringReverb>();
+        auto ref = std::make_unique<reverbs::SpringReverb>();
+        reverbs::SpringReverbConfig cfg;
+        cfg.decaySeconds = 0.4;
+        blk->Prepare(cfg, rate);
+        ref->Prepare(cfg, rate);
+
+        // Resting on zeros + NaN + Inf does not wake the tank.
+        const float fNan = std::numeric_limits<float>::quiet_NaN();
+        const float fInf = std::numeric_limits<float>::infinity();
+        std::vector<float> badSilence { 0.0f, fNan, fInf, -fInf, 0.0f, 0.0f };
+        std::vector<float> badOut(badSilence.size(), 1.0f);
+        blk->ProcessBlock(badSilence.data(), badOut.data(), static_cast<int>(badSilence.size()));
+        CHECK(blk->IsResting());
+        for (float v : badOut)
+            CHECK(v == 0.0f);
+
+        // Wake with a hot pulse + NaN/Inf followed by silence until IsResting() re-enters.
+        std::vector<float> pulse(256, 0.0f);
+        pulse[0] = 0.5f;
+        pulse[1] = 1.0e20f;
+        pulse[2] = fNan;
+        pulse[3] = fInf;
+        pulse[4] = -fInf;
+        std::vector<float> out(256, 0.0f);
+        blk->ProcessBlock(pulse.data(), out.data(), 256);
+        CHECK(!blk->IsResting());
+        for (float v : out)
+            CHECK(std::isfinite(v));
+
+        std::vector<float> zeros(4096, 0.0f);
+        std::vector<float> zOut(4096, 0.0f);
+        bool slept = false;
+        for (int round = 0; round < 64; ++round)
+        {
+            blk->ProcessBlock(zeros.data(), zOut.data(), 4096);
+            for (float v : zOut)
+                CHECK(std::isfinite(v));
+            if (blk->IsResting())
+            {
+                slept = true;
+                break;
+            }
+        }
+        CHECK(slept);
+
+        // Reset() matches a freshly prepared instance across ProcessBlock.
+        blk->Reset();
+        CHECK(blk->IsResting());
+        std::vector<float> clean(512, 0.0f);
+        for (int i = 0; i < 64; ++i)
+            clean[static_cast<std::size_t>(i)] = static_cast<float>(0.3 * std::sin(2.0 * kPi * 520.0 * i / rate));
+        std::vector<float> outReset(512, 0.0f), outFresh(512, 0.0f);
+        blk->ProcessBlock(clean.data(), outReset.data(), 512);
+        ref->ProcessBlock(clean.data(), outFresh.data(), 512);
+        for (int i = 0; i < 512; ++i)
+            CHECK(outReset[static_cast<std::size_t>(i)] == outFresh[static_cast<std::size_t>(i)]);
+    }
+}
+
 void HighRateReverbTailsAndReset()
 {
     using Room = reverbs::DiffuseRoomSized<2>;
@@ -3192,6 +3361,7 @@ int main()
     DiffuseRoomScatterAbsorptionAndDecay();
     AbsorptionRelaxationCrossfadeAndBlockParity();
     SpringReverbDispersionAndStability();
+    SpringReverbProcessBlockAndParityTests();
     HighRateReverbTailsAndReset();
     AirAbsorptionIsoAndShelfFit();
     EarlyReflectionScatterAllpassAndReset();
