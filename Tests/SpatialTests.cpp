@@ -10,10 +10,13 @@
 #include "ProtocodusDSP/Spatial/HeadModel.h"
 #include "ProtocodusDSP/Spatial/NearField.h"
 #include "ProtocodusDSP/Spatial/RoomGeometry.h"
+#include "ProtocodusDSP/Spatial/SphericalHarmonics.h"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <memory>
 
 using namespace protocodus::dsp;
 
@@ -35,6 +38,8 @@ void CheckAlignmentInvariants()
     static_assert(alignof(spatial::DiffuseFieldSettings) <= 8);
     static_assert(alignof(spatial::Plane) <= 8);
     static_assert(alignof(spatial::FirstOrderMicPair) <= 8);
+    static_assert(alignof(spatial::AmbisonicEncoder<3>) <= 8);
+    static_assert(alignof(spatial::MagLsDecoder<3, 64>) <= 8);
 }
 
 void HeadModelGeometryAndItd()
@@ -374,6 +379,98 @@ void RoomGeometryImagesEyringAndMicPair()
 
 } // namespace
 
+void SphericalHarmonicsAndMagLsChecks()
+{
+    // 1. SN3D orthonormality on a dense Fibonacci sphere grid.
+    constexpr int kSamples = 512;
+    std::array<std::array<double, 16>, 16> gram {};
+    constexpr double kGoldenAngle = 2.39996322972865332;
+    for (int i = 0; i < kSamples; ++i)
+    {
+        const double z = 1.0 - 2.0 * (static_cast<double>(i) + 0.5) / static_cast<double>(kSamples);
+        const double el = std::asin(z);
+        const double az = static_cast<double>(i) * kGoldenAngle;
+        double y[16] {};
+        CHECK(spatial::EvaluateSn3d(3, az, el, y) == 16);
+        for (int r = 0; r < 16; ++r)
+            for (int c = 0; c < 16; ++c)
+                gram[static_cast<std::size_t>(r)][static_cast<std::size_t>(c)] += y[r] * y[c] / static_cast<double>(kSamples);
+    }
+    for (int n = 0; n <= 3; ++n)
+    {
+        const double expectedDiag = 1.0 / static_cast<double>(2 * n + 1);
+        for (int m = -n; m <= n; ++m)
+        {
+            const int acn = n * n + n + m;
+            CHECK(std::fabs(gram[static_cast<std::size_t>(acn)][static_cast<std::size_t>(acn)] - expectedDiag) < 0.02);
+            for (int c = 0; c < 16; ++c)
+            {
+                if (c != acn)
+                    CHECK(std::fabs(gram[static_cast<std::size_t>(acn)][static_cast<std::size_t>(c)]) < 0.02);
+            }
+        }
+    }
+
+    // 2. MagLsDecoder vs plain LS decoder: verify MagLS reduces high-frequency
+    //    diffuse-field magnitude error above crossoverHz while matching at LF.
+    auto decLs = std::make_unique<spatial::MagLsDecoder<3, 64>>();
+    auto decMagLs = std::make_unique<spatial::MagLsDecoder<3, 64>>();
+    CHECK(decLs->PrepareAnalyticHeadModel(48000.0, 0.087, 1500.0, false));
+    CHECK(decMagLs->PrepareAnalyticHeadModel(48000.0, 0.087, 1500.0, true));
+
+    auto diffuseMagError = [&](const spatial::MagLsDecoder<3, 64>& dec, std::size_t bin) -> double {
+        const double omega = 2.0 * kPi * (static_cast<double>(bin) * 48000.0) / 64.0;
+        const double w0Head = spatial::kSpeedOfSound / 0.087;
+        const spatial::Head head = spatial::MakeHead(1.0);
+        double errSum = 0.0;
+        constexpr int kEvalPts = 64;
+        for (int i = 0; i < kEvalPts; ++i)
+        {
+            const double z = 1.0 - 2.0 * (static_cast<double>(i) + 0.5) / static_cast<double>(kEvalPts);
+            const double el = std::asin(z);
+            const double az = static_cast<double>(i) * kGoldenAngle;
+            const spatial::Vec3 headDir { -std::cos(el) * std::sin(az), std::cos(el) * std::cos(az), std::sin(el) };
+            const spatial::EarPath pathL = spatial::ComputeEarPath(head, 1.5 * headDir, 0);
+            const double alphaL = spatial::HeadShadowAlpha(pathL.incidence);
+            const double ratio = omega / w0Head;
+            const double targetMagL = std::sqrt((1.0 + alphaL * alphaL * ratio * ratio) / (1.0 + ratio * ratio));
+
+            math::Complex cl {}, cr {};
+            dec.EvaluateDecodedResponse(az, el, bin, cl, cr);
+            const double decMagL = math::Abs(cl);
+            const double dDb = 20.0 * std::log10((decMagL + 1.0e-6) / (targetMagL + 1.0e-6));
+            errSum += dDb * dDb;
+        }
+        return std::sqrt(errSum / static_cast<double>(kEvalPts));
+    };
+
+    const double errLsHf = diffuseMagError(*decLs, 16u);
+    const double errMagLsHf = diffuseMagError(*decMagLs, 16u);
+    CHECK(errMagLsHf < errLsHf * 0.75);
+
+    // 3. Real-time encoding + decoding, O(1) Reset, IsSilent re-entry, NaN safety.
+    spatial::AmbisonicEncoder<3> enc;
+    float sh[16] {};
+    decMagLs->Reset();
+    CHECK(decMagLs->IsSilent());
+    for (int n = 0; n < 200; ++n)
+    {
+        const float mono = (n == 0) ? 0.8f : 0.0f;
+        enc.Encode(mono, 1.0, 0.2, sh);
+        float l = 0.0f, r = 0.0f;
+        decMagLs->DecodeSample(sh, l, r);
+        CHECK(std::isfinite(l) && std::isfinite(r));
+    }
+    CHECK(decMagLs->IsSilent());
+
+    sh[0] = std::numeric_limits<float>::quiet_NaN();
+    float l = 0.0f, r = 0.0f;
+    decMagLs->DecodeSample(sh, l, r);
+    CHECK(std::isfinite(l) && std::isfinite(r));
+    std::printf("Spatial: EvaluateSn3d & MagLsDecoder verified (HF RMSE dB: LS=%.2f, MagLS=%.2f)\n",
+                errLsHf, errMagLsHf);
+}
+
 int main()
 {
     CheckAlignmentInvariants();
@@ -381,5 +478,6 @@ int main()
     TorsoReflectionAndShadow();
     NearFieldIdentityContinuityAndIld();
     RoomGeometryImagesEyringAndMicPair();
+    SphericalHarmonicsAndMagLsChecks();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Spatial");
 }

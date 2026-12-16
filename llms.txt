@@ -1,8 +1,8 @@
-# Protocodus DSP (`v0.99.3`)
+# Protocodus DSP (`v0.100.0`)
 
-> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 161 headers across 24 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
+> Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 174 headers across 24 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
-Before writing custom math, filters, limiters, circuit solvers, tubes, amps, speakers, mics, rooms, or tape models, check this index and `Docs/CATALOG.md`.
+Before writing custom math, filters, limiters, circuit solvers, tubes, amps, speakers, mics, rooms, or tape models, check `README.md` (`## Task-to-Algorithm Recipes`), this index, and `Docs/CATALOG.md`.
 
 ## Hard Invariants
 
@@ -27,34 +27,35 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
 - **Cookbook biquad (single, stereo `Double2`, or staggered serial cascades `x2`/`x4`), constant-skirt/resonator, live 0 dB pole-retaining retune**: `Filters/Biquad.h` (`Biquad`, `BiquadPair`, `BiquadCascade2`, `BiquadCascade4`, `DesignPeakFromAmplitude`, `DesignShelfFromAmplitude`, `DesignResonator`, `Shape::BandPassConstSkirt`)
 - **Classical high-order IIR prototypes (Butterworth, Chebyshev I/II, Elliptic, Bessel, Legendre; LP/HP/BP/BS/Shelves) & SOS cascades**: `Filters/IirDesign.h` (`DesignIir`, `DesignButterworth`, `DesignChebyshevI`, `DesignChebyshevII`, `DesignElliptic`, `DesignBessel`, `DesignLegendre`, `IirSosLayout`, `IirCascade`, `SosBank`, `IirStereoCascade`)
 - **Phase-coherent 24 dB/oct 3-band LR4 stereo crossover & zero-latency 3-band dynamic shelf EQ**: `Filters/Crossover.h` (`Lr4ThreeBandSplitter`, `DynamicThreeBandEq`)
-- **Zero-delay TPT state-variable filter (scalar + `Double2` core, multi-mode Peak/Shelf/Notch/AllPass), nonlinear OTA SVF, & 4-pole nonlinear OTA ladder ODE**: `Filters/TptStateVariable.h`, `Filters/OtaSvf.h` (`OtaSvf`, `OtaSvfNetwork`), `Filters/OtaLadder.h` (`OtaCascade`)
+- **Zero-delay TPT state-variable filter (scalar + `Double2` core, multi-mode Peak/Shelf/Notch/AllPass), CQLF-certified audio-rate FM SVF/ladder, nonlinear OTA SVF, & 4-pole nonlinear OTA ladder ODE**: `Filters/TptStateVariable.h`, `Filters/LyapunovFilterGuard.h` (`VerifyTptSvfCqlf`, `LyapunovSvf`, `LyapunovLadder4`), `Filters/OtaSvf.h` (`OtaSvf`, `OtaSvfNetwork`), `Filters/OtaLadder.h` (`OtaCascade`)
 - **Fractional delay line (Linear, Hermite3, BSpline3, Lagrange3/5/7, `Double2`, Kaiser-sinc, `LazyRing`, `TransportDelay`, smoothstep tap crossfader)**: `Filters/DelayLine.h` (`DelayLine<T, Capacity>`, `LazyRing<T, Capacity>`, `TransportDelay`, `KaiserSincTable<Taps, Phases>`, `CrossfadeTap`)
 - **Wideband 90-degree quadrature analytic signal & envelope**: `Filters/Hilbert.h`
 - **Lower peak from a sum of modes, partials or taps at no run-time cost**: `Math/SignBalance.h` (`BalanceSigns`)
+- **Stateless invertible $N=2^d$ permutation, order-6 complex Hadamard/MUBs, & Crouzeix state-space contractive balancing**: `Math/ThorpShuffle.h`, `Math/UnitaryMixers.h`, `Math/ContractiveBalance.h`
 - **Dense echoes or mono-to-stereo spread that cannot colour the total power**: `Filters/ComplementaryLattice.h` (`ComplementaryLattice<MaxStages>`)
-- **Control smoothers, glides, crossfade curves, M/S routing, temperaments, arpeggiator, & drift**: `Control/Smoother.h`, `Control/Drift.h`, `Control/ControlCurve.h`, `Control/Temperament.h`, `Control/CrossfadeCurves.h`, `Control/StereoRouter.h`, `Control/Arpeggiator.h`, `Control/AperiodicPattern.h` (never-repeating stateless pattern and 8-output control bank)
+- **Control smoothers, glides, crossfade curves, M/S routing, temperaments, arpeggiator, dyadic warps, & drift**: `Control/Smoother.h`, `Control/Drift.h`, `Control/ControlCurve.h`, `Control/Temperament.h`, `Control/CrossfadeCurves.h`, `Control/StereoRouter.h`, `Control/Arpeggiator.h`, `Control/AperiodicPattern.h`, `Control/DyadicWarp.h` (Thompson-$F$ exact octave-slope phase/timeline warps)
 - **Exact analog RC ADSR & switched-capacitor sample-and-hold trajectories**: `Envelopes/AnalogAdsr.h` (`AnalogAdsr`, `AnalogAdsrCoefficients`, `LogSinh`, `AsinhExp`, `RcHoldTrajectory`, `RcSampleHold`)
 - **Clocked N-stage BBD shift registers, stereo modulated/ping-pong delays, & 16-bit companded delay RAM**: `Effects/BbdLine.h` (`BbdLine`, `BbdBucketNoise`, `BbdAsymmetricTransfer`), `Effects/ModDelay.h` (`StereoModDelay`, `PingPongDelay`, `PackDelay16`, `UnpackDelay16`, `CompandedDelayRing`)
 - **IIR polyphase & linear-phase FIR halfband oversamplers, mirrored-ring local rate islands, & IEEE-754 rate bridges**: `Oversampling/PolyphaseHalfband.h`, `Oversampling/LinearPhaseHalfband.h`, `Oversampling/RateIsland.h`, `Oversampling/RateBridge.h`
-- **Complex/real/arbitrary-size FFT, windows, Goertzel, DCT/MDCT, Bark/ERB/Mel descriptors, WOLA, & uniform/non-uniform zero-latency convolution**: `Spectral/Fft.h`, `Spectral/ArbitraryFft.h`, `Spectral/Windows.h`, `Spectral/Goertzel.h`, `Spectral/Dct.h`, `Spectral/Descriptors.h`, `Spectral/PartitionedConvolver.h`, `Spectral/NonUniformConvolver.h`
+- **Complex/real/arbitrary-size FFT, windows, Goertzel, DCT/MDCT, Bark/ERB/Mel descriptors, WOLA, unbalanced OT morphing, & uniform/non-uniform zero-latency convolution**: `Spectral/Fft.h`, `Spectral/ArbitraryFft.h`, `Spectral/Windows.h`, `Spectral/Goertzel.h`, `Spectral/Dct.h`, `Spectral/Descriptors.h`, `Spectral/UnbalancedTransport.h`, `Spectral/PartitionedConvolver.h`, `Spectral/NonUniformConvolver.h`
 - **Master safety compressor + ceiling limiter (or 4x true-ISP limiter), feed-forward soft-knee compressor, & ANSI VU meter**: `Dynamics/OutputStage.h` (`OutputStage<Channels>`, `kVuGuard`, `kTruePeakLimiter`), `Dynamics/Compressor.h` (`FeedForwardCompressor`), `Dynamics/VuMeter.h` (`VuMeter`, `VuMeterPair`)
 - **Zero-latency lookahead/windowed gain guard & sliding min/max**: `Dynamics/StereoPeakGuard.h` + `Dynamics/SlidingMinimum.h` (`SlidingExtrema`, `SlidingMinimum`, `SlidingMaximum`)
-- **Passive/active RLC + pot network (bilinear state-space), Padé-13 ramp-invariant solver, & Jiles-Atherton magnetic core / coupling transformer**: `Circuits/LinearCircuit.h`, `Circuits/StateSpaceCircuit.h` (`MatrixExpPade13`, `StateSpaceCircuit`), `Circuits/Transformer.h` (`Langevin`, `HysteresisPair`, `IronPair`)
+- **Passive/active RLC + pot network (bilinear state-space), Padé-13 ramp-invariant solver, L-stable Rosenbrock stiff ODE solver, & Jiles-Atherton magnetic core / coupling transformer**: `Circuits/LinearCircuit.h`, `Circuits/StateSpaceCircuit.h` (`MatrixExpPade13`, `StateSpaceCircuit`), `Circuits/RosenbrockSolver.h` (`Rosenbrock23`, `ExponentialRosenbrockStep`), `Circuits/Transformer.h` (`Langevin`, `HysteresisPair`, `IronPair`)
 - **Piezo transducer DI + rail clipping (BLAMP)**: `Circuits/PiezoPreamp.h`
-- **Tabulated ADAA1/ADAA2 waveshaping, algebraic/cubic soft clipping, residual ADAA1, & BLEP/BLAMP antialiasing**: `Waveshapers/AdaaShaper.h`, `Waveshapers/SoftClip.h`, `Oscillators/Blep.h`
+- **Tabulated ADAA1/ADAA2 waveshaping, PolyADAA Lagrange/Gauss-Legendre + Chebyshev surrogates, algebraic/cubic soft clipping, residual ADAA1, & BLEP/BLAMP antialiasing**: `Waveshapers/AdaaShaper.h`, `Waveshapers/PolyAdaa.h`, `Waveshapers/SoftClip.h`, `Oscillators/Blep.h`
 - **SoA SIMD modal resonator bank & rate-invariant retuning**: `Modal/ModalBank.h`
-- **Nonlinear contact mechanics (mallet, Stulov piano hammer, unilateral fret obstacle)**: `Physics/HertzContact.h` (`MalletContact`, `StulovUnisonContact`, `EvaluateTwoLayerStulovFelt`, `UnilateralFretObstacle`)
+- **Nonlinear contact mechanics (mallet, Stulov piano hammer, unilateral fret obstacle) & non-iterative SAV/EQ solvers**: `Physics/HertzContact.h` (`MalletContact`, `StulovUnisonContact`, `EvaluateTwoLayerStulovFelt`, `UnilateralFretObstacle`), `Physics/SavOscillator.h` (`SavNonlinearOscillator`, `SavModalSystem`)
 - **Tube / diode waveshaping or full circuit solver**: `Semiconductors/Diode.h`, `Tubes/Triode.h`, `Tubes/Pentode.h`, `Amps/TubeCircuit.h`
 - **Guitar/bass amplifiers (preamp, push-pull power amp, complete rig, recording taps)**: `Amps/HotRodPreamp.h`, `Amps/BritishPreamp.h`, `Amps/CaliforniaPreamp.h`, `Amps/PowerAmp.h`, `Amps/BassAmp.h`, `Rigs/AmpRig.h`, `Rigs/AmpStage.h`, `Rigs/InstrumentTaps.h`
 - **Loudspeaker electrical load & off-axis piston radiation**: `Speakers/Loudspeaker.h`, `Speakers/Radiation.h`
 - **Measured studio microphone models & proximity motion**: `Microphones/Microphone.h`, `Microphones/ProximityMotion.h`
-- **Room / hall reverberation, ISO air absorption & reflection scatter**: `Reverbs/Room.h` (`DiffuseRoom`), `Reverbs/StudioRoom.h`, `Reverbs/HouseholderRoom.h`, `Reverbs/AcousticCaptureRoom.h`, `Reverbs/LongCaptureRoom.h`, `Reverbs/Church.h`, `Reverbs/ConcertHall.h`, `Reverbs/AirAbsorption.h`, `Reverbs/EarlyReflectionScatter.h`
-- **Binaural head/torso geometry, rigid-sphere near-field ILD & room/mic geometry**: `Spatial/HeadModel.h`, `Spatial/NearField.h`, `Spatial/RoomGeometry.h`
+- **Room / hall reverberation, paraunitary scatter, Ramanujan mesh, shimmer FDN, ISO air absorption & reflection scatter**: `Reverbs/Room.h` (`DiffuseRoom`), `Reverbs/StudioRoom.h`, `Reverbs/HouseholderRoom.h`, `Reverbs/AcousticCaptureRoom.h`, `Reverbs/LongCaptureRoom.h`, `Reverbs/Church.h`, `Reverbs/ConcertHall.h`, `Reverbs/ParaunitaryScatter.h`, `Reverbs/RamanujanMesh.h`, `Reverbs/ShimmerFdn.h`, `Reverbs/AirAbsorption.h`, `Reverbs/EarlyReflectionScatter.h`
+- **Binaural head/torso geometry, rigid-sphere near-field ILD, SN3D Ambisonics + MagLS decoder & room/mic geometry**: `Spatial/HeadModel.h`, `Spatial/NearField.h`, `Spatial/RoomGeometry.h`, `Spatial/SphericalHarmonics.h`
 - **Guitar amp spring tank** — `Reverbs/SpringReverb.h` (`SpringReverb`, `SpringReverbSized<Capacity>`)
 - **Analog magnetic tape machine** (mastering to full degradation; 5 machines, 4 speeds, 4 formulations, Eco/Studio/Master tiers): `Tape/TapeMachine.h` (includes `TapeSpecs.h`, `TapeLoss.h`, `TapeHysteresis.h`, `TapeTransport.h`); specification in `Docs/TAPE_MODEL.md`
 - **Exact 64-bit integer master clocks, cycle dividers & rational ratio stepping**: `Timing/RationalClock.h` (`RationalClock`, `ClockDivider`, `RationalRatioStepper`, `Gcd64`, `ApproximateRationalRate`)
 
-## Complete 66-Header Index (by Folder)
+## Complete 174-Header Index (by Folder)
 
 - **`Math/`** (`protocodus::dsp::math`)
   - `Math/Builtins.h`: `Sqrt`, `Abs`, `Copysign`, `IsFinite`, `IsSubnormal`, `NextAfter`, `MemCopy`, `MemMove`, `MemSet`, `MemCmp`, `NarrowAbove`, `Sanitize`, bit casts (`BitsOf`, `DoubleFromBits`, `FloatFromBits`), rounding (`FloorToInt`, `CeilToInt`, `RoundToInt`, `RoundToInt64`, `Lround`, `Trunc`, `Floor`, `Ceil`, `Round`), `FlushDenormal`, `FlushTiny`, `PowerOfTwo`, `Min`, `Max`, `Clamp`, `MonotonicLerp`, `LowestBit`, `kPi`, `kTwoPi`, `kHalfPi`, `kLn2`, `kLog2e`, `kSqrt2`.
@@ -67,6 +68,9 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Math/Lfsr.h`: `LfsrJumpT<Powers>`, `LfsrJump` (`constexpr` O(log k) GF(2) affine matrix-squaring jump-ahead for <=31-bit XOR/XNOR LFSRs).
   - `Math/RandomBits.h`: `Mix32`, `XorShift32`, `Lcg32` (scalar or `UInt4`). Use `XorShift32Noise` for a stored 32-bit stream with zero mapped to seed one, `Unit`, `Bipolar` and `BipolarSum3`. `SignedXorShift32` and `SignedXorShift32Sum3` advance a caller-owned state, repair zero after the step and convert the signed word to float.
   - `Math/SignBalance.h`: `BalanceSigns(rows, count, dims, signs, sum, maxSweeps)` (setup-time +1/-1 polarity per component so a sum of modes, partials or taps peaks lower; greedy plus single-flip sweeps, never worse than all positive, caller-owned rows and scratch).
+  - `Math/ThorpShuffle.h`: `ThorpForwardPass`, `ThorpInversePass`, `ThorpPermuteIndex`, `ThorpInverseIndex`, `ThorpRecommendedPasses`, `ThorpShuffle`, `ThorpUnshuffle` (stateless modulo-free invertible $N=2^d$ butterfly permutation).
+  - `Math/UnitaryMixers.h`: `TaoCubic6`, `TaoCubic6Adjoint`, `TaoCubic12`, `TaoCubic12Adjoint`, `Mub6Basis`, `Mub6Transform`, `Mub6Adjoint`, `Mub6Transition` (order-6 complex Hadamard & 3 MUBs on `Double2`, zero trig/tables).
+  - `Math/ContractiveBalance.h`: `ContractiveBalanceReport`, `EstimateNumericalRadius`, `SolveDiscreteLyapunov`, `ComputeContractiveBasis`, `ApplyStateSimilarity` (setup-time Crouzeix/Lyapunov state balancing).
   - `Math/Random.h`: `BoxMullerNoise` (two words per clipped normal), `Random` (SplitMix64 `Uniform`, `Bipolar`, ziggurat `Gaussian`, clamped `BoundedGaussian`, `Skip`, `FromState`), `BoundedGaussianOf`, `Ziggurat` (`Ziggurat::Gaussian` / `Sample` accepting any 64-bit uniform bit generator), `ZigguratProposal`.
   - `Math/LinearAlgebra.h`: `SolveLinearSystem` for square real systems with an absolute pivot floor, `Inverse` (1-arg nonsingular return or 2/3-arg `bool` pivot-floored `Inverse(input, out, minPivot)`), `GivensQrSolver<MaxCols>` (stack-allocated streaming Givens-QR solver with weighted rows and `AddRidge` regularization, `alignof <= 8`).
   - `Math/NoiseCurve.h`: `NoiseCurve(seed, time).Sample(axis)` samples a bounded, seekable Hermite curve without advancing a noise stream.
@@ -114,8 +118,10 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Filters/Thiran.h`: `ThiranDelayTap` and `ThiranFractionalPair` for fixed offsets with external integer delay, `Thiran1<T>`, `Thiran2<T>` (`float`, `double`, `Float2`, `Double2` `MulAdd`, exact `H(1) = 1`), `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, `Thiran2PhaseLag`.
   - `Filters/TptStateVariable.h`: `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>` (`float`, `double`, `Double2`; `FromPrewarped`, `FromFrequency` with `[1e-6, 0.49]` Nyquist clamping), `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>`, `TptSvfFoldedSection<T>`, `TptSvfFoldedQuad`.
   - `Filters/ZeroPhaseIir.h`: `FiltFiltPadMode`, `FiltFiltOptions`, `ComputeBiquadSteadyStateZi`, `FiltFilt` (Gustafsson 1996 odd-reflected + steady-state DC forward-backward zero-phase IIR filtering on `Biquad`/`BiquadCoefficients`/`IirSosLayout`, in-place safe, zero heap allocs).
+  - `Filters/LyapunovFilterGuard.h`: `CqlfVerification`, `VerifyTptSvfCqlf`, `LyapunovSvf<T>`, `LyapunovLadder4<T>` (McClellan DAFx26 CQLF-certified audio-rate FM SVF & bounded 4-pole ladder).
 - **`Control/`** (`protocodus::dsp::control`)
   - `Control/AperiodicPattern.h`: `AperiodicStep`, `constexpr AperiodicPattern(step, base)` (stateless never-repeating, self-similar level and digit), `AperiodicLfo<Outputs>` (`SetBase`, `SetGlide`, `SetWeight`, `SetInvert`, `Raw`, `Evaluate(position, out)`; outputs are a pure function of the position).
+  - `Control/DyadicWarp.h`: `DyadicWarp<MaxKnots>` (`Identity`, `GeneratorX0`, `GeneratorX1`, `Compose`, `Invert`, `Power`, `FromWord`, `Evaluate`, `Inverse`, `SlopeAt`).
   - `Control/Arpeggiator.h`: `ArpMode` (`Up`, `Down`, `UpDown`, `Random`, `Played`), `ArpParams`, `ArpEvent`, `Arpeggiator` (`Prepare`, `Reset`, `SetTempo`, `Configure`, `NoteOn`, `NoteOff`, `SetSustain`, `ReleaseHold`, `TicksUntilEvent`, `Advance`).
   - `Control/ControlCurve.h`: `ControlCurve` (`Linear`, `Log`, `Stepped`, `Sigmoid`), `ControlRange`, `Sigmoid`, `InverseSigmoid`, `FromNormalized`, `ToNormalized`.
   - `Control/CrossfadeCurves.h`: `CrossfadeGains`, `CrossfadeMixMode`, `CrossfadeCurveType` (`Shaped`, `Linear`, `EqualPower`, `RaisedCosine`, `PowerS`, `DjPlateau`), `ApplySkewWarp`, `SymmetricalCrossfadeCurve`, `ApplyTension`, `InterpolateMorphCurve` (Fritsch-Carlson PCHIP), `NormalizeCrossfadeGains`, `EvaluateShapedCrossfade`, `EvaluateCrossfade`.
@@ -150,6 +156,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Circuits/PiezoChargeAmp.h`: `ReferencePVDFPatch`, `ReferenceChargeAmp` (exact 2x2 matrix-exponential PVDF + OPA1642 charge amp with rail/slew KCL recovery).
   - `Circuits/PiezoPreamp.h`: `PiezoPreamp`, `GatedPiezoPreamp` (bootstrapped piezo DI + rail clipping + quiet gate).
   - `Circuits/PiezoSaddle.h`: `PiezoSaddle` fits direct or seven-sample delayed mechanical responses at setup. Interpolate the resulting coefficients when string loads change.
+  - `Circuits/RosenbrockSolver.h`: `Rosenbrock23<MaxDim>` (`Step`, `StepAdaptive`, `FiniteDifferenceJacobian`) & `ExponentialRosenbrockStep<MaxDim>` (non-iterative L-stable ROW2 & Padé-13 exponential Rosenbrock-Euler stiff ODE solvers).
   - `Circuits/PiezoBlampTable.h` (`detail`): 129-position 12-sample integrated-sinc BLAMP table for `PiezoPreamp`.
   - `Circuits/StateSpaceCircuit.h`: `MatrixExpPade13<MaxN>` (degree-13 Padé `expm`), `StateSpaceCircuit<MaxStates, MaxInputs, MaxOutputs>` (ramp-invariant `Double2` active-subspace solver).
   - `Circuits/Transformer.h`: `HysteresisSolver`, `HysteresisCoreSpec`, `IronSpec`, `Langevin`, `HysteresisPair` (`Rk2`/`Rk4`/`Nr4`/`Nr8` Jiles-Atherton pair), `IronPair` (2x sub-stepped coupling transformer magnetising branch).
@@ -184,12 +191,15 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Reverbs/EarlyReflectionScatter.h`: `EarlyReflectionScatter` (4-stage pi-ratio allpass diffuser over caller-owned memory with `Delays`, `RequiredSamplesForBudget`, custom `meanDelaySeconds`/`SetGains` `PrepareForBudget`/`Configure`/`Process` overloads, and O(1) dirty-memory-safe `Reset()`).
   - `Reverbs/StudioRoom.h`: `Point`, `Room`, `DiffuseField`, `kLivingRoom`, `kAirLossAt8k`, `Image`, `Turn`, `Reflection`.
   - `Reverbs/HouseholderRoom.h`: `HouseholderRoom`.
+  - `Reverbs/RamanujanMesh.h`: `RamanujanGraph4<8|12|16>`, `ScatterGrover4`, `RamanujanMesh<Vertices>` (nonbipartite 4-regular sparse waveguide mesh over caller-owned memory, O(1) `Reset()`, `IsSilent()`).
   - `Reverbs/AcousticCaptureRoom.h`: `AcousticCaptureRoomDesign`, `AcousticCaptureRoomCore`, `AcousticCaptureRoom`, `MultirateCaptureRoom`.
   - `Reverbs/LongCaptureRoom.h`: `LongCaptureRoom`.
   - `Reverbs/Room.h`: `CayleyScatter<Pairs, Coefficient>` (float or double, default double), `AbsorptionFilter` (`DesignBoundFixed`), `AbsorptionPair<Anchors, Order>` (`DesignBoundCoeffs`, dual-bank crossfading, 2/4-pair interleaved block ops), `RoomReflection`, `DiffuseRoomConfig`, `DiffuseRoom`. `DiffuseRoomSized<Capacity>` uses 1 for hosts through 192 kHz and 2 through 384 kHz. `DiffuseRoom` uses 1.
   - `Reverbs/SpringReverb.h`: `SpringReverbConfig`, `SpringReverb` (vintage 17" guitar combo 3-spring helical tank with sample-rate-invariant 12-stage `SecondOrderAllpass` HF dispersion + 4-stage LF splash allpasses, bright-cap tube/coil driver saturation, passive 3x3 bar coupling, longitudinal HF shimmer, live `SetConfig`, `ProcessBlock`, O(1) `Reset()`, zero-input sleep). `SpringReverbSized<Capacity>` uses 1 for hosts through 192 kHz and 2 through 384 kHz. `SpringReverb` uses 1.
   - `Reverbs/Church.h`: `ChurchNetwork<MaxStages>`, `Church = ChurchNetwork<4>`, `Church48k = ChurchNetwork<1>`.
   - `Reverbs/ConcertHall.h`: `ConcertHallSizing`, `ConcertHallConstants`, `ConcertHallGeometry`, `ConcertHallDesign`, `ConcertHallTankState`, `ConcertHallNetwork<...>`, `ConcertHall`, `ConcertHall48k`.
+  - `Reverbs/ParaunitaryScatter.h`: `ParaunitaryScatter<Channels, MaxStages>` (lossless paraunitary FIR filter-feedback matrix with `ColorlessDelays` & `DefaultAngles`, caller-owned storage, O(1) `Reset()`).
+  - `Reverbs/ShimmerFdn.h`: `ShimmerMode`, `ShimmerFdnConfig`, `ShimmerFdn<Lines, MaxDelaySamples>` (DAFx26 energy-preserving `PitchShift`/`HarmonicFold`/`Hybrid` shimmer FDN; heap-allocate).
 - **`Rigs/`** (`protocodus::dsp::rigs`)
   - `Rigs/AmpRig.h`: `Amp` (`HotRod`, `BassTubeStudio`, `BassRockStack`, `BassSolidPunch`, `BritishCrunch`, `CaliforniaLead`), `Cabinet`, `AmpControls`, `kMicrophoneTypes` (`10`), `kMicrophoneList`, `MicPlacement`, `AmpRig`. `AmpRig::ProcessWithRoomSend` returns the summed capsule pressure after on/off fades and before mixing. `AmpRig::MicOutputGains` includes signed volume, pan and fade. Legacy `MicRoutingGains` excludes volume magnitude.
   - `Rigs/AmpStage.h`: `StereoTap`, `AmpTaps`, `AmpStageConfig`, `AmpStageSettings`, `AmpStage` (stereo host-rate wrapper with 2x Kaiser oversampling < 88.2 kHz via `Oversampling/LinearPhaseHalfband.h`, `DelaySamples()`, 16-sample control stepping, warmup, delay-aligned bypass crossfade, amp and cabinet dry/wet mix with dry polarity switches, and optional pre-fader DI/amp/cabinet taps).
@@ -213,8 +223,10 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Spectral/RealFft4.h`: `RealFft4`, `RealFft4::Spectrum` (4-wide `Float4` SoA 128-point real FFT + `MultiplyAccumulate`).
   - `Spectral/StereoWola.h`: `StereoWola<MaxFftSize>` (ring-buffered 2x/4x/8x COLA stereo WOLA STFT, unity/silent fast paths, O(1) `Reset()`, sub-frame pre-echo guard).
   - `Spectral/Windows.h`: `WindowType` (`Rectangular`, `Bartlett`, `Hann`, `SqrtHann`, `Hamming`, `Blackman`, `BlackmanHarris4`, `BlackmanNuttall4`, `FlatTop`, `Kaiser`, `Tukey`), `BuildWindow`, `Build*Window`, `CoherentGain`, `WindowPowerGain`, `EquivalentNoiseBandwidth`, `ApplyWindow`.
+  - `Spectral/UnbalancedTransport.h`: `UnbalancedTransport1D<MaxBins>` (banded 1D Unbalanced Sinkhorn spectral envelope interpolator with WFR residual birth/death).
 - **`Waveshapers/`** (`protocodus::dsp::waveshapers`)
   - `Waveshapers/AdaaShaper.h`: `AdaaTable<MaxSize>`, `DroopCompensator<T>` (`r = 2 - sqrt(3)`), `Adaa1`, `Adaa1Pair`, `Adaa2`, `Adaa2Pair`, `Adaa1Algebraic<T>`.
+  - `Waveshapers/PolyAdaa.h`: `ChebyshevPoly<MaxDegree>`, `PolyAdaaOrder`, `PolyAdaaQuadrature`, `PolyAdaaConfig`, `PolyAdaaShaper` (Lagrange + Gauss-Legendre PolyADAA, `LatencySamples() == 1`).
   - `Waveshapers/SoftClip.h`: `AlgebraicSoftClipDenominator`, `AlgebraicSoftClip`, `AlgebraicSoftClip2`/`4`/`8` (`double` + `Double2`), `AlgebraicSoftClipAsym10Share`/`AlgebraicSoftClipAsym10`, `CubicRailAdaa2`, `ResidualAdaa1Algebraic`.
 - **`Oscillators/`** (`protocodus::dsp::oscillators`)
   - `Oscillators/Blep.h`: `PolyBlep`, `PolyBlamp`, `EdgeLevel` (3-tap `1/sinc^2` compensator), `PolyBlep4` (4-point Lagrange residual), `SincStepBuffer<HalfWidth, Phases>`, `FixedPointSincStepBuffer`, `BandlimitedTrack` (a naive waveform delayed 24 samples, its steps and slope changes corrected by integrated band-limited residuals).
@@ -235,10 +247,12 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Modal/StringBody.h`: `MorphStringBody` couples soundboard and air modes. Supply the reference tuning and bank, box dimensions, relative top frequency and mass. `PlayerLoadedQ` adds torso and forearm loading.
 - **`Physics/`** (`protocodus::dsp::physics`)
   - `Physics/HertzContact.h`: `MalletContact` (implicit trapezoidal safeguarded Newton-secant 2-layer Hertz + Hunt-Crossley contact with driving-point compliance and dead-stroke `Hold`/`Lift`), `StulovFeltShape`, `EvaluateTwoLayerStulovFelt`, `EvaluateTwoLayerStulovFeltValue`, `StulovUnisonContact` (2-layer Stulov viscoelastic felt + rank-1 Sherman-Morrison 1–3 string coupling in `Double2`), and `UnilateralFretObstacle` (rate-invariant unilateral Hunt-Crossley fret-crown collision `F = K p^2 (1 + lambda v)` with double displacement integration, non-resetting `UpdateParameters`, and `LastTouchSeconds()`).
+  - `Physics/SavOscillator.h`: `SavOscillatorParams`, `SavNonlinearOscillator`, `SavModalSystem<MaxModes>` (non-iterative power-balanced drift-regulated SAV & $O(M)$ Sherman-Morrison rank-1 solvers for nonlinear strings, contacts, and distributed reeds).
 - **`Spatial/`** (`protocodus::dsp::spatial`)
   - `Spatial/HeadModel.h`: `Vec3`, `kAhead`, `kSpeedOfSound`, `Direction`, `Spread`, `Head`, `MakeHead`, `EarPath`, `ComputeEarPath`, `SpreadingFrom`, `HeadShadowAlpha`, `HeadShadowDiffuseAlpha`, `HeadShadowFlatIncidence`, `HeadShadowCornerHz`, `TorsoReflection`, `ComputeTorsoReflection`, `TorsoShadowAlpha`, `TorsoShadowCornerHz`.
   - `Spatial/NearField.h`: `NearFieldCue`, `NearField`, `NearField::Filter` (rigid-sphere trilinear ILD/spectral/arrival compensation relative to 1.2 m; table in `Spatial/NearFieldData.h`).
   - `Spatial/RoomGeometry.h`: `ShoeboxRoom`, `MakeShoeboxRoom`, `MakeScaledShoeboxRoom`, `ClampedRoomSource`, `ClampRoomSource`, `FirstOrderImageSources`, `DiffuseCoherenceHz`, `DiffuseFieldSettings`, `ComputeDiffuseField`, `Plane`, `FirstOrderMicPair`.
+  - `Spatial/SphericalHarmonics.h`: `EvaluateSn3d`, `AmbisonicEncoder<Order>`, `MagLsDecoder<Order, FirTaps>` (real ACN/SN3D up to order 3 + Magnitude-Least-Squares binaural decoder).
 - **`Timing/`** (`protocodus::dsp::timing`)
   - `Timing/RationalClock.h`: `Gcd64`, `RationalRate`, `ReduceRational`, `ApproximateRationalRate`, `RationalRatioStepper`, `RationalClock` (0.01 ppm crystal trim, bidirectional sub-sample `Position`/`CycleAtPosition`), `ClockDivider` (O(1) `CatchUp`), `EarliestCycle`.
 

@@ -7,6 +7,7 @@
 #include "ProtocodusDSP/Math/ColoredNoise.h"
 #include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Math/ConstexprMath.h"
+#include "ProtocodusDSP/Math/ContractiveBalance.h"
 #include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/Lfsr.h"
@@ -16,6 +17,8 @@
 #include "ProtocodusDSP/Math/RandomBits.h"
 #include "ProtocodusDSP/Math/SignBalance.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Math/ThorpShuffle.h"
+#include "ProtocodusDSP/Math/UnitaryMixers.h"
 #include "ProtocodusDSP/Math/WrightOmega.h"
 
 #include <algorithm>
@@ -4275,5 +4278,224 @@ int main()
         }
     }
     CheckSignBalance();
+
+    // 5. ThorpShuffle: bijection, exact inverse, mixing, and boundary guards.
+    {
+        for (int log2N : { 1, 2, 3, 4, 8, 10 })
+        {
+            const std::uint32_t n = 1u << log2N;
+            const int passes = m::ThorpRecommendedPasses(log2N);
+            const std::uint64_t seed = 0xfeedfacecafebeefull ^ static_cast<std::uint64_t>(log2N);
+            std::vector<std::uint32_t> seen(n, 0u);
+            for (std::uint32_t i = 0u; i < n; ++i)
+            {
+                const std::uint32_t j = m::ThorpPermuteIndex(i, log2N, passes, seed);
+                CHECK(j < n);
+                seen[j] += 1u;
+                CHECK(m::ThorpInverseIndex(j, log2N, passes, seed) == i);
+            }
+            for (std::uint32_t count : seen)
+                CHECK(count == 1u);
+
+            // Bit-exact array shuffle + unshuffle.
+            std::vector<float> src(n), dst(n), rec(n);
+            for (std::uint32_t i = 0u; i < n; ++i)
+                src[i] = static_cast<float>(i) * 0.125f - 3.5f;
+            m::ThorpShuffle(src.data(), dst.data(), log2N, passes, seed);
+            m::ThorpUnshuffle(dst.data(), rec.data(), log2N, passes, seed);
+            for (std::uint32_t i = 0u; i < n; ++i)
+                CHECK(m::BitsOf(rec[i]) == m::BitsOf(src[i]));
+
+            // passes == 0 acts as identity (masked).
+            CHECK(m::ThorpPermuteIndex(n + 1u, log2N, 0, seed) == 1u);
+        }
+
+        // Statistical mixing sanity: for N = 256 (d=8), passes = 32 moves >= 95% of items.
+        std::uint32_t fixedPoints = 0u;
+        for (std::uint32_t i = 0u; i < 256u; ++i)
+        {
+            if (m::ThorpPermuteIndex(i, 8, m::ThorpRecommendedPasses(8), 42ull) == i)
+                ++fixedPoints;
+        }
+        CHECK(fixedPoints <= 12u);
+
+        // Edge / alias / null guards must be safe no-ops.
+        float buf[8] { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f };
+        m::ThorpShuffle(buf, buf, 3, 8, 1ull);
+        m::ThorpUnshuffle(buf, buf, 3, 8, 1ull);
+        m::ThorpShuffle<float>(nullptr, buf, 3, 8, 1ull);
+        m::ThorpShuffle<float>(buf, nullptr, 3, 8, 1ull);
+        m::ThorpShuffle(buf, buf + 4, 0, 8, 1ull);
+        CHECK(buf[0] == 1.0f && buf[7] == 8.0f);
+        CHECK(m::ThorpForwardPass(17u, 0, 0u, 1ull) == 17u);
+        CHECK(m::ThorpInversePass(17u, 31, 0u, 1ull) == 17u);
+    }
+
+    // 6. UnitaryMixers: TaoCubic6, TaoCubic12, and 3-MUB unitary & unbiased properties.
+    {
+        auto checkUnitary6 = [](auto fn, auto adjFn, bool requireFlatModulus) {
+            double maxGramErr = 0.0;
+            double maxAdjErr = 0.0;
+            const double expectedMag = 1.0 / std::sqrt(6.0);
+            for (int col = 0; col < 6; ++col)
+            {
+                m::Double2 u[6] {};
+                for (int k = 0; k < 6; ++k)
+                    u[k] = m::Double2::Of(k == col ? 1.0 : 0.0, 0.0);
+                fn(u);
+                if (requireFlatModulus)
+                {
+                    for (int r = 0; r < 6; ++r)
+                    {
+                        const double mag = std::hypot(u[r][0], u[r][1]);
+                        CHECK(std::abs(mag - expectedMag) < 1.0e-14);
+                    }
+                }
+                for (int col2 = 0; col2 < 6; ++col2)
+                {
+                    m::Double2 v[6] {};
+                    for (int k = 0; k < 6; ++k)
+                        v[k] = m::Double2::Of(k == col2 ? 1.0 : 0.0, 0.0);
+                    fn(v);
+                    double re = 0.0, im = 0.0;
+                    for (int r = 0; r < 6; ++r)
+                    {
+                        re += u[r][0] * v[r][0] + u[r][1] * v[r][1];
+                        im += u[r][0] * v[r][1] - u[r][1] * v[r][0];
+                    }
+                    const double targetRe = (col == col2) ? 1.0 : 0.0;
+                    maxGramErr = std::max(maxGramErr, std::hypot(re - targetRe, im));
+                }
+                adjFn(u);
+                for (int r = 0; r < 6; ++r)
+                {
+                    const double target = (r == col) ? 1.0 : 0.0;
+                    maxAdjErr = std::max(maxAdjErr, std::hypot(u[r][0] - target, u[r][1]));
+                }
+            }
+            CHECK(maxGramErr < 1.0e-14);
+            CHECK(maxAdjErr < 1.0e-14);
+        };
+
+        checkUnitary6([](m::Double2 (&z)[6]) { m::TaoCubic6(z); },
+                      [](m::Double2 (&z)[6]) { m::TaoCubic6Adjoint(z); }, true);
+        for (auto b : { m::Mub6Basis::Standard, m::Mub6Basis::Fourier, m::Mub6Basis::Quadratic })
+        {
+            checkUnitary6([b](m::Double2 (&z)[6]) { m::Mub6Transform(b, z); },
+                          [b](m::Double2 (&z)[6]) { m::Mub6Adjoint(b, z); },
+                          b != m::Mub6Basis::Standard);
+        }
+
+        // Verify pairwise mutual unbiasedness |<u_i, v_j>| == 1/sqrt(6) across distinct bases.
+        const double mubMag = 1.0 / std::sqrt(6.0);
+        const m::Mub6Basis bases[3] { m::Mub6Basis::Standard, m::Mub6Basis::Fourier, m::Mub6Basis::Quadratic };
+        for (int a = 0; a < 3; ++a)
+        {
+            for (int b = a + 1; b < 3; ++b)
+            {
+                for (int col = 0; col < 6; ++col)
+                {
+                    m::Double2 z[6] {};
+                    for (int k = 0; k < 6; ++k)
+                        z[k] = m::Double2::Of(k == col ? 1.0 : 0.0, 0.0);
+                    m::Mub6Transition(bases[a], bases[b], z);
+                    for (int r = 0; r < 6; ++r)
+                        CHECK(std::abs(std::hypot(z[r][0], z[r][1]) - mubMag) < 1.0e-14);
+                }
+            }
+        }
+
+        // TaoCubic12 real orthogonality + Complex overload parity.
+        double x12[12] { 1.0, -0.5, 0.25, 0.75, -1.2, 0.3, 0.8, -0.9, 0.1, 0.2, -0.4, 0.6 };
+        double orig12[12] {};
+        double energyIn = 0.0;
+        for (int i = 0; i < 12; ++i)
+        {
+            orig12[i] = x12[i];
+            energyIn += x12[i] * x12[i];
+        }
+        m::TaoCubic12(x12);
+        double energyOut = 0.0;
+        for (double v : x12)
+            energyOut += v * v;
+        CHECK(std::abs(energyOut - energyIn) < 1.0e-13);
+        m::TaoCubic12Adjoint(x12);
+        for (int i = 0; i < 12; ++i)
+            CHECK(std::abs(x12[i] - orig12[i]) < 1.0e-14);
+
+        m::Complex cz[6];
+        m::Double2 dz[6];
+        for (int i = 0; i < 6; ++i)
+        {
+            cz[i] = m::Complex(orig12[2 * i], orig12[2 * i + 1]);
+            dz[i] = m::Double2::Of(orig12[2 * i], orig12[2 * i + 1]);
+        }
+        m::TaoCubic6(cz);
+        m::TaoCubic6(dz);
+        for (int i = 0; i < 6; ++i)
+            CHECK(std::abs(cz[i].re - dz[i][0]) < 1.0e-15 && std::abs(cz[i].im - dz[i][1]) < 1.0e-15);
+    }
+
+    // 7. ContractiveBalance: Crouzeix / Lyapunov balancing and adversarial rejection.
+    {
+        // Non-normal stable 3x3 Jordan-like upper triangular matrix: rho = 0.75, ||A||_2 > 2.5.
+        const double a[9] {
+            0.75, 2.20, 1.40,
+            0.00, 0.75, 2.20,
+            0.00, 0.00, 0.75
+        };
+        const double b[3] { 0.1, -0.3, 1.2 };
+        const double c[3] { 1.0, 0.5, -0.25 };
+        double s[9] {}, sInv[9] {}, aOut[9] {}, bOut[3] {}, cOut[3] {};
+        m::ContractiveBalanceReport rep {};
+        CHECK(m::ComputeContractiveBasis<4>(a, 3u, s, sInv, &rep));
+        CHECK(rep.converged);
+        CHECK(rep.originalSpectralNorm > 2.5);
+        CHECK(rep.balancedSpectralNorm < 1.0);
+        CHECK(m::ApplyStateSimilarity<4>(a, b, c, 3u, 1u, 1u, s, sInv, aOut, bOut, cOut));
+
+        // Verify exact impulse-response invariance: C A^k B == C_tilde A_tilde^k B_tilde for k = 0..20.
+        double xOrig[3] { b[0], b[1], b[2] };
+        double xBal[3] { bOut[0], bOut[1], bOut[2] };
+        for (int k = 0; k <= 20; ++k)
+        {
+            const double yOrig = c[0] * xOrig[0] + c[1] * xOrig[1] + c[2] * xOrig[2];
+            const double yBal = cOut[0] * xBal[0] + cOut[1] * xBal[1] + cOut[2] * xBal[2];
+            CHECK(std::abs(yOrig - yBal) < 1.0e-11);
+            double nxOrig[3] {}, nxBal[3] {};
+            for (int i = 0; i < 3; ++i)
+            {
+                for (int j = 0; j < 3; ++j)
+                {
+                    nxOrig[i] += a[i * 3 + j] * xOrig[j];
+                    nxBal[i] += aOut[i * 3 + j] * xBal[j];
+                }
+            }
+            for (int i = 0; i < 3; ++i)
+            {
+                xOrig[i] = nxOrig[i];
+                xBal[i] = nxBal[i];
+            }
+        }
+
+        // Numerical radius < 1 case: A = [0.2, 0.7; 0, 0.2] has w(A) = 0.2 + 0.35 = 0.55 < 1.
+        const double wMat[4] { 0.2, 0.7, 0.0, 0.2 };
+        double wS[4] {}, wSInv[4] {};
+        m::ContractiveBalanceReport wRep {};
+        CHECK(m::ComputeContractiveBasis<4>(wMat, 2u, wS, wSInv, &wRep));
+        CHECK(wRep.numericalRadius > 0.54 && wRep.numericalRadius < 0.56);
+        CHECK(wRep.balancedSpectralNorm < 1.0);
+        CHECK(wRep.conditionNumber <= 2.01);
+
+        // Adversarial failures must return false cleanly without corrupting outputs.
+        const double unstable[4] { 1.05, 0.2, 0.0, 0.5 };
+        CHECK(!m::ComputeContractiveBasis<4>(unstable, 2u, wS, wSInv, &wRep));
+        CHECK(!wRep.converged);
+        const double nanMat[4] { std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0, 0.5 };
+        CHECK(!m::ComputeContractiveBasis<4>(nanMat, 2u, wS, wSInv, &wRep));
+        CHECK(!m::ComputeContractiveBasis<4>(wMat, 0u, wS, wSInv, &wRep));
+        CHECK(!m::ComputeContractiveBasis<4>(wMat, 5u, wS, wSInv, &wRep));
+    }
+
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }

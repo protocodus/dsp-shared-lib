@@ -7,7 +7,9 @@
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Waveshapers/AdaaShaper.h"
+#include "ProtocodusDSP/Waveshapers/PolyAdaa.h"
 #include "ProtocodusDSP/Waveshapers/SoftClip.h"
+#include "ProtocodusDSP/Spectral/Fft.h"
 
 #include <cmath>
 #include <complex>
@@ -510,6 +512,116 @@ void AdaaShaperAndSoftClipAdversarial()
 
 } // namespace
 
+void PolyAdaaSuppressesAliasingAndParity()
+{
+    // 1. ChebyshevPoly accuracy on tanh(3x) over [-1, 1] + Double2 parity.
+    waveshapers::ChebyshevPoly<27> poly;
+    poly.Fit([](double u) noexcept { return math::Tanh(3.0 * u); }, 1.0, 27u);
+    CHECK(poly.IsPrepared());
+    double maxPolyErr = 0.0;
+    for (int i = -100; i <= 100; ++i)
+    {
+        const double x = 0.01 * static_cast<double>(i);
+        const double y = poly.Evaluate(x);
+        const double ref = std::tanh(3.0 * x);
+        maxPolyErr = std::max(maxPolyErr, std::fabs(y - ref));
+        const math::Double2 pairY = poly.EvaluatePair(math::Double2::Of(x, -x));
+        CHECK(std::fabs(pairY[0] - y) < 1.0e-13);
+        CHECK(std::fabs(pairY[1] + y) < 1.0e-13);
+    }
+    CHECK(maxPolyErr < 2.0e-5);
+
+    // 2. Aliasing comparison: 2048-point FFT of a driven 6.98 kHz sine (tanh(5x))
+    //    at 48 kHz (matching existing ADAA test frequency ~7 kHz); measure aliased
+    //    non-harmonic floor vs naive, ADAA1, and ADAA2 (without droop boost on Nyquist).
+    constexpr std::size_t kN = 4096;
+    constexpr int kBin = 596; // 596 * 48000 / 4096 = 6984.375 Hz (even bin -> 298 in 2048 FFT)
+    const double w = 2.0 * 3.14159265358979323846 * static_cast<double>(kBin) / static_cast<double>(kN);
+
+    AdaaTable<2048> adaaTable;
+    adaaTable.Build([](double u) noexcept { return math::Tanh(5.0 * u); }, -2.0, 2.0);
+    Adaa1 adaa1;
+    adaa1.Reset(adaaTable);
+    Adaa2 adaa2;
+    adaa2.Reset(adaaTable);
+
+    waveshapers::PolyAdaaShaper polyAdaa;
+    waveshapers::PolyAdaaConfig pCfg {};
+    pCfg.order = waveshapers::PolyAdaaOrder::Cubic4;
+    pCfg.quadrature = waveshapers::PolyAdaaQuadrature::Gauss8;
+    pCfg.useBartlettKernel = true;
+    pCfg.useDroopCompensation = true;
+    polyAdaa.Configure(pCfg);
+
+    std::vector<double> sigNaive(kN), sigAdaa1(kN), sigAdaa2(kN), sigPoly(kN);
+    for (std::size_t n = 0; n < kN; ++n)
+    {
+        const double x = std::sin(w * static_cast<double>(n));
+        sigNaive[n] = std::tanh(5.0 * x);
+        sigAdaa1[n] = adaa1.Process(adaaTable, x, 0.0);
+        sigAdaa2[n] = adaa2.Process(adaaTable, x, true);
+        sigPoly[n] = polyAdaa.Process(x, [](double u) noexcept { return math::Tanh(5.0 * u); });
+    }
+
+    auto measureNonHarmonicRatioDb = [&](const std::vector<double>& sig) -> double {
+        constexpr std::size_t kM = 2048;
+        spectral::RealFft<double, kM> fft;
+        std::vector<double> timeBuf(kM, 0.0), re(kM, 0.0), im(kM, 0.0);
+        for (std::size_t i = 0; i < kM; ++i)
+        {
+            const double win = 0.5 * (1.0 - std::cos(2.0 * 3.14159265358979323846 * static_cast<double>(i) / static_cast<double>(kM)));
+            timeBuf[i] = sig[kM + i] * win;
+        }
+        fft.Forward(timeBuf.data(), re.data(), im.data());
+        double fundP = 0.0, aliasP = 0.0;
+        const int fBin = kBin / 2;   // 298 -> 6.98 kHz
+        for (std::size_t b = 1; b < kM / 2; ++b)
+        {
+            const double p = re[b] * re[b] + im[b] * im[b];
+            const bool nearFund = std::abs(static_cast<int>(b) - fBin) <= 3;
+            bool isOddHarmonic = false;
+            for (int h = 3; h * fBin < static_cast<int>(kM / 2); h += 2)
+            {
+                if (std::abs(static_cast<int>(b) - h * fBin) <= 3)
+                {
+                    isOddHarmonic = true;
+                    break;
+                }
+            }
+            if (nearFund)
+                fundP += p;
+            else if (!isOddHarmonic)
+                aliasP += p;
+        }
+        return 10.0 * std::log10((aliasP + 1.0e-30) / (fundP + 1.0e-30));
+    };
+
+    const double naiveAliasDb = measureNonHarmonicRatioDb(sigNaive);
+    const double adaa1AliasDb = measureNonHarmonicRatioDb(sigAdaa1);
+    const double adaa2AliasDb = measureNonHarmonicRatioDb(sigAdaa2);
+    const double polyAliasDb = measureNonHarmonicRatioDb(sigPoly);
+    std::printf("Waveshapers: tanh(5x) @ 7.0 kHz alias-to-fund dB: naive=%.1f, ADAA1=%.1f, ADAA2=%.1f, PolyADAA=%.1f\n",
+                naiveAliasDb, adaa1AliasDb, adaa2AliasDb, polyAliasDb);
+    CHECK(adaa1AliasDb < naiveAliasDb - 6.0);
+    CHECK(polyAliasDb < adaa1AliasDb - 4.0);
+    CHECK(polyAliasDb <= adaa2AliasDb + 0.5);
+
+    // 3. Constant DC (x_n == x_{n-1}) singularity-free check, Double2 parity, Reset(), NaN safety.
+    polyAdaa.Reset();
+    CHECK(polyAdaa.IsSilent());
+    for (int i = 0; i < 32; ++i)
+    {
+        const double dc = polyAdaa.Process(0.5, [](double u) noexcept { return math::Tanh(4.0 * u); });
+        const math::Double2 dc2 = polyAdaa.ProcessPair(math::Double2::Of(0.5, -0.5),
+            [](math::Double2 u) noexcept { return math::Tanh(math::Double2::Splat(4.0) * u); });
+        CHECK(std::isfinite(dc) && std::fabs(dc2[0] - dc) < 1.0e-12 && std::fabs(dc2[1] + dc) < 1.0e-12);
+    }
+    const double afterNan = polyAdaa.Process(std::numeric_limits<double>::quiet_NaN(),
+        [](double u) noexcept { return math::Tanh(u); });
+    CHECK(std::isfinite(afterNan) && afterNan == 0.0);
+    CHECK(polyAdaa.IsSilent());
+}
+
 int main()
 {
     TableIntegralsMatchClosedFormTanh();
@@ -518,5 +630,6 @@ int main()
     Adaa1AlgebraicCancellationFreeAndPairParity();
     SoftClipSuite();
     AdaaShaperAndSoftClipAdversarial();
+    PolyAdaaSuppressesAliasingAndParity();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Waveshapers");
 }

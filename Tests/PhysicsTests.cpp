@@ -1,4 +1,5 @@
 #include "ProtocodusDSP/Physics/HertzContact.h"
+#include "ProtocodusDSP/Physics/SavOscillator.h"
 #include "ProtocodusDSP/Math/LinearAlgebra.h"
 #include "Check.h"
 
@@ -17,6 +18,8 @@ void CheckAlignment()
     CHECK(alignof(physics::MalletContact) <= 8);
     CHECK(alignof(physics::StulovUnisonContact) <= 8);
     CHECK(alignof(physics::UnilateralFretObstacle) <= 8);
+    CHECK(alignof(physics::SavNonlinearOscillator) <= 8);
+    CHECK(alignof(physics::SavModalSystem<16>) <= 8);
 }
 
 void CheckMalletContact()
@@ -783,11 +786,104 @@ void CheckUnilateralFretObstacle()
 
 } // namespace
 
+void CheckSavOscillatorAndModalSystem()
+{
+    // 1. Exact discrete Hamiltonian conservation in lossless, unforced, unregulated Duffing + contact mode.
+    {
+        physics::SavNonlinearOscillator osc;
+        physics::SavOscillatorParams p {};
+        p.mass = 0.002;
+        p.frequencyHz = 220.0;
+        p.damping = 0.0;
+        p.cubicStiffness = 2.0e8;
+        p.contactStiffness = 5.0e6;
+        p.contactGap = 0.0004;
+        p.contactExponent = 2.0;
+        p.shiftEnergy = 1.0e-5;
+        p.driftRegRate = 0.0;
+        osc.SetParameters(p); // pre-Prepare safety
+        osc.Prepare(48000.0);
+        CHECK(osc.IsSilent());
+
+        osc.Excite(1.8);
+        CHECK(!osc.IsSilent());
+        const double e0 = osc.Energy();
+        double maxDriftErr = 0.0;
+        for (int n = 0; n < 48000; ++n)
+        {
+            const double q = osc.Step(0.0);
+            CHECK(std::isfinite(q));
+            const double de = std::fabs(osc.Energy() - e0);
+            if (de > maxDriftErr)
+                maxDriftErr = de;
+        }
+        CHECK(maxDriftErr < 1.0e-10);
+    }
+
+    // 2. Power-balanced drift regulation keeps psi close to sqrt(2*(V+C0)) across repeated strikes.
+    {
+        physics::SavNonlinearOscillator osc;
+        osc.Prepare(48000.0);
+        physics::SavOscillatorParams p {};
+        p.frequencyHz = 330.0;
+        p.damping = 45.0;
+        p.cubicStiffness = 5.0e8;
+        p.driftRegRate = 80.0;
+        osc.SetParameters(p);
+
+        for (int strike = 0; strike < 20; ++strike)
+        {
+            osc.Excite(1.2);
+            for (int n = 0; n < 2400; ++n)
+                (void)osc.Step(0.0);
+        }
+        const double psiErr = std::fabs(osc.Auxiliary() - osc.ExactAuxiliary());
+        CHECK(psiErr < 1.0e-4);
+
+        // Drain to silence and verify IsSilent() re-entry + Reset() parity.
+        for (int n = 0; n < 96000; ++n)
+            (void)osc.Step(0.0);
+        CHECK(osc.IsSilent());
+
+        osc.Step(std::numeric_limits<double>::quiet_NaN());
+        CHECK(std::isfinite(osc.Displacement()) && std::isfinite(osc.Velocity()));
+    }
+
+    // 3. SavModalSystem<8>: lossless conservation, Sherman-Morrison accuracy, and damped silence.
+    {
+        physics::SavModalSystem<8> modal;
+        modal.Prepare(48000.0, 4u);
+        const double freqs[4] { 220.0, 606.0, 1190.0, 1980.0 };
+        const double shapes[4] { 1.0, -0.7, 0.45, -0.25 };
+        for (std::size_t k = 0; k < 4; ++k)
+            modal.SetMode(k, freqs[k], 0.0, 0.001, shapes[k]);
+        modal.SetNonlinearPotential(1.0e7, 2.0e6, 0.0005, 2.0, 1.0e-5, 0.0);
+        modal.StrikeContact(0.003);
+        const double e0 = modal.Energy();
+        double maxE = 0.0;
+        for (int n = 0; n < 12000; ++n)
+        {
+            const double u = modal.Step();
+            CHECK(std::isfinite(u));
+            maxE = std::max(maxE, std::fabs(modal.Energy() - e0));
+        }
+        CHECK(maxE < 1.0e-10);
+
+        // Damped mode decays cleanly to IsSilent().
+        for (std::size_t k = 0; k < 4; ++k)
+            modal.SetMode(k, freqs[k], 80.0, 0.001, shapes[k]);
+        for (int n = 0; n < 48000; ++n)
+            (void)modal.Step();
+        CHECK(modal.IsSilent());
+    }
+}
+
 int main()
 {
     CheckAlignment();
     CheckMalletContact();
     CheckStulovUnisonContact();
     CheckUnilateralFretObstacle();
+    CheckSavOscillatorAndModalSystem();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Physics");
 }

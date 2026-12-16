@@ -9,6 +9,7 @@
 #include "ProtocodusDSP/Control/ControlCurve.h"
 #include "ProtocodusDSP/Control/CrossfadeCurves.h"
 #include "ProtocodusDSP/Control/Drift.h"
+#include "ProtocodusDSP/Control/DyadicWarp.h"
 #include "ProtocodusDSP/Control/Smoother.h"
 #include "ProtocodusDSP/Control/StereoRouter.h"
 #include "ProtocodusDSP/Control/Temperament.h"
@@ -42,6 +43,7 @@ void CheckAlignment()
     static_assert(alignof(control::TemperamentSpec) <= 8, "TemperamentSpec alignment > 8");
     static_assert(alignof(control::CrossfadeGains) <= 8, "CrossfadeGains alignment > 8");
     static_assert(alignof(control::Arpeggiator) <= 8, "Arpeggiator alignment > 8");
+    static_assert(alignof(control::DyadicWarp<64>) <= 8, "DyadicWarp alignment > 8");
 }
 
 void CheckLinearRamp()
@@ -1721,6 +1723,74 @@ void CheckAperiodicLfo()
     }
 }
 
+void CheckDyadicWarp()
+{
+    using Warp = control::DyadicWarp<64>;
+    const Warp id = Warp::Identity();
+    const Warp x0 = Warp::GeneratorX0();
+    const Warp x1 = Warp::GeneratorX1();
+
+    CHECK(id.Evaluate(0.0) == 0.0 && id.Evaluate(1.0) == 1.0 && id.Evaluate(0.375) == 0.375);
+    CHECK(x0.Evaluate(0.0) == 0.0 && x0.Evaluate(0.5) == 0.25 && x0.Evaluate(0.75) == 0.5 && x0.Evaluate(1.0) == 1.0);
+    CHECK(x1.Evaluate(0.5) == 0.5 && x1.Evaluate(0.75) == 0.625 && x1.Evaluate(0.875) == 0.75);
+
+    // Exact inverse round-trip and composition with inverse == Identity.
+    Warp x0Inv, x1Inv, prod, roundTrip;
+    CHECK(Warp::Invert(x0, x0Inv));
+    CHECK(Warp::Invert(x1, x1Inv));
+    CHECK(Warp::Compose(x0, x0Inv, roundTrip) && roundTrip.KnotCount() == 2);
+    CHECK(Warp::Compose(x1Inv, x1, roundTrip) && roundTrip.KnotCount() == 2);
+
+    // Non-commutativity: x0(x1) != x1(x0).
+    Warp x01, x10;
+    CHECK(Warp::Compose(x0, x1, x01));
+    CHECK(Warp::Compose(x1, x0, x10));
+    CHECK(std::abs(x01.Evaluate(0.625) - x10.Evaluate(0.625)) > 0.01);
+
+    // Defining Thompson F group relation: x0^{-1} x1 x0 == x2 (acts as identity on [0, 3/4]).
+    const std::int8_t relTokens[3] { 1, 2, -1 }; // applied first-to-last: x0 then x1 then x0^{-1}
+    Warp x2ViaConjugation;
+    CHECK(Warp::FromWord(relTokens, 3, x2ViaConjugation));
+    for (double p : { 0.0, 0.25, 0.5, 0.75 })
+        CHECK(std::abs(x2ViaConjugation.Evaluate(p) - p) < 1.0e-13);
+
+    // Verify slopes are exact powers of 2 and Evaluate/Inverse are exact inverses across grid.
+    const std::int8_t word[5] { 1, 2, 1, -2, 1 };
+    Warp complexWarp, complexInv;
+    CHECK(Warp::FromWord(word, 5, complexWarp));
+    CHECK(Warp::Invert(complexWarp, complexInv));
+    for (int i = 0; i <= 256; ++i)
+    {
+        const double p = static_cast<double>(i) / 256.0;
+        const double y = complexWarp.Evaluate(p);
+        CHECK(y >= 0.0 && y <= 1.0);
+        CHECK(std::abs(complexWarp.Inverse(y) - p) < 1.0e-12);
+        CHECK(std::abs(complexInv.Evaluate(y) - p) < 1.0e-12);
+        const double slope = complexWarp.SlopeAt(p);
+        const double log2Slope = std::log2(slope);
+        CHECK(std::abs(log2Slope - std::round(log2Slope)) < 1.0e-12);
+    }
+
+    // Power(x0, 3) * Power(x0, -3) == Identity.
+    Warp pPos, pNeg, pId;
+    CHECK(Warp::Power(x0, 3, pPos));
+    CHECK(Warp::Power(x0, -3, pNeg));
+    CHECK(Warp::Compose(pPos, pNeg, pId));
+    CHECK(pId.KnotCount() == 2);
+
+    // Knot-overflow guard preserves `out` unchanged; NaN/Inf/out-of-range inputs are safe.
+    control::DyadicWarp<5> tiny = control::DyadicWarp<5>::GeneratorX0();
+    control::DyadicWarp<5> tinyCheck = tiny;
+    CHECK(!control::DyadicWarp<5>::Power(tiny, 3, tinyCheck));
+    CHECK(tinyCheck.KnotCount() == tiny.KnotCount());
+
+    CHECK(complexWarp.Evaluate(std::numeric_limits<double>::quiet_NaN()) == 0.0);
+    CHECK(complexWarp.Evaluate(-std::numeric_limits<double>::infinity()) == 0.0);
+    CHECK(complexWarp.Evaluate(2.5) == 1.0);
+    CHECK(complexWarp.Inverse(std::numeric_limits<double>::quiet_NaN()) == 0.0);
+    CHECK(complexWarp.SlopeAt(std::numeric_limits<double>::quiet_NaN()) == 1.0);
+}
+
 } // namespace
 
 int main()
@@ -1743,5 +1813,6 @@ int main()
     CheckPassAHardeningRegressions();
     CheckAperiodicPattern();
     CheckAperiodicLfo();
+    CheckDyadicWarp();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Control");
 }

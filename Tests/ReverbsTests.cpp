@@ -14,15 +14,22 @@
 #include "ProtocodusDSP/Reverbs/EarlyReflectionScatter.h"
 #include "ProtocodusDSP/Reverbs/HouseholderRoom.h"
 #include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
+#include "ProtocodusDSP/Reverbs/ParaunitaryScatter.h"
+#include "ProtocodusDSP/Reverbs/RamanujanMesh.h"
 #include "ProtocodusDSP/Reverbs/Room.h"
+#include "ProtocodusDSP/Reverbs/ShimmerFdn.h"
 #include "ProtocodusDSP/Reverbs/SpringReverb.h"
 #include "ProtocodusDSP/Reverbs/StudioRoom.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <cstddef>
 #include <cstdio>
+#include <limits>
+#include <memory>
+#include <vector>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -2773,6 +2780,393 @@ void ReverbsPassCW8ResetAndHardeningTests()
 
 } // namespace
 
+void ParaunitaryScatterAndShimmerFdnChecks()
+{
+    // 1. ParaunitaryScatter: Parseval energy, unit-circle paraunitarity U^H U = I,
+    //    O(1) Reset() equivalence, IsSilent() re-entry, and NaN/Inf/hot recovery.
+    {
+        reverbs::ParaunitaryScatter<8, 4> scatter;
+        std::array<int, 3 * 8> delays {};
+        reverbs::ParaunitaryScatter<8, 4>::ColorlessDelays(48000.0, 4u, delays.data());
+        const std::size_t req = reverbs::ParaunitaryScatter<8, 4>::RequiredSamples(delays.data(), 4u);
+        CHECK(req > 0);
+        std::vector<float> storage(req, 123.0f); // deliberately dirty
+        CHECK(scatter.PrepareColorless(storage.data(), storage.size(), 48000.0, 4u));
+        CHECK(scatter.IsSilent());
+
+        // Impulse response across all 8 inputs -> check Parseval energy = 1 per input
+        // and FFT orthogonality U^H(w) U(w) = I across frequencies.
+        constexpr std::size_t kFftLen = 512;
+        std::vector<std::array<std::array<float, 8>, kFftLen>> ir(8);
+        for (std::size_t ch = 0; ch < 8; ++ch)
+        {
+            scatter.Reset();
+            double energy = 0.0;
+            for (std::size_t n = 0; n < kFftLen; ++n)
+            {
+                float in[8] {};
+                if (n == 0)
+                    in[ch] = 1.0f;
+                float out[8] {};
+                scatter.Process(in, out);
+                for (std::size_t k = 0; k < 8; ++k)
+                {
+                    ir[ch][n][k] = out[k];
+                    energy += static_cast<double>(out[k]) * static_cast<double>(out[k]);
+                }
+            }
+            CHECK(std::fabs(energy - 1.0) < 1.0e-5);
+        }
+
+        // Verify U^H(w) * U(w) == I at several frequencies.
+        for (int bin : { 0, 17, 64, 143, 256 })
+        {
+            const double w = 2.0 * 3.14159265358979323846 * static_cast<double>(bin) / static_cast<double>(kFftLen);
+            std::array<std::array<std::complex<double>, 8>, 8> U {};
+            for (std::size_t col = 0; col < 8; ++col)
+            {
+                for (std::size_t n = 0; n < kFftLen; ++n)
+                {
+                    const std::complex<double> e(std::cos(w * static_cast<double>(n)), -std::sin(w * static_cast<double>(n)));
+                    for (std::size_t row = 0; row < 8; ++row)
+                        U[row][col] += static_cast<double>(ir[col][n][row]) * e;
+                }
+            }
+            for (std::size_t i = 0; i < 8; ++i)
+            {
+                for (std::size_t j = 0; j < 8; ++j)
+                {
+                    std::complex<double> dot(0.0, 0.0);
+                    for (std::size_t r = 0; r < 8; ++r)
+                        dot += std::conj(U[r][i]) * U[r][j];
+                    const double target = (i == j) ? 1.0 : 0.0;
+                    CHECK(std::abs(dot - target) < 2.0e-4);
+                }
+            }
+        }
+
+        // O(1) Reset bit-exact parity against freshly cleared instance & IsSilent re-entry.
+        reverbs::ParaunitaryScatter<8, 4> fresh;
+        std::vector<float> freshStorage(req, 0.0f);
+        CHECK(fresh.PrepareColorless(freshStorage.data(), freshStorage.size(), 48000.0, 4u));
+        scatter.Reset();
+        for (int n = 0; n < scatter.Span() + 32; ++n)
+        {
+            float in[8] {};
+            if (n == 0)
+                in[0] = 0.7f;
+            float a[8] {}, b[8] {};
+            scatter.Process(in, a);
+            fresh.Process(in, b);
+            for (int c = 0; c < 8; ++c)
+                CHECK(a[c] == b[c]);
+        }
+        CHECK(scatter.IsSilent());
+
+        // NaN / Inf / hot spike recovery.
+        float nanIn[8] { std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), 1.0e20f, 0, 0, 0, 0, 0 };
+        float nanOut[8] {};
+        scatter.Process(nanIn, nanOut);
+        for (int c = 0; c < 8; ++c)
+            CHECK(std::isfinite(nanOut[c]));
+    }
+
+    // 2. ShimmerFdn: all 3 modes, upward spectral shift in PitchShift (+12 st),
+    //    bounded decay across long noise/impulses, Reset() parity, and NaN safety.
+    {
+        auto fdn = std::make_unique<reverbs::ShimmerFdn<8>>();
+        reverbs::ShimmerFdnConfig cfg {};
+        cfg.rt60Seconds = 1.2;
+        cfg.shimmerMix = 0.65;
+        cfg.pitchSemitones = 12.0;
+        cfg.mode = reverbs::ShimmerMode::PitchShift;
+        fdn->SetConfig(cfg); // pre-Prepare SetConfig safety
+        fdn->Prepare(48000.0);
+        CHECK(fdn->IsSilent());
+
+        // Feed a 300 Hz sine burst and compare late-tail centroid vs input frequency.
+        constexpr int kFrames = 24000;
+        std::vector<float> outL(kFrames, 0.0f), outR(kFrames, 0.0f);
+        for (int n = 0; n < kFrames; ++n)
+        {
+            const float x = (n < 2400) ? 0.5f * std::sin(2.0f * 3.14159265f * 300.0f * static_cast<float>(n) / 48000.0f) : 0.0f;
+            fdn->Process(x, x, outL[static_cast<std::size_t>(n)], outR[static_cast<std::size_t>(n)]);
+            CHECK(std::isfinite(outL[static_cast<std::size_t>(n)]) && std::isfinite(outR[static_cast<std::size_t>(n)]));
+            CHECK(std::fabs(outL[static_cast<std::size_t>(n)]) < 4.0f);
+        }
+
+        // Measure zero-crossing rate of tail [12000..24000): should exceed 300 Hz due to +12 st shimmer.
+        int zc = 0;
+        for (int n = 12001; n < kFrames; ++n)
+        {
+            if ((outL[static_cast<std::size_t>(n - 1)] <= 0.0f && outL[static_cast<std::size_t>(n)] > 0.0f))
+                ++zc;
+        }
+        const double estHz = static_cast<double>(zc) * 48000.0 / 12000.0;
+        CHECK(estHz > 420.0);
+
+        // Verify PitchShift & HarmonicFold & Hybrid stay strictly energy-bounded over multi-second tonal input at high RT60.
+        for (auto m : { reverbs::ShimmerMode::PitchShift, reverbs::ShimmerMode::HarmonicFold, reverbs::ShimmerMode::Hybrid })
+        {
+            cfg.mode = m;
+            cfg.rt60Seconds = 6.0;
+            cfg.shimmerMix = 0.7;
+            cfg.harmonicDrive = 4.0;
+            fdn->SetConfig(cfg);
+            fdn->Reset();
+            double earlyRms = 0.0, midRms = 0.0, lateRms = 0.0;
+            for (int n = 0; n < 48000 * 6; ++n)
+            {
+                const float x = (n < 48000) ? 0.25f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(n) / 48000.0f) : 0.0f;
+                float l = 0.0f, r = 0.0f;
+                fdn->Process(x, x * 0.9f, l, r);
+                CHECK(std::isfinite(l) && std::isfinite(r));
+                const double e = static_cast<double>(l) * l + static_cast<double>(r) * r;
+                if (n >= 24000 && n < 48000) earlyRms += e;
+                if (n >= 96000 && n < 144000) midRms += e;
+                if (n >= 240000) lateRms += e;
+            }
+            CHECK(midRms <= earlyRms * 1.15 + 1.0e-9);
+            CHECK(lateRms < earlyRms * 0.25 + 1.0e-9);
+        }
+
+        // Verify short RT60 decay cleanly.
+        for (auto m : { reverbs::ShimmerMode::HarmonicFold, reverbs::ShimmerMode::Hybrid })
+        {
+            cfg.mode = m;
+            cfg.rt60Seconds = 0.25;
+            cfg.harmonicDrive = 4.0;
+            fdn->SetConfig(cfg);
+            fdn->Reset();
+            float peakLate = 0.0f;
+            for (int n = 0; n < 48000; ++n)
+            {
+                const float x = (n < 128) ? 0.5f : 0.0f;
+                float l = 0.0f, r = 0.0f;
+                fdn->Process(x, -x, l, r);
+                CHECK(std::isfinite(l) && std::isfinite(r));
+                if (n > 36000)
+                    peakLate = std::max(peakLate, std::max(std::fabs(l), std::fabs(r)));
+            }
+            CHECK(peakLate < 0.05f);
+        }
+
+        // NaN / Inf / hot spike recovery.
+        float l = 0.0f, r = 0.0f;
+        fdn->Process(std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), l, r);
+        CHECK(std::isfinite(l) && std::isfinite(r));
+        fdn->Process(1.0e20f, -1.0e20f, l, r);
+        CHECK(std::isfinite(l) && std::isfinite(r));
+        fdn->Reset();
+        CHECK(fdn->IsSilent());
+    }
+
+    std::printf("Reverbs: ParaunitaryScatter & ShimmerFdn verified\n");
+}
+
+template <int Vertices>
+void VerifyRamanujanGraphSpectrum()
+{
+    using Graph = reverbs::RamanujanGraph4<Vertices>;
+    double adj[Vertices][Vertices] {};
+    int deg[Vertices] {};
+    for (int u = 0; u < Vertices; ++u)
+    {
+        for (int k = 0; k < 4; ++k)
+        {
+            const int p = u * 4 + k;
+            const int opp = Graph::kOppositePort[static_cast<std::size_t>(p)];
+            CHECK(opp >= 0 && opp < Graph::kHalfEdges && opp != p);
+            CHECK(Graph::kOppositePort[static_cast<std::size_t>(opp)] == p);
+            CHECK(Graph::kEdgeIndex[static_cast<std::size_t>(opp)] == Graph::kEdgeIndex[static_cast<std::size_t>(p)]);
+            const int v = opp / 4;
+            CHECK(v != u); // no self-loops
+            CHECK(adj[u][v] == 0.0); // simple graph (no multi-edges)
+            adj[u][v] = 1.0;
+            deg[u] += 1;
+        }
+        CHECK(deg[u] == 4);
+    }
+    for (int u = 0; u < Vertices; ++u)
+        for (int v = 0; v < Vertices; ++v)
+            CHECK(adj[u][v] == adj[v][u]); // undirected
+
+    // Independent Jacobi eigenvalue check: strictly nonbipartite & |lambda_nontrivial| < 2*sqrt(3).
+    for (int sweep = 0; sweep < 2000; ++sweep)
+    {
+        double maxOff = 0.0;
+        int ip = 0, iq = 0;
+        for (int i = 0; i < Vertices; ++i)
+        {
+            for (int j = i + 1; j < Vertices; ++j)
+            {
+                const double v = std::abs(adj[i][j]);
+                if (v > maxOff)
+                {
+                    maxOff = v;
+                    ip = i;
+                    iq = j;
+                }
+            }
+        }
+        if (maxOff < 1.0e-13)
+            break;
+        const double app = adj[ip][ip], aqq = adj[iq][iq], apq = adj[ip][iq];
+        const double tau = (aqq - app) / (2.0 * apq);
+        const double root = std::sqrt(1.0 + tau * tau);
+        const double t = (tau >= 0.0) ? (1.0 / (tau + root)) : (-1.0 / (-tau + root));
+        const double c = 1.0 / std::sqrt(1.0 + t * t);
+        const double s = t * c;
+        adj[ip][ip] = app - t * apq;
+        adj[iq][iq] = aqq + t * apq;
+        adj[ip][iq] = adj[iq][ip] = 0.0;
+        for (int r = 0; r < Vertices; ++r)
+        {
+            if (r == ip || r == iq)
+                continue;
+            const double arp = adj[r][ip], arq = adj[r][iq];
+            adj[r][ip] = adj[ip][r] = c * arp - s * arq;
+            adj[r][iq] = adj[iq][r] = s * arp + c * arq;
+        }
+    }
+
+    std::vector<double> evals(Vertices);
+    for (int i = 0; i < Vertices; ++i)
+        evals[static_cast<std::size_t>(i)] = adj[i][i];
+    std::sort(evals.begin(), evals.end(), std::greater<double>());
+
+    // Connected: single eigenvalue == 4.0, second < 4.0; nonbipartite: min > -4.0;
+    // Ramanujan: max_{i > 0} |lambda_i| < 2 * sqrt(3).
+    CHECK(std::abs(evals[0] - 4.0) < 1.0e-11);
+    CHECK(evals[1] < 4.0 - 1.0e-6);
+    CHECK(evals.back() > -4.0 + 1.0e-3);
+    const double ramanujanBound = 2.0 * std::sqrt(3.0);
+    for (int i = 1; i < Vertices; ++i)
+        CHECK(std::abs(evals[static_cast<std::size_t>(i)]) < ramanujanBound);
+}
+
+void CheckRamanujanMesh()
+{
+    VerifyRamanujanGraphSpectrum<8>();
+    VerifyRamanujanGraphSpectrum<12>();
+    VerifyRamanujanGraphSpectrum<16>();
+
+    // ScatterGrover4 orthogonality check.
+    {
+        const math::Float4 x = math::Float4::Of(1.25f, -0.5f, 0.75f, -2.0f);
+        const math::Float4 y = reverbs::ScatterGrover4(x);
+        const float eIn = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3];
+        const float eOut = y[0] * y[0] + y[1] * y[1] + y[2] * y[2] + y[3] * y[3];
+        CHECK(std::abs(eOut - eIn) < 1.0e-5f);
+        const math::Float4 z = reverbs::ScatterGrover4(y);
+        for (int i = 0; i < 4; ++i)
+            CHECK(std::abs(z[i] - x[i]) < 1.0e-6f);
+    }
+
+    // Lossless energy sustain check across 4096 samples.
+    {
+        reverbs::RamanujanMesh<12> mesh;
+        mesh.SetLossless(true);
+        mesh.SetSize(0.5);
+        mesh.Prepare(48000.0);
+        std::vector<float> mem(mesh.TotalSamples(), 0.0f);
+        double energyEarly = 0.0, energyLate = 0.0;
+        for (int i = 0; i < 6000; ++i)
+        {
+            const float inL = (i == 0) ? 1.0f : 0.0f;
+            float ol = 0.0f, orr = 0.0f;
+            mesh.Process(inL, 0.0f, ol, orr, mem.data());
+            if (i >= 1000 && i < 2000)
+                energyEarly += static_cast<double>(ol * ol + orr * orr);
+            if (i >= 5000 && i < 6000)
+                energyLate += static_cast<double>(ol * ol + orr * orr);
+        }
+        CHECK(energyEarly > 1.0e-2 && energyLate > 1.0e-2);
+        const double dbDiff = 10.0 * std::log10(energyLate / energyEarly);
+        CHECK(std::abs(dbDiff) < 1.5);
+    }
+
+    // Multi-rate, pre-Prepare Set*, block sizes (1, 64, 4096), O(1) Reset over NaN memory,
+    // NaN/Inf/1e20f recovery, and post-pulse IsSilent() re-entry.
+    for (double sr : { 8000.0, 48000.0, 192000.0 })
+    {
+        reverbs::RamanujanMesh<16> a;
+        reverbs::RamanujanMesh<16> b;
+        a.SetDecaySeconds(0.15);
+        a.SetDampingHz(4500.0);
+        a.SetSize(0.5);
+        a.Prepare(sr);
+
+        b.SetDecaySeconds(0.15);
+        b.SetDampingHz(4500.0);
+        b.SetSize(0.5);
+        b.Prepare(sr);
+
+        CHECK(a.TotalSamples() == reverbs::RamanujanMesh<16>::RequiredSamples(sr, 0.5));
+        CHECK(a.IsSilent());
+
+        std::vector<float> memA(a.TotalSamples(), std::numeric_limits<float>::quiet_NaN());
+        std::vector<float> memB(b.TotalSamples(), 0.0f);
+
+        // Dirty NaN memory must stay bit-identical to zeroed fresh memory after Reset().
+        a.Reset();
+        for (int i = 0; i < 512; ++i)
+        {
+            const float inL = (i < 16) ? std::sin(0.1f * static_cast<float>(i)) : 0.0f;
+            const float inR = (i < 16) ? std::cos(0.13f * static_cast<float>(i)) : 0.0f;
+            float al = 0.0f, ar = 0.0f, bl = 0.0f, br = 0.0f;
+            a.Process(inL, inR, al, ar, memA.data());
+            b.Process(inL, inR, bl, br, memB.data());
+            CHECK(math::BitsOf(al) == math::BitsOf(bl));
+            CHECK(math::BitsOf(ar) == math::BitsOf(br));
+        }
+
+        // Inject NaN, Inf, +1e20f and verify full recovery & eventual silence re-entry.
+        float ol = 0.0f, orr = 0.0f;
+        a.Process(std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), ol, orr, memA.data());
+        CHECK(std::isfinite(ol) && std::isfinite(orr));
+        a.Process(1.0e20f, -1.0e20f, ol, orr, memA.data());
+        CHECK(std::isfinite(ol) && std::isfinite(orr));
+
+        const int drainFrames = static_cast<int>(sr * 2.5);
+        for (int i = 0; i < drainFrames; ++i)
+        {
+            a.Process(0.0f, 0.0f, ol, orr, memA.data());
+            CHECK(std::isfinite(ol) && std::isfinite(orr));
+        }
+        CHECK(a.IsSilent());
+    }
+
+    // Block size parity (1, 64, 4096).
+    {
+        reverbs::RamanujanMesh<8> m1, m64, m4096;
+        m1.SetDecaySeconds(1.0); m1.Prepare(48000.0);
+        m64.SetDecaySeconds(1.0); m64.Prepare(48000.0);
+        m4096.SetDecaySeconds(1.0); m4096.Prepare(48000.0);
+        std::vector<float> mem1(m1.TotalSamples(), 0.0f);
+        std::vector<float> mem64(m64.TotalSamples(), 0.0f);
+        std::vector<float> mem4096(m4096.TotalSamples(), 0.0f);
+        std::vector<float> inL(4096, 0.0f), inR(4096, 0.0f);
+        for (int i = 0; i < 64; ++i)
+        {
+            inL[static_cast<std::size_t>(i)] = 0.25f * std::sin(0.17f * static_cast<float>(i));
+            inR[static_cast<std::size_t>(i)] = -0.2f * std::cos(0.11f * static_cast<float>(i));
+        }
+        std::vector<float> oL1(4096), oR1(4096), oL64(4096), oR64(4096), oL4096(4096), oR4096(4096);
+        for (int i = 0; i < 4096; ++i)
+            m1.Process(inL[static_cast<std::size_t>(i)], inR[static_cast<std::size_t>(i)], oL1[static_cast<std::size_t>(i)], oR1[static_cast<std::size_t>(i)], mem1.data());
+        for (int off = 0; off < 4096; off += 64)
+            m64.ProcessBlock(inL.data() + off, inR.data() + off, oL64.data() + off, oR64.data() + off, 64u, mem64.data());
+        m4096.ProcessBlock(inL.data(), inR.data(), oL4096.data(), oR4096.data(), 4096u, mem4096.data());
+        for (int i = 0; i < 4096; ++i)
+        {
+            const std::size_t idx = static_cast<std::size_t>(i);
+            CHECK(math::BitsOf(oL1[idx]) == math::BitsOf(oL64[idx]) && math::BitsOf(oL1[idx]) == math::BitsOf(oL4096[idx]));
+            CHECK(math::BitsOf(oR1[idx]) == math::BitsOf(oR64[idx]) && math::BitsOf(oR1[idx]) == math::BitsOf(oR4096[idx]));
+        }
+    }
+}
+
 int main()
 {
     ImagesAreTheReflectedPaths();
@@ -2803,5 +3197,7 @@ int main()
     EarlyReflectionScatterAllpassAndReset();
     ReverbsWave11AdversarialRegressions();
     ReverbsPassCW8ResetAndHardeningTests();
+    ParaunitaryScatterAndShimmerFdnChecks();
+    CheckRamanujanMesh();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Reverbs");
 }

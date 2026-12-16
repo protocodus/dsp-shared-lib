@@ -18,6 +18,7 @@
 #include "ProtocodusDSP/Filters/HannSincDesign.h"
 #include "ProtocodusDSP/Filters/Hilbert.h"
 #include "ProtocodusDSP/Filters/IirDesign.h"
+#include "ProtocodusDSP/Filters/LyapunovFilterGuard.h"
 #include "ProtocodusDSP/Filters/MovingMedian.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Filters/OrificeFlow.h"
@@ -9401,6 +9402,69 @@ int main()
         }
     }
     CheckComplementaryLattice();
+
+    // LyapunovFilterGuard: CQLF stability verification + audio-rate FM stress test
+    {
+        const auto cqlf = filters::VerifyTptSvfCqlf(0.001, 10.0, 0.03, 2.0, 24);
+        CHECK(cqlf.stable);
+        CHECK(cqlf.maxSpectralNormSq <= 1.0 + 1.0e-12);
+
+        filters::LyapunovSvf<double> svf;
+        svf.SetParameters(filters::TptSvfMode::BandPass, 1000.0, 30.0, 0.0); // pre-Prepare
+        svf.Prepare(48000.0);
+        CHECK(svf.IsSilent());
+
+        // Excite and then square-wave modulate cutoff between 30 Hz and 16 kHz at Q=30 with zero input:
+        // CQLF energy must monotonically contract every single step!
+        (void)svf.Process(1.0);
+        double prevE = svf.Energy();
+        CHECK(prevE > 0.0);
+        for (int n = 0; n < 4000; ++n)
+        {
+            const double fc = ((n & 1) == 0) ? 30.0 : 16000.0;
+            const double q = ((n % 3) == 0) ? 30.0 : 2.0;
+            svf.SetParameters(filters::TptSvfMode::BandPass, fc, q, 0.0);
+            const double y = svf.Process(0.0);
+            const double curE = svf.Energy();
+            CHECK(std::isfinite(y) && curE <= prevE + 1.0e-15);
+            prevE = curE;
+        }
+        for (int n = 0; n < 48000; ++n)
+            (void)svf.Process(0.0);
+        CHECK(svf.IsSilent());
+
+        // NaN recovery & Double2 parity.
+        svf.SetParameters(filters::TptSvfMode::LowPass, 2000.0, 1.5, 0.0);
+        CHECK(svf.Process(std::numeric_limits<double>::quiet_NaN()) == 0.0);
+        CHECK(svf.IsSilent());
+
+        filters::LyapunovSvf<math::Double2> svf2;
+        svf2.Prepare(48000.0);
+        svf2.SetParameters(filters::TptSvfMode::LowPass, 2000.0, 1.5, 0.0);
+        svf.Reset();
+        for (int n = 0; n < 64; ++n)
+        {
+            const double x = (n == 0) ? 0.5 : 0.0;
+            const double y1 = svf.Process(x);
+            const math::Double2 y2 = svf2.Process(math::Double2::Of(x, -x));
+            CHECK(std::fabs(y2[0] - y1) < 1.0e-14 && std::fabs(y2[1] + y1) < 1.0e-14);
+        }
+
+        // LyapunovLadder4 audio-rate cutoff + resonance FM boundedness.
+        filters::LyapunovLadder4<double> lad;
+        lad.Prepare(48000.0);
+        for (int n = 0; n < 4000; ++n)
+        {
+            const double fc = ((n & 2) == 0) ? 45.0 : 14000.0;
+            const double res = ((n % 5) == 0) ? 3.95 : 0.4;
+            lad.SetParameters(fc, res, 2.5);
+            const double x = 0.7 * std::sin(0.1 * static_cast<double>(n));
+            const double y = lad.Process(x);
+            CHECK(std::isfinite(y) && std::fabs(y) < 10.0);
+        }
+        CHECK(lad.Process(std::numeric_limits<double>::infinity()) == 0.0);
+        CHECK(lad.IsSilent());
+    }
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");
 }

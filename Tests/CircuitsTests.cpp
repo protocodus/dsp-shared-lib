@@ -10,6 +10,7 @@
 #include "ProtocodusDSP/Circuits/PickupNetwork.h"
 #include "ProtocodusDSP/Circuits/PiezoChargeAmp.h"
 #include "ProtocodusDSP/Circuits/PiezoSaddle.h"
+#include "ProtocodusDSP/Circuits/RosenbrockSolver.h"
 #include "ProtocodusDSP/Circuits/StateSpaceCircuit.h"
 #include "ProtocodusDSP/Circuits/Transformer.h"
 #include "PiezoPreampTestAccess.h"
@@ -1608,6 +1609,72 @@ void PassACircuitsHardeningRegressions()
 
 } // namespace
 
+void RosenbrockAndExponentialSolverChecks()
+{
+    namespace circuits = protocodus::dsp::circuits;
+    // 1. 2nd-order convergence on nonlinear logistic ODE dx/dt = -x - x^2, x(0) = 1.
+    //    Exact solution: x(t) = 1 / (2*exp(t) - 1).
+    auto rhs = [](const double* s, double* f) noexcept {
+        f[0] = -s[0] - s[0] * s[0];
+    };
+    auto jac = [](const double* s, double* j) noexcept {
+        j[0] = -1.0 - 2.0 * s[0];
+    };
+    const double exactT1 = 1.0 / (2.0 * std::exp(1.0) - 1.0);
+
+    auto runRow2 = [&](int steps) -> double {
+        circuits::Rosenbrock23<2> solver;
+        double x[1] { 1.0 };
+        const double h = 1.0 / static_cast<double>(steps);
+        for (int s = 0; s < steps; ++s)
+            CHECK(solver.Step(x, 1, h, rhs, jac));
+        return std::fabs(x[0] - exactT1);
+    };
+    const double err20 = runRow2(20);
+    const double err40 = runRow2(40);
+    CHECK(err20 < 5.0e-4);
+    CHECK(err40 < err20 * 0.30); // ~4x reduction for 2nd order
+
+    // 2. Extreme stiffness L-stability: dx/dt = -1e7 * x, h = 0.01 (lambda*h = -1e5).
+    {
+        circuits::Rosenbrock23<2> solver;
+        double x[1] { 1.0 };
+        auto stiffRhs = [](const double* s, double* f) noexcept { f[0] = -1.0e7 * s[0]; };
+        auto stiffJac = [](const double*, double* j) noexcept { j[0] = -1.0e7; };
+        CHECK(solver.Step(x, 1, 0.01, stiffRhs, stiffJac));
+        CHECK(std::isfinite(x[0]) && std::fabs(x[0]) < 1.0e-3);
+    }
+
+    // 3. ExponentialRosenbrockStep: exact on linear 2x2 stiff system dx/dt = A x.
+    {
+        double x[2] { 1.0, -0.5 };
+        auto linRhs = [](const double* s, double* f) noexcept {
+            f[0] = -500.0 * s[0] + 10.0 * s[1];
+            f[1] = -2.0 * s[1];
+        };
+        auto linJac = [](const double*, double* j) noexcept {
+            j[0] = -500.0; j[1] = 10.0;
+            j[2] = 0.0;    j[3] = -2.0;
+        };
+        CHECK(circuits::ExponentialRosenbrockStep<2>(x, 2, 0.01, linRhs, linJac));
+        const double x1Exact = -0.5 * std::exp(-0.02);
+        CHECK(std::fabs(x[1] - x1Exact) < 1.0e-12);
+        CHECK(std::isfinite(x[0]) && std::fabs(x[0]) < 0.02);
+    }
+
+    // 4. StepAdaptive triggers substepping on sharp nonlinear transients and rejects NaN cleanly.
+    {
+        circuits::Rosenbrock23<2> solver;
+        double x[1] { 2.5 };
+        const int sub = solver.StepAdaptive(x, 1, 0.1, 1.0e-5, 8, rhs, jac);
+        CHECK(sub >= 2 && sub <= 8);
+        double bad[1] { std::numeric_limits<double>::quiet_NaN() };
+        CHECK(!solver.Step(bad, 1, 0.01, rhs, jac));
+    }
+
+    std::printf("Circuits: Rosenbrock23 & ExponentialRosenbrockStep verified\n");
+}
+
 int main()
 {
     LowPassMatchesBilinear();
@@ -1635,5 +1702,6 @@ int main()
     DacQuantizerChecks();
     CompanderG711Checks();
     PassACircuitsHardeningRegressions();
+    RosenbrockAndExponentialSolverChecks();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Circuits");
 }

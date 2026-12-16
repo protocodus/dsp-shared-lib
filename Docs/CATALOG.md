@@ -1,6 +1,6 @@
-# Protocodus DSP Catalog (`v0.99.3`)
+# Protocodus DSP Catalog (`v0.100.0`)
 
-Reference guide for choosing, placing, and integrating the 161 headers across 24 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
+Reference guide for choosing, placing, and integrating the 174 headers across 24 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
 ---
 
@@ -30,6 +30,9 @@ Reference guide for choosing, placing, and integrating the 161 headers across 24
 | Invert a finite nonsingular real or complex matrix at setup (or pivot-floored `bool` overload) | `Math/LinearAlgebra.h` | `math::Inverse(matrix)` for guaranteed nonsingular inputs, or `math::Inverse(matrix, out, minPivot = 1e-18)` returning `false` cleanly on singular/near-singular/non-finite matrices without modifying `out`. |
 | Portable SIMD lanes (`alignof <= 8`), integer masks/select, scalar-broadcast ops, 4x4 transpose, FDN Hadamard, Catmull-Rom, full `Double2` + `Float4` vectorized math | `Math/Simd.h` | `Double2`, `Float2`, `Float2Fast` (no width barrier), `Float4`, `WidenLow`, `WidenHigh`, `ToFloat4(low, high)`, `ToFloat4Clamped`, `Int4`, `UInt4`, `Select`, `ToInt4`/`ToFloat4`, `MulAdd`, `MulSub`, `Min`, `Max`, `Clamp`, `Abs`, `Copysign`, `FlushDenormal`, `FlushTiny`, `AnyMagBitsExceed`, `Sanitize`, `Sqrt`, `Sum`, `Low`, `High`, `Swapped`, `SwapPairs`, `Transpose4x4`, `Hadamard4`, `Hadamard8`, `Hadamard8Unscaled`, `Hadamard16`, `CatmullRom`, `Exp2`, `Exp2Fast`, `Exp`, `Expm1`, `Log2`, `Log2Fast`, `Log`, `Log1p`, `Log10`, `Pow`, `PowFast`, `Tanh`, `TanhFast`, `TanhEstrin`, `Sinh`, `Cosh`, `Sin`, `Cos`, `SinCos`, `SinTurns`, `CosTurns`, `SinCosTurns`, `Tan`, `Atan`, `Atan2`, `DecibelsToGain`, `GainToDecibels`, `GainToDecibelsFast`, `DecibelsToPower`, `PowerToDecibels`, `PowerToDecibelsFast` |
 | Analytic Shockley diode / series resistor-exponential junction solve (`y + ln(y) = v` to `1e-15`), tail-accelerated & Hermite LUT `Double2` pair evaluation | `Math/WrightOmega.h` | `WrightOmega`, `WrightOmegaFast`, `WrightOmegaCache`, `WrightOmegaTable<Steps>` (`Eval`, `EvalPair`) |
+| Stateless, modulo-free invertible butterfly permutation over power-of-two arrays or index spaces ($N = 2^d$, $d \in [1, 30]$) | `Math/ThorpShuffle.h` | `ThorpForwardPass`, `ThorpInversePass`, `ThorpPermuteIndex`, `ThorpInverseIndex`, `ThorpRecommendedPasses`, `ThorpShuffle`, `ThorpUnshuffle` |
+| Exact order-6 complex Hadamard ($T_6$) & maximal 3-MUB unitary scattering for 6 stereo pairs / 12 real channels (zero trig, zero tables) | `Math/UnitaryMixers.h` | `TaoCubic6`, `TaoCubic6Adjoint`, `TaoCubic12`, `TaoCubic12Adjoint`, `Mub6Basis`, `Mub6Transform`, `Mub6Adjoint`, `Mub6Transition` |
+| Setup-time Crouzeix / Lyapunov contractive balancing for non-normal Schur-stable state-space systems ($\|\tilde{A}\|_2 < 1$, $\kappa(S) \le 2$ when $W(A)\subset\mathbb{D}$) | `Math/ContractiveBalance.h` | `ContractiveBalanceReport`, `EstimateNumericalRadius`, `SolveDiscreteLyapunov`, `ComputeContractiveBasis`, `ApplyStateSimilarity` |
 
 ### Filters (`namespace protocodus::dsp::filters`)
 
@@ -82,12 +85,14 @@ Reference guide for choosing, placing, and integrating the 161 headers across 24
 | Difference-form 1st/2nd-order Thiran maximally-flat fractional-delay allpass (`H(1) = 1`) | `Filters/Thiran.h` | `Thiran1<T>`, `Thiran2<T>`, `Thiran1Coefficient`, `Thiran2Coefficients`, `Thiran1DelayAnchor`, `Thiran2DelayAnchor`, `Thiran2PhaseLag` |
 | Zero-delay topology-preserving SVF with core bands (`FromPrewarped` / Nyquist-clamped `FromFrequency`) and multi-mode trapezoidal EQ sections (`float`, `double`, `Double2`, folded `TptSvfFoldedQuad`) safe for audio-rate sweeps | `Filters/TptStateVariable.h` | `TptSvfBands`, `DefaultTptProducts`, `TptSvfOutput`, `TptSvfStep`, `TptBandpassStep`, `TptSvfCoefficients<T>` (`FromPrewarped`, `FromFrequency`), `TptSvfMode`, `TptSvfSection<T>`, `TptSvf<T>`, `TptSvfFoldedSection<T>`, `TptSvfFoldedQuad` |
 | Zero-phase forward-backward offline IIR filtering (Gustafsson 1996 odd-reflected boundary padding + steady-state DC initial conditions, exact zero phase & `|H(w)|^2`, in-place safe, zero heap allocs) | `Filters/ZeroPhaseIir.h` | `FiltFiltPadMode`, `FiltFiltOptions`, `ComputeBiquadSteadyStateZi`, `FiltFilt` |
+| CQLF-certified audio-rate FM state-variable & bounded 4-pole ladder filters (McClellan DAFx26) | `Filters/LyapunovFilterGuard.h` | `VerifyTptSvfCqlf`, `LyapunovSvf<T>`, `LyapunovLadder4<T>` |
 
 ### Control, Effects, Envelopes & Oversampling (`control`, `effects`, `envelopes`, `oversampling`)
 
 | When to choose | Header | Key symbols |
 |---|---|---|
 | Accents, round robins, orders or slow modulation that must never loop yet stay organised and repeatable, with no random generator and no state | `Control/AperiodicPattern.h` | `AperiodicStep`, `AperiodicPattern`, `AperiodicLfo<Outputs>` (`SetBase`, `SetGlide`, `SetWeight`, `SetInvert`, `Raw`, `Evaluate`) |
+| Exact, invertible piecewise-linear dyadic phase/timeline warps on $[0, 1]$ with exact power-of-two octave slopes (Thompson's group $F$) | `Control/DyadicWarp.h` | `DyadicWarp<MaxKnots>` (`Identity`, `GeneratorX0`, `GeneratorX1`, `Compose`, `Invert`, `Power`, `FromWord`, `Evaluate`, `Inverse`, `SlopeAt`) |
 | Zero-allocation fractional-tick tempo-synced arpeggiator (Up/Down/UpDown/Random/Played, 1–4 octaves, hold/sustain/gate, `TicksUntilEvent`) | `Control/Arpeggiator.h` | `ArpMode`, `ArpParams`, `ArpEvent`, `Arpeggiator` |
 | Normalized `0..1` <-> physical unit mapping (`Linear`, `Log`, `Stepped`, `Sigmoid`) | `Control/ControlCurve.h` | `ControlCurve`, `ControlRange`, `Sigmoid`, `InverseSigmoid`, `FromNormalized`, `ToNormalized` |
 | Symmetrical & shaped crossfade laws, skew/tension warp, constant-power/gain normalization, and Fritsch-Carlson PCHIP curve morphing | `Control/CrossfadeCurves.h` | `CrossfadeGains`, `CrossfadeMixMode`, `CrossfadeCurveType`, `ApplySkewWarp`, `ApplyTension`, `InterpolateMorphCurve`, `NormalizeCrossfadeGains`, `EvaluateShapedCrossfade`, `EvaluateCrossfade` |
@@ -134,6 +139,7 @@ Reference guide for choosing, placing, and integrating the 161 headers across 24
 | Jiles-Atherton magnetic core hysteresis (`Rk2`/`Rk4`/`Nr4`/`Nr8` solvers) and 2x sub-stepped coupling transformer magnetising branch | `Circuits/Transformer.h` | `HysteresisSolver`, `HysteresisCoreSpec`, `IronSpec`, `Langevin`, `HysteresisPair`, `IronPair` |
 | Open-circuit piezo transducer + cable + bootstrapped OPA2134 DI preamp with 7-sample BLAMP rail clipping (`GatedPiezoPreamp` quiet gate) | `Circuits/PiezoPreamp.h` | `PiezoPreamp`, `GatedPiezoPreamp` (`latencySamples = 7`) |
 | Prepare a piezo saddle bank from mass, resonance, loss and bridge conductance | `Circuits/PiezoSaddle.h` | `PiezoSaddle::DesignDirect`, `DesignDelayed`, `Filter::Interpolate` |
+| Non-iterative 2-stage L-stable Rosenbrock-Wanner stiff circuit ODE solver (`StepAdaptive`) & augmented Padé-13 exponential integrator | `Circuits/RosenbrockSolver.h` | `Rosenbrock23<MaxDim>`, `ExponentialRosenbrockStep<MaxDim>` |
 | Internal 129-position 12-sample integrated-sinc BLAMP correction table (`circuits::detail`) | `Circuits/PiezoBlampTable.h` | Internal table consumed by `PiezoPreamp` |
 
 ### Semiconductors & Tubes (`protocodus::dsp::semiconductors`, `protocodus::dsp::tubes`)
@@ -187,6 +193,9 @@ Reference guide for choosing, placing, and integrating the 161 headers across 24
 | Three-spring guitar combo tank with dispersive lines and live controls | `Reverbs/SpringReverb.h` | `SpringReverbConfig`, `SpringReverb`. `SpringReverbSized<Capacity>` uses 1 for hosts through 192 kHz and 2 through 384 kHz. `SpringReverb` uses 1. |
 | Cruciform two-volume cathedral/church reverb with coupled 16+16 Hadamard FDN and M/S diffusers | `Reverbs/Church.h` | `ChurchNetwork<MaxStages>`, `Church` (up to 192 kHz), `Church48k` (`<= 48 kHz`) |
 | Golden-ratio / Fibonacci concert hall with 13 geometric reflections + 32-line modulated Hadamard FDN | `Reverbs/ConcertHall.h` | `ConcertHallSizing`, `ConcertHallGeometry`, `ConcertHallDesign`, `ConcertHallNetwork<...>`, `ConcertHall` (up to 192 kHz), `ConcertHall48k` (`<= 48 kHz`) |
+| Lossless paraunitary FIR filter-feedback matrix for colorless FDNs & diffusers | `Reverbs/ParaunitaryScatter.h` | `ParaunitaryScatter<Channels, MaxStages>`, `ColorlessDelays`, `DefaultAngles` |
+| Sparse waveguide scattering mesh on verified nonbipartite 4-regular Ramanujan graphs ($V \in \{8, 12, 16\}$) with `Float4` Grover junctions & O(1) `Reset()` | `Reverbs/RamanujanMesh.h` | `RamanujanGraph4<8\|12\|16>`, `ScatterGrover4`, `RamanujanMesh<Vertices>` |
+| Energy-preserving pitch-shift / harmonic-fold shimmer FDN (DAFx26 Best Paper; heap-allocate) | `Reverbs/ShimmerFdn.h` | `ShimmerFdn<Lines, MaxDelaySamples>`, `ShimmerFdnConfig`, `ShimmerMode` |
 | ISO 9613-1 atmospheric absorption & 3-section `TptSvfSection<float>` high-shelf cascade across 44.1–192 kHz and 0–28 m | `Reverbs/AirAbsorption.h` | `AirAbsorptionDbPerMetre`, `AirAbsorptionSections`, `AirAbsorption`, `AirAbsorption::Filter` |
 | 4-stage pi-ratio allpass diffuser over caller-supplied memory with custom delay/gain budgets and O(1) dirty-memory-safe `Reset()` | `Reverbs/EarlyReflectionScatter.h` | `EarlyReflectionScatter` (`Delays`, `RequiredSamplesForBudget`, `Prepare`, `PrepareForBudget`, `Configure`, `SetGains`, `Process`, `StageGain`, `StageDelaySeconds`, `MeanGroupDelaySamples`) |
 | Analog magnetic tape machine for mastering and for degrading (Thru/Input/Sync/Repro; five machine archetypes, 3.75 to 30 in/s, four formulations; Eco, Studio and Master tiers; TrueStereo, Linked, MidSide; transformers, tilt, glue compressor, mix; wow, flutter, scrape, azimuth, dropouts, tape stop; hiss, hum, VU). Heap-allocate: ~1.47 MB. Latency at 48 kHz Repro: 122 / 124 / 155 samples. Cost at 48 kHz: Eco 371, Studio 929, Master 1546 ns per stereo frame. Specification: `Docs/TAPE_MODEL.md` | `Tape/TapeMachine.h` | `TapeMachine`, `TapeCompressor`, `TapeNoiseAndHum`, `StereoCrosstalk`, `VuMeter`, `DryPath` |
@@ -211,7 +220,9 @@ Reference guide for choosing, placing, and integrating the 161 headers across 24
 | Four-wide `Float4` SoA 128-point real FFT for batched 64-sample partitioned convolution | `Spectral/RealFft4.h` | `RealFft4`, `RealFft4::Spectrum` (`Forward`, `Inverse`, `MultiplyAccumulate`) |
 | Ring-buffered 2x/4x/8x COLA stereo WOLA STFT engine with unity/silent fast paths, O(1) `Reset()`, and sub-frame transient pre-echo guard | `Spectral/StereoWola.h` | `StereoWola<MaxFftSize>`, `StereoWola::HopFrame` |
 | Standard periodic/symmetric analysis & FIR window builders (Harris/Nuttall/FlatTop/Kaiser/Tukey) + `CoherentGain` & `EquivalentNoiseBandwidth` | `Spectral/Windows.h` | `WindowType`, `BuildWindow`, `BuildKaiserWindow`, `BuildTukeyWindow`, `CoherentGain`, `EquivalentNoiseBandwidth`, `ApplyWindow` |
+| Banded 1D Unbalanced Optimal Transport (Sinkhorn-Knopp) spectral envelope morphing with WFR mass birth/death | `Spectral/UnbalancedTransport.h` | `UnbalancedTransport1D<MaxBins>` |
 | Tabulated ADAA1/ADAA2 + cancellation-free `Adaa1Algebraic<T>` waveshaping with `r = 2 - sqrt(3)` allpass droop compensator (`double` + `Double2`) | `Waveshapers/AdaaShaper.h` | `AdaaTable<MaxSize>`, `DroopCompensator<T>`, `Adaa1`, `Adaa1Pair`, `Adaa2`, `Adaa2Pair`, `Adaa1Algebraic<T>` |
+| Lagrange-interpolated PolyADAA (`Quadratic3`/`Cubic4`, `Gauss4`/`6`/`8`) + Clenshaw `ChebyshevPoly` waveshaping | `Waveshapers/PolyAdaa.h` | `ChebyshevPoly<MaxDegree>`, `PolyAdaaShaper`, `PolyAdaaConfig` |
 | Generalized algebraic p-norm soft limiters (`p=2/4/8/asym10`), closed-form Beta-integral `CubicRailAdaa2`, and residual `Double2` ADAA1 + `(1.32, -0.32)` droop compensator | `Waveshapers/SoftClip.h` | `AlgebraicSoftClip`, `AlgebraicSoftClip2`/`4`/`8`, `AlgebraicSoftClipAsym10`, `CubicRailAdaa2`, `ResidualAdaa1Algebraic` |
 | Analytic PolyBLEP/PolyBLAMP, 3-tap `EdgeLevel`, 4-point Lagrange `PolyBlep4`, fixed-ring `SincStepBuffer`, and 64-bit `FixedPointSincStepBuffer` | `Oscillators/Blep.h` | `PolyBlep`, `PolyBlamp`, `EdgeLevel`, `PolyBlep4`, `SincStepBuffer<HalfWidth, Phases>`, `FixedPointSincStepBuffer`, `BandlimitedTrack` |
 | Parameterized polyphonic percussive & friction hand/body gesture synthesizer (quartic pulses, rebound, multi-finger contacts or `equalPulses`/`impact` blend, customizable trigger-law fields, rate-invariant friction noise, Nyquist-faded winding ridges) | `Oscillators/ContactGestures.h` | `ContactGestureProfile` (`impact`, `equalPulses`, `durationBase`/`durationVelScale`, `colourBase`/`colourVelScale`, `levelJitter`/`airJitter`/`armJitter`, `roundContactLength`), `ContactGestureDrive`, `ContactGestures<MaxVoices>` |
@@ -229,6 +240,7 @@ Reference guide for choosing, placing, and integrating the 161 headers across 24
 | Conjugate-pole response and top-octave spectral continuation | `Modal/Radiation.h` | `AccumulateRadiation`, `ContinueRadiation` |
 | Retune the A0 and T1 modes from box geometry and top material | `Modal/StringBody.h` | `BodyGeometry`, `MorphStringBody`, `BodyShapeMorph`, `NearestModeDetune`, `PlayerLoadedQ` |
 | Nonlinear contact mechanics: implicit 2-layer Hertz + Hunt-Crossley mallet, 2-layer Stulov piano-hammer unison solver (rank-1 Sherman-Morrison `Double2`), and unilateral Hunt-Crossley fret-crown obstacle (non-resetting `UpdateParameters`, `LastTouchSeconds`) | `Physics/HertzContact.h` | `MalletContact`, `StulovFeltShape`, `EvaluateTwoLayerStulovFelt`, `StulovUnisonContact`, `UnilateralFretObstacle` (`UpdateParameters`, `LastTouchSeconds`) |
+| Non-iterative power-balanced drift-regulated SAV & $O(M)$ Sherman-Morrison modal solvers for nonlinear strings, contacts & reeds | `Physics/SavOscillator.h` | `SavNonlinearOscillator`, `SavModalSystem<MaxModes>`, `SavOscillatorParams` |
 
 ### Spatial (`protocodus::dsp::spatial`)
 
@@ -237,6 +249,7 @@ Reference guide for choosing, placing, and integrating the 161 headers across 24
 | Spherical head creeping-wave ear path, Brown & Duda head shadow, and Algazi snowman torso reflection & shadow | `Spatial/HeadModel.h` | `Vec3`, `Direction`, `Spread`, `Head`, `MakeHead`, `ComputeEarPath`, `SpreadingFrom`, `HeadShadowAlpha`, `HeadShadowDiffuseAlpha`, `ComputeTorsoReflection`, `TorsoShadowAlpha` |
 | Rigid-sphere near-field ILD, spectral tilt, and arrival-time compensation relative to 1.2 m | `Spatial/NearField.h` | `NearFieldCue`, `NearField`, `NearField::Filter` |
 | Shoebox 6 first-order image sources, Eyring RT60 + Hopkins-Stryker diffuse field, Lindevald-Benade binaural coherence, tilted `Plane`, and `FirstOrderMicPair` coherence | `Spatial/RoomGeometry.h` | `ShoeboxRoom`, `MakeShoeboxRoom`, `MakeScaledShoeboxRoom`, `ClampRoomSource`, `FirstOrderImageSources`, `DiffuseCoherenceHz`, `ComputeDiffuseField`, `Plane`, `FirstOrderMicPair` |
+| Real ACN/SN3D spherical harmonics (orders 0–3) & Magnitude-Least-Squares (MagLS) binaural decoder | `Spatial/SphericalHarmonics.h` | `EvaluateSn3d`, `AmbisonicEncoder<Order>`, `MagLsDecoder<Order, FirTaps>` |
 
 ### Timing (`namespace protocodus::dsp::timing`)
 

@@ -95,7 +95,27 @@ static_assert(alignof(oversampling::PolyphaseResampler<float, 64, 64>) <= 8);
 static_assert(alignof(filters::OtaCascade) <= 8);
 static_assert(alignof(filters::ComplementaryLattice<12>) <= 8);
 static_assert(alignof(filters::ComplementaryLattice<20>) <= 8);
+static_assert(alignof(filters::LyapunovSvf<float>) <= 8);
+static_assert(alignof(filters::LyapunovSvf<double>) <= 8);
+static_assert(alignof(filters::LyapunovSvf<math::Double2>) <= 8);
+static_assert(alignof(filters::LyapunovLadder4<double>) <= 8);
+static_assert(alignof(filters::LyapunovLadder4<math::Double2>) <= 8);
+static_assert(alignof(reverbs::ParaunitaryScatter<8, 4>) <= 8);
+static_assert(alignof(reverbs::ShimmerFdn<8>) <= 8);
+static_assert(alignof(physics::SavNonlinearOscillator) <= 8);
+static_assert(alignof(physics::SavModalSystem<16>) <= 8);
+static_assert(alignof(waveshapers::ChebyshevPoly<15>) <= 8);
+static_assert(alignof(waveshapers::PolyAdaaShaper) <= 8);
+static_assert(alignof(circuits::Rosenbrock23<8>) <= 8);
+static_assert(alignof(spectral::UnbalancedTransport1D<128>) <= 8);
+static_assert(alignof(spatial::AmbisonicEncoder<3>) <= 8);
+static_assert(alignof(spatial::MagLsDecoder<3, 64>) <= 8);
 static_assert(alignof(control::AperiodicLfo<8>) <= 8);
+static_assert(alignof(math::ContractiveBalanceReport) <= 8);
+static_assert(alignof(control::DyadicWarp<64>) <= 8);
+static_assert(alignof(reverbs::RamanujanMesh<8>) <= 8);
+static_assert(alignof(reverbs::RamanujanMesh<12>) <= 8);
+static_assert(alignof(reverbs::RamanujanMesh<16>) <= 8);
 static_assert(sizeof(filters::OtaCascade) <= 504);
 static_assert(alignof(math::WrightOmegaCache) <= 8);
 static_assert(alignof(math::WrightOmegaTable<2048>) <= 8);
@@ -222,6 +242,45 @@ double ProbeMath(double x, double y, float fx, float fy,
         float balanceSum[2] {};
         s += static_cast<double>(math::BalanceSigns(balanceRows, 4, 2, balanceSigns, balanceSum))
            + static_cast<double>(balanceSigns[3]);
+
+        // ThorpShuffle
+        const std::uint32_t thorpIdx = math::ThorpPermuteIndex(3u, 4, math::ThorpRecommendedPasses(4), 0x123456789ull);
+        const std::uint32_t thorpInv = math::ThorpInverseIndex(thorpIdx, 4, math::ThorpRecommendedPasses(4), 0x123456789ull);
+        float thorpSrc[16] {}, thorpDst[16] {}, thorpOut[16] {};
+        thorpSrc[0] = fx;
+        thorpSrc[1] = fy;
+        math::ThorpShuffle(thorpSrc, thorpDst, 4, 8, 99ull);
+        math::ThorpUnshuffle(thorpDst, thorpOut, 4, 8, 99ull);
+        s += static_cast<double>(thorpOut[0] + static_cast<float>(thorpInv));
+
+        // UnitaryMixers
+        math::Double2 mubVec[6] {
+            math::Double2::Of(x, y), math::Double2::Of(y, -x), math::Double2::Of(0.5, 0.25),
+            math::Double2::Of(-0.5, 0.75), math::Double2::Of(0.125, -0.25), math::Double2::Of(0.3, 0.4)
+        };
+        math::TaoCubic6(mubVec);
+        math::TaoCubic6Adjoint(mubVec);
+        math::Mub6Transition(math::Mub6Basis::Fourier, math::Mub6Basis::Quadratic, mubVec);
+        math::Mub6Adjoint(math::Mub6Basis::Fourier, mubVec);
+        math::Complex c6[6] { {x, y}, {y, x}, {0.5, -0.5}, {0.2, 0.3}, {-0.1, 0.4}, {0.6, -0.2} };
+        math::TaoCubic6(c6);
+        math::TaoCubic6Adjoint(c6);
+        double real12[12] { x, y, -x, -y, 0.5, 0.25, -0.5, 0.75, 0.1, 0.2, -0.3, 0.4 };
+        math::TaoCubic12(real12);
+        math::TaoCubic12Adjoint(real12);
+        s += math::Sum(mubVec[0]) + c6[0].re + real12[0];
+
+        // ContractiveBalance
+        const double cbA[4] { 0.75, 1.5, 0.0, 0.75 };
+        const double cbB[2] { 0.0, 1.0 };
+        const double cbC[2] { 1.0, 0.0 };
+        double cbS[4] {}, cbSInv[4] {}, cbAOut[4] {}, cbBOut[2] {}, cbCOut[2] {};
+        math::ContractiveBalanceReport cbRep {};
+        if (math::ComputeContractiveBasis<4>(cbA, 2u, cbS, cbSInv, &cbRep)
+            && math::ApplyStateSimilarity<4>(cbA, cbB, cbC, 2u, 1u, 1u, cbS, cbSInv, cbAOut, cbBOut, cbCOut))
+        {
+            s += cbRep.balancedSpectralNorm + cbRep.conditionNumber + cbRep.numericalRadius + cbAOut[0] + cbBOut[0] + cbCOut[0];
+        }
     }
     return s;
 }
@@ -400,6 +459,24 @@ double ProbeFilters(double sampleRate, double x,
         lattice.Clear(latticeMemory);
         acc += static_cast<double>(la + lb) + static_cast<double>(lattice.Span())
              + (lattice.IsSilent() ? 1.0 : 0.0);
+    }
+    {
+        const auto cqlf = filters::VerifyTptSvfCqlf(0.01, 2.0, 0.05, 1.4, 8);
+        filters::LyapunovSvf<double> lsvf;
+        lsvf.Prepare(sampleRate);
+        lsvf.SetParameters(filters::TptSvfMode::BandPass, 1000.0, 8.0, 0.0);
+        acc += lsvf.Process(x) + lsvf.Energy() + (cqlf.stable ? 1.0 : 0.0);
+
+        filters::LyapunovSvf<math::Double2> lsvf2;
+        lsvf2.Prepare(sampleRate);
+        lsvf2.SetParametersPair(filters::TptSvfMode::LowPass, math::Double2::Of(500.0, 1500.0),
+                                math::Double2::Of(1.0, 4.0));
+        acc += math::Sum(lsvf2.Process(math::Double2::Splat(x))) + lsvf2.Energy();
+
+        filters::LyapunovLadder4<double> llad;
+        llad.Prepare(sampleRate);
+        llad.SetParameters(1200.0, 3.2, 1.5);
+        acc += llad.Process(x) + llad.Energy();
     }
     return acc;
 }
@@ -613,7 +690,49 @@ double ProbeReverbs(double sampleRate, float inL, float inR,
              + static_cast<double>(scatter.MeanGroupDelaySamples())
              + static_cast<double>(reverbs::EarlyReflectionScatter::RequiredSamplesForBudget(sampleRate, 0.002, 1.0));
     }
+    {
+        reverbs::ParaunitaryScatter<8, 3> pScatter;
+        float pStorage[4096] {};
+        if (pScatter.PrepareColorless(pStorage, 4096u, sampleRate, 3u))
+        {
+            float vec[8] { inL, inR, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+            pScatter.Process(vec, vec);
+            pScatter.Reset();
+            acc += static_cast<double>(vec[0] + vec[7]);
+        }
+    }
+    {
+        reverbs::RamanujanMesh<8> mesh;
+        mesh.SetDecaySeconds(1.8);
+        mesh.SetDampingHz(5500.0);
+        mesh.SetSize(0.5);
+        mesh.Prepare(sampleRate);
+        float mem[8192] {};
+        if (mesh.TotalSamples() <= 8192u)
+        {
+            mesh.Clear(mem);
+            float ml = 0.0f, mr = 0.0f;
+            mesh.Process(inL, inR, ml, mr, mem);
+            mesh.Reset();
+            acc += static_cast<double>(ml + mr);
+        }
+    }
     return acc;
+}
+
+double ProbeShimmerFdn(double sampleRate, float inL, float inR,
+                       reverbs::ShimmerFdn<8>* shimmer) noexcept
+{
+    if (shimmer == nullptr)
+        return 0.0;
+    shimmer->Prepare(sampleRate);
+    reverbs::ShimmerFdnConfig cfg {};
+    cfg.mode = reverbs::ShimmerMode::Hybrid;
+    shimmer->SetConfig(cfg);
+    float ol = 0.0f, orr = 0.0f;
+    shimmer->Process(inL, inR, ol, orr);
+    shimmer->Reset();
+    return static_cast<double>(ol + orr);
 }
 
 // Domains 5, 6, 7, 8: Amps, Tubes, Semiconductors, Rigs
@@ -890,7 +1009,45 @@ double ProbeModalPhysicsSpatial(double sampleRate, double x, float fx,
         const modal::ModalRadiationCoefficient coeff = modal::ProjectModalSurface(barShape, 440.0, paths);
         acc += coeff.Read(x, static_cast<double>(fx)) + modal::BarDirectRadiationScale(440.0, 0.055);
     }
+    {
+        physics::SavNonlinearOscillator savOsc;
+        savOsc.Prepare(sampleRate);
+        physics::SavOscillatorParams p {};
+        p.cubicStiffness = 1.0e6;
+        p.contactStiffness = 1.0e5;
+        savOsc.SetParameters(p);
+        savOsc.Excite(0.5);
+        acc += savOsc.Step(x) + savOsc.Energy();
+
+        physics::SavModalSystem<8> savModal;
+        savModal.Prepare(sampleRate, 3u);
+        savModal.SetMode(0u, 220.0, 1.0, 0.001, 1.0);
+        savModal.SetMode(1u, 610.0, 2.0, 0.001, -0.5);
+        savModal.SetMode(2u, 1180.0, 3.0, 0.001, 0.25);
+        savModal.SetNonlinearPotential(1.0e5, 1.0e4, 0.001, 2.0);
+        savModal.StrikeContact(0.01);
+        acc += savModal.Step() + savModal.Energy();
+
+        spatial::AmbisonicEncoder<3> ambiEnc;
+        float sh[16] {};
+        ambiEnc.Encode(fx, x, 0.25, sh);
+        acc += static_cast<double>(sh[0] + sh[15]);
+    }
     return acc;
+}
+
+double ProbeMagLsDecoder(double sampleRate, const float* shIn,
+                         spatial::MagLsDecoder<3, 64>* decoder) noexcept
+{
+    if (decoder == nullptr || shIn == nullptr)
+        return 0.0;
+    decoder->PrepareAnalyticHeadModel(sampleRate, 0.087, 1500.0, true);
+    float ol = 0.0f, orr = 0.0f;
+    decoder->DecodeSample(shIn, ol, orr);
+    math::Complex cl {}, cr {};
+    decoder->EvaluateDecodedResponse(0.5, 0.1, 8u, cl, cr);
+    decoder->Reset();
+    return static_cast<double>(ol + orr) + cl.re + cr.im;
 }
 
 // Domain 13: Spectral
@@ -952,6 +1109,17 @@ double ProbeSpectral(double sampleRate, double x, float fx,
         acc += moments.centroidHz + spectral::HzToBark(440.0) + spectral::HzToMel(440.0);
     }
     return acc;
+}
+
+double ProbeUnbalancedTransport(spectral::UnbalancedTransport1D<64>* uot,
+                                const double* envA, const double* envB, double* out) noexcept
+{
+    if (uot == nullptr || envA == nullptr || envB == nullptr || out == nullptr)
+        return 0.0;
+    uot->Prepare(32, 0.005, 0.05, 16, 4);
+    uot->Interpolate(envA, envB, 0.5, out);
+    uot->Reset();
+    return out[0] + out[15];
 }
 
 // Domains 14, 15, 16, 17: Circuits, Pickups, Speakers, Microphones
@@ -1070,6 +1238,23 @@ double ProbeCircuitsPickupsSpeakersMics(double sampleRate, double x, float fx,
     }
     acc += circuits::MuLawExpand(circuits::MuLawCompress(x))
          + circuits::ALawExpand(circuits::ALawCompress(x));
+    {
+        circuits::Rosenbrock23<4> row;
+        double st[2] { x, -x };
+        auto rhs = [](const double* s, double* f) noexcept {
+            f[0] = -10.0 * s[0] + s[1];
+            f[1] = -2.0 * s[1] - s[0] * s[0] * s[0];
+        };
+        auto jac = [](const double* s, double* j) noexcept {
+            j[0] = -10.0;
+            j[1] = 1.0;
+            j[2] = -3.0 * s[0] * s[0];
+            j[3] = -2.0;
+        };
+        (void)row.StepAdaptive(st, 2, 1.0 / sampleRate, 1.0e-5, 4, rhs, jac);
+        (void)circuits::ExponentialRosenbrockStep<4>(st, 2, 1.0 / sampleRate, rhs, jac);
+        acc += st[0] + st[1];
+    }
     return acc;
 }
 
@@ -1106,6 +1291,15 @@ double ProbeRestOfDomains(double sampleRate, double x, float fx,
     }
     if (adaaAlg != nullptr)
         acc += adaaAlg->Process(x) + waveshapers::AlgebraicSoftClip4(x, 1.0);
+    {
+        waveshapers::ChebyshevPoly<11> poly;
+        poly.Fit([](double u) noexcept { return math::Tanh(3.0 * u); }, 2.0, 11u);
+        waveshapers::PolyAdaaShaper shaper;
+        shaper.Configure({});
+        acc += shaper.Process(x, poly);
+        const math::Double2 yPair = shaper.ProcessPair(math::Double2::Splat(x), poly);
+        acc += math::Sum(yPair);
+    }
     if (outputStage != nullptr)
     {
         outputStage->Prepare(sampleRate);
@@ -1231,6 +1425,14 @@ double ProbeRestOfDomains(double sampleRate, double x, float fx,
     float aperiodicOut[8] {};
     aperiodic.Evaluate(x * sampleRate, aperiodicOut);
     acc += static_cast<double>(aperiodicOut[0] + aperiodicOut[7]) + static_cast<double>(aperiodic.Raw(3, x));
+
+    const auto w0 = control::DyadicWarp<64>::GeneratorX0();
+    const auto w1 = control::DyadicWarp<64>::GeneratorX1();
+    control::DyadicWarp<64> wComp, wInv;
+    if (control::DyadicWarp<64>::Compose(w0, w1, wComp) && control::DyadicWarp<64>::Invert(wComp, wInv))
+    {
+        acc += wComp.Evaluate(0.625) + wInv.Inverse(0.375) + wComp.SlopeAt(0.5);
+    }
     return acc;
 }
 

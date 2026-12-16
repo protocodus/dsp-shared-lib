@@ -16,6 +16,7 @@
 #include "ProtocodusDSP/Spectral/PrefixAverage.h"
 #include "ProtocodusDSP/Spectral/RealFft4.h"
 #include "ProtocodusDSP/Spectral/StereoWola.h"
+#include "ProtocodusDSP/Spectral/UnbalancedTransport.h"
 #include "ProtocodusDSP/Spectral/Windows.h"
 
 #include <algorithm>
@@ -2078,6 +2079,63 @@ int main()
     std::printf("Spectral: NonUniformConvolver (Gardner multi-tier zero-latency) verified\n");
 
     PsychophysicalScalesAndSpectralDescriptorsMatchClosedForms();
+
+    // UnbalancedTransport1D: endpoint identity, peak glide within reach, and
+    // crossfade without ghost peak beyond reach.
+    {
+        constexpr int kBins = 64;
+        spectral::UnbalancedTransport1D<kBins> uot;
+        uot.Prepare(kBins, 0.002, 0.025, 24, 10);
+
+        std::array<double, kBins> envA {}, envB {}, out {};
+        for (int i = 0; i < kBins; ++i)
+        {
+            const double x = static_cast<double>(i) / static_cast<double>(kBins - 1);
+            // Nearby Gaussian peaks (x=0.25 vs x=0.35, distance 0.10 < sqrt(0.025)~0.158).
+            envA[static_cast<std::size_t>(i)] = std::exp(-((x - 0.25) * (x - 0.25)) / (2.0 * 0.025 * 0.025));
+            envB[static_cast<std::size_t>(i)] = std::exp(-((x - 0.35) * (x - 0.35)) / (2.0 * 0.025 * 0.025));
+        }
+
+        // Exact endpoints.
+        uot.Interpolate(envA.data(), envB.data(), 0.0, out.data());
+        for (int i = 0; i < kBins; ++i)
+            CHECK(std::fabs(out[static_cast<std::size_t>(i)] - envA[static_cast<std::size_t>(i)]) < 1.0e-12);
+        uot.Interpolate(envA.data(), envB.data(), 1.0, out.data());
+        for (int i = 0; i < kBins; ++i)
+            CHECK(std::fabs(out[static_cast<std::size_t>(i)] - envB[static_cast<std::size_t>(i)]) < 1.0e-12);
+
+        // Midpoint alpha=0.5: single gliding peak centered around x=0.30.
+        uot.Interpolate(envA.data(), envB.data(), 0.5, out.data());
+        double num = 0.0, den = 0.0;
+        for (int i = 0; i < kBins; ++i)
+        {
+            const double x = static_cast<double>(i) / static_cast<double>(kBins - 1);
+            CHECK(std::isfinite(out[static_cast<std::size_t>(i)]) && out[static_cast<std::size_t>(i)] >= 0.0);
+            num += x * out[static_cast<std::size_t>(i)];
+            den += out[static_cast<std::size_t>(i)];
+        }
+        CHECK(den > 0.0 && std::fabs((num / den) - 0.30) < 0.03);
+        const int midBin = static_cast<int>(0.30 * (kBins - 1));
+        CHECK(out[static_cast<std::size_t>(midBin)] > out[static_cast<std::size_t>(16)] && out[static_cast<std::size_t>(midBin)] > out[static_cast<std::size_t>(22)]);
+
+        // Distant peaks (x=0.15 vs x=0.85, distance 0.70 >> sqrt(0.025)) -> fade in place, zero mid-gap ghost peak.
+        for (int i = 0; i < kBins; ++i)
+        {
+            const double x = static_cast<double>(i) / static_cast<double>(kBins - 1);
+            envA[static_cast<std::size_t>(i)] = std::exp(-((x - 0.15) * (x - 0.15)) / (2.0 * 0.02 * 0.02));
+            envB[static_cast<std::size_t>(i)] = std::exp(-((x - 0.85) * (x - 0.85)) / (2.0 * 0.02 * 0.02));
+        }
+        uot.Interpolate(envA.data(), envB.data(), 0.5, out.data());
+        CHECK(out[static_cast<std::size_t>(kBins / 2)] < 1.0e-4);
+
+        // NaN / negative safety.
+        envA[0] = std::numeric_limits<double>::quiet_NaN();
+        envB[1] = -5.0;
+        uot.Interpolate(envA.data(), envB.data(), 0.5, out.data());
+        for (int i = 0; i < kBins; ++i)
+            CHECK(std::isfinite(out[static_cast<std::size_t>(i)]) && out[static_cast<std::size_t>(i)] >= 0.0);
+        std::printf("Spectral: UnbalancedTransport1D verified\n");
+    }
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Spectral");
 }
