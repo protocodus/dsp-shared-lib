@@ -883,7 +883,7 @@ public:
         const int oversampler = OversamplerLatency(plan);
         if (p.path == SignalPath::Input)
             return oversampler;
-        return oversampler + (plan.lossTaps - 1) / 2 + TransportLatency(fs);
+        return oversampler + (plan.lossTaps - 1) / 2 + TransportLatency(fs) + BehavioralLatencySamples(p, plan);
     }
 
     double VuDecibelsLeft() const noexcept { return vu_.Decibels(0); }
@@ -1005,6 +1005,13 @@ private:
         return p.path == SignalPath::Sync || p.path == SignalPath::Repro;
     }
 
+    static int BehavioralLatencySamples(const Parameters& p, const QualityPlan& plan) noexcept
+    {
+        if (!TapeInPath(p) || plan.engine != EngineMode::Behavioral)
+            return 0;
+        return BehavioralSaturator::HostLatencySamples(plan.factor);
+    }
+
     bool SameTopology(const Parameters& p) const noexcept
     {
         const QualityPlan plan = ResolveQualityPlan(p.engine, p.quality, p.solver, fs_);
@@ -1038,7 +1045,9 @@ private:
         transport_.SetInterpolatorTaps(plan_.transportTaps);
         modulator_.SetInterpolatorTaps(plan_.transportTaps);
 
-        const int tapeDelay = tapeInPath_ ? (plan_.lossTaps - 1) / 2 + transport_.LatencySamples() : 0;
+        const int tapeDelay = tapeInPath_
+            ? ((plan_.lossTaps - 1) / 2 + transport_.LatencySamples() + BehavioralLatencySamples(p, plan_))
+            : 0;
         if (plan_.linearPhase)
             dry_.Configure(OversamplerLatency(plan_) + tapeDelay, 1);
         else
@@ -1175,7 +1184,7 @@ private:
         hysteresisDc_.c.SetDcBlocker(fsOs, 3.0);
         erasure_.Configure(fsOs, bias0, bias1, speed, form.solCorner15IpsHz, form.solSensitivity, 0.85);
         overbias_.Configure(fsOs, p.bias, form.overbiasDrop15IpsDb, p.speed);
-        behavioral_.Configure(fsOs, form, p.bias, p.speed);
+        behavioral_.Configure(fsOs, form, p.bias, p.speed, plan_.factor);
         // The Behavioral engine's HF split recombines to a first-order
         // allpass; the dry path takes the same one, so `mix` does not notch
         // at the split.

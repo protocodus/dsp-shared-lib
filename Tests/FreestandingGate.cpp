@@ -845,6 +845,10 @@ double ProbeTape(double sampleRate, double x,
     if (machine != nullptr)
     {
         machine->Prepare(sampleRate);
+        tape::Parameters p {};
+        p.quality = tape::QualityMode::Eco;
+        p.path = tape::SignalPath::Repro;
+        machine->SetParameters(p);
         double l = x, r = -x;
         machine->ProcessStereo(&l, &r, 1);
         acc += l + r;

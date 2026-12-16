@@ -269,12 +269,13 @@ continuous parameter moves it.
 ```
 Thru          0
 Input         L_os
-Sync, Repro   L_os + L_loss + L_transport
+Sync, Repro   L_os + L_loss + L_transport + L_sat
 
 L_os        IIR: 0 / 6 / 8 at factor 1 / 2 / 4   (low-frequency group delay 0 / 5.50 / 8.25, rounded, as today)
             FIR: 0 / 31 / 37 / 39 at factor 1 / 2 / 4 / 8   (exact integers)
 L_loss      16 / 32 / 64  (section 3.2)
 L_transport Ceil(0.002 * fs) + 4   (today's formula: 93 at 44.1 kHz, 100 at 48, 196 at 96, 388 at 192)
+L_sat       4 / factor on Eco Sync/Repro (2 at 2x, 4 at 1x) from dual PolyAdaaShaper (Cubic4/Gauss4); 0 otherwise
 ```
 
 Zero-latency stages: both transformers, tilt, the compressor (no look-ahead),
@@ -285,10 +286,10 @@ Repro and Sync totals:
 
 | Host rate | Eco | Studio | Master |
 |---|---|---|---|
-| 44.1 kHz | 6 + 16 + 93 = 115 | 8 + 16 + 93 = 117 | 39 + 16 + 93 = 148 |
-| 48 kHz | 6 + 16 + 100 = 122 | 8 + 16 + 100 = 124 | 39 + 16 + 100 = 155 |
-| 96 kHz | 0 + 32 + 196 = 228 | 6 + 32 + 196 = 234 | 37 + 32 + 196 = 265 |
-| 192 kHz | 0 + 64 + 388 = 452 | 0 + 64 + 388 = 452 | 31 + 64 + 388 = 483 |
+| 44.1 kHz | 6 + 16 + 93 + 2 = 117 | 8 + 16 + 93 = 117 | 39 + 16 + 93 = 148 |
+| 48 kHz | 6 + 16 + 100 + 2 = 124 | 8 + 16 + 100 = 124 | 39 + 16 + 100 = 155 |
+| 96 kHz | 0 + 32 + 196 + 4 = 232 | 6 + 32 + 196 = 234 | 37 + 32 + 196 = 265 |
+| 192 kHz | 0 + 64 + 388 + 4 = 456 | 0 + 64 + 388 = 452 | 31 + 64 + 388 = 483 |
 
 At heavy wow settings the wet signal lags the reported figure by a slowly
 slewed centre offset (section 5.12). That is deliberate: the reported latency
@@ -309,7 +310,7 @@ dry signal the same phase as the wet path's small-signal response.
 
 | Tier | Dry delay (integer ring) | Twin |
 |---|---|---|
-| Eco, Studio | `L_loss + L_transport` (Input path: 0) | yes, when factor > 1 |
+| Eco, Studio | `L_loss + L_transport + L_sat` (Input path: 0) | yes, when factor > 1 |
 | Master | `L_os + L_loss + L_transport` (Input path: `L_os`) | no, the FIR delay is an exact integer |
 
 The ring is always written (two stores a frame). The twin and the mix

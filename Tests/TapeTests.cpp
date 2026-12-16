@@ -1018,6 +1018,7 @@ void CheckLatencyT06()
 {
     const double rates[] = { 44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0 };
     const int oversampler[3][6] = { { 6, 6, 0, 0, 0, 0 }, { 8, 8, 6, 6, 0, 0 }, { 39, 39, 37, 37, 31, 31 } };
+    const int ecoPolyAdaa[6] = { 2, 2, 4, 4, 4, 4 }; // 4 oversampled samples: +2 at 2x, +4 at 1x on Sync/Repro
     const double iirLowBand[3][6] = { { 5.5, 5.5, 0, 0, 0, 0 }, { 8.25, 8.25, 5.5, 5.5, 0, 0 }, { 39, 39, 37, 37, 31, 31 } };
     const int loss[6] = { 16, 16, 32, 32, 64, 64 };
     const QualityMode tiers[] = { QualityMode::Eco, QualityMode::Studio, QualityMode::Master };
@@ -1032,7 +1033,8 @@ void CheckLatencyT06()
                 p.path = paths[k];
                 const MachinePtr tape = MakeMachine(rates[r], p);
                 const int transport = static_cast<int>(std::ceil(0.002 * rates[r])) + 4;
-                const int expected = oversampler[t][r] + (k == 0 ? 0 : loss[r] + transport);
+                const int satDelay = (t == 0 && k != 0) ? ecoPolyAdaa[r] : 0;
+                const int expected = oversampler[t][r] + (k == 0 ? 0 : loss[r] + transport + satDelay);
                 CHECK(tape->LatencySamples() == expected);
                 CHECK(TapeMachine::LatencySamples(p, rates[r]) == expected);
                 CHECK(tape->LatencySamples() <= TapeMachine::kMaxLatencySamples);
@@ -5652,6 +5654,181 @@ void CheckVuBallisticsT93()
     }
 }
 
+void CheckBehavioralPolyAdaa()
+{
+    static_assert(alignof(BehavioralSaturator) <= 8);
+    static_assert(alignof(TapeMachine) <= 8);
+
+    // 1. Eco HF aliasing reduction: PolyADAA (factor <= 2) vs un-antialiased BehavioralSaturator (factor 4).
+    const auto spec = GetFormulationSpec(TapeFormulation::Flux468);
+    auto measureOffGrid = [&](int factor) {
+        BehavioralSaturator sat;
+        sat.Configure(96000.0, spec, 0.0, TapeSpeed::Ips15, factor);
+        sat.Reset();
+        const int nfft = 4096;
+        const int bin = 513; // ~12.02 kHz at 96 kHz (coprime)
+        const int settle = 512;
+        std::vector<double> captured(nfft);
+        const double amp = 1.5;
+        for (int i = 0; i < settle + nfft; ++i)
+        {
+            const double x = amp * std::sin(2.0 * kPi * static_cast<double>(bin) * static_cast<double>(i) / static_cast<double>(nfft));
+            const double y = sat.Process(Double2::Splat(x))[0];
+            if (i >= settle)
+                captured[static_cast<std::size_t>(i - settle)] = y;
+        }
+        double fundPow = 0.0, aliasPow = 0.0;
+        for (int k = 1; k < nfft / 2; ++k)
+        {
+            double re = 0.0, im = 0.0;
+            const double wStep = 2.0 * kPi * static_cast<double>(k) / static_cast<double>(nfft);
+            for (int i = 0; i < nfft; ++i)
+            {
+                re += captured[static_cast<std::size_t>(i)] * std::cos(wStep * i);
+                im -= captured[static_cast<std::size_t>(i)] * std::sin(wStep * i);
+            }
+            const double pwr = (re * re + im * im) / (static_cast<double>(nfft) * static_cast<double>(nfft));
+            if (k == bin)
+                fundPow += pwr;
+            else if (k % bin != 0 && (nfft - k) % bin != 0 && k * 96000.0 / nfft < 42000.0)
+                aliasPow += pwr;
+        }
+        return 10.0 * std::log10(std::max(aliasPow, 1.0e-30) / std::max(fundPow, 1.0e-30));
+    };
+    const double polyAliasDb = measureOffGrid(2);
+    const double rawAliasDb = measureOffGrid(4);
+    std::printf("Eco BehavioralSaturator 12 kHz/96 kHz alias-to-fund: PolyADAA=%.1f dB vs raw=%.1f dB\n",
+                polyAliasDb, rawAliasDb);
+    CHECK(polyAliasDb < rawAliasDb - 20.0);
+    CHECK(polyAliasDb < -80.0);
+
+    // 2. Exact Eco dry/wet phase alignment & unchanged Input path latency at 1x (96 kHz) and 2x (48 kHz).
+    {
+        Parameters pIn = QuietParameters();
+        pIn.quality = QualityMode::Eco;
+        pIn.path = SignalPath::Input;
+        CHECK(TapeMachine::LatencySamples(pIn, 48000.0) == 6);
+        CHECK(TapeMachine::LatencySamples(pIn, 96000.0) == 0);
+        CHECK(TapeMachine::LatencySamples(pIn, 192000.0) == 0);
+
+        Parameters p1x = MasteringParameters();
+        p1x.quality = QualityMode::Eco;
+        p1x.path = SignalPath::Repro;
+        p1x.mix = 0.0;
+        p1x.flux = 0.5;
+        const MachinePtr dry1x = MakeMachine(96000.0, p1x);
+        const int lat1x = dry1x->LatencySamples();
+        CHECK(lat1x == 232); // 0 + 32 + 196 + 4
+        // Note: Eco DryPath preserves phase of hfSplit via Allpass1T (unity magnitude, matched phase).
+        for (double f : { 100.0, 1000.0, 10000.0, 20000.0 })
+        {
+            const MachinePtr fresh = MakeMachine(96000.0, p1x);
+            CHECK(std::fabs(MachineToneDb(*fresh, 96000.0, f, 0.25, 0.1)) < 0.01);
+        }
+        Parameters pWet1x = p1x;
+        pWet1x.mix = 1.0;
+        pWet1x.flux = 0.0;
+        const MachinePtr wet1x = MakeMachine(96000.0, pWet1x);
+        CHECK(std::fabs(MachineGroupDelay(*wet1x, 96000.0, 1000.0, lat1x)
+                        - MachineGroupDelay(*dry1x, 96000.0, 1000.0, lat1x)) < 0.6);
+
+        // 1x mix=0.5 linear coherence up to 20 kHz (no crossover or dry/wet comb).
+        Parameters pMix = MasteringParameters();
+        pMix.quality = QualityMode::Eco;
+        pMix.mix = 0.5;
+        pMix.flux = 0.0;
+        const double solHz = GetFormulationSpec(pMix.formulation).solCorner15IpsHz * 0.762 / 0.381;
+        const double makeUpHz = EmphasisFilter::kEraseMakeUpRatio * solHz;
+        const double ampHz = GetMachineSpec(pMix.machine).ampBandwidthHz;
+        double worst1x = 0.0;
+        for (double f : { 250.0, 1000.0, 5000.0, 10000.0, 16000.0, 20000.0 })
+        {
+            const MachinePtr m = MakeMachine(96000.0, pMix);
+            const double gain = MachineToneDb(*m, 96000.0, f, 0.001, 0.1);
+            const std::complex<double> wet = 1.0 / (std::complex<double>(1.0, f / makeUpHz) * std::complex<double>(1.0, f / ampHz));
+            worst1x = std::fmax(worst1x, std::fabs(gain - Decibels(std::abs(0.5 * (1.0 + wet)))));
+        }
+        CHECK(worst1x < 0.5);
+    }
+
+    // 3. O(1) Reset() bit-exactness (BehavioralSaturator + TapeMachine Eco).
+    {
+        BehavioralSaturator a, b;
+        a.Configure(96000.0, spec, 0.15, TapeSpeed::Ips15, 2);
+        b.Configure(96000.0, spec, 0.15, TapeSpeed::Ips15, 2);
+        a.Reset();
+        b.Reset();
+        for (int i = 0; i < 256; ++i)
+            (void)a.Process(Double2::Of(1.7 * std::sin(0.3 * i), -1.3 * std::cos(0.41 * i)));
+        a.Reset();
+        for (int i = 0; i < 128; ++i)
+        {
+            const Double2 x = Double2::Of(0.4 * std::sin(0.11 * i), -0.35 * std::cos(0.17 * i));
+            const Double2 ya = a.Process(x);
+            const Double2 yb = b.Process(x);
+            CHECK(ya[0] == yb[0] && ya[1] == yb[1]);
+        }
+
+        Parameters pEco = QuietParameters();
+        pEco.quality = QualityMode::Eco;
+        pEco.flux = 0.6;
+        const MachinePtr m1 = MakeMachine(48000.0, pEco);
+        const MachinePtr m2 = MakeMachine(48000.0, pEco);
+        std::vector<double> dl(512), dr(512);
+        for (int i = 0; i < 512; ++i)
+        {
+            dl[static_cast<std::size_t>(i)] = 0.9 * std::sin(0.2 * i);
+            dr[static_cast<std::size_t>(i)] = -0.8 * std::cos(0.27 * i);
+        }
+        Render(*m1, dl, dr);
+        m1->Reset();
+        std::vector<double> l1(256), r1(256), l2(256), r2(256);
+        for (int i = 0; i < 256; ++i)
+        {
+            l1[static_cast<std::size_t>(i)] = l2[static_cast<std::size_t>(i)] = 0.3 * std::sin(0.09 * i);
+            r1[static_cast<std::size_t>(i)] = r2[static_cast<std::size_t>(i)] = -0.25 * std::cos(0.14 * i);
+        }
+        Render(*m1, l1, r1);
+        Render(*m2, l2, r2);
+        for (int i = 0; i < 256; ++i)
+            CHECK(l1[static_cast<std::size_t>(i)] == l2[static_cast<std::size_t>(i)]
+                  && r1[static_cast<std::size_t>(i)] == r2[static_cast<std::size_t>(i)]);
+    }
+
+    // 4. NaN / +/-Inf / hot-bus (+/-1e6) recovery in Eco mode.
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        BehavioralSaturator sat;
+        sat.Configure(96000.0, spec, 0.0, TapeSpeed::Ips15, 2);
+        sat.Reset();
+        for (double bad : { nan, inf, -inf, 1.0e6, -1.0e6 })
+        {
+            const Double2 y = sat.Process(Double2::Of(bad, -bad));
+            CHECK(std::isfinite(y[0]) && std::isfinite(y[1]));
+        }
+        for (int i = 0; i < 32; ++i)
+        {
+            const Double2 y = sat.Process(Double2::Splat(0.1 * std::sin(0.1 * i)));
+            CHECK(std::isfinite(y[0]) && std::isfinite(y[1]));
+        }
+
+        Parameters pEco = QuietParameters();
+        pEco.quality = QualityMode::Eco;
+        pEco.flux = 0.5;
+        const MachinePtr m = MakeMachine(48000.0, pEco);
+        std::vector<double> l { nan, inf, -inf, 1.0e6, -1.0e6, 0.0, 0.1, -0.1, 0.05, -0.05 };
+        std::vector<double> r { -inf, nan, 1.0e6, -1.0e6, inf, 0.0, -0.1, 0.1, -0.05, 0.05 };
+        Render(*m, l, r);
+        for (std::size_t i = 0; i < l.size(); ++i)
+            CHECK(std::isfinite(l[i]) && std::isfinite(r[i]));
+        std::vector<double> cleanL(64, 0.05), cleanR(64, -0.05);
+        Render(*m, cleanL, cleanR);
+        for (std::size_t i = 0; i < cleanL.size(); ++i)
+            CHECK(std::isfinite(cleanL[i]) && std::isfinite(cleanR[i]));
+    }
+}
+
 void CheckTapeBiquadShelfAdversarial()
 {
     const double nan = std::numeric_limits<double>::quiet_NaN();
@@ -5833,6 +6010,7 @@ int main()
     CheckTapeSheetT91();
     CheckDeckDocumentsT92();
     CheckVuBallisticsT93();
+    CheckBehavioralPolyAdaa();
     CheckTapeBiquadShelfAdversarial();
     // B4 regression: WowFlutterAndAm high-writeIdx (> 2^31) & wraparound + NaN/Inf resilience.
     {

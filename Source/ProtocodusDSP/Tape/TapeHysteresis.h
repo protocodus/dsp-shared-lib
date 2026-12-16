@@ -22,6 +22,7 @@
 #include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Tape/TapeLoss.h"
 #include "ProtocodusDSP/Tape/TapeSpecs.h"
+#include "ProtocodusDSP/Waveshapers/PolyAdaa.h"
 
 namespace protocodus::dsp::tape {
 
@@ -486,6 +487,11 @@ struct BehavioralSaturator
     BandPassSplit2T<math::Double2>      bpSplit1;
     BandPassSplit2T<math::Double2>      bpSplit2;
     filters::OnePolePair                restPole;
+    waveshapers::PolyAdaaShaper         hfPolyShaper;
+    waveshapers::PolyAdaaShaper         polyAtanShaper;
+    math::Double2                       lfPrev1 = math::Double2::Splat(0.0);
+    math::Double2                       lfPrev2 = math::Double2::Splat(0.0);
+    bool                                polyAdaaActive = true;
     double hfClipThreshold = 0.85;
     double saturationMs = 1.0;
     double polyC3 = 0.12;
@@ -529,9 +535,35 @@ struct BehavioralSaturator
         return 0.346;
     }
 
-    // Coefficients only; Reset() clears the state.
-    void Configure(double fsOs, const FormulationSpec& spec, double bias, TapeSpeed speed) noexcept
+    static constexpr int HostLatencySamples(int oversamplingFactor) noexcept
     {
+        return (oversamplingFactor >= 1 && oversamplingFactor <= 2) ? (4 / oversamplingFactor) : 0;
+    }
+
+    int LatencySamples() const noexcept
+    {
+        return polyAdaaActive ? 4 : 0;
+    }
+
+    // Coefficients only; Reset() clears the state.
+    void Configure(double fsOs, const FormulationSpec& spec, double bias, TapeSpeed speed,
+                   int oversamplingFactor = 2) noexcept
+    {
+        polyAdaaActive = (oversamplingFactor <= 2);
+        const waveshapers::PolyAdaaConfig hfCfg {
+            waveshapers::PolyAdaaOrder::Cubic4,
+            waveshapers::PolyAdaaQuadrature::Gauss4,
+            true,
+            false
+        };
+        const waveshapers::PolyAdaaConfig atanCfg {
+            waveshapers::PolyAdaaOrder::Cubic4,
+            waveshapers::PolyAdaaQuadrature::Gauss4,
+            true,
+            true
+        };
+        hfPolyShaper.Configure(hfCfg);
+        polyAtanShaper.Configure(atanCfg);
         const double speedFactor = SpeedFactor(speed);
         hfSplit.Prepare(fsOs, math::Clamp(3800.0 * speedFactor * (1.0 - 0.18 * bias), 1800.0, 8500.0));
         bpSplit1.Configure(fsOs, 950.0, 1.1);
@@ -564,6 +596,10 @@ struct BehavioralSaturator
         bpSplit1.Reset();
         bpSplit2.Reset();
         restPole.Reset();
+        hfPolyShaper.Reset();
+        polyAtanShaper.Reset();
+        lfPrev1 = math::Double2::Splat(0.0);
+        lfPrev2 = math::Double2::Splat(0.0);
     }
 
     inline math::Double2 Process(math::Double2 x) noexcept
@@ -580,7 +616,22 @@ struct BehavioralSaturator
         hfSplit.Process(x * driveScale, lf, hf);
         // [fit, as driveScale] 1.10 puts a 10 kHz tone's squash at +3 and
         // +9 VU within 1.3 dB of the self-erasure pole's at 7.5 to 30 in/s.
-        math::Double2 y = lf + SoftClipP4(hf, hfClipThreshold * 1.10, 0.10);
+        const double hfThr = hfClipThreshold * 1.10;
+        math::Double2 y;
+        if (polyAdaaActive)
+        {
+            // Delay lf by 2 oversampled samples to match Bartlett-kernel hfPolyShaper (2.0-sample group delay).
+            const math::Double2 lfDelayed = lfPrev2;
+            lfPrev2 = lfPrev1;
+            lfPrev1 = lf;
+            const math::Double2 hfClipped = hfPolyShaper.ProcessPair(
+                hf, [hfThr](math::Double2 v) noexcept { return SoftClipP4(v, hfThr, 0.10); });
+            y = lfDelayed + hfClipped;
+        }
+        else
+        {
+            y = lf + SoftClipP4(hf, hfThr, 0.10);
+        }
 
         math::Double2 bp1, n1;
         bpSplit1.Process(y, bp1, n1);
@@ -590,7 +641,14 @@ struct BehavioralSaturator
         bpSplit2.Process(y, bp2, n2);
         y = n2 + SoftClipP4(bp2, saturationMs * 0.85, 0.08);
 
-        return restPole.Low(PolyAtanClip(y, saturationMs * 1.15, polyC3, polyC5) * outScale);
+        const double atanThr = saturationMs * 1.15;
+        const math::Double2 shaped = polyAdaaActive
+            ? polyAtanShaper.ProcessPair(
+                  y, [atanThr, c3 = polyC3, c5 = polyC5](math::Double2 v) noexcept {
+                      return PolyAtanClip(v, atanThr, c3, c5);
+                  })
+            : PolyAtanClip(y, atanThr, polyC3, polyC5);
+        return restPole.Low(shaped * outScale);
     }
 };
 
