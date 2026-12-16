@@ -315,7 +315,8 @@ public:
         }
         energyWeights_[kJackState] = 1.0;
         activeStates[activeStateCount++] = kJackState;
-        solver_.SetActiveSubspace(activeStates.data(), activeStateCount, activeInputs.data(), activeInputCount);
+        if (!solver_.SetActiveSubspace(activeStates.data(), activeStateCount, activeInputs.data(), activeInputCount))
+            return false;
         if (contractiveBalanced_)
             (void)ApplyContractiveBalance();
         else

@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <limits>
 #include <random>
 
@@ -2116,6 +2117,25 @@ void ContractiveBalanceStateSpaceAndPickupTests()
     {
         constexpr double fs = 48000.0;
         constexpr int kSteps = 200;
+        constexpr int kTrials = 5;
+
+        const auto threadCpuUs = []() noexcept {
+#if defined(CLOCK_THREAD_CPUTIME_ID)
+            timespec ts {};
+            if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+                return 1.0e6 * static_cast<double>(ts.tv_sec) + 1.0e-3 * static_cast<double>(ts.tv_nsec);
+#endif
+            return std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+
+        const auto medianOf = [](auto&& fn) {
+            std::array<double, kTrials> samples {};
+            for (int tr = 0; tr < kTrials; ++tr)
+                samples[static_cast<std::size_t>(tr)] = fn();
+            std::sort(samples.begin(), samples.end());
+            return samples[kTrials / 2];
+        };
 
         // 5a. SwitchBusPickupNetwork standard 1-coil + 1-tone sweep (< 25 us total Configure()).
         circuits::SwitchBusPickupNetwork<3, 2> sw;
@@ -2125,17 +2145,18 @@ void ContractiveBalanceStateSpaceAndPickupTests()
         CHECK(sw.SetContractiveBalanced(true));
         CHECK(sw.Prepare(fs, swCfg));
 
-        const auto swStart = std::chrono::steady_clock::now();
-        for (int i = 0; i < kSteps; ++i)
-        {
-            const double t = static_cast<double>(i) / static_cast<double>(kSteps - 1);
-            swCfg.volumeRotation = 1.0 - t;
-            swCfg.toneRotation = { t, 0.5 };
-            CHECK(sw.Configure(swCfg));
-            CHECK(sw.IsContractiveBalanced());
-        }
-        const double swUs = std::chrono::duration<double, std::micro>(
-            std::chrono::steady_clock::now() - swStart).count() / kSteps;
+        const double swUs = medianOf([&]() {
+            const double t0 = threadCpuUs();
+            for (int i = 0; i < kSteps; ++i)
+            {
+                const double t = static_cast<double>(i) / static_cast<double>(kSteps - 1);
+                swCfg.volumeRotation = 1.0 - t;
+                swCfg.toneRotation = { t, 0.5 };
+                CHECK(sw.Configure(swCfg));
+                CHECK(sw.IsContractiveBalanced());
+            }
+            return (threadCpuUs() - t0) / kSteps;
+        });
         for (int i = 0; i < 11; ++i)
         {
             const double t = static_cast<double>(i) / 10.0;
@@ -2156,28 +2177,30 @@ void ContractiveBalanceStateSpaceAndPickupTests()
         CHECK(sw3Bal.SetContractiveBalanced(true));
         CHECK(sw3Bal.Prepare(fs, sw3Cfg));
 
-        const auto sw3UnbalStart = std::chrono::steady_clock::now();
-        for (int i = 0; i < kSteps; ++i)
-        {
-            const double t = static_cast<double>(i) / static_cast<double>(kSteps - 1);
-            sw3Cfg.volumeRotation = 1.0 - t;
-            sw3Cfg.toneRotation = { t, 1.0 - 0.5 * t };
-            CHECK(sw3Unbal.Configure(sw3Cfg));
-        }
-        const double sw3UnbalUs = std::chrono::duration<double, std::micro>(
-            std::chrono::steady_clock::now() - sw3UnbalStart).count() / kSteps;
+        const double sw3UnbalUs = medianOf([&]() {
+            const double t0 = threadCpuUs();
+            for (int i = 0; i < kSteps; ++i)
+            {
+                const double t = static_cast<double>(i) / static_cast<double>(kSteps - 1);
+                sw3Cfg.volumeRotation = 1.0 - t;
+                sw3Cfg.toneRotation = { t, 1.0 - 0.5 * t };
+                CHECK(sw3Unbal.Configure(sw3Cfg));
+            }
+            return (threadCpuUs() - t0) / kSteps;
+        });
 
-        const auto sw3BalStart = std::chrono::steady_clock::now();
-        for (int i = 0; i < kSteps; ++i)
-        {
-            const double t = static_cast<double>(i) / static_cast<double>(kSteps - 1);
-            sw3Cfg.volumeRotation = 1.0 - t;
-            sw3Cfg.toneRotation = { t, 1.0 - 0.5 * t };
-            CHECK(sw3Bal.Configure(sw3Cfg));
-            CHECK(sw3Bal.IsContractiveBalanced());
-        }
-        const double sw3BalUs = std::chrono::duration<double, std::micro>(
-            std::chrono::steady_clock::now() - sw3BalStart).count() / kSteps;
+        const double sw3BalUs = medianOf([&]() {
+            const double t0 = threadCpuUs();
+            for (int i = 0; i < kSteps; ++i)
+            {
+                const double t = static_cast<double>(i) / static_cast<double>(kSteps - 1);
+                sw3Cfg.volumeRotation = 1.0 - t;
+                sw3Cfg.toneRotation = { t, 1.0 - 0.5 * t };
+                CHECK(sw3Bal.Configure(sw3Cfg));
+                CHECK(sw3Bal.IsContractiveBalanced());
+            }
+            return (threadCpuUs() - t0) / kSteps;
+        });
         const double sw3OverheadUs = sw3BalUs - sw3UnbalUs;
 
         for (int i = 0; i < 11; ++i)
@@ -2196,18 +2219,19 @@ void ContractiveBalanceStateSpaceAndPickupTests()
         CHECK(dv.SetContractiveBalanced(true));
         CHECK(dv.Prepare(fs, dvCfg));
 
-        const auto dvStart = std::chrono::steady_clock::now();
-        for (int i = 0; i < kSteps; ++i)
-        {
-            const double t = static_cast<double>(i) / static_cast<double>(kSteps - 1);
-            dvCfg.neckVolume = 1.0 - t;
-            dvCfg.bridgeVolume = 0.1 + 0.9 * t;
-            dvCfg.toneRotation = t;
-            CHECK(dv.Configure(dvCfg));
-            CHECK(dv.IsContractiveBalanced());
-        }
-        const double dvUs = std::chrono::duration<double, std::micro>(
-            std::chrono::steady_clock::now() - dvStart).count() / kSteps;
+        const double dvUs = medianOf([&]() {
+            const double t0 = threadCpuUs();
+            for (int i = 0; i < kSteps; ++i)
+            {
+                const double t = static_cast<double>(i) / static_cast<double>(kSteps - 1);
+                dvCfg.neckVolume = 1.0 - t;
+                dvCfg.bridgeVolume = 0.1 + 0.9 * t;
+                dvCfg.toneRotation = t;
+                CHECK(dv.Configure(dvCfg));
+                CHECK(dv.IsContractiveBalanced());
+            }
+            return (threadCpuUs() - t0) / kSteps;
+        });
         CHECK(packPhiNorm(dv.Solver(), 6) < 1.0);
         for (int i = 0; i < 11; ++i)
         {
@@ -2248,7 +2272,23 @@ void ContractiveBalanceStateSpaceAndPickupTests()
             }
         }
 
-        std::printf("PickupNetwork::Configure() pot-move mean: SwitchBus(1-coil)=%.2f us, "
+        // 5e. SymmetricJacobiEigen returns false when maxSweeps exhausts without converging.
+        {
+            std::array<double, 16> denseSym {
+                4.0, 1.5, -1.2, 0.8,
+                1.5, 3.0,  1.1, -0.9,
+               -1.2, 1.1,  2.5,  1.3,
+                0.8, -0.9, 1.3,  1.5
+            };
+            std::array<double, 4> evals {};
+            std::array<double, 16> evecs {};
+            std::array<double, 16> copy1 = denseSym;
+            CHECK(!math::detail::SymmetricJacobiEigen<4>(copy1.data(), 4, evals.data(), evecs.data(), 1));
+            std::array<double, 16> copy24 = denseSym;
+            CHECK(math::detail::SymmetricJacobiEigen<4>(copy24.data(), 4, evals.data(), evecs.data(), 24));
+        }
+
+        std::printf("PickupNetwork::Configure() pot-move median: SwitchBus(1-coil)=%.2f us, "
                     "SwitchBus(3-coil)=%.2f us (bal overhead=%.2f us), DualVolume=%.2f us\n",
                     swUs, sw3BalUs, sw3OverheadUs, dvUs);
 #if defined(NDEBUG) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_UNDEFINED__)

@@ -53,7 +53,7 @@ inline bool SymmetricJacobiEigen(double* sym,
                                  std::size_t m,
                                  double* evals,
                                  double* evecs,
-                                 int maxSweeps = 16) noexcept
+                                 int maxSweeps = 24) noexcept
 {
     if (sym == nullptr || evals == nullptr || evecs == nullptr || m == 0u || m > MaxM || maxSweeps <= 0)
         return false;
@@ -96,8 +96,7 @@ inline bool SymmetricJacobiEigen(double* sym,
     const bool useDirectFrob = IsFinite(frobNorm) && (frobNorm > 0.0) && (1.0e-15 * frobNorm > 0.0);
     const double directStop = useDirectFrob ? (1.0e-15 * frobNorm) : 0.0;
 
-    for (int sweep = 0; sweep < maxSweeps; ++sweep)
-    {
+    const auto maxOffDiag = [sym, m]() noexcept {
         double maxOff = 0.0;
         for (std::size_t i = 0u; i < m; ++i)
         {
@@ -108,8 +107,21 @@ inline bool SymmetricJacobiEigen(double* sym,
                     maxOff = v;
             }
         }
-        if (useDirectFrob ? (maxOff <= directStop) : ((maxOff / maxAbs) <= scaledStop))
+        return maxOff;
+    };
+
+    const auto isConverged = [&](double maxOff) noexcept {
+        return useDirectFrob ? (maxOff <= directStop) : ((maxOff / maxAbs) <= scaledStop);
+    };
+
+    bool converged = false;
+    for (int sweep = 0; sweep < maxSweeps; ++sweep)
+    {
+        if (isConverged(maxOffDiag()))
+        {
+            converged = true;
             break;
+        }
 
         for (std::size_t p = 0u; p + 1u < m; ++p)
         {
@@ -170,6 +182,9 @@ inline bool SymmetricJacobiEigen(double* sym,
             }
         }
     }
+
+    if (!converged && !isConverged(maxOffDiag()))
+        return false;
 
     for (std::size_t i = 0u; i < m; ++i)
         evals[i] = sym[i * m + i];
