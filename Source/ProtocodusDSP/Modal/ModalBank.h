@@ -648,6 +648,19 @@ private:
         if (coords == 0 || activeGroups_ == 0 || pendingReset_ || silent_)
             return;
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUSDSP_SCALAR_LANES)
+        // Process()/Process4() step through StepAvx2() on AVX2/FMA machines,
+        // whose fast pull may fuse its multiply-adds; recompute it the same way.
+        if constexpr (UseFloatState && Lanes == 8)
+        {
+            if (useAvx2Fma_)
+            {
+                ComputePullFloatAvx2(outPull, coords);
+                return;
+            }
+        }
+#endif
+
         constexpr std::size_t kDoubleVecs = Lanes / 2;
         constexpr std::size_t kFloatVecs = Lanes / 4;
         std::array<std::array<math::Double2, kDoubleVecs>, MaxCoordinates> pullAccD {};
@@ -1326,6 +1339,44 @@ private:
                 }
                 outPull[c] = sum;
             }
+        }
+    }
+#endif
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__)) && !defined(PROTOCODUSDSP_SCALAR_LANES)
+    // StepAvx2()'s fast (single-precision) pull, from the current s1Float states:
+    // the same vector expression in the same target, so a compiler that fuses
+    // the kernel's multiply-add (FMA under the default -ffp-contract) fuses
+    // this one too and ComputePullFloat() equals the stepped pull bit for bit.
+    __attribute__((target("avx2,fma"))) void ComputePullFloatAvx2(double* outPull,
+                                                                  std::size_t coords) const noexcept
+    {
+        typedef float Float4Vec __attribute__((vector_size(16), aligned(4), may_alias));
+        constexpr std::size_t kF4 = Lanes / 4;
+        Float4Vec pullAccF[MaxCoordinates][kF4] {};
+        for (std::size_t g = 0; g < activeGroups_; ++g)
+        {
+            if (groupKind_[g] == GroupKind::Unheard)
+                continue;
+            const std::size_t base = g * Lanes;
+            const Float4Vec* const s1f = reinterpret_cast<const Float4Vec*>(groups_[g].s1Float.data());
+            for (std::size_t c = 0; c < coords; ++c)
+            {
+                const Float4Vec* const row = reinterpret_cast<const Float4Vec*>(shape_[c].data() + base);
+                for (std::size_t v = 0; v < kF4; ++v)
+                    pullAccF[c][v] += row[v] * s1f[v];
+            }
+        }
+        for (std::size_t c = 0; c < coords; ++c)
+        {
+            double sum = 0.0;
+            for (std::size_t v = 0; v < kF4; ++v)
+            {
+                const Float4Vec p = pullAccF[c][v];
+                sum += (static_cast<double>(p[0]) + static_cast<double>(p[1]))
+                     + (static_cast<double>(p[2]) + static_cast<double>(p[3]));
+            }
+            outPull[c] = sum;
         }
     }
 #endif
