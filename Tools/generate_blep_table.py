@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Writes or checks kFixedBlepTable in Source/ProtocodusDSP/Oscillators/Blep.h,
-the band-limited step FixedPointSincStepBuffer renders level steps with. With
---check it compares the table with what it would write and fails on any
-difference: ProtocodusDSP.BlepTable.
+"""Writes or checks the tables in Source/ProtocodusDSP/Oscillators/Blep.h:
+kFixedBlepTable, the band-limited step FixedPointSincStepBuffer renders level
+steps with, and kBandlimitedStepResponse and kBandlimitedSlopeResidual, the
+residuals BandlimitedTrack corrects edges with. With --check it compares the
+tables with what it would write and fails on any difference:
+ProtocodusDSP.BlepTable.
 
 A sound chip's output is piecewise constant: a list of (time, level) steps.
 A step at fractional time f, band-limited to the host rate, is the integral of
@@ -35,12 +37,22 @@ standard-library Python (the Bessel function is its series, the integrals
 Gauss-Legendre quadrature on the smooth pieces), so every machine writes the
 same table.
 
+BandlimitedTrack's tables are YouKnow's correctionTables() (YouKnowEngine.cpp,
+1.4.16), computed the way it computes them so that YouKnow keeps its bits: a
+Blackman-windowed sinc with cutoff 0.985 of Nyquist over -24..+24 samples at 64
+points a sample (the window spans the whole table), integrated by the trapezoid
+rule and divided by its total so the step ends at 1, then integrated again and
+the ideal ramp max(t, 0) subtracted. The values are rounded to float, so a
+last-bit difference in the platform's sin or cos could move one; the check
+would say so.
+
   generate_blep_table.py --write <repository root>
   generate_blep_table.py --check <repository root>
 """
 import argparse
 import math
 import os
+import struct
 import sys
 
 HALF_WIDTH = 16          # kFixedBlepDelay: the taps either side of tap 16
@@ -126,12 +138,69 @@ def table():
     return rows
 
 
+EDGE_HALF_WIDTH = 24     # kBandlimitedHalfWidth
+EDGE_OVERSAMPLE = 64     # kBandlimitedOversample
+EDGE_CUTOFF = 0.985      # of Nyquist
+
+
+def edge_tables():
+    length = 2 * EDGE_HALF_WIDTH * EDGE_OVERSAMPLE + 1
+    step = 1.0 / EDGE_OVERSAMPLE
+    impulse = []
+    for i in range(length):
+        t = i * step - EDGE_HALF_WIDTH
+        sinc = EDGE_CUTOFF if abs(t) < 1e-12 else math.sin(math.pi * EDGE_CUTOFF * t) / (math.pi * t)
+        phase = i / (length - 1)
+        window = 0.42 - 0.5 * math.cos(2.0 * math.pi * phase) + 0.08 * math.cos(4.0 * math.pi * phase)
+        impulse.append(sinc * window)
+    response = [0.0] * length
+    total = 0.0
+    for i in range(1, length):
+        total += 0.5 * step * (impulse[i - 1] + impulse[i])
+        response[i] = total
+    whole = response[-1]
+    response = [v / whole for v in response]
+    ramp = [0.0] * length
+    total = 0.0
+    for i in range(1, length):
+        total += 0.5 * step * (response[i - 1] + response[i])
+        ramp[i] = total
+    residual = [ramp[i] - max(i * step - EDGE_HALF_WIDTH, 0.0) for i in range(length)]
+    return [to_float(v) for v in response], [to_float(v) for v in residual]
+
+
+def to_float(x):
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def float_literal(x):
+    if x == 0.0:
+        return "-0x0p+0f" if math.copysign(1.0, x) < 0 else "0x0p+0f"
+    mantissa, exponent = x.hex().split("p")
+    mantissa = mantissa.rstrip("0").rstrip(".")
+    return f"{mantissa}p{exponent}f"
+
+
+def float_rows(values):
+    per_line = 6
+    return "".join("    " + ", ".join(float_literal(v) for v in values[i:i + per_line]) + ",\n"
+                   for i in range(0, len(values), per_line))
+
+
 HEADER = "Source/ProtocodusDSP/Oscillators/Blep.h"
 OPENING = "inline constexpr std::int32_t kFixedBlepTable[kFixedBlepPhases + 1][kFixedBlepTaps] = {\n"
+STEP_OPENING = "inline constexpr std::array<float, kBandlimitedTableLength> kBandlimitedStepResponse = {{\n"
+SLOPE_OPENING = "inline constexpr std::array<float, kBandlimitedTableLength> kBandlimitedSlopeResidual = {{\n"
 
 
 def rows():
     return "".join("    { " + ", ".join(str(v) for v in row) + " },\n" for row in table())
+
+
+def replace(text, opening, closing, body):
+    start = text.index(opening) + len(opening)
+    end = text.index(closing, start)
+    return text[:start] + body + text[end:]
 
 
 def main():
@@ -143,15 +212,16 @@ def main():
     path = os.path.join(args.write or args.check, HEADER)
     with open(path, newline="") as f:
         text = f.read()
-    start = text.index(OPENING) + len(OPENING)
-    end = text.index("};\n", start)
-    written = text[:start] + rows() + text[end:]
+    step_response, slope_residual = edge_tables()
+    written = replace(text, OPENING, "};\n", rows())
+    written = replace(written, STEP_OPENING, "}};\n", float_rows(step_response))
+    written = replace(written, SLOPE_OPENING, "}};\n", float_rows(slope_residual))
     if args.write:
         with open(path, "w", newline="\n") as f:
             f.write(written)
         return 0
     if written != text:
-        print(f"{HEADER}: kFixedBlepTable differs from what Tools/generate_blep_table.py writes", file=sys.stderr)
+        print(f"{HEADER}: a table differs from what Tools/generate_blep_table.py writes", file=sys.stderr)
         return 1
     return 0
 

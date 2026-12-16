@@ -1,4 +1,4 @@
-# Protocodus DSP Catalog (`v0.99.2`)
+# Protocodus DSP Catalog (`v0.99.3`)
 
 Reference guide for choosing, placing, and integrating the 161 headers across 24 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
@@ -213,7 +213,7 @@ Reference guide for choosing, placing, and integrating the 161 headers across 24
 | Standard periodic/symmetric analysis & FIR window builders (Harris/Nuttall/FlatTop/Kaiser/Tukey) + `CoherentGain` & `EquivalentNoiseBandwidth` | `Spectral/Windows.h` | `WindowType`, `BuildWindow`, `BuildKaiserWindow`, `BuildTukeyWindow`, `CoherentGain`, `EquivalentNoiseBandwidth`, `ApplyWindow` |
 | Tabulated ADAA1/ADAA2 + cancellation-free `Adaa1Algebraic<T>` waveshaping with `r = 2 - sqrt(3)` allpass droop compensator (`double` + `Double2`) | `Waveshapers/AdaaShaper.h` | `AdaaTable<MaxSize>`, `DroopCompensator<T>`, `Adaa1`, `Adaa1Pair`, `Adaa2`, `Adaa2Pair`, `Adaa1Algebraic<T>` |
 | Generalized algebraic p-norm soft limiters (`p=2/4/8/asym10`), closed-form Beta-integral `CubicRailAdaa2`, and residual `Double2` ADAA1 + `(1.32, -0.32)` droop compensator | `Waveshapers/SoftClip.h` | `AlgebraicSoftClip`, `AlgebraicSoftClip2`/`4`/`8`, `AlgebraicSoftClipAsym10`, `CubicRailAdaa2`, `ResidualAdaa1Algebraic` |
-| Analytic PolyBLEP/PolyBLAMP, 3-tap `EdgeLevel`, 4-point Lagrange `PolyBlep4`, fixed-ring `SincStepBuffer`, and 64-bit `FixedPointSincStepBuffer` | `Oscillators/Blep.h` | `PolyBlep`, `PolyBlamp`, `EdgeLevel`, `PolyBlep4`, `SincStepBuffer<HalfWidth, Phases>`, `FixedPointSincStepBuffer` |
+| Analytic PolyBLEP/PolyBLAMP, 3-tap `EdgeLevel`, 4-point Lagrange `PolyBlep4`, fixed-ring `SincStepBuffer`, and 64-bit `FixedPointSincStepBuffer` | `Oscillators/Blep.h` | `PolyBlep`, `PolyBlamp`, `EdgeLevel`, `PolyBlep4`, `SincStepBuffer<HalfWidth, Phases>`, `FixedPointSincStepBuffer`, `BandlimitedTrack` |
 | Parameterized polyphonic percussive & friction hand/body gesture synthesizer (quartic pulses, rebound, multi-finger contacts or `equalPulses`/`impact` blend, customizable trigger-law fields, rate-invariant friction noise, Nyquist-faded winding ridges) | `Oscillators/ContactGestures.h` | `ContactGestureProfile` (`impact`, `equalPulses`, `durationBase`/`durationVelScale`, `colourBase`/`colourVelScale`, `levelJitter`/`airJitter`/`armJitter`, `roundContactLength`), `ContactGestureDrive`, `ContactGestures<MaxVoices>` |
 | Drift-corrected sine and cosine from a unit phasor and a fixed or varying unit step | `Oscillators/Quadrature.h` | `RotateQuadrature`, `RotationOrder` |
 | Sliding fingertip excitation for plain or wound strings | `Oscillators/StringRub.h` | `StringRub` |

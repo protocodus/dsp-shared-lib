@@ -1,4 +1,4 @@
-# Protocodus DSP (`v0.99.2`)
+# Protocodus DSP (`v0.99.3`)
 
 > Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 161 headers across 24 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
@@ -217,7 +217,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Waveshapers/AdaaShaper.h`: `AdaaTable<MaxSize>`, `DroopCompensator<T>` (`r = 2 - sqrt(3)`), `Adaa1`, `Adaa1Pair`, `Adaa2`, `Adaa2Pair`, `Adaa1Algebraic<T>`.
   - `Waveshapers/SoftClip.h`: `AlgebraicSoftClipDenominator`, `AlgebraicSoftClip`, `AlgebraicSoftClip2`/`4`/`8` (`double` + `Double2`), `AlgebraicSoftClipAsym10Share`/`AlgebraicSoftClipAsym10`, `CubicRailAdaa2`, `ResidualAdaa1Algebraic`.
 - **`Oscillators/`** (`protocodus::dsp::oscillators`)
-  - `Oscillators/Blep.h`: `PolyBlep`, `PolyBlamp`, `EdgeLevel` (3-tap `1/sinc^2` compensator), `PolyBlep4` (4-point Lagrange residual), `SincStepBuffer<HalfWidth, Phases>`, `FixedPointSincStepBuffer`.
+  - `Oscillators/Blep.h`: `PolyBlep`, `PolyBlamp`, `EdgeLevel` (3-tap `1/sinc^2` compensator), `PolyBlep4` (4-point Lagrange residual), `SincStepBuffer<HalfWidth, Phases>`, `FixedPointSincStepBuffer`, `BandlimitedTrack` (a naive waveform delayed 24 samples, its steps and slope changes corrected by integrated band-limited residuals).
   - `Oscillators/ContactGestures.h`: `ContactGestureProfile` (roughness or `impact`/`equalPulses` blend, trigger-law `durationBase`/`durationVelScale`/`colourBase`/`colourVelScale`/`levelJitter`/`airJitter`/`armJitter`/`roundContactLength`), `ContactGestureDrive`, `ContactGestures<MaxVoices>` (quartic pulse, rebound, multi-finger contacts, rate-invariant `Sqrt(3/energy)` bandpass noise, Nyquist-faded winding ridges).
   - `Oscillators/Quadrature.h`: `RotateQuadrature` turns a unit phasor and corrects its length. `Double2` uses scalar order by default. Choose `RotationOrder::SeparateProducts` for the established paired capture-room trajectory.
   - `Oscillators/StringRub.h`: `StringRub` follows a moving fingertip with a faded PolyBLEP ridge and 96 kHz interpolated texture. Supply string rate, speed, winding spacing and the two model gains.

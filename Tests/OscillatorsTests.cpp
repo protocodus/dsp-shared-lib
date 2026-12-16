@@ -9,6 +9,7 @@
 #include "ProtocodusDSP/Oscillators/ContactGestures.h"
 #include "ProtocodusDSP/Oscillators/Quadrature.h"
 #include "ProtocodusDSP/Oscillators/StringRub.h"
+#include "ProtocodusDSP/Spectral/Fft.h"
 
 #include <cmath>
 #include <complex>
@@ -16,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <vector>
 
 using namespace protocodus::dsp::oscillators;
@@ -1099,6 +1101,220 @@ void PassAOscillatorsHardeningRegressions()
     }
 }
 
+// BandlimitedTrack's residuals, rebuilt independently: the same
+// Blackman-windowed sinc (cutoff 0.985 of Nyquist over -24..+24 samples)
+// integrated in long double by Simpson's rule on a grid eight times finer than
+// the table's, with the C library's sin and cos. Step(t) is the band-limited
+// step and Ramp(t) its integral, t in samples from the event.
+//
+// The tables integrate by the trapezoid rule at h = 1/64, whose error is the
+// Euler-Maclaurin term h^2/12 (g'(t) - g'(-24)) for an integrand g: for the
+// step h^2/12 f'(t) (up to 2.7e-5), and for the ramp, which integrates the
+// trapezoid step by the trapezoid rule again, h^2/12 f(t) twice over. That
+// term is the tables' definition, not an error to hide, so the reference adds
+// it (f' by a long double central difference) and the tables must then agree
+// to float rounding; without it they would be compared to a different curve.
+struct ReferenceEdges
+{
+    static constexpr int kPerSample = 512;
+    static constexpr int kHalf = 24;
+    static constexpr int kCount = 2 * kHalf * kPerSample + 1;
+    std::vector<long double> step = std::vector<long double>(kCount);
+    std::vector<long double> ramp = std::vector<long double>(kCount);
+    std::vector<long double> stepTrapezoid = std::vector<long double>(kCount);
+    std::vector<long double> rampTrapezoid = std::vector<long double>(kCount);
+    long double steepest = 0.0L; // max |f'| / total, the step's largest curvature
+
+    static long double Impulse(long double t)
+    {
+        const long double pi = 3.141592653589793238462643383279502884L;
+        const long double sinc = t == 0.0L ? 0.985L : std::sin(pi * 0.985L * t) / (pi * t);
+        const long double phase = (t + kHalf) / (2.0L * kHalf);
+        return sinc * (0.42L - 0.5L * std::cos(2.0L * pi * phase) + 0.08L * std::cos(4.0L * pi * phase));
+    }
+
+    ReferenceEdges()
+    {
+        const long double h = 1.0L / kPerSample;
+        // Simpson over each grid interval, with its midpoint.
+        for (int i = 1; i < kCount; ++i)
+        {
+            const long double a = -kHalf + (i - 1) * h;
+            const long double b = a + h;
+            step[static_cast<std::size_t>(i)] = step[static_cast<std::size_t>(i - 1)]
+                + h / 6.0L * (Impulse(a) + 4.0L * Impulse(0.5L * (a + b)) + Impulse(b));
+        }
+        const long double total = step.back();
+        for (auto& v : step)
+            v /= total;
+        // The ramp by the end-corrected trapezoid rule (the step's derivative
+        // is f / total), accurate to O(h^4) like Simpson's.
+        for (int i = 1; i < kCount; ++i)
+        {
+            const long double a = -kHalf + (i - 1) * h;
+            ramp[static_cast<std::size_t>(i)] = ramp[static_cast<std::size_t>(i - 1)]
+                + 0.5L * h * (step[static_cast<std::size_t>(i - 1)] + step[static_cast<std::size_t>(i)])
+                - h * h / 12.0L * (Impulse(a + h) - Impulse(a)) / total;
+        }
+        // The window's slope is zero at both ends, so f'(-24) = 0 and the
+        // trapezoid total equals the exact one to O(h^4).
+        const long double table = 1.0L / 64.0L;
+        const long double d = 1.0e-6L;
+        for (int i = 0; i < kCount; ++i)
+        {
+            const long double t = -kHalf + i * h;
+            const long double slope = (Impulse(t + d) - Impulse(t - d)) / (2.0L * d) / total;
+            steepest = std::max(steepest, std::fabs(slope));
+            stepTrapezoid[static_cast<std::size_t>(i)] = step[static_cast<std::size_t>(i)] + table * table / 12.0L * slope;
+            rampTrapezoid[static_cast<std::size_t>(i)] = ramp[static_cast<std::size_t>(i)] + table * table / 6.0L * Impulse(t) / total;
+        }
+    }
+
+    // Linear between grid points, which are 1/512 sample apart.
+    long double At(const std::vector<long double>& table, long double t) const
+    {
+        if (t <= -kHalf)
+            return 0.0L;
+        if (t >= kHalf)
+            return &table == &step || &table == &stepTrapezoid ? 1.0L : table.back() + (t - kHalf);
+        const long double x = (t + kHalf) * kPerSample;
+        const int i = static_cast<int>(x);
+        const long double f = x - i;
+        return table[static_cast<std::size_t>(i)] * (1.0L - f) + table[static_cast<std::size_t>(i) + 1] * f;
+    }
+};
+
+void BandlimitedTrackMatchesIntegratedSinc()
+{
+    static_assert(alignof(BandlimitedTrack) <= 8, "BandlimitedTrack alignment > 8");
+    static_assert(BandlimitedTrack::kHalfWidth == 24 && BandlimitedTrack::kTableLength == 3073);
+    const auto reference = std::make_unique<ReferenceEdges>();
+
+    // Every table point against the reference, the slope residual as Ramp(t) - max(t, 0).
+    double worstStepTable = 0.0;
+    double worstSlopeTable = 0.0;
+    double worstStepExact = 0.0;
+    for (int i = 0; i < BandlimitedTrack::kTableLength; ++i)
+    {
+        const long double t = -24.0L + static_cast<long double>(i) / 64.0L;
+        const long double ramp = reference->At(reference->rampTrapezoid, t) - (t > 0.0L ? t : 0.0L);
+        const long double stepValue = BandlimitedTrack::StepResponse()[static_cast<std::size_t>(i)];
+        worstStepTable = std::max(worstStepTable, static_cast<double>(std::fabs(stepValue - reference->At(reference->stepTrapezoid, t))));
+        worstStepExact = std::max(worstStepExact, static_cast<double>(std::fabs(stepValue - reference->At(reference->step, t))));
+        worstSlopeTable = std::max(worstSlopeTable, static_cast<double>(std::fabs(BandlimitedTrack::SlopeResidual()[static_cast<std::size_t>(i)] - ramp)));
+    }
+
+    // A step of -2 from 0.25 and a slope change of 0.01 a sample, each at
+    // offsets across the sample, against the band-limited step and ramp at
+    // every output sample's time from the event. At offset 1 the event falls
+    // on the instant of the sample advanced last, which must take the half
+    // step (0.25 - 1), not a spike.
+    double worstStep = 0.0;
+    double worstSlope = 0.0;
+    for (const float offset : {0.0f, 0.1f, 0.37f, 0.5f, 0.75f, 0.999f, 1.0f})
+    {
+        BandlimitedTrack stepTrack;
+        stepTrack.Prime(0.25f);
+        stepTrack.AddStep(-2.0f, offset);
+        BandlimitedTrack slopeTrack;
+        slopeTrack.Prime(0.0f);
+        slopeTrack.AddSlope(0.01f, offset);
+        for (int k = 0; k < 80; ++k)
+        {
+            const long double q = static_cast<long double>(k - 24) + offset; // output time from the event
+            const float stepOut = stepTrack.Advance(-1.75f);
+            const float slopeOut = slopeTrack.Advance(0.01f * (static_cast<float>(k) + offset));
+            worstStep = std::max(worstStep, static_cast<double>(std::fabs(stepOut - (0.25L - 2.0L * reference->At(reference->stepTrapezoid, q)))));
+            worstSlope = std::max(worstSlope, static_cast<double>(std::fabs(slopeOut - 0.01L * reference->At(reference->rampTrapezoid, q))));
+            if (offset == 1.0f && k == 23)
+                CHECK(std::fabs(stepOut + 0.75f) < 1.0e-6f);
+        }
+    }
+    std::printf("BandlimitedTrack: tables %.3g / %.3g from the trapezoid-integrated sinc (%.3g from the exact integral), "
+                "step %.3g, slope %.3g\n",
+                worstStepTable, worstSlopeTable, worstStepExact, worstStep, worstSlope);
+    // Stored as floats: half a float ulp at 1 is 6e-8; one ulp (1.19e-7) leaves
+    // room for the O(h^4) Euler-Maclaurin remainder and the 1/512 grid's
+    // interpolation, both below 1e-9 here.
+    CHECK(worstStepTable < 1.2e-7);
+    CHECK(worstSlopeTable < 1.2e-7);
+    // The trapezoid term itself is what the table differs from the exact
+    // integral by: h^2/12 max|f'|, within the same float allowance.
+    CHECK(std::fabs(worstStepExact - static_cast<double>(reference->steepest / (12.0L * 64.0L * 64.0L))) < 1.2e-7);
+    // A read between table points adds linear interpolation's error, at most
+    // h^2/8 times the curve's second derivative (|f'| for the step, |f| <= 0.985
+    // for the ramp) times the height, plus the table's float allowance and the
+    // float sum of up to 48 residuals and the naive sample (a few ulp of 1).
+    const double interpolationStep = 2.0 * static_cast<double>(reference->steepest) / (8.0 * 64.0 * 64.0);
+    const double interpolationSlope = 0.01 * 0.985 / (8.0 * 64.0 * 64.0);
+    CHECK(worstStep < interpolationStep + 2.0 * 1.2e-7 + 4.0 * 1.2e-7);
+    CHECK(worstSlope < interpolationSlope + 0.01 * 1.2e-7 + 4.0 * 6.0e-8);
+}
+
+void BandlimitedTrackSawIsFlatAndAliasFree()
+{
+    // A 1001 Hz saw at 48 kHz, its wrap a -2 step: every harmonic to 16 kHz at
+    // 1/n within 0.02 dB (no 1/sinc tilt), every other component below 20 kHz
+    // under -90 dB. 4-term Blackman-Harris window over 65536 samples.
+    constexpr std::size_t kN = 1 << 16;
+    constexpr double fs = 48000.0;
+    constexpr double f0 = 1001.0;
+    const double increment = f0 / fs;
+    BandlimitedTrack track;
+    std::vector<double> y(kN);
+    double phase = 0.37;
+    for (std::size_t n = 0; n < kN + 4096; ++n)
+    {
+        if (n > 0)
+        {
+            phase += increment;
+            if (phase >= 1.0)
+            {
+                phase -= 1.0;
+                track.AddStep(-2.0f, static_cast<float>(phase / increment));
+            }
+        }
+        const float out = track.Advance(static_cast<float>(2.0 * phase - 1.0));
+        if (n >= 4096)
+            y[n - 4096] = out;
+    }
+    auto fft = std::make_unique<protocodus::dsp::spectral::RealFft<double, kN>>();
+    std::vector<double> x(kN), re(kN / 2 + 1), im(kN / 2 + 1);
+    for (std::size_t i = 0; i < kN; ++i)
+    {
+        const double a = 2.0 * kPi * static_cast<double>(i) / static_cast<double>(kN);
+        x[i] = y[i] * (0.35875 - 0.48829 * std::cos(a) + 0.14128 * std::cos(2.0 * a) - 0.01168 * std::cos(3.0 * a));
+    }
+    fft->Forward(x.data(), re.data(), im.data());
+    auto power = [&](std::size_t k) { return re[k] * re[k] + im[k] * im[k]; };
+    auto band = [&](double f) {
+        const long centre = std::lround(f / fs * static_cast<double>(kN));
+        double p = 0.0;
+        for (long k = centre - 4; k <= centre + 4; ++k)
+            p += power(static_cast<std::size_t>(k));
+        return p;
+    };
+    const double fundamental = band(f0);
+    std::vector<char> harmonic(kN / 2 + 1, 0);
+    double worstLevel = 0.0;
+    for (int h = 1; h * f0 < 0.5 * fs; ++h)
+    {
+        const long centre = std::lround(h * f0 / fs * static_cast<double>(kN));
+        for (long k = centre - 6; k <= centre + 6 && k <= static_cast<long>(kN / 2); ++k)
+            harmonic[static_cast<std::size_t>(k)] = 1;
+        if (h * f0 <= 16000.0)
+            worstLevel = std::max(worstLevel, std::fabs(10.0 * std::log10(band(h * f0) / fundamental) + 20.0 * std::log10(h)));
+    }
+    double worstAlias = 0.0;
+    for (std::size_t k = 8; k < static_cast<std::size_t>(20000.0 / fs * static_cast<double>(kN)); ++k)
+        if (!harmonic[k])
+            worstAlias = std::max(worstAlias, power(k));
+    const double aliasDb = 10.0 * std::log10(worstAlias / fundamental);
+    std::printf("BandlimitedTrack 1001 Hz saw: harmonic level error %.4f dB to 16 kHz, worst alias %.1f dB\n", worstLevel, aliasDb);
+    CHECK(worstLevel < 0.02);
+    CHECK(aliasDb < -90.0);
+}
+
 } // namespace
 
 int main()
@@ -1114,5 +1330,7 @@ int main()
     FixedPointSincStepBufferSuppressesAliasing();
     ContactGesturesChecks();
     PassAOscillatorsHardeningRegressions();
+    BandlimitedTrackMatchesIntegratedSinc();
+    BandlimitedTrackSawIsFlatAndAliasFree();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Oscillators");
 }
