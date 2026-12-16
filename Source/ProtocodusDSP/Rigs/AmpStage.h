@@ -652,11 +652,6 @@ public:
     {
         if (!inL || !inR || !outL || !outR || samples <= 0)
             return;
-        if (!dual)
-        {
-            Process(inL, outL, outR, samples, left, taps);
-            return;
-        }
         if (!rig.built)
         {
             for (int i = 0; i < samples; ++i)
@@ -667,6 +662,11 @@ public:
                 outL[i] = l;
                 outR[i] = r;
             }
+            return;
+        }
+        if (!dual)
+        {
+            Process(inL, outL, outR, samples, left, taps);
             return;
         }
         PrimeOutputs();
@@ -1602,7 +1602,7 @@ private:
 
     static double CleanUnit(double v, double fallback) noexcept
     {
-        return math::IsFinite(v) ? math::Clamp(v, 0.0, 1.0) : fallback;
+        return AmpRig::CleanUnit(v, fallback);
     }
 
     static AmpStageSettings Sanitize(const AmpStageSettings& s) noexcept

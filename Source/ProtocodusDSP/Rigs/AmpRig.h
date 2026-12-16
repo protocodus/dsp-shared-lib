@@ -259,7 +259,7 @@ public:
     // back in over it, as a change of cabinet does.
     void SetAmp(Amp a, const AmpControls& rawControls) noexcept
     {
-        const AmpControls c = SanitizeControls(rawControls);
+        const AmpControls c = SanitizeControls(rawControls, controls);
         if (!built)
         {
             amp = nextAmp = a;
@@ -296,7 +296,7 @@ public:
     // Immediate configuration when the rig is muted/bypassed (zero fade/hold).
     void SnapState(Amp a, const AmpControls& rawControls, Cabinet cab) noexcept
     {
-        const AmpControls c = SanitizeControls(rawControls);
+        const AmpControls c = SanitizeControls(rawControls, controls);
         if (!built)
         {
             amp = nextAmp = a;
@@ -1106,20 +1106,22 @@ private:
         return input * (1.0 - recoveryDepth * (1.0 - e.pad));
     }
 
-    static AmpControls SanitizeControls(const AmpControls& c) noexcept
+    static double CleanUnit(double v, double fallback = 0.5) noexcept
     {
-        const auto cleanUnit = [](double v) noexcept {
-            return math::IsFinite(v) ? math::Clamp(v, 0.0, 1.0) : 0.5;
-        };
+        return math::IsFinite(v) ? math::Clamp(v, 0.0, 1.0) : fallback;
+    }
+
+    static AmpControls SanitizeControls(const AmpControls& c, const AmpControls& fallback = {}) noexcept
+    {
         AmpControls out;
         out.channel = math::Clamp(c.channel, 0, 2);
-        out.gain = cleanUnit(c.gain);
-        out.bass = cleanUnit(c.bass);
-        out.middle = cleanUnit(c.middle);
-        out.treble = cleanUnit(c.treble);
-        out.presence = cleanUnit(c.presence);
-        out.master = cleanUnit(c.master);
-        out.contour = cleanUnit(c.contour);
+        out.gain = CleanUnit(c.gain, CleanUnit(fallback.gain, 0.5));
+        out.bass = CleanUnit(c.bass, CleanUnit(fallback.bass, 0.5));
+        out.middle = CleanUnit(c.middle, CleanUnit(fallback.middle, 0.5));
+        out.treble = CleanUnit(c.treble, CleanUnit(fallback.treble, 0.5));
+        out.presence = CleanUnit(c.presence, CleanUnit(fallback.presence, 0.5));
+        out.master = CleanUnit(c.master, CleanUnit(fallback.master, 0.5));
+        out.contour = CleanUnit(c.contour, CleanUnit(fallback.contour, 0.5));
         return out;
     }
 

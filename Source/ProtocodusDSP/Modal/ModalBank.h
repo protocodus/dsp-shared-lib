@@ -858,10 +858,9 @@ private:
                     forceF4[c] = math::Float4::Splat(static_cast<float>(math::Clamp(fc, -1.0e18, 1.0e18)));
             }
         }
-        const double safeStrike = math::IsFinite(strikeForce) ? strikeForce : 0.0;
-        const bool hasStrike = (strikeShape != nullptr && safeStrike != 0.0);
-        const math::Double2 strikeD2 = math::Double2::Splat(safeStrike);
-        const math::Float4 strikeF4 = math::Float4::Splat(static_cast<float>(math::Clamp(safeStrike, -1.0e18, 1.0e18)));
+        const bool hasStrike = (strikeShape != nullptr && strikeForce != 0.0);
+        const math::Double2 strikeD2 = math::Double2::Splat(strikeForce);
+        const math::Float4 strikeF4 = math::Float4::Splat(static_cast<float>(math::Clamp(strikeForce, -1.0e18, 1.0e18)));
 
         const std::size_t evenGroupEnd = parityPartitioned_ ? (evenEnd_ / Lanes) : 0;
         const std::size_t oddGroupEnd = parityPartitioned_ ? (oddEnd_ / Lanes) : 0;
@@ -1144,10 +1143,9 @@ private:
                 }
             }
         }
-        const double safeStrike = math::IsFinite(strikeForce) ? strikeForce : 0.0;
-        const bool hasStrike = (strikeShape != nullptr && safeStrike != 0.0);
-        const Double4 strikeD { safeStrike, safeStrike, safeStrike, safeStrike };
-        const float strikeFf = static_cast<float>(math::Clamp(safeStrike, -1.0e18, 1.0e18));
+        const bool hasStrike = (strikeShape != nullptr && strikeForce != 0.0);
+        const Double4 strikeD { strikeForce, strikeForce, strikeForce, strikeForce };
+        const float strikeFf = static_cast<float>(math::Clamp(strikeForce, -1.0e18, 1.0e18));
         const Float4Vec strikeF { strikeFf, strikeFf, strikeFf, strikeFf };
 
         const std::size_t evenGroupEnd = parityPartitioned_ ? (evenEnd_ / Lanes) : 0;

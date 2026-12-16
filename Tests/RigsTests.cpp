@@ -3130,17 +3130,31 @@ void AdversarialRigsAndTapsSafety()
         CHECK(badL == 0.0 && badR == 0.0);
         rig->MicRoutingGains(2, badL, badR);
         CHECK(badL == 0.0 && badR == 0.0);
+        const auto badMixNeg = rig->MicOutputGains(-1);
+        CHECK(badMixNeg.left == 0.0 && badMixNeg.right == 0.0 && badMixNeg.fade == 0.0);
         const auto badMix = rig->MicOutputGains(2);
         CHECK(badMix.left == 0.0 && badMix.right == 0.0 && badMix.fade == 0.0);
-        rigs::AmpControls badControls { -5, qnan, pinf, -pinf, 2.5, qnan, qnan, -1.0 };
+        auto refRig = std::make_unique<AmpRig>();
+        refRig->SetAmp(rigs::Amp::HotRod, preControls);
+        refRig->Prepare(48000.0, 48000.0);
+        const rigs::AmpControls badControls { -5, qnan, pinf, -pinf, 2.5, qnan, qnan, -1.0 };
+        const rigs::AmpControls expectedControls {
+            0, preControls.gain, preControls.bass, preControls.middle, 1.0, preControls.presence, preControls.master, 0.0
+        };
         rig->SnapState(rigs::Amp::HotRod, badControls, rigs::Cabinet::OpenCombo);
+        refRig->SnapState(rigs::Amp::HotRod, expectedControls, rigs::Cabinet::OpenCombo);
         rig->SetAmp(rigs::Amp::HotRod, badControls);
+        refRig->SetAmp(rigs::Amp::HotRod, expectedControls);
         for (int n = 0; n < 32; ++n)
         {
-            const double vel = rig->ProcessAmp(0.1 * std::sin(2.0 * kPi * 220.0 * n / 48000.0));
-            double l = 0.0, r = 0.0;
+            const double x = 0.1 * std::sin(2.0 * kPi * 220.0 * n / 48000.0);
+            const double vel = rig->ProcessAmp(x);
+            const double refVel = refRig->ProcessAmp(x);
+            double l = 0.0, r = 0.0, rl = 0.0, rr = 0.0;
             rig->Process(vel, l, r);
+            refRig->Process(refVel, rl, rr);
             CHECK(std::isfinite(vel) && std::isfinite(l) && std::isfinite(r));
+            CHECK(l == rl && r == rr);
         }
         rig->SnapState(rigs::Amp::HotRod, preControls, rigs::Cabinet::OpenCombo);
         for (double bad : {qnan, pinf, -pinf, 1.0e20, -1.0e20})
@@ -3177,20 +3191,38 @@ void AdversarialRigsAndTapsSafety()
             const float preInL[4] { 0.25f, fNan, -0.5f, fInf };
             const float preInR[4] { -0.25f, fInf, 0.5f, fNan };
             float preOutL[4] {}, preOutR[4] {};
-            unbuiltStage->Process(preInL, preOutL, preOutR, 4);
+            float diL[4] {}, diR[4] {}, ampL[4] {}, ampR[4] {}, cabL[4] {}, cabR[4] {};
+            rigs::AmpTaps preTaps { {diL, diR}, {ampL, ampR}, {cabL, cabR} };
+            unbuiltStage->Process(preInL, preOutL, preOutR, 4, {}, preTaps);
             CHECK(preOutL[0] == 0.25f && preOutR[0] == 0.25f);
             CHECK(preOutL[1] == 0.0f && preOutR[1] == 0.0f);
             CHECK(preOutL[2] == -0.5f && preOutR[2] == -0.5f);
             CHECK(preOutL[3] == 0.0f && preOutR[3] == 0.0f);
-            unbuiltStage->ProcessDual(preInL, preInR, preOutL, preOutR, 4);
-            CHECK(preOutL[0] == 0.25f && preOutR[0] == 0.25f);
+            CHECK(diL[0] == 0.25f && diR[0] == 0.25f && ampL[0] == 0.0f && cabL[0] == 0.0f);
+            unbuiltStage->ProcessDual(preInL, preInR, preOutL, preOutR, 4, {}, {}, preTaps);
+            CHECK(preOutL[0] == 0.25f && preOutR[0] == -0.25f);
             CHECK(preOutL[1] == 0.0f && preOutR[1] == 0.0f);
+            CHECK(preOutL[2] == -0.5f && preOutR[2] == 0.5f);
+            CHECK(preOutL[3] == 0.0f && preOutR[3] == 0.0f);
+            CHECK(diL[0] == 0.25f && diR[0] == -0.25f && ampR[0] == 0.0f && cabR[0] == 0.0f);
             rigs::AmpStageConfig preCfg {};
             preCfg.enableDualMono = true;
             unbuiltStage->Prepare(48000.0, preCfg);
-            unbuiltStage->ProcessDual(preInL, preInR, preOutL, preOutR, 4);
-            for (int i = 0; i < 4; ++i)
-                CHECK(std::isfinite(preOutL[i]) && std::isfinite(preOutR[i]));
+            CHECK(unbuiltStage->Settings().on && unbuiltStage->Settings().cabinetOn && unbuiltStage->Settings().doubleMode);
+            float wetL[64] {}, wetR[64] {}, dryL[64] {}, dryR[64] {};
+            for (int i = 0; i < 64; ++i)
+            {
+                dryL[i] = 0.2f * std::sin(2.0f * static_cast<float>(kPi) * 220.0f * i / 48000.0f);
+                dryR[i] = -dryL[i];
+            }
+            unbuiltStage->ProcessDual(dryL, dryR, wetL, wetR, 64);
+            double diff = 0.0;
+            for (int i = 0; i < 64; ++i)
+            {
+                CHECK(std::isfinite(wetL[i]) && std::isfinite(wetR[i]));
+                diff += std::fabs(wetL[i] - dryL[i]);
+            }
+            CHECK(diff > 1.0e-3);
         }
 
         auto stage = std::make_unique<rigs::AmpStage>();

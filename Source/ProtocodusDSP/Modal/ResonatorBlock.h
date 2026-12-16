@@ -55,7 +55,7 @@ inline ModeOutputs4 AdvanceModes4(math::Double2 low, math::Double2 high,
 {
     const auto lo = AdvanceModePair<Products>(low, a1, a2, s1, s2);
     const auto hi = AdvanceModePair<Products>(high, a1 + 2, a2 + 2, s1 + 2, s2 + 2);
-    math::ToFloat4(lo.next, hi.next).Store(pull);
+    math::ToFloat4Clamped(lo.next, hi.next).Store(pull);
     return {lo.output, hi.output};
 }
 

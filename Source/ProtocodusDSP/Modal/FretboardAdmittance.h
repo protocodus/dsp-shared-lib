@@ -242,10 +242,15 @@ public:
                 vel = math::MulAdd(vel, math::Float4::Load(coupling_[k].data()), math::Float4::Splat(ukf));
             }
             vel.Store(velocity);
-            const math::Float4 absVel = math::Abs(vel);
             float peak = 0.0f;
             for (std::size_t s = 0; s < 4; ++s)
-                peak = absVel[s] > peak ? absVel[s] : peak;
+            {
+                const float v = math::IsFinite(velocity[s]) ? velocity[s] : 0.0f;
+                velocity[s] = v;
+                const float av = math::Abs(v);
+                if (av > peak)
+                    peak = av;
+            }
             peakVelocity_ = peak;
         }
         else
@@ -256,6 +261,7 @@ public:
                 float v = 0.0f;
                 for (std::size_t k = 0; k < ModeCount; ++k)
                     v += coupling_[k][s] * static_cast<float>(math::Clamp(velocities_[k], -1.0e18, 1.0e18));
+                v = math::IsFinite(v) ? v : 0.0f;
                 velocity[s] = v;
                 const float av = math::Abs(v);
                 if (av > peak)

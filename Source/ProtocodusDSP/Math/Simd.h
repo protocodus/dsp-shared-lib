@@ -1067,6 +1067,11 @@ inline Double2 Clamp(Double2 x, double low, double high) noexcept
     return Clamp(x, Double2::Splat(low), Double2::Splat(high));
 }
 
+inline Float4 ToFloat4Clamped(Double2 low, Double2 high, double limit = 1.0e30) noexcept
+{
+    return ToFloat4(Clamp(low, -limit, limit), Clamp(high, -limit, limit));
+}
+
 inline Float2 Clamp(Float2 x, float low, float high) noexcept
 {
     return Clamp(x, Float2::Splat(low), Float2::Splat(high));

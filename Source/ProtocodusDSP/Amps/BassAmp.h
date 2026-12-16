@@ -105,10 +105,13 @@ public:
         terminalOutput = speakerLoad.AddVoltageOutput(2);
         InvalidateToneCache();
         built = true;
+        prepared = false;
     }
 
     void Prepare(double sampleRate) noexcept
     {
+        if (!built)
+            return;
         rate = math::IsFinite(sampleRate) ? math::Clamp(sampleRate, 8000.0, 384000.0) : 48000.0;
         // SolidPunch B+ sag & optical/VCA compressor envelopes.
         sagAttack = 1.0 - math::Exp(-1.0 / (0.008 * rate));
@@ -141,6 +144,7 @@ public:
         UpdateToneFilters();
         Settle();
         Reset();
+        prepared = true;
     }
 
     // Settles idle tube operating points separately per tube model (not real-time).
@@ -263,7 +267,7 @@ public:
     // One sample at `rate`: input volts into amp, returns radiating velocity (m/s).
     double Process(double inputVolts, double* speakerVoltage = nullptr) noexcept
     {
-        if (!built)
+        if (!built || !prepared)
         {
             if (speakerVoltage)
                 *speakerVoltage = 0.0;
@@ -615,6 +619,7 @@ private:
 
     double rate = 96000.0;
     bool built = false;
+    bool prepared = false;
     BassModel model = BassModel::TubeStudio;
     BassChannel channel = BassChannel::Clean;
     Controls controls {};

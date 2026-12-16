@@ -1227,19 +1227,35 @@ void AdversarialAmpsRecoveryAndLifecycle()
         }
     }
 
-    // 4. BassAmplifier (TubeStudio, RockStack, SolidPunch): pre-Build guards, NaN / Inf / 1e7 / 1e15 / 1e20 recovery.
+    // 4. BassAmplifier (TubeStudio, RockStack, SolidPunch): pre-Build/pre-Prepare guards, NaN / Inf / 1e7 / 1e15 / 1e20 recovery.
     {
         auto preBass = std::make_unique<amps::BassAmplifier>();
-        preBass->SetLoad(speakers::kBass15Driver, {1, 1, 0.16, 42.0, 5.5});
+        const amps::BassAmplifier::Controls preCtrl {0.7, 0.6, 0.4, 0.7, 0.3, 0.8};
         preBass->SetModel(amps::BassModel::RockStack);
         preBass->SetChannel(amps::BassChannel::Overdrive);
-        preBass->SetControls({0.7, 0.6, 0.4, 0.7, 0.3, 0.8});
+        preBass->SetControls(preCtrl);
         preBass->Reset();
         double vSpkUnbuilt = 1.0;
         CHECK(preBass->Process(0.5, &vSpkUnbuilt) == 0.0 && vSpkUnbuilt == 0.0);
         preBass->Build(preampTube, invTube, p6l6, p6550, speakers::kBass15Driver, {1, 1, 0.16, 42.0, 5.5}, &t6sl7, &t12au7);
+        vSpkUnbuilt = 1.0;
+        CHECK(preBass->Process(0.5, &vSpkUnbuilt) == 0.0 && vSpkUnbuilt == 0.0);
         preBass->Prepare(48000.0);
-        CHECK(std::isfinite(preBass->Process(0.1, &vSpkUnbuilt)) && std::isfinite(vSpkUnbuilt));
+
+        auto refBass = std::make_unique<amps::BassAmplifier>();
+        refBass->Build(preampTube, invTube, p6l6, p6550, speakers::kBass15Driver, {1, 1, 0.16, 42.0, 5.5}, &t6sl7, &t12au7);
+        refBass->Prepare(48000.0);
+        refBass->SetModel(amps::BassModel::RockStack);
+        refBass->SetChannel(amps::BassChannel::Overdrive);
+        refBass->SetControls(preCtrl);
+        for (int n = 0; n < 256; ++n)
+        {
+            const double x = 0.15 * std::sin(2.0 * kPi * 110.0 * n / 48000.0);
+            double vPre = 0.0, vRef = 0.0;
+            const double yPre = preBass->Process(x, &vPre);
+            const double yRef = refBass->Process(x, &vRef);
+            CHECK(yPre == yRef && vPre == vRef);
+        }
 
         auto bass = std::make_unique<amps::BassAmplifier>();
         bass->Build(preampTube, invTube, p6l6, p6550, speakers::kBass15Driver, {1, 1, 0.16, 42.0, 5.5}, &t6sl7, &t12au7);

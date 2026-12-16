@@ -1661,10 +1661,11 @@ void ModalBankAndForceMomentNanRecovery()
         CHECK(std::isfinite(oL) && std::isfinite(oR));
 
         const double zeroF[2] { 0.0, 0.0 };
+        double outPull[2] {};
         for (int n = 0; n < 24000; ++n)
         {
-            bank->Process(zeroF, oL, oR);
-            CHECK(std::isfinite(oL) && std::isfinite(oR));
+            bank->Process(zeroF, oL, oR, outPull);
+            CHECK(std::isfinite(oL) && std::isfinite(oR) && std::isfinite(outPull[0]) && std::isfinite(outPull[1]));
             if ((n & 255) == 255 && bank->FlushDenormals(1.0e-20))
                 break;
         }
@@ -2498,6 +2499,16 @@ void FretboardAdmittanceLowMode384kAndAdversarial()
             extreme6.Move(push0, vel0);
             for (float v : vel0)
                 CHECK(std::isfinite(v));
+            // Also verify Move() sanitizes float overflow when modeShapes * 1e18 exceeds float max.
+            FretboardAdmittance<4, 6> overflowShapes;
+            overflowShapes.Prepare(48000.0, specs);
+            overflowShapes.SetStringPort(0, {1.0e38f, 0.0f, 0.0f, 0.0f}, 1.0);
+            const float pushHuge[6] { 1.0e20f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+            float velHuge[6] {};
+            overflowShapes.Move(pushHuge, velHuge);
+            for (float v : velHuge)
+                CHECK(std::isfinite(v));
+            CHECK(std::isfinite(overflowShapes.PeakVelocity()));
             extreme6.BeginContinuous();
             extreme6.Arrive({1.0e20f, 1.0e20f, 1.0e20f, 1.0e20f}, 1.0e38f, 1.0f);
             extreme6.MoveContinuous();
@@ -2506,24 +2517,26 @@ void FretboardAdmittanceLowMode384kAndAdversarial()
                 CHECK(std::isfinite(extreme6.ModeVelocity(m)));
         }
 
-        // Idle BeginContinuous()+MoveContinuous() matches an active zero-impedance arrival bit-for-bit.
-        FretboardAdmittance<4, 6> idlePath, activeZeroPath;
+        // Idle BeginContinuous()+MoveContinuous() matches Move() with zero-impedance ports bit-for-bit.
+        FretboardAdmittance<4, 6> idlePath, discreteZeroPath;
         idlePath.Prepare(48000.0, specs);
-        activeZeroPath.Prepare(48000.0, specs);
+        discreteZeroPath.Prepare(48000.0, specs);
         idlePath.BeginContinuous();
         idlePath.Arrive(portA, 0.6f, 0.5f);
         idlePath.MoveContinuous();
-        activeZeroPath.BeginContinuous();
-        activeZeroPath.Arrive(portA, 0.6f, 0.5f);
-        activeZeroPath.MoveContinuous();
-        for (int n = 0; n < 8; ++n)
+        discreteZeroPath.BeginContinuous();
+        discreteZeroPath.Arrive(portA, 0.6f, 0.5f);
+        discreteZeroPath.MoveContinuous();
+        const float zeroPush[6] {};
+        for (int n = 0; n < 32; ++n)
         {
             idlePath.BeginContinuous();
             idlePath.MoveContinuous();
-            activeZeroPath.BeginContinuous();
-            activeZeroPath.Arrive(portA, 1.0e-30f, 0.0f);
-            activeZeroPath.MoveContinuous();
-            CHECK(idlePath.VelocityAt(portA) == activeZeroPath.VelocityAt(portA));
+            float velIgnored[6] {};
+            discreteZeroPath.Move(zeroPush, velIgnored);
+            CHECK(idlePath.VelocityAt(portA) == discreteZeroPath.VelocityAt(portA));
+            for (int m = 0; m < 4; ++m)
+                CHECK(idlePath.ModeVelocity(m) == discreteZeroPath.ModeVelocity(m));
         }
 
         reused6.Reset();
