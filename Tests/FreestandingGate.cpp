@@ -1161,6 +1161,7 @@ double ProbeCircuitsPickupsSpeakersMics(double sampleRate, double x, float fx,
         {
             math::ContractiveBalanceReport ssRep {};
             (void)ss->BalanceContractive(&ssRep);
+            (void)ss->PhysicalSetState(0, x);
             acc += ss->Process(x) + ss->PhysicalState(0) + ssRep.balancedSpectralNorm;
             (void)ss->UnbalanceContractive();
         }

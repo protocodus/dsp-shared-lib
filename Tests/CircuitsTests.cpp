@@ -1857,6 +1857,48 @@ void ContractiveBalanceStateSpaceAndPickupTests()
         }
         CHECK(maxUnbal < 1.0e-11);
 
+        // Adversarial guards:
+        // (a) Partial active subspace rejects BalanceContractive(), and balanced mode rejects SetActiveSubspace().
+        const std::size_t subRows[2] = { 0, 1 };
+        const std::size_t subIn[1] = { 0 };
+        CHECK(bal.SetActiveSubspace(subRows, 2, subIn, 1));
+        CHECK(!bal.BalanceContractive());
+        CHECK(!bal.IsContractiveBalanced());
+        const std::size_t fullRows[3] = { 0, 1, 2 };
+        CHECK(bal.SetActiveSubspace(fullRows, 3, subIn, 1));
+        CHECK(bal.BalanceContractive());
+        CHECK(bal.IsContractiveBalanced());
+        CHECK(!bal.SetActiveSubspace(subRows, 2, subIn, 1));
+        CHECK(bal.ActiveStateCount() == 3);
+
+        // (b) ApplySimilarityTransform rejects non-inverse (S, S_inv) without corrupting state.
+        const double badS[9] = { 2.0, 0.0, 0.0,  0.0, 1.0, 0.0,  0.0, 0.0, 1.0 };
+        const double badSInv[9] = { 1.0, 0.0, 0.0,  0.0, 1.0, 0.0,  0.0, 0.0, 1.0 };
+        const double yBeforeBad = bal.Process(0.1);
+        const double yRefBefore = ref.Process(0.1);
+        CHECK(std::fabs(yBeforeBad - yRefBefore) < 1.0e-11);
+        CHECK(!bal.ApplySimilarityTransform(badS, badSInv));
+        CHECK(bal.IsContractiveBalanced());
+        CHECK(std::fabs(bal.Process(0.1) - ref.Process(0.1)) < 1.0e-11);
+
+        // (c) PhysicalSetState sets physical coordinates accurately in both balanced and unbalanced modes.
+        CHECK(ref.PhysicalSetState(0, 1.25));
+        CHECK(ref.PhysicalSetState(1, -0.5));
+        CHECK(ref.PhysicalSetState(2, 0.75));
+        CHECK(bal.PhysicalSetState(0, 1.25));
+        CHECK(bal.PhysicalSetState(1, -0.5));
+        CHECK(bal.PhysicalSetState(2, 0.75));
+        CHECK(!bal.PhysicalSetState(3, 1.0));
+        CHECK(!bal.PhysicalSetState(0, std::numeric_limits<double>::quiet_NaN()));
+        CHECK(!bal.PhysicalSetState(0, std::numeric_limits<double>::infinity()));
+        for (std::size_t idx = 0; idx < 3; ++idx)
+            CHECK(std::fabs(bal.PhysicalState(idx) - ref.PhysicalState(idx)) < 1.0e-12);
+        for (int n = 0; n < 64; ++n)
+        {
+            const double u = 0.25 * std::sin(2.0 * 3.14159265358979323846 * 550.0 * n / fs);
+            CHECK(std::fabs(ref.Process(u) - bal.Process(u)) < 1.0e-11);
+        }
+
         // numStates > 16 is rejected cleanly without mutating circuit state.
         circuits::StateSpaceCircuit<20, 1, 1> big;
         std::array<double, 18 * 18> bigA {};

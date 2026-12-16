@@ -368,9 +368,13 @@ public:
 
     // Restricts Process() state propagation to the connected active subspace
     // packed column-major for Double2 stepping. Inactive states retain their values.
+    // Must be called while unbalanced (`!IsContractiveBalanced()`): call
+    // UnbalanceContractive() first if already balanced.
     bool SetActiveSubspace(const std::size_t* activeStates, std::size_t activeStateCount,
                            const std::size_t* activeInputs, std::size_t activeInputCount) noexcept
     {
+        if (balanced_)
+            return false;
         if (activeStateCount > numStates_ || activeInputCount > numInputs_)
             return false;
         if (activeStateCount > 0 && activeStates == nullptr)
@@ -401,7 +405,8 @@ public:
     }
 
     // Opt-in setup-time Crouzeix / Lyapunov contractive balancing on the full
-    // `numStates_ x numStates_` system (requires `1 <= numStates_ <= 16`).
+    // `numStates_ x numStates_` system (requires `1 <= numStates_ <= 16` and
+    // `activeStateCount_ == numStates_`, i.e. no partial active subspace).
     // Transforms (Phi, G_prev, G_curr, C) via S = H^(1/2) while preserving D
     // and the exact impulse/transfer function, remaps any existing `state_`
     // cleanly across live parameter re-discretizations (x_new = S_new * x_phys),
@@ -409,7 +414,7 @@ public:
     bool BalanceContractive(math::ContractiveBalanceReport* report = nullptr) noexcept
     {
         constexpr std::size_t kBalMax = MaxStates <= kMaxContractiveStates ? MaxStates : kMaxContractiveStates;
-        if (numStates_ == 0 || numStates_ > kMaxContractiveStates)
+        if (numStates_ == 0 || numStates_ > kMaxContractiveStates || activeStateCount_ != numStates_)
         {
             if (report != nullptr)
                 *report = math::ContractiveBalanceReport {};
@@ -422,8 +427,13 @@ public:
         std::array<double, kBalMax * MaxInputs> physCurr {};
         std::array<double, MaxOutputs * kBalMax> physC {};
         std::array<double, kBalMax> physState {};
-        ExtractPhysicalSystem<kBalMax>(physPhi.data(), physPrev.data(), physCurr.data(),
-                                       physC.data(), physState.data());
+        if (!ExtractPhysicalSystem<kBalMax>(physPhi.data(), physPrev.data(), physCurr.data(),
+                                            physC.data(), physState.data()))
+        {
+            if (report != nullptr)
+                *report = math::ContractiveBalanceReport {};
+            return false;
+        }
 
         std::array<double, kBalMax * kBalMax> sNew {};
         std::array<double, kBalMax * kBalMax> sNewInv {};
@@ -436,27 +446,50 @@ public:
     }
 
     // Applies a caller-supplied invertible similarity basis (S, S^{-1}) of size
-    // `numStates_ x numStates_` (row-major), remapping any existing `state_` via
-    // physical coordinates so mid-stream updates are click-free.
+    // `numStates_ x numStates_` (row-major), verifying ||S * S_inv - I||_max < 1e-9
+    // before committing, and remapping any existing `state_` via physical
+    // coordinates so mid-stream updates are click-free.
     bool ApplySimilarityTransform(const double* s, const double* sInv) noexcept
     {
         constexpr std::size_t kBalMax = MaxStates <= kMaxContractiveStates ? MaxStates : kMaxContractiveStates;
         if (s == nullptr || sInv == nullptr || numStates_ == 0 || numStates_ > kMaxContractiveStates)
             return false;
-        const std::size_t nn = numStates_ * numStates_;
+        const std::size_t n = numStates_;
+        const std::size_t nn = n * n;
         for (std::size_t i = 0; i < nn; ++i)
         {
             if (!math::IsFinite(s[i]) || !math::IsFinite(sInv[i]))
                 return false;
         }
 
+        double maxInvErr = 0.0;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            for (std::size_t j = 0; j < n; ++j)
+            {
+                double sum = 0.0;
+                for (std::size_t k = 0; k < n; ++k)
+                    sum += s[i * n + k] * sInv[k * n + j];
+                if (!math::IsFinite(sum))
+                    return false;
+                const double err = math::Abs(sum - ((i == j) ? 1.0 : 0.0));
+                if (err > maxInvErr)
+                    maxInvErr = err;
+            }
+        }
+        if (!(maxInvErr < 1.0e-9))
+            return false;
+
         std::array<double, kBalMax * kBalMax> physPhi {};
         std::array<double, kBalMax * MaxInputs> physPrev {};
         std::array<double, kBalMax * MaxInputs> physCurr {};
         std::array<double, MaxOutputs * kBalMax> physC {};
         std::array<double, kBalMax> physState {};
-        ExtractPhysicalSystem<kBalMax>(physPhi.data(), physPrev.data(), physCurr.data(),
-                                       physC.data(), physState.data());
+        if (!ExtractPhysicalSystem<kBalMax>(physPhi.data(), physPrev.data(), physCurr.data(),
+                                            physC.data(), physState.data()))
+        {
+            return false;
+        }
 
         return CommitSimilarityTransform<kBalMax>(
             physPhi.data(), physPrev.data(), physCurr.data(), physC.data(), physState.data(),
@@ -479,8 +512,11 @@ public:
         std::array<double, kBalMax * MaxInputs> physCurr {};
         std::array<double, MaxOutputs * kBalMax> physC {};
         std::array<double, kBalMax> physState {};
-        ExtractPhysicalSystem<kBalMax>(physPhi.data(), physPrev.data(), physCurr.data(),
-                                       physC.data(), physState.data());
+        if (!ExtractPhysicalSystem<kBalMax>(physPhi.data(), physPrev.data(), physCurr.data(),
+                                            physC.data(), physState.data()))
+        {
+            return false;
+        }
 
         for (std::size_t r = 0; r < n; ++r)
         {
@@ -618,6 +654,11 @@ public:
         return out[0];
     }
 
+    // Note: Phi(), PreviousInputGain(), CurrentInputGain(), SetState(), State(),
+    // and States() operate in internal (balanced) coordinates when
+    // IsContractiveBalanced() is true (and in physical coordinates otherwise).
+    // Use PhysicalState() / PhysicalSetState() to read/write physical coordinates
+    // regardless of balancing state.
     double Phi(std::size_t row, std::size_t col) const noexcept { return phi_[row * MaxStates + col]; }
     double PreviousInputGain(std::size_t row, std::size_t input) const noexcept
     {
@@ -628,6 +669,7 @@ public:
         return currInput_[row * MaxInputs + input];
     }
 
+    // Operates in internal (balanced) coordinates when IsContractiveBalanced() is true.
     void SetState(std::size_t index, double value) noexcept
     {
         if (index < numStates_)
@@ -638,7 +680,40 @@ public:
         }
     }
 
+    // Sets physical state `index` to `value`, mapping into internal (balanced)
+    // coordinates via S when IsContractiveBalanced() is true.
+    bool PhysicalSetState(std::size_t index, double value) noexcept
+    {
+        if (index >= numStates_ || !math::IsFinite(value))
+            return false;
+        if (!balanced_)
+        {
+            state_[index] = math::FlushDenormal(value);
+            if (state_[index] != 0.0)
+                idle_ = false;
+            return true;
+        }
+        if (numStates_ == 0 || numStates_ > kMaxContractiveStates)
+            return false;
+        const double curPhys = PhysicalState(index);
+        const double delta = value - curPhys;
+        if (!math::IsFinite(delta))
+            return false;
+        for (std::size_t r = 0; r < numStates_; ++r)
+        {
+            const double updated = state_[r] + s_[r * numStates_ + index] * delta;
+            if (!math::IsFinite(updated))
+                return false;
+            state_[r] = math::FlushDenormal(updated);
+            if (state_[r] != 0.0)
+                idle_ = false;
+        }
+        return true;
+    }
+
+    // Operates in internal (balanced) coordinates when IsContractiveBalanced() is true.
     double State(std::size_t index) const noexcept { return index < numStates_ ? state_[index] : 0.0; }
+    // Always returns state in physical coordinates (maps via S^{-1} when balanced).
     double PhysicalState(std::size_t index) const noexcept
     {
         if (index >= numStates_)
@@ -650,6 +725,7 @@ public:
             sum += sInv_[index * numStates_ + j] * state_[j];
         return sum;
     }
+    // Operates in internal (balanced) coordinates when IsContractiveBalanced() is true.
     const std::array<double, MaxStates>& States() const noexcept { return state_; }
     bool IsIdle() const noexcept { return idle_; }
     bool IsContractiveBalanced() const noexcept { return balanced_; }
@@ -700,7 +776,7 @@ private:
     }
 
     template <std::size_t BalMax>
-    void ExtractPhysicalSystem(double* physPhi,
+    bool ExtractPhysicalSystem(double* physPhi,
                                double* physPrev,
                                double* physCurr,
                                double* physC,
@@ -739,15 +815,18 @@ private:
                 physC[i] = curC[i];
             for (std::size_t i = 0; i < n; ++i)
                 physState[i] = state_[i];
-            return;
+            return true;
         }
 
         // Unmap: S_old^{-1} * curPhi * S_old, S_old^{-1} * curB, curC * S_old, S_old^{-1} * state_.
-        (void)math::ApplyStateSimilarity<BalMax>(
-            curPhi.data(), curPrev.data(), curC.data(),
-            n, numInputs_, numOutputs_,
-            sInv_.data(), s_.data(),
-            physPhi, physPrev, physC);
+        if (!math::ApplyStateSimilarity<BalMax>(
+                curPhi.data(), curPrev.data(), curC.data(),
+                n, numInputs_, numOutputs_,
+                sInv_.data(), s_.data(),
+                physPhi, physPrev, physC))
+        {
+            return false;
+        }
 
         for (std::size_t r = 0; r < n; ++r)
         {
@@ -756,13 +835,18 @@ private:
                 double sum = 0.0;
                 for (std::size_t j = 0; j < n; ++j)
                     sum += sInv_[r * n + j] * curCurr[j * numInputs_ + k];
+                if (!math::IsFinite(sum))
+                    return false;
                 physCurr[r * numInputs_ + k] = sum;
             }
             double sumState = 0.0;
             for (std::size_t j = 0; j < n; ++j)
                 sumState += sInv_[r * n + j] * state_[j];
+            if (!math::IsFinite(sumState))
+                return false;
             physState[r] = sumState;
         }
+        return true;
     }
 
     template <std::size_t BalMax>
