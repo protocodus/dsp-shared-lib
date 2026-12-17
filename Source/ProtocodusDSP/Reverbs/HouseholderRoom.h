@@ -12,8 +12,9 @@
 
 namespace protocodus::dsp::reverbs {
 
-// Standalone small room (originally prototyped for Aculyre and Acukoto; shipping products use LongCaptureRoom). Six early reflections on each side feed
-// the stereo output alongside an eight-line FDN. The lines' damping gives a
+// Standalone small room (originally prototyped for Aculyre and Acukoto;
+// shipping products use LongCaptureRoom). Six early reflections on each side
+// feed the stereo output alongside an eight-line FDN. The lines' damping gives a
 // 1.1 s low and 0.45 s at 4 kHz reverberation time. By default, input
 // diffusion uses an 8-stage lossless ComplementaryLattice and loop mixing
 // uses a 3-stage lossless ParaunitaryScatter matrix (compensated by
