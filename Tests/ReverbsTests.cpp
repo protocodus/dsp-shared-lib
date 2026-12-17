@@ -3618,15 +3618,17 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
 
         // Direct HouseholderRoom per-line injection check (FDN feedback zeroed):
         // verifies sqrt(2)*(diffA, diffB) even/odd parity routing inside HouseholderRoom
-        // preserves input power across 0..19.7 kHz within 0.02 dB and equalizes DC drive.
+        // preserves input power across 0..19.7 kHz within 0.022 dB (< 5e-3) and equalizes DC drive.
         {
             auto injRoom = std::make_unique<reverbs::HouseholderRoom>();
+            CHECK(injRoom->UseComplementaryDiffuser());
             injRoom->Prepare(kRate);
             reverbs::HouseholderRoomTestAccess::DisableFeedback(*injRoom);
             for (double freq : {0.0, 200.0, 1000.0, 4000.0, 12000.0, 19733.0})
             {
                 injRoom->Reset();
                 double inPow = 0.0, evenPow = 0.0, oddPow = 0.0;
+                bool sawEvenOddDiff = false;
                 for (int n = 0; n < 24000; ++n)
                 {
                     const double x = (freq == 0.0) ? 1.0 : std::sin(2.0 * kPi * freq * n / kRate);
@@ -3636,6 +3638,8 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
                     {
                         const double ev0 = reverbs::HouseholderRoomTestAccess::LastWrittenLine(*injRoom, 0);
                         const double od1 = reverbs::HouseholderRoomTestAccess::LastWrittenLine(*injRoom, 1);
+                        if (ev0 != od1)
+                            sawEvenOddDiff = true;
                         for (std::size_t line = 2; line < 8; line += 2)
                         {
                             CHECK(reverbs::HouseholderRoomTestAccess::LastWrittenLine(*injRoom, line) == ev0);
@@ -3651,6 +3655,8 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
                 CHECK(std::fabs(avgPow / expectedPow - 1.0) < 5.0e-3);
                 if (freq == 0.0)
                     CHECK(std::fabs(evenPow - oddPow) < 1.0e-4 * avgPow);
+                else
+                    CHECK(sawEvenOddDiff); // proves lattice branch ran rather than common-mode Schroeder fallback
             }
         }
 
@@ -3679,18 +3685,22 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
 
             auto runMrNoise = nextSample;
             double latSq = 0.0, schSq = 0.0;
+            bool mrDiff = false;
             for (int n = 0; n < 96000; ++n)
             {
                 const float x = runMrNoise();
                 float ll = 0.0f, lr = 0.0f, sl = 0.0f, sr = 0.0f;
                 mrLat->Process(x, ll, lr);
                 mrSch->Process(x, sl, sr);
+                if (math::BitsOf(ll) != math::BitsOf(sl) || math::BitsOf(lr) != math::BitsOf(sr))
+                    mrDiff = true;
                 if (n >= 12000)
                 {
                     latSq += static_cast<double>(ll) * ll + static_cast<double>(lr) * lr;
                     schSq += static_cast<double>(sl) * sl + static_cast<double>(sr) * sr;
                 }
             }
+            CHECK(mrDiff);
             const double mrRatio = std::sqrt(latSq / schSq);
             CHECK(mrRatio >= 0.90 && mrRatio <= 1.10);
 
@@ -3706,18 +3716,22 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
 
             auto runDrNoise = nextSample;
             double dLatSq = 0.0, dSchSq = 0.0;
+            bool drDiff = false;
             for (int n = 0; n < 96000; ++n)
             {
                 const float x = runDrNoise();
                 float ll = 0.0f, lr = 0.0f, sl = 0.0f, sr = 0.0f;
                 drLat->Process(x, x, ll, lr);
                 drSch->Process(x, x, sl, sr);
+                if (math::BitsOf(ll) != math::BitsOf(sl) || math::BitsOf(lr) != math::BitsOf(sr))
+                    drDiff = true;
                 if (n >= 12000)
                 {
                     dLatSq += static_cast<double>(ll) * ll + static_cast<double>(lr) * lr;
                     dSchSq += static_cast<double>(sl) * sl + static_cast<double>(sr) * sr;
                 }
             }
+            CHECK(drDiff);
             const double drRatio = std::sqrt(dLatSq / dSchSq);
             CHECK(drRatio >= 0.90 && drRatio <= 1.10);
         }
