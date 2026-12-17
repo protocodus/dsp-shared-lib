@@ -5,9 +5,10 @@
 // Architecture (golden-ratio 1 : phi : phi^2 proportions and Fibonacci scaling):
 // 1. Pre-delay (0.5..13 ms quadratic in Size) and a fixed 42 Hz sub-bass
 //    clarity shelf (-2.1 dB, 1/sqrt(phi)) before the input diffuser [estimate].
-// 2. Four-stage Fibonacci allpass input diffuser per channel (2.1, 3.4, 5.5,
-//    8.9 ms scaled by cbrt(phi) on right) with golden-ratio orthogonal L/R
-//    bloom rotation between stages 2 and 3 [estimate].
+// 2. Four-stage allpass input diffuser per channel (2.1, 3.73, 4.98, 8.9 ms,
+//    scaled by cbrt(phi) on right) with golden-ratio orthogonal L/R bloom
+//    rotation between stages 2 and 3 [estimate]. These delays alone are kept
+//    off the golden ratio; kDiffuserSeconds says why.
 // 3. 32-line Hadamard feedback delay network with Fibonacci prime lengths
 //    (21..89 ms at Size = 0.5, spanning sqrt(phi)^3 down and sqrt(phi) up,
 //    RT60 = 0.89 s * phi^(4 * Size - 2) from 0.340 s to 2.330 s) [estimate],
@@ -78,8 +79,18 @@ struct ConcertHallSizing
         0.044232, 0.045483, 0.048928, 0.050312, 0.054123, 0.055654, 0.057228, 0.061563,
         0.063304, 0.065095, 0.070026, 0.072006, 0.077461, 0.079652, 0.081905, 0.089000
     } };
+    // Never in golden-ratio (Fibonacci) proportion: there every stage is the sum
+    // of the two before it (2.1 + 3.4 = 5.5, 3.4 + 5.5 = 8.9 ms), so an echo
+    // through two stages lands on one through the third, and the hall's onset
+    // holds fewer separate echoes than four allpasses can give. The two middle
+    // delays are the pair that measured denser on the complete hall: at 48 kHz
+    // and Size 0.25 to 1, 37..68% of the eighth-millisecond slots from 40 to
+    // 80 ms held an echo, against 37..61% in golden proportion, and more at each
+    // size but the smallest, where they are level; the colour (1/12-octave
+    // ripple) stayed within 0.05 dB. Chosen by ear over 2.1/3.4/5.5/8.9 in
+    // Keyra (owner, 2026-12-16).
     static constexpr std::array<double, kDiffuserStages> kDiffuserSeconds { {
-        0.0021, 0.0034, 0.0055, 0.0089
+        0.0021, 0.00373, 0.00498, 0.0089
     } };
     static constexpr std::array<float, kDiffuserStages> kDiffuserSign { {
         1.0f, -1.0f, 1.0f, -1.0f
