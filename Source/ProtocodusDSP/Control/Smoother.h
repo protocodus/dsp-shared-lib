@@ -16,6 +16,9 @@
 // - QuinticGlide: minimum-jerk quintic C^2 trajectory u^3*(10 - 15*u + 6*u^2).
 // - PendingCrossfader<T>: smoothstep crossfader with single-entry pending queue
 //   so coefficient/settings transitions never step or click mid-fade.
+// - BoxSum<Sample, MaxLength> & BoxStackFilter<Sample, MaxLength, MaxLayers>:
+//   O(1) per-sample drift-free moving sum and cascaded non-negative-impulse
+//   boxcar smoother with numerically optimized stopband attenuation (Signalsmith).
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
@@ -648,6 +651,289 @@ private:
     QuinticGlide glide;
     double from = 0.0, last = 0.0;
     bool active = false;
+};
+
+// Drift-free O(1) variable-width rectangular moving sum over fixed storage
+// (adapted from Signalsmith Audio DSP `envelopes.h`, MIT).
+// Reset(fill) is O(1) via a filled-slot horizon and bit-exact to setup-time Clear(fill).
+template <typename Sample = double, std::size_t MaxLength = 256>
+class BoxSum
+{
+    static_assert(std::is_floating_point_v<Sample>, "BoxSum requires float or double");
+    static_assert(MaxLength >= 1, "BoxSum MaxLength must be >= 1");
+
+public:
+    static constexpr std::size_t kMaxLength = MaxLength;
+    static constexpr std::size_t kRingSize = MaxLength + 1;
+
+    BoxSum() noexcept { Reset(); }
+
+    // O(1) audio-thread-safe reset using a filled-slot horizon.
+    void Reset(Sample fill = Sample(0)) noexcept
+    {
+        const Sample safeFill = math::IsFinite(fill) ? fill : Sample(0);
+        index_ = 0;
+        sum_ = Sample(0);
+        buffer_[0] = Sample(0);
+        wrapJump_ = safeFill * static_cast<Sample>(kRingSize);
+        fillValue_ = safeFill;
+        lastValid_ = safeFill;
+        filledCount_ = 1;
+    }
+
+    // Setup-time physical zero/constant fill, bit-exact to Reset(fill).
+    void Clear(Sample fill = Sample(0)) noexcept
+    {
+        const Sample safeFill = math::IsFinite(fill) ? fill : Sample(0);
+        index_ = 0;
+        sum_ = Sample(0);
+        for (std::size_t i = 0; i < kRingSize; ++i)
+            buffer_[i] = safeFill * static_cast<Sample>(i);
+        wrapJump_ = safeFill * static_cast<Sample>(kRingSize);
+        fillValue_ = safeFill;
+        lastValid_ = safeFill;
+        filledCount_ = kRingSize;
+    }
+
+    void Write(Sample value) noexcept
+    {
+        const Sample safeVal = math::IsFinite(value) ? value : lastValid_;
+        lastValid_ = safeVal;
+        ++index_;
+        if (index_ == kRingSize)
+        {
+            index_ = 0;
+            wrapJump_ = sum_;
+            sum_ = Sample(0);
+        }
+        sum_ += safeVal;
+        buffer_[index_] = sum_;
+        if (filledCount_ < kRingSize)
+            ++filledCount_;
+    }
+
+    Sample Read(std::size_t width) const noexcept
+    {
+        const std::size_t w = width < 1 ? 1 : (width > MaxLength ? MaxLength : width);
+        Sample result = sum_;
+        std::size_t readIdx = 0;
+        if (index_ >= w)
+        {
+            readIdx = index_ - w;
+        }
+        else
+        {
+            result += wrapJump_;
+            readIdx = index_ + kRingSize - w;
+        }
+        const Sample base = (readIdx < filledCount_)
+            ? buffer_[readIdx]
+            : (fillValue_ * static_cast<Sample>(readIdx));
+        return result - base;
+    }
+
+    Sample ReadWrite(Sample value, std::size_t width) noexcept
+    {
+        Write(value);
+        return Read(width);
+    }
+
+private:
+    std::array<Sample, kRingSize> buffer_ {};
+    std::size_t index_ = 0;
+    std::size_t filledCount_ = 1;
+    Sample sum_ = Sample(0);
+    Sample wrapJump_ = Sample(0);
+    Sample fillValue_ = Sample(0);
+    Sample lastValid_ = Sample(0);
+};
+
+// O(1) per-sample monotonic FIR smoother built from cascaded BoxSums with
+// numerically optimized unequal widths (Signalsmith Audio DSP `BoxStackFilter`, MIT).
+// Non-negative impulse response (zero step overshoot) and ~18 dB/layer stopband rejection.
+template <typename Sample = double, std::size_t MaxLength = 256, std::size_t MaxLayers = 4>
+class BoxStackFilter
+{
+    static_assert(std::is_floating_point_v<Sample>, "BoxStackFilter requires float or double");
+    static_assert(MaxLength >= 1 && MaxLayers >= 1, "BoxStackFilter bounds must be >= 1");
+
+public:
+    static constexpr std::size_t kMaxLength = MaxLength;
+    static constexpr std::size_t kMaxLayers = MaxLayers;
+
+    BoxStackFilter() noexcept
+    {
+        lengths_[0] = 1;
+        invLengths_[0] = Sample(1);
+    }
+
+    void Prepare(std::size_t totalLength, std::size_t layers = MaxLayers) noexcept
+    {
+        const std::size_t clampedLayers = layers < 1 ? 1 : (layers > MaxLayers ? MaxLayers : layers);
+        const std::size_t clampedSize = totalLength < 1 ? 1 : (totalLength > MaxLength ? MaxLength : totalLength);
+        layerCount_ = clampedLayers;
+        totalLength_ = clampedSize;
+
+        std::array<double, MaxLayers> ratios {};
+        ComputeOptimalRatios(clampedLayers, ratios);
+
+        const std::size_t order = clampedSize - 1;
+        std::size_t totalOrder = 0;
+        std::array<double, MaxLayers> errors {};
+        for (std::size_t i = 0; i < clampedLayers; ++i)
+        {
+            const double frac = ratios[i] * static_cast<double>(order);
+            const std::size_t lo = static_cast<std::size_t>(frac);
+            lengths_[i] = lo + 1;
+            errors[i] = static_cast<double>(lo) - frac;
+            totalOrder += lo;
+        }
+        while (totalOrder < order)
+        {
+            std::size_t minIdx = 0;
+            double minErr = errors[0];
+            for (std::size_t i = 1; i < clampedLayers; ++i)
+            {
+                if (errors[i] < minErr)
+                {
+                    minErr = errors[i];
+                    minIdx = i;
+                }
+            }
+            ++lengths_[minIdx];
+            errors[minIdx] += 1.0;
+            ++totalOrder;
+        }
+        for (std::size_t i = 0; i < clampedLayers; ++i)
+            invLengths_[i] = Sample(1) / static_cast<Sample>(lengths_[i]);
+
+        prepared_ = true;
+        Reset(Sample(0));
+    }
+
+    void Reset(Sample fill = Sample(0)) noexcept
+    {
+        const Sample safeFill = math::IsFinite(fill) ? fill : Sample(0);
+        for (std::size_t i = 0; i < layerCount_; ++i)
+            boxes_[i].Reset(safeFill);
+        lastValid_ = safeFill;
+        quietCount_ = 0;
+        silent_ = (safeFill == Sample(0));
+    }
+
+    void Clear(Sample fill = Sample(0)) noexcept
+    {
+        const Sample safeFill = math::IsFinite(fill) ? fill : Sample(0);
+        for (std::size_t i = 0; i < layerCount_; ++i)
+            boxes_[i].Clear(safeFill);
+        lastValid_ = safeFill;
+        quietCount_ = 0;
+        silent_ = (safeFill == Sample(0));
+    }
+
+    Sample Process(Sample x) noexcept
+    {
+        if (!prepared_)
+            return math::IsFinite(x) ? x : Sample(0);
+        if (!math::IsFinite(x))
+            x = lastValid_;
+        else
+            lastValid_ = x;
+
+        const bool inZero = math::Abs(x) <= Sample(1.0e-18);
+        if (silent_ && inZero)
+            return Sample(0);
+
+        Sample v = x;
+        for (std::size_t i = 0; i < layerCount_; ++i)
+            v = boxes_[i].ReadWrite(v, lengths_[i]) * invLengths_[i];
+
+        if (inZero)
+        {
+            if (quietCount_ < totalLength_)
+                ++quietCount_;
+            if (quietCount_ >= totalLength_ && math::Abs(v) <= Sample(1.0e-14))
+            {
+                Reset(Sample(0));
+                return Sample(0);
+            }
+        }
+        else
+        {
+            quietCount_ = 0;
+            silent_ = false;
+        }
+        return v;
+    }
+
+    std::size_t TotalLength() const noexcept { return totalLength_; }
+    std::size_t LayerCount() const noexcept { return layerCount_; }
+    std::size_t LayerLength(std::size_t layer) const noexcept
+    {
+        return layer < layerCount_ ? lengths_[layer] : 0;
+    }
+    double GroupDelaySamples() const noexcept
+    {
+        double sum = 0.0;
+        for (std::size_t i = 0; i < layerCount_; ++i)
+            sum += static_cast<double>(lengths_[i] - 1);
+        return 0.5 * sum;
+    }
+    bool IsPrepared() const noexcept { return prepared_; }
+    bool IsSilent() const noexcept { return silent_; }
+
+private:
+    static void ComputeOptimalRatios(std::size_t count, std::array<double, MaxLayers>& out) noexcept
+    {
+        static constexpr double kTable1[1] { 1.0 };
+        static constexpr double kTable2[2] { 0.58224186169, 0.41775813831 };
+        static constexpr double kTable3[3] { 0.404078562416, 0.334851475794, 0.261069961789 };
+        static constexpr double kTable4[4] { 0.307944914938, 0.27369945234, 0.22913263601, 0.189222996712 };
+        static constexpr double kTable5[5] { 0.248329349789, 0.229253789144, 0.201191468123, 0.173033035122, 0.148192357821 };
+        static constexpr double kTable6[6] { 0.205275202874, 0.198413552119, 0.178256637764, 0.157821404506, 0.138663023387, 0.121570179349 };
+        const double* src = nullptr;
+        switch (count)
+        {
+        case 1: src = kTable1; break;
+        case 2: src = kTable2; break;
+        case 3: src = kTable3; break;
+        case 4: src = kTable4; break;
+        case 5: src = kTable5; break;
+        case 6: src = kTable6; break;
+        default: break;
+        }
+        if (src != nullptr)
+        {
+            for (std::size_t i = 0; i < count; ++i)
+                out[i] = src[i];
+            return;
+        }
+        const double invN = 1.0 / static_cast<double>(count);
+        const double sqrtN = math::Sqrt(static_cast<double>(count));
+        const double p = 1.0 - invN;
+        const double k = 1.0 + 4.5 / sqrtN + 0.08 * sqrtN;
+        double sum = 0.0;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const double x = static_cast<double>(i) * invN;
+            const double power = -x * (1.0 - p * math::Exp(-x * k));
+            out[i] = math::Exp2(power);
+            sum += out[i];
+        }
+        const double invSum = 1.0 / sum;
+        for (std::size_t i = 0; i < count; ++i)
+            out[i] *= invSum;
+    }
+
+    std::array<BoxSum<Sample, MaxLength>, MaxLayers> boxes_ {};
+    std::array<std::size_t, MaxLayers> lengths_ {};
+    std::array<Sample, MaxLayers> invLengths_ {};
+    std::size_t layerCount_ = 1;
+    std::size_t totalLength_ = 1;
+    std::size_t quietCount_ = 0;
+    Sample lastValid_ = Sample(0);
+    bool prepared_ = false;
+    bool silent_ = true;
 };
 
 } // namespace protocodus::dsp::control

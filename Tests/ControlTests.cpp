@@ -44,6 +44,8 @@ void CheckAlignment()
     static_assert(alignof(control::CrossfadeGains) <= 8, "CrossfadeGains alignment > 8");
     static_assert(alignof(control::Arpeggiator) <= 8, "Arpeggiator alignment > 8");
     static_assert(alignof(control::DyadicWarp<64>) <= 8, "DyadicWarp alignment > 8");
+    static_assert(alignof(control::BoxSum<double, 64>) <= 8, "BoxSum alignment > 8");
+    static_assert(alignof(control::BoxStackFilter<double, 64, 4>) <= 8, "BoxStackFilter alignment > 8");
 }
 
 void CheckLinearRamp()
@@ -1791,6 +1793,120 @@ void CheckDyadicWarp()
     CHECK(complexWarp.SlopeAt(std::numeric_limits<double>::quiet_NaN()) == 1.0);
 }
 
+void CheckBoxSumAndStack()
+{
+    using control::BoxSum;
+    using control::BoxStackFilter;
+
+    // 1. BoxSum: O(1) Reset(fill) is bit-exact to setup-time Clear(fill) and exact sliding sum.
+    {
+        BoxSum<double, 16> a, b;
+        a.Reset(0.75);
+        b.Clear(0.75);
+        for (int n = 0; n < 64; ++n)
+        {
+            const double x = (n == 5) ? 2.5 : (n == 12 ? -1.25 : 0.5 * std::sin(0.2 * n));
+            const std::size_t w = static_cast<std::size_t>(1 + (n % 16));
+            const double va = a.ReadWrite(x, w);
+            const double vb = b.ReadWrite(x, w);
+            CHECK(protocodus::dsp::math::BitsOf(va) == protocodus::dsp::math::BitsOf(vb));
+        }
+
+        // Long-run 100,000-sample drift test (alternating +/-1 + DC).
+        BoxSum<double, 32> drift;
+        for (int n = 0; n < 100000; ++n)
+        {
+            const double x = (n & 1) ? 1.25 : -0.75;
+            const double s = drift.ReadWrite(x, 32);
+            if (n >= 32)
+                CHECK(std::abs(s - 8.0) < 1.0e-10);
+        }
+
+        // NaN / Inf rejection without poisoning prefix sum.
+        drift.Reset(0.0);
+        CHECK(std::abs(drift.ReadWrite(2.0, 4) - 2.0) < 1.0e-12);
+        CHECK(std::abs(drift.ReadWrite(std::numeric_limits<double>::quiet_NaN(), 4) - 4.0) < 1.0e-12);
+        CHECK(std::abs(drift.ReadWrite(std::numeric_limits<double>::infinity(), 4) - 6.0) < 1.0e-12);
+    }
+
+    // 2. BoxStackFilter: pre-Prepare passthrough, non-negative symmetric unit impulse,
+    //    zero overshoot on step, superior stopband attenuation vs single boxcar,
+    //    Reset(fill) bit-exactness, NaN recovery, and IsSilent() re-entry.
+    {
+        BoxStackFilter<double, 64, 4> unprep;
+        CHECK(!unprep.IsPrepared());
+        CHECK(unprep.Process(0.42) == 0.42);
+        CHECK(unprep.Process(std::numeric_limits<double>::quiet_NaN()) == 0.0);
+
+        BoxStackFilter<double, 64, 4> stack;
+        stack.Prepare(41, 4);
+        CHECK(stack.IsPrepared());
+        CHECK(stack.TotalLength() == 41 && stack.LayerCount() == 4);
+        CHECK(stack.IsSilent());
+
+        std::vector<double> ir(41, 0.0);
+        double irSum = 0.0;
+        for (std::size_t n = 0; n < 41; ++n)
+        {
+            ir[n] = stack.Process(n == 0 ? 1.0 : 0.0);
+            CHECK(ir[n] >= 0.0);
+            irSum += ir[n];
+        }
+        CHECK(std::abs(irSum - 1.0) < 1.0e-12);
+        for (std::size_t n = 0; n < 41; ++n)
+            CHECK(std::abs(ir[n] - ir[40 - n]) < 1.0e-12);
+        // After full FIR drain + silence, IsSilent() re-enters true.
+        for (int n = 0; n < 10; ++n)
+            CHECK(stack.Process(0.0) == 0.0);
+        CHECK(stack.IsSilent());
+
+        // Stopband rejection: at f = 0.25 * fs (well above main lobe), 4-layer stack
+        // beats a single 41-tap boxcar by > 30 dB.
+        BoxSum<double, 64> singleBox;
+        double stackPower = 0.0, boxPower = 0.0;
+        stack.Reset();
+        singleBox.Reset();
+        for (int n = 0; n < 256; ++n)
+        {
+            const double x = std::sin(0.5 * 3.14159265358979323846 * n);
+            const double ys = stack.Process(x);
+            const double yb = singleBox.ReadWrite(x, 41) / 41.0;
+            if (n >= 64)
+            {
+                stackPower += ys * ys;
+                boxPower += yb * yb;
+            }
+        }
+        CHECK(stackPower < 1.0e-4 * boxPower);
+
+        // Step response: strictly monotonic in [0, 1] (zero overshoot).
+        stack.Reset(0.0);
+        double prev = 0.0;
+        for (int n = 0; n < 64; ++n)
+        {
+            const double y = stack.Process(1.0);
+            CHECK(y >= prev - 1.0e-14 && y <= 1.0 + 1.0e-14);
+            prev = y;
+        }
+        CHECK(std::abs(prev - 1.0) < 1.0e-12);
+
+        // Reset(fill) bit-exactness vs fresh Clear(fill) and 8-layer heuristic branch.
+        BoxStackFilter<double, 128, 8> eightA, eightB;
+        eightA.Prepare(96, 8);
+        eightB.Prepare(96, 8);
+        for (int n = 0; n < 50; ++n)
+            (void)eightA.Process(0.3 * n);
+        eightA.Reset(0.75);
+        eightB.Clear(0.75);
+        for (int n = 0; n < 128; ++n)
+        {
+            const double x = (n == 10) ? std::numeric_limits<double>::quiet_NaN() : (0.5 + 0.25 * std::cos(0.13 * n));
+            CHECK(protocodus::dsp::math::BitsOf(eightA.Process(x))
+                  == protocodus::dsp::math::BitsOf(eightB.Process(x)));
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -1814,5 +1930,6 @@ int main()
     CheckAperiodicPattern();
     CheckAperiodicLfo();
     CheckDyadicWarp();
+    CheckBoxSumAndStack();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Control");
 }
