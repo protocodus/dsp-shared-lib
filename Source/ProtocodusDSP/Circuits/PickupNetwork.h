@@ -317,6 +317,8 @@ public:
         activeStates[activeStateCount++] = kJackState;
         if (!solver_.SetActiveSubspace(activeStates.data(), activeStateCount, activeInputs.data(), activeInputCount))
             return false;
+        for (std::size_t t = 0; t < MaxTones; ++t)
+            solver_.SetIdleIgnored(2 * MaxCoils + t, !config.toneConnected[t]);
         if (contractiveBalanced_)
             (void)ApplyContractiveBalance();
         else

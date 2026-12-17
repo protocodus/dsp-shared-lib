@@ -1356,6 +1356,7 @@ double ProbeCircuitsPickupsSpeakersMics(double sampleRate, double x, float fx,
         magPickup->Prepare(sampleRate, 0.003, 0.0002, 5.0, 1.0, 0.2f);
         float swing = 0.0f, swingTop = 0.0f;
         acc += static_cast<double>(magPickup->Process(fx, 0.0f, 1.0f, 0.0f, 0.5f, swing, swingTop));
+        acc += static_cast<double>(magPickup->ProcessTrusted(fx, 0.0f, 1.0f, 0.0f, 0.5f, swing, swingTop));
     }
     {
         const pickups::GaussianPluck pluck(0.25f, 0.02f);

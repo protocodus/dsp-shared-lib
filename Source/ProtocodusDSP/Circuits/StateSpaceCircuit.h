@@ -318,6 +318,15 @@ public:
         for (std::size_t k = 0; k < numInputs; ++k)
             allInputs[k] = k;
         SetActiveSubspace(allStates.data(), numStates, allInputs.data(), numInputs);
+        idleIgnored_.fill(false);
+        for (std::size_t s = 0; s < numStates_; ++s)
+        {
+            if (state_[s] != 0.0)
+            {
+                idle_ = false;
+                break;
+            }
+        }
         return true;
     }
 
@@ -627,7 +636,13 @@ public:
         if (zeroAll)
         {
             for (std::size_t s = 0; s < nStates; ++s)
-                zeroAll = zeroAll && (state_[s] == 0.0);
+            {
+                if (!idleIgnored_[s] && state_[s] != 0.0)
+                {
+                    zeroAll = false;
+                    break;
+                }
+            }
         }
         idle_ = zeroAll;
 
@@ -675,7 +690,19 @@ public:
         if (index < numStates_)
         {
             state_[index] = value;
-            if (value != 0.0)
+            if (!idleIgnored_[index] && value != 0.0)
+                idle_ = false;
+        }
+    }
+
+    // Excludes a decoupled/unobserved state (zero output coupling c_) from
+    // blocking idle entry when inactive. Un-ignoring wakes idle if non-zero.
+    void SetIdleIgnored(std::size_t index, bool ignored) noexcept
+    {
+        if (index < MaxStates)
+        {
+            idleIgnored_[index] = ignored;
+            if (!ignored && index < numStates_ && state_[index] != 0.0)
                 idle_ = false;
         }
     }
@@ -943,6 +970,7 @@ private:
     std::size_t activeInputCount_ = 0;
     bool idle_ = true;
     bool balanced_ = false;
+    std::array<bool, MaxStates> idleIgnored_ {};
 
     std::array<double, MaxStates * MaxStates> phi_ {};
     std::array<double, MaxStates * MaxInputs> prevInput_ {};

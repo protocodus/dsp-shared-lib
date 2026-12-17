@@ -2306,6 +2306,45 @@ void ContractiveBalanceStateSpaceAndPickupTests()
 #endif
     }
 
+    // 6. Disconnected tone capacitor does not trap SwitchBusPickupNetwork out of IsIdle().
+    {
+        circuits::SwitchBusPickupNetwork<3, 2> net;
+        circuits::SwitchBusPickupNetwork<3, 2>::Configuration cfg {};
+        for (int k = 0; k < 3; ++k)
+            cfg.coils[k] = { 5950.0, 2.47, 100.0e-12, 1.0e6 };
+        cfg.load = { 250.0e3, 0.1e-6, 470.0e-12, 1.0e6, 1.0, 1.0 };
+        cfg.coilConnected = { false, true, true };
+        cfg.toneConnected = { true, true };
+        cfg.volumeRotation = 1.0;
+        cfg.toneRotation = { 0.8, 0.4 };
+        CHECK(net.SetContractiveBalanced(true));
+        CHECK(net.Prepare(48000.0, cfg));
+
+        const double emf[3] { 0.5, 0.5, 0.5 };
+        for (int n = 0; n < 256; ++n)
+            (void)net.Process(emf);
+        CHECK(std::fabs(net.State(7)) > 1.0e-4);
+
+        // Switch to Bridge only (both tones disconnected), then drain with zero input.
+        cfg.coilConnected = { false, false, true };
+        cfg.toneConnected = { false, false };
+        CHECK(net.Configure(cfg));
+        const double zero[3] {};
+        for (int n = 0; n < 16384; ++n)
+            (void)net.Process(zero);
+        CHECK(net.Solver().IsIdle());
+
+        // Reconnecting Tone 2 while idle must wake solver_ and discharge the held tone cap.
+        cfg.coilConnected = { false, true, true };
+        cfg.toneConnected = { true, true };
+        CHECK(net.Configure(cfg));
+        CHECK(!net.Solver().IsIdle());
+        double maxDischarge = 0.0;
+        for (int n = 0; n < 128; ++n)
+            maxDischarge = std::max(maxDischarge, std::fabs(net.Process(zero)));
+        CHECK(maxDischarge > 1.0e-5);
+    }
+
     std::printf("Circuits: ContractiveBalance StateSpaceCircuit & PickupNetwork parity verified\n");
 }
 

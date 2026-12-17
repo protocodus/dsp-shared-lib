@@ -565,6 +565,17 @@ void MagneticPickupNanInfRecovery()
     out = pickup.Process(0.1f, 0.05f, 50.0f, 0.0f, 1.0f, swing, swingTop);
     CHECK(std::isfinite(out) && std::isfinite(swing) && std::isfinite(swingTop));
     CHECK(std::fabs(out) > 1.0e-4f);
+
+    // ProcessTrusted matches Process bit-for-bit on finite inputs.
+    float s0 = 0.0f, t0 = 0.0f, s1 = 0.0f, t1 = 0.0f;
+    for (int i = 0; i < 64; ++i)
+    {
+        const float v = 0.1f * std::sin(0.3f * static_cast<float>(i));
+        const float vt = -0.05f * std::cos(0.2f * static_cast<float>(i));
+        const float a = pickup.Process(v, vt, 48.0f, 1.5f, 0.75f, s0, t0, 0.125f);
+        const float b = pickup.ProcessTrusted(v, vt, 48.0f, 1.5f, 0.75f, s1, t1, 0.125f);
+        CHECK(a == b && s0 == s1 && t0 == t1);
+    }
 }
 
 } // namespace

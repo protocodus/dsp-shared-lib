@@ -65,10 +65,6 @@ public:
             velocity = 0.0f;
         if (!math::IsFinite(alongTop))
             alongTop = 0.0f;
-        if (!math::IsFinite(swing))
-            swing = 0.0f;
-        if (!math::IsFinite(swingTop))
-            swingTop = 0.0f;
         swing = swing * leak + velocity;
         swingTop = swingTop * leak + alongTop;
         if (!math::IsFinite(swing))
@@ -88,6 +84,24 @@ public:
         const float safeCoupling = math::IsFinite(coupling) ? coupling : 0.0f;
         const float safeSum = math::IsFinite(sum) ? sum : 0.0f;
         return safeSum + safeCoupling * slope * (velocity + inPlane * alongTop);
+    }
+
+    // Fast path for callers (such as StratEngine) that supply finite inputs
+    // and check accumulated output finiteness at the coil sum boundary.
+    float ProcessTrusted(float velocity, float alongTop, float gapSteps, float bendOffsetSteps,
+                         float coupling, float& swing, float& swingTop, float sum = 0.0f) const noexcept
+    {
+        swing = swing * leak + velocity;
+        swingTop = swingTop * leak + alongTop;
+        const float dy = steps * swing;
+        const float dx = steps * swingTop;
+        float d = gapSteps - dy - inPlane * dx + bendOffsetSteps;
+        constexpr float last = static_cast<float>(tableSize) - 1.001f;
+        d = !(d >= 0.0f) ? 0.0f : (d > last ? last : d);
+        const auto i = static_cast<std::size_t>(static_cast<int>(d));
+        const float t = d - static_cast<float>(i);
+        const float slope = table[i] + t * (table[i + 1] - table[i]);
+        return sum + coupling * slope * (velocity + inPlane * alongTop);
     }
 
 private:
