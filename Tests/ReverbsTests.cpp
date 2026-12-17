@@ -47,6 +47,17 @@ struct HouseholderRoomTestAccess
             for (float sample : line) if (sample != 0.0f) return false;
         return true;
     }
+
+    static void DisableFeedback(HouseholderRoom& room)
+    {
+        room.gains.fill(0.0);
+    }
+
+    static double LastWrittenLine(const HouseholderRoom& room, std::size_t line)
+    {
+        const int writeIdx = (room.position - 1) & (HouseholderRoom::capacity - 1);
+        return static_cast<double>(room.lines[line][static_cast<std::size_t>(writeIdx)]);
+    }
 };
 
 } // namespace protocodus::dsp::reverbs
@@ -3605,36 +3616,110 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
             CHECK(math::BitsOf(r) == math::BitsOf(clRefR[static_cast<std::size_t>(i)]));
         }
 
-        // Independent check: sqrt(2)*(diffA, diffB) even/odd injection preserves input power
-        // across 0..4 kHz and equalizes DC drive between even & odd lines (fixes -15.6 dB starvation).
+        // Direct HouseholderRoom per-line injection check (FDN feedback zeroed):
+        // verifies sqrt(2)*(diffA, diffB) even/odd parity routing inside HouseholderRoom
+        // preserves input power across 0..19.7 kHz within 0.02 dB and equalizes DC drive.
         {
-            filters::ComplementaryLattice<8> lat;
-            std::array<float, 4096> mem {};
-            lat.SetGeometric(5.3e-3 * kRate, 0.5, 8);
-            for (double freq : {0.0, 200.0, 1000.0, 4000.0})
+            auto injRoom = std::make_unique<reverbs::HouseholderRoom>();
+            injRoom->Prepare(kRate);
+            reverbs::HouseholderRoomTestAccess::DisableFeedback(*injRoom);
+            for (double freq : {0.0, 200.0, 1000.0, 4000.0, 12000.0, 19733.0})
             {
-                lat.Reset();
+                injRoom->Reset();
                 double inPow = 0.0, evenPow = 0.0, oddPow = 0.0;
                 for (int n = 0; n < 24000; ++n)
                 {
-                    const float x = (freq == 0.0) ? 1.0f : static_cast<float>(std::sin(2.0 * kPi * freq * n / kRate));
-                    float a = 0.0f, b = 0.0f;
-                    lat.ProcessMono(x, a, b, mem.data());
+                    const double x = (freq == 0.0) ? 1.0 : std::sin(2.0 * kPi * freq * n / kRate);
+                    double l = 0.0, r = 0.0;
+                    injRoom->Process(x, l, r);
                     if (n >= 4000)
                     {
-                        constexpr float kSqrt2 = 1.4142135623730950488f;
-                        const double ev = static_cast<double>(kSqrt2 * a);
-                        const double od = static_cast<double>(kSqrt2 * b);
-                        inPow += static_cast<double>(x) * x;
-                        evenPow += ev * ev;
-                        oddPow += od * od;
+                        const double ev0 = reverbs::HouseholderRoomTestAccess::LastWrittenLine(*injRoom, 0);
+                        const double od1 = reverbs::HouseholderRoomTestAccess::LastWrittenLine(*injRoom, 1);
+                        for (std::size_t line = 2; line < 8; line += 2)
+                        {
+                            CHECK(reverbs::HouseholderRoomTestAccess::LastWrittenLine(*injRoom, line) == ev0);
+                            CHECK(reverbs::HouseholderRoomTestAccess::LastWrittenLine(*injRoom, line + 1) == od1);
+                        }
+                        inPow += x * x;
+                        evenPow += ev0 * ev0;
+                        oddPow += od1 * od1;
                     }
                 }
                 const double avgPow = 0.5 * (evenPow + oddPow);
-                CHECK(std::fabs(avgPow / inPow - 1.0) < 5.0e-3);
+                const double expectedPow = 0.35 * 0.35 * inPow;
+                CHECK(std::fabs(avgPow / expectedPow - 1.0) < 5.0e-3);
                 if (freq == 0.0)
-                    CHECK(std::fabs(evenPow - oddPow) < 1.0e-5 * inPow);
+                    CHECK(std::fabs(evenPow - oddPow) < 1.0e-4 * avgPow);
             }
+        }
+
+        // Direct MultirateCaptureRoom & DiffuseRoom 300 Hz low-band broadband RMS parity check:
+        // uses low-passed noise (avoiding single-sine FDN comb notches) to catch spectral tilt
+        // (+2.9 dB / ~1.4x) if kA/kB regresses in either room.
+        {
+            auto mrLat = std::make_unique<reverbs::MultirateCaptureRoom>();
+            auto mrSch = std::make_unique<reverbs::MultirateCaptureRoom>();
+            mrLat->SetUseParaunitaryScatter(false);
+            mrLat->SetUseComplementaryDiffuser(true);
+            mrSch->SetUseParaunitaryScatter(false);
+            mrSch->SetUseComplementaryDiffuser(false);
+            mrLat->Prepare(kRate, true, true);
+            mrSch->Prepare(kRate, true, true);
+
+            const double lpPole = std::exp(-2.0 * kPi * 300.0 / kRate);
+            auto nextSample = [lpPole, state = 0x123456789abcdef0ULL, lp = 0.0]() mutable
+            {
+                state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+                const auto hi = static_cast<long long>(state >> 32) - 2147483648LL;
+                const double white = static_cast<double>(hi) / 2147483648.0;
+                lp = lpPole * lp + (1.0 - lpPole) * white;
+                return static_cast<float>(0.5 * lp);
+            };
+
+            auto runMrNoise = nextSample;
+            double latSq = 0.0, schSq = 0.0;
+            for (int n = 0; n < 96000; ++n)
+            {
+                const float x = runMrNoise();
+                float ll = 0.0f, lr = 0.0f, sl = 0.0f, sr = 0.0f;
+                mrLat->Process(x, ll, lr);
+                mrSch->Process(x, sl, sr);
+                if (n >= 12000)
+                {
+                    latSq += static_cast<double>(ll) * ll + static_cast<double>(lr) * lr;
+                    schSq += static_cast<double>(sl) * sl + static_cast<double>(sr) * sr;
+                }
+            }
+            const double mrRatio = std::sqrt(latSq / schSq);
+            CHECK(mrRatio >= 0.90 && mrRatio <= 1.10);
+
+            auto drLat = std::make_unique<reverbs::DiffuseRoom>();
+            auto drSch = std::make_unique<reverbs::DiffuseRoom>();
+            reverbs::DiffuseRoomConfig latCfg {}, schCfg {};
+            latCfg.rt60 = schCfg.rt60 = 0.90;
+            latCfg.useParaunitaryScatter = schCfg.useParaunitaryScatter = false;
+            latCfg.useComplementaryDiffuser = true;
+            schCfg.useComplementaryDiffuser = false;
+            drLat->Prepare(latCfg, kRate);
+            drSch->Prepare(schCfg, kRate);
+
+            auto runDrNoise = nextSample;
+            double dLatSq = 0.0, dSchSq = 0.0;
+            for (int n = 0; n < 96000; ++n)
+            {
+                const float x = runDrNoise();
+                float ll = 0.0f, lr = 0.0f, sl = 0.0f, sr = 0.0f;
+                drLat->Process(x, x, ll, lr);
+                drSch->Process(x, x, sl, sr);
+                if (n >= 12000)
+                {
+                    dLatSq += static_cast<double>(ll) * ll + static_cast<double>(lr) * lr;
+                    dSchSq += static_cast<double>(sl) * sl + static_cast<double>(sr) * sr;
+                }
+            }
+            const double drRatio = std::sqrt(dLatSq / dSchSq);
+            CHECK(drRatio >= 0.90 && drRatio <= 1.10);
         }
 
         auto longRoom = std::make_unique<reverbs::LongCaptureRoom>();
@@ -3653,7 +3738,10 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         auto longLat = std::make_unique<reverbs::LongCaptureRoom>();
         longLat->SetUseComplementaryDiffuser(true);
         longLat->Prepare(kRate, longRoom.get()); // mismatched flag must calibrate fresh
-        std::vector<double> longLatRefL(512);
+        auto longLatFresh = std::make_unique<reverbs::LongCaptureRoom>();
+        longLatFresh->SetUseComplementaryDiffuser(true);
+        longLatFresh->Prepare(kRate);
+        std::vector<double> longLatRefL(512), longLatRefR(512);
         std::vector<double> longLatIr(static_cast<std::size_t>(kRate * 1.5), 0.0);
         for (std::size_t i = 0; i < longLatIr.size(); ++i)
         {
@@ -3662,7 +3750,14 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
             CHECK(std::isfinite(l) && std::isfinite(r));
             longLatIr[i] = 0.5 * (l + r);
             if (i < 512)
+            {
                 longLatRefL[i] = l;
+                longLatRefR[i] = r;
+                double fl = 0.0, fr = 0.0;
+                longLatFresh->Process(i == 0 ? 0.8 : 0.0, fl, fr);
+                CHECK(math::BitsOf(l) == math::BitsOf(fl));
+                CHECK(math::BitsOf(r) == math::BitsOf(fr));
+            }
         }
         CHECK(std::fabs(measureLowBandRt60(longLatIr, 300.0, kRate) / 1.1 - 1.0) < 0.08);
         longLat->Reset();
@@ -3671,6 +3766,7 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
             double l = 0.0, r = 0.0;
             longLat->Process(i == 0 ? 0.8 : 0.0, l, r);
             CHECK(math::BitsOf(l) == math::BitsOf(longLatRefL[static_cast<std::size_t>(i)]));
+            CHECK(math::BitsOf(r) == math::BitsOf(longLatRefR[static_cast<std::size_t>(i)]));
         }
     }
 
