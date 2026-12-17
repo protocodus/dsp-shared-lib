@@ -2551,6 +2551,73 @@ void FretboardAdmittanceLowMode384kAndAdversarial()
             for (int m = 0; m < 4; ++m)
                 CHECK(fresh6.ModeVelocity(m) == reused6.ModeVelocity(m));
         }
+
+        // 4. Cached continuous LU factor path matches independent SolveLinearSystem bit-for-bit across constant and changing loads.
+        {
+            FretboardAdmittance<4, 6> cachedCont;
+            cachedCont.Prepare(48000.0, specs);
+            const FretboardAdmittance<4, 6>::PortVector p0 { 0.18f, -0.09f, 0.12f, 0.0f };
+            const FretboardAdmittance<4, 6>::PortVector p1 { 0.06f, 0.15f, -0.07f, 0.0f };
+            double band[4] {}, low[4] {}, direct[4] {}, feedback[4] {}, lowStep[4] {};
+            for (std::size_t k = 0; k < 4; ++k)
+            {
+                const double g = protocodus::dsp::math::Tan(protocodus::dsp::math::kPi * specs[k].hz / 48000.0);
+                const auto svf = protocodus::dsp::filters::TptSvfCoefficients<double>::FromPrewarped(g, 1.0 / specs[k].q);
+                direct[k] = svf.damping * svf.a2;
+                feedback[k] = svf.a1;
+                lowStep[k] = 2.0 * g * specs[k].q;
+            }
+            for (int n = 0; n < 48; ++n)
+            {
+                const float z0 = (n < 16 || n >= 32) ? 0.8f : 1.1f;
+                const float v0 = (n == 0) ? 0.9f : ((n % 7 == 0) ? -0.3f : 0.15f);
+                const float v1 = (n == 1) ? -0.5f : 0.05f;
+                cachedCont.BeginContinuous();
+                cachedCont.Arrive(p0, z0, v0);
+                cachedCont.Arrive(p1, 0.45f, v1);
+                cachedCont.MoveContinuous();
+
+                double load[4][4] {};
+                double push[4] {};
+                const auto acc = [&](const FretboardAdmittance<4, 6>::PortVector& p, float imp, float vel) {
+                    for (std::size_t k = 0; k < 4; ++k)
+                    {
+                        const double w = static_cast<double>(imp) * static_cast<double>(p[k]);
+                        push[k] += 2.0 * w * static_cast<double>(vel);
+                        for (std::size_t l = k; l < 4; ++l)
+                            load[k][l] += w * static_cast<double>(p[l]);
+                    }
+                };
+                acc(p0, z0, v0);
+                acc(p1, 0.45f, v1);
+                double mat[4][4] {}, rhs[4] {}, uRef[4] {};
+                for (std::size_t k = 0; k < 4; ++k)
+                {
+                    for (std::size_t l = 0; l < 4; ++l)
+                        mat[k][l] = direct[k] * ((k <= l) ? load[k][l] : load[l][k]) + (k == l ? 1.0 : 0.0);
+                    rhs[k] = feedback[k] * band[k] - direct[k] * low[k] + direct[k] * push[k];
+                }
+                CHECK(protocodus::dsp::math::SolveLinearSystem(mat, rhs, uRef, 1.0e-15));
+                for (int m = 0; m < 4; ++m)
+                {
+                    const double uk = protocodus::dsp::math::FlushDenormal(uRef[m]);
+                    band[m] = protocodus::dsp::math::FlushDenormal(2.0 * uk - band[m]);
+                    low[m] = protocodus::dsp::math::FlushDenormal(low[m] + lowStep[m] * uk);
+                    CHECK(cachedCont.ModeVelocity(m) == uk);
+                }
+            }
+            // Verify NaN arrival velocity does not corrupt cached LU factor for the next valid sample.
+            cachedCont.BeginContinuous();
+            cachedCont.Arrive(p0, 0.8f, fNan);
+            cachedCont.MoveContinuous();
+            for (int m = 0; m < 4; ++m)
+                CHECK(std::isfinite(cachedCont.ModeVelocity(m)));
+            cachedCont.BeginContinuous();
+            cachedCont.Arrive(p0, 0.8f, 0.25f);
+            cachedCont.MoveContinuous();
+            for (int m = 0; m < 4; ++m)
+                CHECK(std::isfinite(cachedCont.ModeVelocity(m)));
+        }
     }
 }
 

@@ -116,6 +116,7 @@ public:
             modes_[k].lowStep = 2.0 * g * q;
         }
         dirty_ = true;
+        contFactorValid_ = false;
         Reset();
     }
 
@@ -129,6 +130,7 @@ public:
         }
         velocities_.fill(0.0);
         peakVelocity_ = 0.0f;
+        contFactorValid_ = false;
         BeginContinuous();
     }
 
@@ -312,29 +314,112 @@ public:
         }
         else
         {
-            double m[ModeCount][ModeCount] {};
             double rhs[ModeCount] {};
             for (std::size_t k = 0; k < ModeCount; ++k)
             {
                 const ModeState& mode = modes_[k];
-                for (std::size_t l = 0; l < ModeCount; ++l)
-                {
-                    const double loadKL = (k <= l) ? contLoad_[k][l] : contLoad_[l][k];
-                    m[k][l] = mode.direct * loadKL + (k == l ? 1.0 : 0.0);
-                }
                 rhs[k] = mode.feedback * mode.band - mode.direct * mode.low + mode.direct * contPush_[k];
             }
-            if (!math::SolveLinearSystem(m, rhs, u, 1.0e-15))
+            bool loadMatched = contFactorValid_;
+            if (loadMatched)
             {
-                for (ModeState& mode : modes_)
+                for (std::size_t k = 0; k < ModeCount && loadMatched; ++k)
                 {
-                    mode.band = 0.0;
-                    mode.low = 0.0;
+                    for (std::size_t l = k; l < ModeCount; ++l)
+                    {
+                        if (contLoad_[k][l] != cachedLoad_[k][l])
+                        {
+                            loadMatched = false;
+                            break;
+                        }
+                    }
                 }
-                velocities_.fill(0.0);
-                peakVelocity_ = 0.0f;
-                return;
             }
+            if (!loadMatched)
+            {
+                double m[ModeCount][ModeCount] {};
+                for (std::size_t k = 0; k < ModeCount; ++k)
+                {
+                    const ModeState& mode = modes_[k];
+                    for (std::size_t l = 0; l < ModeCount; ++l)
+                    {
+                        const double loadKL = (k <= l) ? contLoad_[k][l] : contLoad_[l][k];
+                        m[k][l] = mode.direct * loadKL + (k == l ? 1.0 : 0.0);
+                    }
+                }
+                for (std::size_t c = 0; c < ModeCount; ++c)
+                {
+                    std::size_t pivot = c;
+                    double magnitude = math::Abs(m[c][c]);
+                    for (std::size_t i = c + 1; i < ModeCount; ++i)
+                    {
+                        const double candidate = math::Abs(m[i][c]);
+                        if (candidate > magnitude)
+                        {
+                            pivot = i;
+                            magnitude = candidate;
+                        }
+                    }
+                    if (!math::IsFinite(magnitude) || magnitude == 0.0 || magnitude < 1.0e-15)
+                    {
+                        contFactorValid_ = false;
+                        for (ModeState& mode : modes_)
+                        {
+                            mode.band = 0.0;
+                            mode.low = 0.0;
+                        }
+                        velocities_.fill(0.0);
+                        peakVelocity_ = 0.0f;
+                        return;
+                    }
+                    contPivots_[c] = pivot;
+                    if (pivot != c)
+                    {
+                        for (std::size_t j = c; j < ModeCount; ++j)
+                            std::swap(m[c][j], m[pivot][j]);
+                    }
+                    for (std::size_t i = c + 1; i < ModeCount; ++i)
+                    {
+                        const double factor = m[i][c] / m[c][c];
+                        m[i][c] = factor;
+                        for (std::size_t j = c + 1; j < ModeCount; ++j)
+                            m[i][j] -= factor * m[c][j];
+                    }
+                }
+                for (std::size_t r = 0; r < ModeCount; ++r)
+                    for (std::size_t c = 0; c < ModeCount; ++c)
+                        contLu_[r][c] = m[r][c];
+                cachedLoad_ = contLoad_;
+                contFactorValid_ = true;
+            }
+            for (std::size_t c = 0; c < ModeCount; ++c)
+            {
+                const std::size_t pivot = contPivots_[c];
+                if (pivot != c)
+                    std::swap(rhs[c], rhs[pivot]);
+                for (std::size_t i = c + 1; i < ModeCount; ++i)
+                    rhs[i] -= contLu_[i][c] * rhs[c];
+            }
+            for (std::size_t i = ModeCount; i-- > 0; )
+            {
+                double sum = rhs[i];
+                for (std::size_t j = i + 1; j < ModeCount; ++j)
+                    sum -= contLu_[i][j] * rhs[j];
+                rhs[i] = sum / contLu_[i][i];
+                if (!math::IsFinite(rhs[i]))
+                {
+                    for (ModeState& mode : modes_)
+                    {
+                        mode.band = 0.0;
+                        mode.low = 0.0;
+                    }
+                    velocities_.fill(0.0);
+                    peakVelocity_ = 0.0f;
+                    return;
+                }
+            }
+            for (std::size_t i = 0; i < ModeCount; ++i)
+                u[i] = rhs[i];
         }
 
         float peak = 0.0f;
@@ -393,9 +478,13 @@ private:
     std::array<std::array<double, StringSlots>, ModeCount> gain_ {};
     std::array<double, ModeCount> contPush_ {};
     std::array<std::array<double, ModeCount>, ModeCount> contLoad_ {};
+    std::array<std::array<double, ModeCount>, ModeCount> cachedLoad_ {};
+    std::array<std::array<double, ModeCount>, ModeCount> contLu_ {};
+    std::array<std::size_t, ModeCount> contPivots_ {};
     float peakVelocity_ = 0.0f;
     bool dirty_ = true;
     bool contActive_ = false;
+    bool contFactorValid_ = false;
 };
 
 } // namespace protocodus::dsp::modal

@@ -181,6 +181,19 @@ public:
         const int i = (newest - baseA) & mask, j = (newest - baseB) & mask;
         // Start with tap 1, then multiply-add 0 and 2..7. The order and
         // float rounding matter in long recirculating delays.
+        if (i >= 7 && j >= 7)
+        {
+            const float* const pa = a.data() + i;
+            const float* const pb = b.data() + j;
+            const auto sample = [&](int k) {
+                return Pair::Of(pa[-k], pb[-k]);
+            };
+            Pair sum = weights[1] * sample(1);
+            sum = math::MulAdd(sum, weights[0], sample(0));
+            for (int k = 2; k < 8; ++k)
+                sum = math::MulAdd(sum, weights[k], sample(k));
+            return sum;
+        }
         const auto sample = [&](int k) {
             return Pair::Of(a[static_cast<std::size_t>((i - k) & mask)],
                             b[static_cast<std::size_t>((j - k) & mask)]);

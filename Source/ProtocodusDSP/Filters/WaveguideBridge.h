@@ -34,6 +34,7 @@ public:
     void ClearHistory() noexcept
     {
         length_ = 0;
+        invLength_ = 0.0f;
         sumA_ = sumB_ = squares_ = 0.0;
         stretch_ = step_ = 0.0;
         dc_ = Pair::Splat(0.0f);
@@ -65,8 +66,7 @@ public:
         squares_ += static_cast<double>(in) * in - static_cast<double>(out) * out;
         sumB_ += static_cast<double>(leftB[newest]) - leftB[oldest];
 
-        const float inverse = length_ > 0 ? 1.0f / static_cast<float>(length_) : 0.0f;
-        const auto mean = Pair::Of(static_cast<float>(sumA_), static_cast<float>(sumB_)) * Pair::Splat(inverse);
+        const auto mean = Pair::Of(static_cast<float>(sumA_), static_cast<float>(sumB_)) * Pair::Splat(invLength_);
         dc_ = dc_ + Pair::Splat(dcPole) * (mean - dc_);
         const auto r = Index<Size>(rightOrigin);
         const auto l = Index<Size>(leftOrigin);
@@ -152,11 +152,13 @@ private:
             sumB_ -= b[idx];
             squares_ -= sample * sample;
         }
+        invLength_ = length_ > 0 ? 1.0f / static_cast<float>(length_) : 0.0f;
     }
 
     double sumA_ = 0.0, sumB_ = 0.0, squares_ = 0.0;
     double stretch_ = 0.0, step_ = 0.0;
     Pair dc_ {};
+    float invLength_ = 0.0f;
     int length_ = 0, untilMeasure_ = 0, untilRecount_ = 0;
 };
 
