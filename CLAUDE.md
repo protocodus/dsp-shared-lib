@@ -92,8 +92,10 @@ Protocodus portfolio standard kept in the project, not in this repository.
 ## Tests
 
 Every CTest test is `ProtocodusDSP.<Suite>` with exactly one tier label
-(`unit`, `audio`, `perf`). Each folder of `Source/ProtocodusDSP` has one
-suite, `Tests/<Folder>Tests.cpp`, registered by `protocodusdsp_suite()` in
+(`unit`, `audio`, `perf`). Each folder of `Source/ProtocodusDSP` has a
+primary suite, `Tests/<Folder>Tests.cpp` (with optional sub-suites such as
+`Tests/AmpsPowerAmpTests.cpp` and `Tests/AmpsBassAmpTests.cpp` for parallel
+CTest execution), registered by `protocodusdsp_suite()` in
 `CMakeLists.txt`; it checks results against independent maths (the C
 library, closed forms, published curves), never against the code's own
 earlier output alone. Checks use `CHECK` from `Tests/Check.h`, which runs in

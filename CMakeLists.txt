@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 
 # The library's version. A change that moves any product's output bumps it;
 # products pin a commit, so nothing reaches them until they advance the pin.
-project(ProtocodusDSP VERSION 0.101.1 LANGUAGES CXX)
+project(ProtocodusDSP VERSION 0.102.0 LANGUAGES CXX)
 
 # Header-only: a product links this target (CMake) or adds Source/ to its
 # include path (the Rack's build45.py), and includes
@@ -40,6 +40,8 @@ if(PROTOCODUSDSP_ENABLE_SANITIZERS)
     add_link_options(-fsanitize=address,undefined,float-cast-overflow)
 endif()
 
+find_package(Python3 COMPONENTS Interpreter)
+
 file(GLOB_RECURSE PROTOCODUSDSP_HEADERS CONFIGURE_DEPENDS
      RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/Source"
      "${CMAKE_CURRENT_SOURCE_DIR}/Source/ProtocodusDSP/*.h")
@@ -65,6 +67,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_compile_options(ProtocodusDSPCxx17 PRIVATE
         -Wall -Wextra -Werror -fno-exceptions -fno-rtti -fno-builtin)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(ProtocodusDSPCxx17 PRIVATE -Wglobal-constructors -Wexit-time-destructors)
+    endif()
     if(PROTOCODUSDSP_ENABLE_SANITIZERS)
         target_compile_options(ProtocodusDSPCxx17 PRIVATE -fno-sanitize=all)
     endif()
@@ -87,26 +92,40 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 
     # The Rack's SDK refuses a global whose value is computed when the device
     # loads (a namespace-scope constant that needs std::exp, say), and GCC
-    # does not warn about one; Clang's -Wglobal-constructors does.
-    # Compile the instantiated FreestandingGate.cpp to an object file (not just
-    # -fsyntax-only on empty IncludeAll.cpp) so template instantiations across
-    # all 24 domains are verified.
+    # does not warn about one; Clang's -Wglobal-constructors checks that at
+    # build time on ProtocodusDSPCxx17. When built with Clang, this test audits
+    # the emitted ProtocodusDSPCxx17 objects for zero __mod_init_func/.init_array
+    # sections without recompiling FreestandingGate.cpp a second time; on GCC,
+    # it falls back to compiling FreestandingGate.cpp with clang++ if present.
+    # Separately, FreestandingSymbols compiles FreestandingGate.cpp with
+    # -Wglobal-constructors -Wexit-time-destructors when clang++ is available
+    # (dual-arch on macOS, host arch on Linux).
     find_program(PROTOCODUSDSP_CLANGXX NAMES clang++)
-    if(BUILD_TESTING AND PROTOCODUSDSP_CLANGXX)
-        add_test(NAME ProtocodusDSP.NoLoadTimeGlobals
-                 COMMAND "${PROTOCODUSDSP_CLANGXX}" -std=c++17 -O2 -c
-                         -fno-builtin -fno-exceptions -fno-rtti
-                         -Wall -Wextra -Werror -Wglobal-constructors -Wexit-time-destructors
-                         "-I${CMAKE_CURRENT_SOURCE_DIR}/Source"
-                         "-I${CMAKE_CURRENT_BINARY_DIR}"
-                         "${CMAKE_CURRENT_SOURCE_DIR}/Tests/FreestandingGate.cpp"
-                         -o "${CMAKE_CURRENT_BINARY_DIR}/FreestandingGate.NoLoadTimeGlobals.o")
-        set_tests_properties(ProtocodusDSP.NoLoadTimeGlobals PROPERTIES LABELS unit)
+    if(BUILD_TESTING)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND Python3_FOUND)
+            add_test(NAME ProtocodusDSP.NoLoadTimeGlobals
+                     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Tools/check_freestanding_symbols.py"
+                             --load-time-only --objects $<TARGET_OBJECTS:ProtocodusDSPCxx17>
+                     COMMAND_EXPAND_LISTS)
+            set_tests_properties(ProtocodusDSP.NoLoadTimeGlobals PROPERTIES LABELS unit)
+        elseif(PROTOCODUSDSP_CLANGXX)
+            add_test(NAME ProtocodusDSP.NoLoadTimeGlobals
+                     COMMAND "${PROTOCODUSDSP_CLANGXX}" -std=c++17 -O2 -c
+                             -fno-builtin -fno-exceptions -fno-rtti
+                             -Wall -Wextra -Werror -Wglobal-constructors -Wexit-time-destructors
+                             "-I${CMAKE_CURRENT_SOURCE_DIR}/Source"
+                             "-I${CMAKE_CURRENT_BINARY_DIR}"
+                             "${CMAKE_CURRENT_SOURCE_DIR}/Tests/FreestandingGate.cpp"
+                             -o "${CMAKE_CURRENT_BINARY_DIR}/FreestandingGate.NoLoadTimeGlobals.o")
+            set_tests_properties(ProtocodusDSP.NoLoadTimeGlobals PROPERTIES LABELS unit)
+        endif()
     endif()
 endif()
 
-# Each folder of Source/ProtocodusDSP has one test suite, Tests/<Folder>Tests.cpp,
-# registered as ProtocodusDSP.<Folder> in the unit tier.
+# Each folder of Source/ProtocodusDSP has a primary test suite
+# Tests/<Folder>Tests.cpp (with optional sub-suites such as AmpsPowerAmp and
+# AmpsBassAmp for parallel CTest execution), registered as ProtocodusDSP.<Suite>
+# in the unit tier.
 function(protocodusdsp_suite folder)
     add_executable(ProtocodusDSP${folder}Tests "Tests/${folder}Tests.cpp")
     target_link_libraries(ProtocodusDSP${folder}Tests PRIVATE ProtocodusDSP)
@@ -129,6 +148,8 @@ protocodusdsp_suite(Circuits)
 protocodusdsp_suite(Semiconductors)
 protocodusdsp_suite(Tubes)
 protocodusdsp_suite(Amps)
+protocodusdsp_suite(AmpsPowerAmp)
+protocodusdsp_suite(AmpsBassAmp)
 protocodusdsp_suite(Tape)
 protocodusdsp_suite(Speakers)
 protocodusdsp_suite(Microphones)
@@ -151,7 +172,6 @@ set_target_properties(ProtocodusDSPBenchmark PROPERTIES CXX_STANDARD 17 CXX_STAN
 
 # The README's index must name every header, and every header it names must
 # exist, so the index always says exactly what the library holds.
-find_package(Python3 COMPONENTS Interpreter)
 if(BUILD_TESTING AND Python3_FOUND)
     add_test(NAME ProtocodusDSP.Index
              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Tests/check_index.py"

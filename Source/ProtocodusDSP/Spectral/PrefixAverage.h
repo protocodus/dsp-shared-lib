@@ -4,7 +4,8 @@
 // flatness primitives:
 //   - Glasberg & Moore (1990) ERB bandwidth (`ErbBandwidthHz`).
 //   - Uniform variable-width box running mean via prefix sums (`BuildPrefixSum`,
-//     `QueryBoxMean`, `UniformBoxAverage`), unifying Reform's envelope smoother
+//     `QueryBoxMean`, `UniformBoxAverage`, `BuildPrefixSumPair`,
+//     `UniformBoxAveragePair`), unifying Reform's envelope smoother
 //     and Unrest's ERB compaction blur.
 //   - Log-frequency 1/k-weighted running mean (`LogFrequencyAveragePlan<MaxBins>`)
 //     over +/- halfOct octaves bounded by [minBins, maxBins] and optional ERB
@@ -85,6 +86,56 @@ inline void UniformBoxAverage(const double* src, double* dst, double* prefixScra
                         prefixScratch[static_cast<std::size_t>(a)]) /
                            static_cast<double>(b - a)
                      : 0.0;
+    }
+}
+
+// Build stereo `Double2` prefix sums `prefixOut[0..count]` (NaN/±Inf sanitized to 0.0 per lane).
+// Note: like scalar `BuildPrefixSum`, running prefix subtraction is subject to IEEE-754 `double`
+// cancellation if finite bins span > ~1e15 dynamic range within the same array.
+// `prefixOut` must have length >= count + 1.
+inline void BuildPrefixSumPair(const math::Double2* src, math::Double2* prefixOut,
+                               std::size_t count) noexcept
+{
+    if (prefixOut == nullptr)
+        return;
+    const math::Double2 zero = math::Double2::Splat(0.0);
+    prefixOut[0] = zero;
+    if (src == nullptr || count == 0)
+        return;
+    math::Double2 acc = zero;
+    for (std::size_t k = 0; k < count; ++k)
+    {
+        const double v0 = math::IsFinite(src[k][0]) ? src[k][0] : 0.0;
+        const double v1 = math::IsFinite(src[k][1]) ? src[k][1] : 0.0;
+        acc += math::Double2::Of(v0, v1);
+        prefixOut[k + 1] = acc;
+    }
+}
+
+// Stereo `Double2` variable-width uniform box mean over `count` bins:
+//   dst[k] = mean(src[lo[k] .. hi[k] - 1])
+// `prefixScratch` must have length >= count + 1. `dst` may alias `src`.
+inline void UniformBoxAveragePair(const math::Double2* src, math::Double2* dst,
+                                  math::Double2* prefixScratch, std::size_t count,
+                                  const int* lo, const int* hi) noexcept
+{
+    if (src == nullptr || dst == nullptr || prefixScratch == nullptr ||
+        lo == nullptr || hi == nullptr || count == 0)
+    {
+        return;
+    }
+    BuildPrefixSumPair(src, prefixScratch, count);
+    const math::Double2 zero = math::Double2::Splat(0.0);
+    const int n = static_cast<int>(count);
+    for (std::size_t k = 0; k < count; ++k)
+    {
+        const int a = math::Clamp(lo[k], 0, n);
+        const int b = math::Clamp(hi[k], a, n);
+        dst[k] = (b > a)
+                     ? (prefixScratch[static_cast<std::size_t>(b)] -
+                        prefixScratch[static_cast<std::size_t>(a)]) /
+                           math::Double2::Splat(static_cast<double>(b - a))
+                     : zero;
     }
 }
 

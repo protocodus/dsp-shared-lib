@@ -1,4 +1,4 @@
-# Protocodus DSP (`v0.100.0`)
+# Protocodus DSP (`v0.102.0`)
 
 > Header-only C++17 shared DSP library (`Source/ProtocodusDSP/`, 174 headers across 24 folders), JUCE-free, targeting native plug-ins (VST3/AU/CLAP/standalone) and Reason Rack Extensions (SDK 5 `phdsp64` / `phdsp32`).
 
@@ -145,7 +145,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Dynamics/Compressor.h`: `FeedForwardCompressor` (stereo `Double2` feed-forward compressor with soft knee, linked/independent detector, programme-dependent release, 16-sample gain ramp).
   - `Dynamics/Loudness.h`: `LoudnessMeter` (clean-room ITU-R BS.1770-4 / EBU R128 momentary/short-term/gated-integrated LUFS, O(1) `Reset()`), `KWeightingCoefficients`, `KWeightingFilter`, `KWeightingStereoFilter`, `AWeightingMagnitude`/`AWeightingDb`, `BWeightingMagnitude`/`BWeightingDb`, `CWeightingMagnitude`/`CWeightingDb` (IEC 61672-1).
   - `Dynamics/OutputStage.h`: `OutputStage<Channels>` (exact `<= ceiling` enforcement, configurable ceiling, `SetLinkMasks`/`SetGroupCeiling`/`ResetGroup`/`ResetChannel`, `<cmath>`-free), `CompressorSettings`, `kVuGuard`, `LimiterSettings`, `kTruePeakLimiter`.
-  - `Dynamics/SlidingMinimum.h`: `SlidingExtrema<Sample, Capacity, Compare>`, `SlidingMinimum<Sample, Capacity>`, `SlidingMaximum<Sample, Capacity>`, `LessCompare`, `GreaterCompare` (O(1) monotonic deque, fixed or variable-width via `PushAt`/`ExpireBefore`).
+  - `Dynamics/SlidingMinimum.h`: `SlidingExtrema<Sample, Capacity, Compare>`, `SlidingMinimum<Sample, Capacity>`, `SlidingMaximum<Sample, Capacity>`, `LessCompare`, `GreaterCompare` (O(1) monotonic deque, fixed or variable-width via `PushAt`/`ExpireBefore`/`CurrentIndex`).
   - `Dynamics/StereoPeakGuard.h`: `PeakRecovery` (`Decay`, `Increment`), `StereoPeakGuard<PeakRecovery>`.
   - `Dynamics/VuMeter.h`: `VuMeterT<T>`, `VuMeter`, `VuMeterPair`, `kDefaultZeroVuDbfs` (ANSI C16.5 / IEC 60268-17 2.15 Hz Q=0.615 VU ballistics).
 - **`Circuits/`** (`protocodus::dsp::circuits`; BLAMP table in `detail`)
@@ -219,7 +219,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Spectral/MinPhaseCepstrum.h`: `MinPhaseCepstrum<MaxFftSize>` (packed-stereo real-cepstrum Hilbert minimum-phase causal FIR synthesizer with smooth truncation tapers).
   - `Spectral/NonUniformConvolver.h`: `NonUniformConvolver<T, BaseBlock, MaxIrLength>` (Gardner 1995 direct-head + `B`/`4B`/`16B` zero-latency multi-tier overlap-save convolver, O(1) lazy `Reset()`, heap-allocate large instances).
   - `Spectral/PartitionedConvolver.h`: `PartitionedConvolver<T, MaxBlockSize, MaxPartitions>` (zero-alloc uniform overlap-save convolver, runtime `Prepare(blockSize)`).
-  - `Spectral/PrefixAverage.h`: `ErbBandwidthHz`, `BuildPrefixSum`, `QueryBoxMean`, `UniformBoxAverage`, `LogFrequencyAveragePlan<MaxBins>`, `BuildFlatnessPrefixes`/`EvaluateSpectralFlatness` (scalar & `Double2`).
+  - `Spectral/PrefixAverage.h`: `ErbBandwidthHz`, `BuildPrefixSum`, `BuildPrefixSumPair`, `QueryBoxMean`, `UniformBoxAverage`, `UniformBoxAveragePair`, `LogFrequencyAveragePlan<MaxBins>`, `BuildFlatnessPrefixes`/`EvaluateSpectralFlatness` (scalar & `Double2`).
   - `Spectral/RealFft4.h`: `RealFft4`, `RealFft4::Spectrum` (4-wide `Float4` SoA 128-point real FFT + `MultiplyAccumulate`).
   - `Spectral/StereoWola.h`: `StereoWola<MaxFftSize>` (ring-buffered 2x/4x/8x COLA stereo WOLA STFT, unity/silent fast paths, O(1) `Reset()`, sub-frame pre-echo guard).
   - `Spectral/Windows.h`: `WindowType` (`Rectangular`, `Bartlett`, `Hann`, `SqrtHann`, `Hamming`, `Blackman`, `BlackmanHarris4`, `BlackmanNuttall4`, `FlatTop`, `Kaiser`, `Tukey`), `BuildWindow`, `Build*Window`, `CoherentGain`, `WindowPowerGain`, `EquivalentNoiseBandwidth`, `ApplyWindow`.

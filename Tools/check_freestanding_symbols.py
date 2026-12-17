@@ -210,7 +210,43 @@ def main() -> int:
         default=None,
         help="C++ compiler executable (default: clang++ if found, else c++)",
     )
+    parser.add_argument(
+        "--objects",
+        nargs="+",
+        type=pathlib.Path,
+        default=None,
+        help="Audit existing object files instead of recompiling --source",
+    )
+    parser.add_argument(
+        "--load-time-only",
+        action="store_true",
+        help="Only check load-time initializer sections (used with --objects)",
+    )
     args = parser.parse_args()
+
+    if args.load_time_only and not args.objects:
+        parser.error("--load-time-only requires --objects")
+
+    if args.objects:
+        all_ok = True
+        for obj_path in args.objects:
+            obj = obj_path.resolve()
+            if not obj.is_file():
+                print(f"FAIL [{obj.name}]: object file not found: {obj}", file=sys.stderr)
+                all_ok = False
+                continue
+            violations: list[str] = []
+            if not args.load_time_only:
+                violations.extend(check_nm_undefined(obj))
+                violations.extend(check_objdump_relocations(obj))
+            violations.extend(check_load_time_initializers(obj))
+            if violations:
+                lines = [f"FAIL [{obj.name}]:"] + [f"  - {v}" for v in violations]
+                print("\n".join(lines), file=sys.stderr)
+                all_ok = False
+            else:
+                print(f"PASS [{obj.name}]: clean")
+        return 0 if all_ok else 1
 
     repo_root = args.repo_root.resolve()
     source_file = (args.source or (repo_root / "Tests" / "FreestandingGate.cpp")).resolve()

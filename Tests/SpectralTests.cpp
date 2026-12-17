@@ -572,6 +572,65 @@ void PrefixAverageAndFlatnessMatchDirectReference()
         CHECK(std::fabs(boxOut[k] - direct) < 1.0e-12);
     }
 
+    // UniformBoxAveragePair: bit-exact / lane-exact parity with two scalar UniformBoxAverage calls,
+    // including in-place aliasing, boundary clamping (hi <= lo / out-of-range), and NaN/Inf resilience.
+    {
+        std::array<double, kN> srcR{}, boxOutR{};
+        std::array<math::Double2, kN> pairSrc{}, pairDst{};
+        std::array<math::Double2, kN + 1> pairPrefix{};
+        for (std::size_t k = 0; k < kN; ++k)
+        {
+            srcR[k] = 2.0 + std::cos(0.29 * static_cast<double>(k));
+            pairSrc[k] = math::Double2::Of(src[k], srcR[k]);
+        }
+        spectral::UniformBoxAverage(srcR.data(), boxOutR.data(), prefix.data(), kN, lo.data(), hi.data());
+        spectral::UniformBoxAveragePair(pairSrc.data(), pairDst.data(), pairPrefix.data(), kN, lo.data(), hi.data());
+        for (std::size_t k = 0; k < kN; ++k)
+        {
+            CHECK(pairDst[k][0] == boxOut[k]);
+            CHECK(pairDst[k][1] == boxOutR[k]);
+        }
+
+        // In-place aliasing + edge lo/hi bounds + non-finite inputs.
+        std::array<math::Double2, kN> edgePair = pairSrc;
+        edgePair[4] = math::Double2::Of(std::numeric_limits<double>::quiet_NaN(),
+                                        std::numeric_limits<double>::infinity());
+        std::array<double, kN> edgeL = src, edgeR = srcR;
+        edgeL[4] = std::numeric_limits<double>::quiet_NaN();
+        edgeR[4] = std::numeric_limits<double>::infinity();
+        std::array<int, kN> edgeLo = lo, edgeHi = hi;
+        edgeLo[0] = -5;
+        edgeHi[0] = 3;
+        edgeLo[1] = 10;
+        edgeHi[1] = 10;
+        edgeLo[kN - 1] = static_cast<int>(kN) - 2;
+        edgeHi[kN - 1] = static_cast<int>(kN) + 20;
+        spectral::UniformBoxAverage(edgeL.data(), edgeL.data(), prefix.data(), kN, edgeLo.data(), edgeHi.data());
+        spectral::UniformBoxAverage(edgeR.data(), edgeR.data(), prefix.data(), kN, edgeLo.data(), edgeHi.data());
+        spectral::UniformBoxAveragePair(edgePair.data(), edgePair.data(), pairPrefix.data(), kN, edgeLo.data(), edgeHi.data());
+        for (std::size_t k = 0; k < kN; ++k)
+        {
+            CHECK(std::isfinite(edgePair[k][0]) && std::isfinite(edgePair[k][1]));
+            CHECK(edgePair[k][0] == edgeL[k]);
+            CHECK(edgePair[k][1] == edgeR[k]);
+        }
+        CHECK(edgePair[1][0] == 0.0 && edgePair[1][1] == 0.0);
+        // Extreme 1e20 hot bin stays finite and does not poison subsequent clean passes.
+        std::array<math::Double2, kN> hotPair = pairSrc;
+        hotPair[2] = math::Double2::Of(1.0e20, -1.0e20);
+        spectral::UniformBoxAveragePair(hotPair.data(), pairDst.data(), pairPrefix.data(), kN, lo.data(), hi.data());
+        for (std::size_t k = 0; k < kN; ++k)
+            CHECK(std::isfinite(pairDst[k][0]) && std::isfinite(pairDst[k][1]));
+        spectral::UniformBoxAveragePair(pairSrc.data(), pairDst.data(), pairPrefix.data(), kN, lo.data(), hi.data());
+        for (std::size_t k = 0; k < kN; ++k)
+        {
+            CHECK(pairDst[k][0] == boxOut[k]);
+            CHECK(pairDst[k][1] == boxOutR[k]);
+        }
+        // count == 0 is a safe no-op.
+        spectral::UniformBoxAveragePair(edgePair.data(), edgePair.data(), pairPrefix.data(), 0u, edgeLo.data(), edgeHi.data());
+    }
+
     // LogFrequencyAveragePlan: constant-input invariance + stereo Double2 parity + direct check.
     auto plan = std::make_unique<spectral::LogFrequencyAveragePlan<257>>();
     plan->Prepare(kN, 48000.0, 256, 0.5, 1.5, 32.0, 0.2);

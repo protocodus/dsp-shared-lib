@@ -76,6 +76,14 @@ public:
     std::size_t Count() const noexcept { return count_; }
     Sample Current() const noexcept { return count_ ? entries_[first_].value : Sample{}; }
 
+    // Returns the index/frame stored at the deque front (in Push() mode, the
+    // unsigned frame cast to std::int64_t). Callers must check !Empty() first,
+    // as an empty deque also returns 0.
+    std::int64_t CurrentIndex() const noexcept
+    {
+        return count_ ? static_cast<std::int64_t>(entries_[first_].frame) : 0;
+    }
+
 private:
     Sample PushEntry(Sample value, std::uint64_t frame) noexcept
     {

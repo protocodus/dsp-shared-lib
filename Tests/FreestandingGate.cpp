@@ -122,6 +122,10 @@ static_assert(sizeof(filters::OtaCascade) <= 504);
 static_assert(alignof(math::WrightOmegaCache) <= 8);
 static_assert(alignof(math::WrightOmegaTable<2048>) <= 8);
 
+// Dynamics & Spectral
+static_assert(alignof(dynamics::SlidingMaximum<double, 64>) <= 8);
+static_assert(alignof(spectral::LogFrequencyAveragePlan<64>) <= 8);
+
 // ---------------------------------------------------------------------------
 // 2. Non-inline external-linkage instantiation probes across all 24 domains
 // ---------------------------------------------------------------------------
@@ -1388,6 +1392,23 @@ double ProbeRestOfDomains(double sampleRate, double x, float fx,
     }
     if (peakGuard != nullptr)
         acc += peakGuard->GainFor(x, -x, 0.95, 0.999);
+    {
+        dynamics::SlidingMaximum<double, 8> sm;
+        (void)sm.PushAt(0, x);
+        (void)sm.PushAt(1, 2.0 * x);
+        sm.ExpireBefore(1);
+        acc += sm.Current() + static_cast<double>(sm.CurrentIndex());
+        sm.Reset();
+
+        math::Double2 boxSrc[4] { math::Double2::Splat(x), math::Double2::Splat(x * 0.5),
+                                  math::Double2::Splat(-x), math::Double2::Splat(x * 0.25) };
+        math::Double2 boxDst[4] {};
+        math::Double2 boxPre[5] {};
+        const int boxLo[4] { 0, 0, 1, 2 };
+        const int boxHi[4] { 2, 3, 4, 4 };
+        spectral::UniformBoxAveragePair(boxSrc, boxDst, boxPre, 4u, boxLo, boxHi);
+        acc += math::Sum(boxDst[1]);
+    }
     if (bbd != nullptr)
     {
         bbd->Reset();

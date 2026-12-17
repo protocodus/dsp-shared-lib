@@ -1,4 +1,4 @@
-# Protocodus DSP Catalog (`v0.100.0`)
+# Protocodus DSP Catalog (`v0.102.0`)
 
 Reference guide for choosing, placing, and integrating the 174 headers across 24 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
@@ -124,7 +124,7 @@ Reference guide for choosing, placing, and integrating the 174 headers across 24
 | Clean-room ITU-R BS.1770-4 / EBU R128 loudness meter (momentary, short-term, `-70 LKFS`/`-10 LU` gated integrated LUFS, arbitrary sample rates, O(1) `Reset()`) & IEC 61672-1 A/B/C-weighting | `Dynamics/Loudness.h` | `LoudnessMeter`, `KWeightingCoefficients`, `KWeightingFilter`, `KWeightingStereoFilter`, `AWeightingDb`, `BWeightingDb`, `CWeightingDb` |
 | ANSI C16.5 / IEC 60268-17 VU meter (full-wave rectifier + 2.15 Hz Q=0.615 second-order ballistics, 99% rise in 0.300 s, 1.24% overshoot) | `Dynamics/VuMeter.h` | `VuMeterT<T>`, `VuMeter`, `VuMeterPair`, `kDefaultZeroVuDbfs` |
 | Zero-latency stereo-linked sample-peak gain reducer when the caller owns trim, bypass, and output rounding | `Dynamics/StereoPeakGuard.h` | `PeakRecovery` (`Decay`, `Increment`), `StereoPeakGuard<PeakRecovery>` |
-| Fixed-capacity O(1) sliding-window minimum/maximum/custom-comparator tracker (fixed or variable-width via `PushAt`/`ExpireBefore`) | `Dynamics/SlidingMinimum.h` | `SlidingExtrema<Sample, Capacity, Compare>`, `SlidingMinimum<Sample, Capacity>`, `SlidingMaximum<Sample, Capacity>` |
+| Fixed-capacity O(1) sliding-window minimum/maximum/custom-comparator tracker (fixed or variable-width via `PushAt`/`ExpireBefore`/`CurrentIndex`) | `Dynamics/SlidingMinimum.h` | `SlidingExtrema<Sample, Capacity, Compare>`, `SlidingMinimum<Sample, Capacity>`, `SlidingMaximum<Sample, Capacity>` |
 
 ### Circuits (`namespace protocodus::dsp::circuits`)
 
@@ -216,7 +216,7 @@ Reference guide for choosing, placing, and integrating the 174 headers across 24
 | Packed-stereo real-cepstrum minimum-phase causal FIR synthesizer with truncation tapers | `Spectral/MinPhaseCepstrum.h` | `MinPhaseCepstrum<MaxFftSize>` (`SynthesizeStereo`, `SynthesizeMono`) |
 | Gardner (1995) zero-added-latency multi-tier (`B`/`4B`/`16B`) non-uniform partitioned overlap-save convolver with O(1) lazy `Reset()` (heap-allocate large instances) | `Spectral/NonUniformConvolver.h` | `NonUniformConvolver<T, BaseBlock, MaxIrLength>` |
 | Fixed-capacity uniform partitioned overlap-save convolver | `Spectral/PartitionedConvolver.h` | `PartitionedConvolver<T, MaxBlockSize, MaxPartitions>` |
-| O(1)/bin prefix-sum variable-width ERB/log-frequency running mean & arithmetic/geometric spectral flatness (scalar + `Double2`) | `Spectral/PrefixAverage.h` | `ErbBandwidthHz`, `UniformBoxAverage`, `LogFrequencyAveragePlan<MaxBins>`, `BuildFlatnessPrefixes`, `EvaluateSpectralFlatness` |
+| O(1)/bin prefix-sum variable-width ERB/log-frequency running mean & arithmetic/geometric spectral flatness (scalar + `Double2`) | `Spectral/PrefixAverage.h` | `ErbBandwidthHz`, `BuildPrefixSum`, `QueryBoxMean`, `UniformBoxAverage`, `BuildPrefixSumPair`, `UniformBoxAveragePair`, `LogFrequencyAveragePlan<MaxBins>`, `BuildFlatnessPrefixes`, `EvaluateSpectralFlatness` |
 | Four-wide `Float4` SoA 128-point real FFT for batched 64-sample partitioned convolution | `Spectral/RealFft4.h` | `RealFft4`, `RealFft4::Spectrum` (`Forward`, `Inverse`, `MultiplyAccumulate`) |
 | Ring-buffered 2x/4x/8x COLA stereo WOLA STFT engine with unity/silent fast paths, O(1) `Reset()`, and sub-frame transient pre-echo guard | `Spectral/StereoWola.h` | `StereoWola<MaxFftSize>`, `StereoWola::HopFrame` |
 | Standard periodic/symmetric analysis & FIR window builders (Harris/Nuttall/FlatTop/Kaiser/Tukey) + `CoherentGain` & `EquivalentNoiseBandwidth` | `Spectral/Windows.h` | `WindowType`, `BuildWindow`, `BuildKaiserWindow`, `BuildTukeyWindow`, `CoherentGain`, `EquivalentNoiseBandwidth`, `ApplyWindow` |
