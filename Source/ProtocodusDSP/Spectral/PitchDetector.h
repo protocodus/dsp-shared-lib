@@ -30,7 +30,7 @@ class BitstreamPitchDetector
 
     static constexpr std::size_t kWordBits = 64u;
     static constexpr std::size_t kMaxWords = MaxWindowSamples / kWordBits;
-    static constexpr std::size_t kMaxEdges = MaxWindowSamples / 4u + 16u;
+    static constexpr std::size_t kMaxEdges = MaxWindowSamples / 2u + 4u;
     static constexpr float kPulsePeakRatio = 0.6f;
 
     struct PulseEdge
@@ -96,7 +96,7 @@ public:
         edgeCount_ = 0u;
         windowPeak_ = 0.0f;
         prevSample_ = 0.0f;
-        armed_ = false;
+        armed_ = true;
         inPulse_ = false;
         hasPendingLead_ = false;
         hasPendingTrail_ = false;
@@ -168,11 +168,11 @@ public:
                 hasPendingLead_ = false;
             }
 
-            if (armed_ && prevSample_ <= 0.0f && s > 0.0f)
+            if (idx > 0 && armed_ && prevSample_ <= 0.0f && s > 0.0f)
             {
                 const float denom = s - prevSample_;
-                pendingLead_ = (idx > 0) ? (idx - 1) : 0;
-                pendingFracLead_ = (denom > 0.0f && idx > 0) ? (-prevSample_ / denom) : 0.0f;
+                pendingLead_ = idx - 1;
+                pendingFracLead_ = (denom > 0.0f) ? (-prevSample_ / denom) : 0.0f;
                 pendingPeak_ = s;
                 pendingCompleteLead_ = 1u;
                 hasPendingLead_ = true;
@@ -261,13 +261,15 @@ public:
 
         AnalyzeWindow();
 
+        // Preserve arming across clean window boundaries when already below zero so
+        // slow rising segments inside [-noiseFloor_, 0] do not lose their next pulse.
+        armed_ = inPulse_ ? (s < -noiseFloor_) : (armed_ || (s < -noiseFloor_));
         framePos_ = 0;
         edgeCount_ = 0u;
         windowPeak_ = 0.0f;
         inPulse_ = false;
         hasPendingLead_ = false;
         hasPendingTrail_ = false;
-        armed_ = (s < -noiseFloor_);
         return true;
     }
 
@@ -418,12 +420,13 @@ private:
             return;
         }
 
-        // Pass 2: select the earliest local minimum within acceptThresh to prefer the
-        // fundamental lag T over integer multiples 2*T, 3*T, ...
+        // Pass 2: select the earliest local minimum within acceptThresh (augmented by
+        // the O(1/tau) 1-bit grid quantization bound at short periods) so short-period
+        // fundamentals T are preferred over integer multiples 2*T, 3*T, ...
         const float acceptThresh = math::Clamp(
             math::Max(bestRatio + 0.03f, bestRatio * 1.5f),
             0.025f,
-            0.22f);
+            0.25f);
 
         std::size_t tauEst = bestLag;
         float estRatio = bestRatio;
@@ -439,7 +442,12 @@ private:
         {
             const bool leLeft = (dCur <= dPrev);
             const bool leRight = (tau == maxPeriod_) || (dCur <= dNext);
-            if (leLeft && leRight && dCur <= acceptThresh)
+            const float quantAllowance = math::Min(0.28f, 1.5f / static_cast<float>(tau));
+            const float localThresh = math::Clamp(
+                math::Max(acceptThresh, bestRatio + quantAllowance),
+                0.025f,
+                0.30f);
+            if (leLeft && leRight && dCur <= localThresh)
             {
                 tauEst = tau;
                 estRatio = dCur;
@@ -592,7 +600,7 @@ private:
     float periodSamples_ = 0.0f;
     float confidence_ = 0.0f;
 
-    bool armed_ = false;
+    bool armed_ = true;
     bool inPulse_ = false;
     bool hasPendingLead_ = false;
     bool hasPendingTrail_ = false;

@@ -511,10 +511,12 @@ double ProbeFilters(double sampleRate, double x,
     }
     {
         filters::Biquad vic = filters::DesignVicanek(filters::Shape::LowPass, 1500.0, 0.9, 3.0, sampleRate);
+        filters::Biquad vicPk = filters::DesignVicanek(filters::Shape::Peak, 3000.0, 2.0, -6.0, sampleRate);
         filters::Biquad one = filters::DesignOneSided(filters::Shape::HighPass, 1200.0, 0.8, 2.0, sampleRate);
+        filters::Biquad onePk = filters::DesignOneSided(filters::Shape::Peak, 2500.0, 1.5, 4.0, sampleRate);
         filters::Biquad notch = filters::DesignWithMethod(
             filters::BiquadDesignMethod::Cookbook, filters::Shape::Notch, 1000.0, 2.0, 0.0, sampleRate);
-        acc += vic.Process(x) + one.Process(x) + notch.Process(x);
+        acc += vic.Process(x) + vicPk.Process(x) + one.Process(x) + onePk.Process(x) + notch.Process(x);
 
         filters::MoogLadder moog;
         moog.Prepare(sampleRate);
@@ -536,6 +538,11 @@ double ProbeFilters(double sampleRate, double x,
         moogTanh.Prepare(sampleRate);
         moogTanh.SetQuality(filters::MoogLadderQuality::TwoPass);
         acc += moogTanh.Process(x);
+
+        filters::MoogLadderTanhPair moogTanhPair;
+        moogTanhPair.Prepare(sampleRate);
+        moogTanhPair.SetQuality(filters::MoogLadderQuality::Static);
+        acc += math::Sum(moogTanhPair.Process(math::Double2::Splat(x)));
     }
     return acc;
 }
@@ -1612,10 +1619,19 @@ double ProbeRestOfDomains(double sampleRate, double x, float fx,
         boxSum.Reset();
         acc += boxSum.ReadWrite(x, 8u);
 
+        control::BoxSum<float, 32> boxSumF;
+        boxSumF.Reset();
+        acc += static_cast<double>(boxSumF.ReadWrite(fx, 8u));
+
         control::BoxStackFilter<double, 32, 3> boxStack;
         boxStack.Prepare(6u, 3u);
         acc += boxStack.Process(x);
         boxStack.Reset();
+
+        control::BoxStackFilter<float, 32, 3> boxStackF;
+        boxStackF.Prepare(6u, 3u);
+        acc += static_cast<double>(boxStackF.Process(fx));
+        boxStackF.Reset();
     }
     return acc;
 }

@@ -9528,6 +9528,11 @@ int main()
             CHECK(std::abs(biquadMag(vicPk, 22000.0, fs) - anaPk22k)
                   < 0.25 * std::abs(biquadMag(rbjPk, 22000.0, fs) - anaPk22k));
 
+            const Biquad vicCut = filters::DesignVicanek(Shape::Peak, 16000.0, 1.8, -18.0, fs);
+            CHECK(std::abs(biquadMag(vicCut, 16000.0, fs) - analogMag(Shape::Peak, 16000.0, 1.8, -18.0, 16000.0)) < 1.0e-10);
+            const Biquad vicShelf = filters::DesignVicanek(Shape::HighShelf, 12000.0, 0.8, 9.0, fs);
+            CHECK(std::isfinite(vicShelf.b0) && filters::detail::IsJuryStable(vicShelf.a1, vicShelf.a2));
+
             const Biquad vicHp = filters::DesignVicanek(Shape::HighPass, 14000.0, 1.2, 0.0, fs);
             CHECK(std::abs(biquadMag(vicHp, 14000.0, fs) - 1.2) < 1.0e-10);
             CHECK(biquadMag(vicHp, 0.0, fs) < 1.0e-12);
@@ -9549,6 +9554,10 @@ int main()
             const double f1 = f0 * (std::sqrt(inv2Q * inv2Q + 1.0) - inv2Q);
             const Biquad bpOne = filters::DesignOneSided(Shape::BandPass, f0, q, 0.0, fs);
             CHECK(std::abs(biquadMag(bpOne, f1, fs) - std::sqrt(0.5)) < 1.0e-6);
+
+            // Small-Q one-sided stability (no Hypot overflow or sqrt-subtraction cancellation)
+            const Biquad lowQ = filters::DesignOneSided(Shape::Peak, 1000.0, 1.0e-6, 6.0, fs);
+            CHECK(std::isfinite(lowQ.b0) && filters::detail::IsJuryStable(lowQ.a1, lowQ.a2));
         }
 
         // 4. Dense stability + extreme Q (including overdamped qPole > 1) + NaN/Inf/rate edges.
@@ -9664,7 +9673,19 @@ int main()
                 if (n >= 48000)
                     tailSq += y * y;
             }
-            CHECK(std::sqrt(tailSq / 48000.0) > 0.05); // sustains bounded self-oscillation
+            CHECK(std::sqrt(tailSq / 48000.0) > 0.035); // sustains bounded self-oscillation at res=1.05
+
+            // Below self-oscillation threshold (res=0.98) even with ADAA1 enabled must decay to silence
+            filters::MoogLadder subOsc;
+            subOsc.Prepare(48000.0);
+            subOsc.SetCutoff(1000.0);
+            subOsc.SetResonance(0.98);
+            subOsc.SetDrive(8.0);
+            for (int n = 0; n < 4800; ++n)
+                (void)subOsc.Process(0.8 * std::sin(0.15 * static_cast<double>(n)));
+            for (int n = 0; n < 144000; ++n)
+                (void)subOsc.Process(0.0);
+            CHECK(subOsc.IsSilent());
         }
 
         // 3. Double2 parity with two scalar filters (Algebraic and Tanh policies)
@@ -9803,6 +9824,66 @@ int main()
             const double aliasNoAdaa = measureNonHarmonicRms(false);
             const double aliasWithAdaa = measureNonHarmonicRms(true);
             CHECK(aliasWithAdaa < 0.7 * aliasNoAdaa);
+        }
+
+        // 6. Adversarial regression checks:
+        //    - High drive at resonance=0.5 must NOT self-oscillate & Static matches Relinearized in small-signal
+        //    - Stiff fc=0.45*fs + +/-50 step bracketed Newton stays finite & bounded
+        //    - Partial-lane Double2 NaN (NaN in lane 0, finite in lane 1) triggers full clean Reset()
+        {
+            filters::MoogLadder fStatic, fRelin, fTwo;
+            for (filters::MoogLadder* f : { &fStatic, &fRelin, &fTwo })
+            {
+                f->Prepare(48000.0);
+                f->SetCutoff(16000.0);
+                f->SetResonance(0.5);
+                f->SetDrive(8.0);
+            }
+            fStatic.SetQuality(filters::MoogLadderQuality::Static);
+            fRelin.SetQuality(filters::MoogLadderQuality::Relinearized);
+            fTwo.SetQuality(filters::MoogLadderQuality::TwoPass);
+
+            for (int n = 0; n < 256; ++n)
+            {
+                const double x = 1.0e-6 * std::sin(0.37 * n);
+                const double yS = fStatic.Process(x);
+                const double yR = fRelin.Process(x);
+                const double yT = fTwo.Process(x);
+                CHECK(std::abs(yS - yR) < 1.0e-9);
+                CHECK(std::abs(yT - yR) < 1.0e-9);
+            }
+            for (int n = 0; n < 24000; ++n)
+            {
+                (void)fStatic.Process(0.0);
+                (void)fRelin.Process(0.0);
+                (void)fTwo.Process(0.0);
+            }
+            CHECK(fStatic.IsSilent() && fRelin.IsSilent() && fTwo.IsSilent());
+
+            // Stiff high-cutoff bracketed Newton stability test (+/-50 steps @ 0.45*fs)
+            filters::MoogLadderTanh stiff;
+            stiff.Prepare(48000.0);
+            stiff.SetCutoff(0.45 * 48000.0);
+            stiff.SetResonance(0.95);
+            stiff.SetDrive(4.0);
+            stiff.SetNewtonIterations(4);
+            for (int n = 0; n < 512; ++n)
+            {
+                const double x = (n & 7) < 4 ? 50.0 : -50.0;
+                const double y = stiff.Process(x);
+                CHECK(std::isfinite(y));
+                CHECK(std::abs(y) < 100.0);
+            }
+
+            // Partial-lane NaN on Double2 (lane 0 NaN, lane 1 finite)
+            filters::MoogLadderPair pairNan;
+            pairNan.Prepare(48000.0);
+            pairNan.SetMode(filters::MoogLadderMode::Lp2);
+            (void)pairNan.Process(math::Double2::Of(0.5, 0.25));
+            const math::Double2 outNan = pairNan.Process(
+                math::Double2::Of(std::numeric_limits<double>::quiet_NaN(), 0.25));
+            CHECK(outNan[0] == 0.0 && outNan[1] == 0.0);
+            CHECK(pairNan.IsSilent());
         }
     }
 

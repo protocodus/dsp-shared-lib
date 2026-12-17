@@ -71,9 +71,9 @@ are credited beside the code that uses them.
   `ForcePerfectReconstruction` in `Source/ProtocodusDSP/Spectral/Windows.h`),
   drift-free ring box filter & cascaded box-stack smoother (`BoxSum`,
   `BoxStackFilter` in `Source/ProtocodusDSP/Control/Smoother.h`), and
-  one-sided / Nyquist-matched biquad designs (`DesignOneSided` in
-  `Source/ProtocodusDSP/Filters/Biquad.h`), adapted from Geraint Luff's
-  Signalsmith Audio C++ DSP library.
+  one-sided / Nyquist-matched biquad designs (`DesignOneSided`, `DesignVicanek`,
+  `DesignWithMethod` in `Source/ProtocodusDSP/Filters/Biquad.h`), adapted from
+  Geraint Luff's Signalsmith Audio C++ DSP library.
 
   > MIT License — Copyright (c) 2020–2024 Geraint Luff / Signalsmith Audio
   >
@@ -124,6 +124,7 @@ are credited beside the code that uses them.
   > THE SOFTWARE.
 
 - **MoogLadders (HyperionModel)** — Ratio-gain relinearized ZDF transistor ladder
-  equations (`MoogLadder` in `Source/ProtocodusDSP/Filters/MoogLadder.h`)
+  equations (`MoogLadderT`, `MoogLadder`, `MoogLadderPair`, `MoogLadderTanh`,
+  `MoogLadderTanhPair` in `Source/ProtocodusDSP/Filters/MoogLadder.h`)
   adapted from Dimitri Diakopoulos's `MoogLadders` (`HyperionModel.h`),
   released under the Unlicense (public domain).

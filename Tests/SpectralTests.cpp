@@ -2208,6 +2208,8 @@ int main()
         CHECK(!spectral::IsSmoothFftSize(14) && !spectral::IsSmoothFftSize(769));
         CHECK(spectral::SmoothFftSizeAtLeast(470) == 480);
         CHECK(spectral::SmoothFftSizeAtMost(470) == 450);
+        CHECK(spectral::SmoothFftSizeAtMost(1) == 0);
+        CHECK(spectral::SmoothFftSizeAtMost(0) == 0);
 
         // 1. Direct O(N^2) DFT reference checks across 5-smooth sizes
         auto fftD = std::make_unique<spectral::MixedRadixFft<double, 1536>>();
@@ -2494,6 +2496,49 @@ int main()
             CHECK(math::BitsOf(a->FrequencyHz()) == math::BitsOf(b->FrequencyHz()));
             CHECK(math::BitsOf(a->PeriodSamples()) == math::BitsOf(b->PeriodSamples()));
             CHECK(math::BitsOf(a->Confidence()) == math::BitsOf(b->Confidence()));
+        }
+
+        // Adversarial regression checks:
+        //   1. Short-period (1050 Hz @ 8 kHz) without subharmonic lock
+        //   2. Sub-Nyquist high-frequency (14k/18k Hz @ 48 kHz) within kMaxEdges bounds
+        //   3. Window-boundary armed_ persistence at low amplitude (0.05 amp @ 425/450 Hz)
+        {
+            auto detShort = std::make_unique<spectral::BitstreamPitchDetector<4096>>();
+            detShort->Prepare(8000.0, 50.0, 1200.0, -40.0);
+            for (std::size_t n = 0; n < detShort->WindowSize() * 2u; ++n)
+                detShort->Process(0.5f * std::sin(2.0f * 3.14159265f * 1050.0f * static_cast<float>(n) / 8000.0f));
+            CHECK(detShort->IsLocked());
+            CHECK(std::abs(1200.0 * std::log2(detShort->FrequencyHz() / 1050.0)) < 2.0);
+        }
+        {
+            auto detHf = std::make_unique<spectral::BitstreamPitchDetector<256>>();
+            for (double hf : { 14000.0, 18000.0 })
+            {
+                detHf->Prepare(48000.0, 50.0, 21600.0, -40.0);
+                for (std::size_t n = 0; n < 1024u; ++n)
+                    detHf->Process(0.5f * static_cast<float>(std::sin(2.0 * 3.14159265358979323846 * hf * static_cast<double>(n) / 48000.0)));
+                CHECK(detHf->IsLocked());
+                CHECK(std::abs(1200.0 * std::log2(detHf->FrequencyHz() / hf)) < 3.0);
+            }
+        }
+        {
+            auto detCont = std::make_unique<spectral::BitstreamPitchDetector<256>>();
+            for (double fCont : { 425.0, 450.0 })
+            {
+                detCont->Prepare(48000.0, 420.0, 2000.0, -40.0);
+                bool seenLock = false;
+                for (std::size_t n = 0; n < 8192u; ++n)
+                {
+                    const bool done = detCont->Process(
+                        0.05f * static_cast<float>(std::sin(2.0 * 3.14159265358979323846 * fCont * static_cast<double>(n) / 48000.0)));
+                    if (done)
+                    {
+                        CHECK(detCont->IsLocked());
+                        seenLock = true;
+                    }
+                }
+                CHECK(seenLock);
+            }
         }
 
         std::printf("Spectral: BitstreamPitchDetector verified\n");

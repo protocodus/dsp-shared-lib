@@ -783,7 +783,7 @@ enum class Shape
     BandPass,           // 0 dB at the centre
     LowShelf,           // its gain below the corner, Q its slope
     BandPassConstSkirt, // constant skirt gain, Q at the centre
-    Notch,              // 0 at the centre, unity DC and Nyquist
+    Notch,              // 0 at the centre, unity DC (and unity Nyquist under Cookbook Design)
 };
 
 enum class BiquadDesignMethod
@@ -1395,7 +1395,7 @@ inline Biquad DesignOneSided(Shape shape, double hertz, double q, double decibel
 
     const double ratio = math::Clamp(hertz / sampleRate, 1.0e-6, 0.45);
     const double inv2Q = 0.5 / q;
-    const double f1Factor = math::Sqrt(inv2Q * inv2Q + 1.0) - inv2Q;
+    const double f1Factor = 1.0 / (math::Hypot(inv2Q, 1.0) + inv2Q);
     double s1 = 0.0, c1 = 1.0, s0 = 0.0, c0 = 1.0;
     math::SinCos(math::kPi * ratio * f1Factor, s1, c1);
     math::SinCos(math::kPi * ratio, s0, c0);
@@ -1419,8 +1419,9 @@ inline Biquad DesignOneSided(Shape shape, double hertz, double q, double decibel
 
 // Martin Vicanek (2016) "Matched Second Order Digital Filters" (adapted from
 // Signalsmith Audio DSP, MIT): impulse-invariant analog poles paired with
-// magnitude-matched zeros at DC, f0, and Nyquist. Eliminates bilinear
-// frequency cramping up to 0.4999 * fs without oversampling.
+// magnitude-matched zeros at DC, f0, and Nyquist (Notch normalizes DC to unity
+// and rolls off near Nyquist). Eliminates bilinear frequency cramping up to
+// 0.4999 * fs without oversampling.
 // LowShelf and HighShelf fall back to DesignOneSided.
 inline Biquad DesignVicanek(Shape shape, double hertz, double q, double decibels, double sampleRate) noexcept
 {

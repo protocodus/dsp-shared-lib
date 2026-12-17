@@ -51,8 +51,8 @@ inline std::size_t SmoothFftSizeAtLeast(std::size_t n) noexcept
 
 inline std::size_t SmoothFftSizeAtMost(std::size_t n) noexcept
 {
-    if (n <= 2u)
-        return 2u;
+    if (n < 2u)
+        return 0u;
     while (n > 2u && !IsSmoothFftSize(n))
         --n;
     return n;

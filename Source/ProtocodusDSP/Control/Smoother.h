@@ -665,13 +665,16 @@ class BoxSum
 public:
     static constexpr std::size_t kMaxLength = MaxLength;
     static constexpr std::size_t kRingSize = MaxLength + 1;
+    static constexpr Sample kSafeCeiling = std::is_same_v<Sample, float> ? Sample(1.0e30) : Sample(1.0e290);
 
     BoxSum() noexcept { Reset(); }
 
     // O(1) audio-thread-safe reset using a filled-slot horizon.
     void Reset(Sample fill = Sample(0)) noexcept
     {
-        const Sample safeFill = math::IsFinite(fill) ? fill : Sample(0);
+        const Sample safeFill = math::IsFinite(fill)
+            ? math::Clamp(fill, -kSafeCeiling, kSafeCeiling)
+            : Sample(0);
         index_ = 0;
         sum_ = Sample(0);
         buffer_[0] = Sample(0);
@@ -684,7 +687,9 @@ public:
     // Setup-time physical zero/constant fill, bit-exact to Reset(fill).
     void Clear(Sample fill = Sample(0)) noexcept
     {
-        const Sample safeFill = math::IsFinite(fill) ? fill : Sample(0);
+        const Sample safeFill = math::IsFinite(fill)
+            ? math::Clamp(fill, -kSafeCeiling, kSafeCeiling)
+            : Sample(0);
         index_ = 0;
         sum_ = Sample(0);
         for (std::size_t i = 0; i < kRingSize; ++i)
@@ -697,7 +702,9 @@ public:
 
     void Write(Sample value) noexcept
     {
-        const Sample safeVal = math::IsFinite(value) ? value : lastValid_;
+        const Sample safeVal = math::IsFinite(value)
+            ? math::Clamp(value, -kSafeCeiling, kSafeCeiling)
+            : lastValid_;
         lastValid_ = safeVal;
         ++index_;
         if (index_ == kRingSize)
@@ -813,7 +820,9 @@ public:
 
     void Reset(Sample fill = Sample(0)) noexcept
     {
-        const Sample safeFill = math::IsFinite(fill) ? fill : Sample(0);
+        const Sample safeFill = math::IsFinite(fill)
+            ? math::Clamp(fill, -BoxSum<Sample, MaxLength>::kSafeCeiling, BoxSum<Sample, MaxLength>::kSafeCeiling)
+            : Sample(0);
         for (std::size_t i = 0; i < layerCount_; ++i)
             boxes_[i].Reset(safeFill);
         lastValid_ = safeFill;
@@ -823,7 +832,9 @@ public:
 
     void Clear(Sample fill = Sample(0)) noexcept
     {
-        const Sample safeFill = math::IsFinite(fill) ? fill : Sample(0);
+        const Sample safeFill = math::IsFinite(fill)
+            ? math::Clamp(fill, -BoxSum<Sample, MaxLength>::kSafeCeiling, BoxSum<Sample, MaxLength>::kSafeCeiling)
+            : Sample(0);
         for (std::size_t i = 0; i < layerCount_; ++i)
             boxes_[i].Clear(safeFill);
         lastValid_ = safeFill;
@@ -847,6 +858,12 @@ public:
         Sample v = x;
         for (std::size_t i = 0; i < layerCount_; ++i)
             v = boxes_[i].ReadWrite(v, lengths_[i]) * invLengths_[i];
+
+        if (!math::IsFinite(v))
+        {
+            Reset(Sample(0));
+            return Sample(0);
+        }
 
         if (inZero)
         {

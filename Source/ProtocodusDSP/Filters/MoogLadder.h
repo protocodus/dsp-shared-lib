@@ -21,6 +21,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 namespace protocodus::dsp::filters {
@@ -61,6 +62,20 @@ inline Sample MoogSelectGreater(Sample a, Sample b, Sample ifTrue, Sample ifFals
 }
 
 template <typename Sample>
+inline Sample MoogClamp(Sample x, Sample lo, Sample hi) noexcept
+{
+    const Sample cLo = MoogSelectGreater(x, lo, x, lo);
+    return MoogSelectGreater(hi, cLo, cLo, hi);
+}
+
+template <typename Sample>
+inline Sample MoogSelectInOpen(Sample x, Sample lo, Sample hi, Sample ifInside, Sample ifOutside) noexcept
+{
+    const Sample aboveLo = MoogSelectGreater(x, lo, ifInside, ifOutside);
+    return MoogSelectGreater(hi, x, aboveLo, ifOutside);
+}
+
+template <typename Sample>
 inline bool MoogIsFinite(Sample x) noexcept
 {
     if constexpr (std::is_same_v<Sample, math::Double2>)
@@ -73,9 +88,15 @@ template <typename Sample>
 inline double MoogMaxAbs(Sample x) noexcept
 {
     if constexpr (std::is_same_v<Sample, math::Double2>)
+    {
+        if (!MoogIsFinite(x))
+            return std::numeric_limits<double>::quiet_NaN();
         return math::Max(math::Abs(x[0]), math::Abs(x[1]));
+    }
     else
+    {
         return math::Abs(x);
+    }
 }
 
 } // namespace detail
@@ -223,8 +244,9 @@ public:
         }
         ratioPrev_[4] = One();
         uPrev_ = Zero();
-        FuPrev_ = Zero();
         y3Prev_ = Zero();
+        Sample dummyRatio {};
+        FuPrev_ = Saturator::FAndRatio(Zero(), satParams_, dummyRatio);
         silent_ = true;
     }
 
@@ -339,7 +361,8 @@ public:
                 Saturator::SRatio(y[2], satParams_),
                 Saturator::SRatio(y[3], satParams_)
             };
-            ComputeGainsFromRatios(sgain, Saturator::SRatio(uDrive, satParams_), lg);
+            const Sample suTwo = adaaEnabled_ ? One() : Saturator::SRatio(uDrive, satParams_);
+            ComputeGainsFromRatios(sgain, suTwo, lg);
             RunPass(safeIn, lg, u, uDrive, Fu, y, ratios);
         }
 
@@ -350,7 +373,8 @@ public:
             ratioPrev_[i] = ratios[i];
             maxState = math::Max(maxState, detail::MoogMaxAbs(z_[i]));
         }
-        uPrev_ = math::FlushDenormal(uDrive);
+        const Sample inDrivenStore = (safeIn * (1.0 + passbandComp_ * K_)) * drive_;
+        uPrev_ = math::FlushDenormal(inDrivenStore);
         FuPrev_ = Fu;
         ratioPrev_[4] = ratios[4];
         y3Prev_ = math::FlushDenormal(y[3]);
@@ -426,7 +450,7 @@ private:
         lg.beta[1] = lg.Gf[3] * lg.Gf[2] * lg.d[1];
         lg.beta[0] = lg.Gf[3] * lg.Gf[2] * lg.Gf[1] * lg.d[0];
         const Sample gammaHat = lg.Gf[0] * lg.Gf[1] * lg.Gf[2] * lg.Gf[3];
-        lg.alpha0 = one / (one + (su * gammaHat) * (K_ * drive_));
+        lg.alpha0 = one / (one + (su * gammaHat) * K_);
     }
 
     void RunPass(Sample input, const LoopGains& lg,
@@ -437,24 +461,27 @@ private:
                            + lg.beta[1] * z_[1]
                            + lg.beta[2] * z_[2]
                            + lg.beta[3] * z_[3];
-        const Sample inputScaled = input * (1.0 + passbandComp_ * K_);
-        const Sample uRaw = (inputScaled - sigma * K_) * lg.alpha0;
-        uDrive = uRaw * drive_;
-
+        const Sample inputDriven = (input * (1.0 + passbandComp_ * K_)) * drive_;
+        Sample inEff = inputDriven;
         if (adaaEnabled_)
         {
-            Fu = Saturator::FAndRatio(uDrive, satParams_, ratios[4]);
-            const Sample du = uDrive - uPrev_;
-            const Sample absDu = math::Abs(du);
+            Sample dummyRatio {};
+            Fu = Saturator::FAndRatio(inputDriven, satParams_, dummyRatio);
+            const Sample din = inputDriven - uPrev_;
+            const Sample absDin = math::Abs(din);
             const Sample eps = detail::MoogSplat<Sample>(satParams_.adaaEps);
-            const Sample safeDu = detail::MoogSelectGreater(absDu, eps, du, One());
-            const Sample adaaQuot = (Fu - FuPrev_) / safeDu;
-            const Sample midS = Saturator::S((uDrive + uPrev_) * 0.5, satParams_);
-            u = detail::MoogSelectGreater(absDu, eps, adaaQuot, midS);
+            const Sample safeDin = detail::MoogSelectGreater(absDin, eps, din, One());
+            const Sample adaaQuot = (Fu - FuPrev_) / safeDin;
+            const Sample midS = Saturator::S((inputDriven + uPrev_) * 0.5, satParams_);
+            inEff = detail::MoogSelectGreater(absDin, eps, adaaQuot, midS);
+            uDrive = (inEff - sigma * K_) * lg.alpha0;
+            ratios[4] = One();
+            u = uDrive;
         }
         else
         {
             Fu = Zero();
+            uDrive = (inputDriven - sigma * K_) * lg.alpha0;
             ratios[4] = Saturator::SRatio(uDrive, satParams_);
             u = ratios[4] * uDrive;
         }
@@ -472,16 +499,30 @@ private:
 
     Sample SolveStage(Sample Sx, Sample zi, Sample yGuess) const noexcept
     {
+        const Sample zero = Zero();
         const Sample one = One();
-        Sample y = yGuess;
+        const Sample epsExact = detail::MoogSplat<Sample>(1.0e-13);
+        const Sample rhs = zi + Sx * g_;
+        Sample lo = detail::MoogSelectGreater(rhs, zero, zero, rhs);
+        Sample hi = detail::MoogSelectGreater(rhs, zero, rhs, zero);
+        Sample y = detail::MoogClamp(yGuess, lo, hi);
+
         for (int iter = 0; iter < nrIters_; ++iter)
         {
             Sample sp {};
             const Sample Sy = Saturator::SAndPrime(y, satParams_, sp);
-            const Sample residual = y - zi - (Sx - Sy) * g_;
+            const Sample residual = (y - rhs) + Sy * g_;
+            // Tighten bracket strictly around non-zero residuals: f(y) < 0 -> lo = y; f(y) > 0 -> hi = y.
+            lo = detail::MoogSelectGreater(zero, residual, y, lo);
+            hi = detail::MoogSelectGreater(residual, zero, y, hi);
             const Sample delta = residual / (one + sp * g_);
-            y -= delta;
-            if (detail::MoogMaxAbs(delta) < 1.0e-10)
+            const Sample newtonY = y - delta;
+            const Sample mid = (lo + hi) * 0.5;
+            const Sample bracketed = detail::MoogSelectInOpen(newtonY, lo, hi, newtonY, mid);
+            const Sample nextY = detail::MoogSelectGreater(math::Abs(residual), epsExact, bracketed, y);
+            const Sample step = nextY - y;
+            y = nextY;
+            if (detail::MoogMaxAbs(step) < 1.0e-10 && detail::MoogMaxAbs(residual) < 1.0e-10)
                 break;
         }
         return y;
@@ -489,7 +530,9 @@ private:
 
     void RefreshAdaaState() noexcept
     {
-        FuPrev_ = Saturator::FAndRatio(uPrev_, satParams_, ratioPrev_[4]);
+        Sample dummyRatio {};
+        FuPrev_ = Saturator::FAndRatio(uPrev_, satParams_, dummyRatio);
+        ratioPrev_[4] = adaaEnabled_ ? One() : Saturator::SRatio(uPrev_, satParams_);
     }
 
     Sample z_[4] {};

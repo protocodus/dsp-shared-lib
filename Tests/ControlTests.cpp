@@ -1904,6 +1904,14 @@ void CheckBoxSumAndStack()
             CHECK(protocodus::dsp::math::BitsOf(eightA.Process(x))
                   == protocodus::dsp::math::BitsOf(eightB.Process(x)));
         }
+
+        // BoxSum<float> / BoxStackFilter<float> extreme overflow guard
+        BoxSum<float, 64> sumF;
+        sumF.Reset(1.0e37f);
+        CHECK(std::isfinite(sumF.ReadWrite(1.0e37f, 64)));
+        BoxStackFilter<float, 64, 4> stackF;
+        stackF.Prepare(32, 4);
+        CHECK(std::isfinite(stackF.Process(1.0e37f)));
     }
 }
 
