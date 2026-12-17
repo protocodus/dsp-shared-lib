@@ -47,13 +47,17 @@ struct AcousticCaptureRoomDesign
     std::array<double, 5> sideHighpassCoefficients {};
     int lateDelay {}, longest {};
     float inputCoefficient {}, earlyCoefficient {};
+    double scatterMeanDelay { 0.0 };
 
     // rate is the room grid, up to 64 kHz for capture or 192 kHz for the long room.
     // conversionDelay is the round-trip converter latency in internal samples.
     AcousticCaptureRoomDesign(double hostRate, double rate, int conversionDelay,
                               bool directionalReflections, bool correctedRateConversion,
-                              Decay decay = Decay::Capture) noexcept
+                              Decay decay = Decay::Capture,
+                              double scatterMeanDelayIn = 0.0) noexcept
     {
+        scatterMeanDelay = (scatterMeanDelayIn > 0.0 && math::IsFinite(scatterMeanDelayIn))
+            ? scatterMeanDelayIn : 0.0;
         const int lineCapacity = decay == Decay::Long ? kLongCapacityScale * kLineCapacity : kLineCapacity;
         const int earlyCapacity = decay == Decay::Long ? kLongCapacityScale * kEarlyCapacity : kEarlyCapacity;
         const int diffuserCapacity = decay == Decay::Long ? kLongCapacityScale * kDiffuserCapacity : kDiffuserCapacity;
@@ -136,6 +140,9 @@ struct AcousticCaptureRoomDesign
             diffuserLengths[diffuser] = length;
             longest += length;
         }
+        const double refScatterMean = (scatterMeanDelay > 0.0)
+            ? ParaunitaryScatter<kLineCount, 3>::ColorlessMeanDelay(roomReferenceRate, 3)
+            : 0.0;
         for (std::size_t line = 0; line < lengths.size(); ++line)
         {
             // Each line a prime number of samples, so no two share a period.
@@ -147,12 +154,13 @@ struct AcousticCaptureRoomDesign
             longest = std::max(longest, length + lateDelay + diffuserLengths[0]
                                + diffuserLengths[1] + diffuserLengths[2] + diffuserLengths[3]);
             // The lyre and koto specify their treble decay at 4 kHz.
+            const double effLength = static_cast<double>(length) + scatterMeanDelay;
             const double lowSeconds = decay == Decay::Long ? 1.1 : roomLowSeconds;
-            const double perLow = math::Exp10(-3.0 * length / (lowSeconds * rate));
+            const double perLow = math::Exp10(-3.0 * effLength / (lowSeconds * rate));
             double pole;
             if (decay == Decay::Long)
             {
-                const double high = math::Exp10(-3.0 * length / (0.45 * rate));
+                const double high = math::Exp10(-3.0 * effLength / (0.45 * rate));
                 const double ratio = (high / perLow) * (high / perLow);
                 const double a = 1.0 - ratio * math::Cos(2.0 * kPi * 4000.0 / rate);
                 const double b = 1.0 - ratio;
@@ -163,7 +171,7 @@ struct AcousticCaptureRoomDesign
                 // Keep the chosen reference room bit for bit, including its
                 // per-line decay spread and the normalisation measured below.
                 const double perHigh = math::Exp10(
-                    -3.0 * length / (roomNyquistSeconds * rate));
+                    -3.0 * effLength / (roomNyquistSeconds * rate));
                 pole = (perLow - perHigh) / (perLow + perHigh);
             }
             else
@@ -173,10 +181,11 @@ struct AcousticCaptureRoomDesign
                         * 1.0e-3 * roomReferenceRate));
                 while (!roomPrime(referenceLength))
                     ++referenceLength;
+                const double refEffLength = static_cast<double>(referenceLength) + refScatterMean;
                 const double referenceLow = math::Exp10(
-                    -3.0 * referenceLength / (roomLowSeconds * roomReferenceRate));
+                    -3.0 * refEffLength / (roomLowSeconds * roomReferenceRate));
                 const double referenceHigh = math::Exp10(
-                    -3.0 * referenceLength / (roomNyquistSeconds * roomReferenceRate));
+                    -3.0 * refEffLength / (roomNyquistSeconds * roomReferenceRate));
                 const double referencePole = (referenceLow - referenceHigh)
                                           / (referenceLow + referenceHigh);
                 const double frequency = std::min(roomAbsorptionFrequency, 0.25 * rate);
@@ -188,8 +197,8 @@ struct AcousticCaptureRoomDesign
                 // A line's attenuation is accumulated once per delay. Match
                 // its physical decay time, including prime rounding of both
                 // delays, rather than copying a gain per circulation.
-                const double periodRatio = (length / rate)
-                    / (referenceLength / roomReferenceRate);
+                const double periodRatio = (effLength / rate)
+                    / (refEffLength / roomReferenceRate);
                 const double relativeMagnitude = math::Pow(referenceMagnitude, periodRatio)
                                                / perLow;
                 const double ratio = relativeMagnitude * relativeMagnitude;
@@ -265,11 +274,18 @@ public:
     bool active { false };
     float currentLeft { 0.0f }, currentRight { 0.0f };
 
-    // Opt-in paraunitary feedback scatter (adds internal delay; compensate line decay gains for exact T30 if enabled).
+    // Default-on paraunitary feedback scatter & complementary lattice diffuser
+    // (compensated by MeanDelay() for exact T30; applies on prepareWet).
     void SetUseParaunitaryScatter(bool enabled) noexcept { useParaunitaryScatter_ = enabled; }
     bool UseParaunitaryScatter() const noexcept { return useParaunitaryScatter_; }
     void SetUseComplementaryDiffuser(bool enabled) noexcept { useComplementaryDiffuser_ = enabled; }
     bool UseComplementaryDiffuser() const noexcept { return useComplementaryDiffuser_; }
+    double ScatterMeanDelay() const noexcept
+    {
+        return activeParaunitaryScatter_
+            ? paraunitaryScatter_.MeanDelay()
+            : 0.0;
+    }
 
     void prepareWet(double hostRate, double rate, int conversionDelay,
                     bool directionalReflections, bool correctedRateConversion) noexcept
@@ -293,7 +309,7 @@ protected:
     // The full-rate long room has one fixed geometry, filtering mode and
     // conversion delay. Every preset engine at the same rate shares its
     // energy calibration; never share filter histories between engines.
-    struct Calibration { double rate {}; float lateInput {}, outputScale {}; };
+    struct Calibration { double rate {}; float lateInput {}, outputScale {}; bool scatter { false }, lattice { false }; };
     void prepareWetCalibrated(double hostRate, double rate, int conversionDelay,
                               bool directionalReflections, bool correctedRateConversion, Calibration* calibration) noexcept;
     bool directional { false };
@@ -329,10 +345,12 @@ private:
     std::array<float, earlyCapacity + 3> early {};
     std::array<std::array<float, capacityScale * RoomDesign::kDiffuserCapacity>, 4> diffusers {};
     std::array<std::array<float, capacityScale * RoomDesign::kLineCapacity>, RoomDesign::kLineCount> lines {};
-    bool useParaunitaryScatter_ { false };
+    bool useParaunitaryScatter_ { true };
     bool paraunitaryScatterPrepared_ { false };
-    bool useComplementaryDiffuser_ { false };
+    bool activeParaunitaryScatter_ { false };
+    bool useComplementaryDiffuser_ { true };
     bool complementaryDiffuserPrepared_ { false };
+    bool activeComplementaryDiffuser_ { false };
     ParaunitaryScatter<RoomDesign::kLineCount, 3> paraunitaryScatter_ {};
     std::array<float, capacityScale * 2048> scatterStorage_ {};
     filters::ComplementaryLattice<8> inputLattice_ {};
@@ -363,8 +381,24 @@ inline void AcousticCaptureRoomCore<LongDecay>::prepareWetCalibrated(double host
                                             Calibration* calibration) noexcept
 {
     directional = directionalReflections;
+    paraunitaryScatterPrepared_ = paraunitaryScatter_.PrepareColorless(
+        scatterStorage_.data(), scatterStorage_.size(), rate, 3);
+    activeParaunitaryScatter_ = useParaunitaryScatter_ && paraunitaryScatterPrepared_;
+    const double scatterMean = activeParaunitaryScatter_
+        ? paraunitaryScatter_.MeanDelay()
+        : 0.0;
+    int latticeDelays[8] {};
+    const int latticeStages = filters::ComplementaryLattice<8>::GeometricDelays(
+        5.3e-3 * rate, 0.5, 8, latticeDelays);
+    const std::size_t latticeReq = filters::ComplementaryLattice<8>::RequiredSamples(
+        latticeDelays, latticeStages);
+    complementaryDiffuserPrepared_ = latticeReq <= latticeStorage_.size();
+    inputLattice_.SetGeometric(complementaryDiffuserPrepared_ ? 5.3e-3 * rate : 1.0,
+                               0.5, complementaryDiffuserPrepared_ ? 8 : 0);
+    activeComplementaryDiffuser_ = useComplementaryDiffuser_ && complementaryDiffuserPrepared_;
     const RoomDesign design(hostRate, rate, conversionDelay, directional, correctedRateConversion,
-                            LongDecay ? RoomDesign::Decay::Long : RoomDesign::Decay::Capture);
+                            LongDecay ? RoomDesign::Decay::Long : RoomDesign::Decay::Capture,
+                            scatterMean);
     sideHighpassCoefficients = design.sideHighpassCoefficients;
     tapDelays = design.tapDelays;
     tapLeft = design.tapLeft;
@@ -393,20 +427,12 @@ inline void AcousticCaptureRoomCore<LongDecay>::prepareWetCalibrated(double host
     absorptionGain = design.absorptionGain;
     inputCoefficient = design.inputCoefficient;
     earlyCoefficient = design.earlyCoefficient;
-    paraunitaryScatterPrepared_ = paraunitaryScatter_.PrepareColorless(
-        scatterStorage_.data(), scatterStorage_.size(), rate, 3);
-    int latticeDelays[8] {};
-    const int latticeStages = filters::ComplementaryLattice<8>::GeometricDelays(
-        5.3e-3 * rate, 0.5, 8, latticeDelays);
-    const std::size_t latticeReq = filters::ComplementaryLattice<8>::RequiredSamples(
-        latticeDelays, latticeStages);
-    complementaryDiffuserPrepared_ = latticeReq <= latticeStorage_.size();
-    inputLattice_.SetGeometric(complementaryDiffuserPrepared_ ? 5.3e-3 * rate : 1.0,
-                               0.5, complementaryDiffuserPrepared_ ? 8 : 0);
     prepared = true;
     if constexpr (LongDecay)
     {
-        if (calibration && calibration->rate == rate)
+        if (calibration && calibration->rate == rate
+            && calibration->scatter == activeParaunitaryScatter_
+            && calibration->lattice == activeComplementaryDiffuser_)
         {
             lateInput = calibration->lateInput;
             outputScale = calibration->outputScale;
@@ -467,7 +493,7 @@ inline void AcousticCaptureRoomCore<LongDecay>::prepareWetCalibrated(double host
         earlyEnergy * (1.0 + RoomDesign::kLateShare), 1.0e-30)));
     if constexpr (LongDecay)
         if (calibration)
-            *calibration = { rate, lateInput, outputScale };
+            *calibration = { rate, lateInput, outputScale, activeParaunitaryScatter_, activeComplementaryDiffuser_ };
     resetWet();
 }
 
@@ -652,8 +678,8 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
     earlyLeft += earlyCoefficient * (reflectedLeft - earlyLeft);
     earlyRight += earlyCoefficient * (reflectedRight - earlyRight);
 
-    const bool useLattice = useComplementaryDiffuser_ && complementaryDiffuserPrepared_;
-    const bool useScatter = useParaunitaryScatter_ && paraunitaryScatterPrepared_;
+    const bool useLattice = activeComplementaryDiffuser_;
+    const bool useScatter = activeParaunitaryScatter_;
     float diffA = 0.0f, diffB = 0.0f;
     if (useLattice)
     {

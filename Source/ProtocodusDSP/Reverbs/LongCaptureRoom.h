@@ -18,11 +18,19 @@ class LongCaptureRoom : private AcousticCaptureRoomCore<true>
     Calibration calibration {};
 
 public:
+    using AcousticCaptureRoomCore<true>::SetUseParaunitaryScatter;
+    using AcousticCaptureRoomCore<true>::UseParaunitaryScatter;
+    using AcousticCaptureRoomCore<true>::SetUseComplementaryDiffuser;
+    using AcousticCaptureRoomCore<true>::UseComplementaryDiffuser;
+    using AcousticCaptureRoomCore<true>::ScatterMeanDelay;
+
     void Prepare(double rate, const LongCaptureRoom* prepared = nullptr) noexcept
     {
         if (!(rate >= 22050.0 && rate <= 192000.0))
             rate = 48000.0;
-        if (prepared && prepared->calibration.rate == rate)
+        if (prepared && prepared->calibration.rate == rate
+            && prepared->calibration.scatter == UseParaunitaryScatter()
+            && prepared->calibration.lattice == UseComplementaryDiffuser())
             calibration = prepared->calibration;
         prepareWetCalibrated(rate, rate, 0, true, true, &calibration);
     }

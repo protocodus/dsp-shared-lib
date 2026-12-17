@@ -439,6 +439,8 @@ void HouseholderEarlyReflectionsAndReset()
 void HouseholderStereoTail()
 {
     auto room = std::make_unique<reverbs::HouseholderRoom>();
+    room->SetUseComplementaryDiffuser(false);
+    room->SetUseParaunitaryScatter(false);
     room->Prepare(48000.0);
     constexpr int first[] = {4800, 14400, 24000, 48000};
     constexpr double reference[4][3] = {
@@ -2168,6 +2170,7 @@ void HighRateReverbTailsAndReset()
     // isolates the last early reflection, then the first and ninth lines.
     // Line nine exceeds 16384 samples and precedes any second trip.
     roomCfg.diffuserGain = 0.0;
+    roomCfg.useParaunitaryScatter = false;
     room->Prepare(roomCfg, rate);
     int sample = 0;
     auto arrivalAfter = [&](int start) {
@@ -3421,10 +3424,57 @@ void CheckRamanujanMesh()
 
 void ReverbsOptInParaunitaryAndComplementaryChecks()
 {
-    // 1. HouseholderRoom: default bit-identical + opt-in flags valid/finite/resettable/silent.
+    // Helper to measure band-limited Schroeder RT60.
+    auto measureBandRt60 = [](const std::vector<double>& signal, double centerHz, double q, double sr) {
+        filters::Biquad bp = filters::Design(filters::Shape::BandPass, centerHz, q, 0.0, sr);
+        std::vector<double> energy(signal.size(), 0.0);
+        for (std::size_t i = 0; i < signal.size(); ++i)
+        {
+            const double y = bp.Process(signal[i]);
+            energy[i] = y * y;
+        }
+        return ReverberationTime(energy, sr);
+    };
+    auto measureLowBandRt60 = [](const std::vector<double>& signal, double cutoffHz, double sr) {
+        filters::Biquad lp = filters::Design(filters::Shape::LowPass, cutoffHz, 0.7071, 0.0, sr);
+        std::vector<double> energy(signal.size(), 0.0);
+        for (std::size_t i = 0; i < signal.size(); ++i)
+        {
+            const double y = lp.Process(signal[i]);
+            energy[i] = y * y;
+        }
+        return ReverberationTime(energy, sr);
+    };
+
+    // 1. HouseholderRoom: default-on flags valid/finite/resettable/silent, exact compensated RT60, and opt-out bit-exact parity.
     {
         auto a = std::make_unique<reverbs::HouseholderRoom>();
         auto b = std::make_unique<reverbs::HouseholderRoom>();
+        CHECK(a->UseComplementaryDiffuser());
+        CHECK(a->UseParaunitaryScatter());
+        a->Prepare(kRate);
+        b->Prepare(kRate);
+        std::vector<double> irDefault(static_cast<std::size_t>(kRate * 1.5), 0.0);
+        for (std::size_t i = 0; i < irDefault.size(); ++i)
+        {
+            const double x = (i == 0) ? 1.0 : 0.0;
+            double al = 0.0, ar = 0.0, bl = 0.0, br = 0.0;
+            a->Process(x, al, ar);
+            b->Process(x, bl, br);
+            if (i < 2048)
+                CHECK(math::BitsOf(al) == math::BitsOf(bl) && math::BitsOf(ar) == math::BitsOf(br));
+            irDefault[i] = 0.5 * (al + ar);
+        }
+        const double hhBassRt = measureLowBandRt60(irDefault, 300.0, kRate);
+        const double hh4kRt = measureBandRt60(irDefault, 4000.0, 4.0, kRate);
+        CHECK(std::fabs(hhBassRt / 1.1 - 1.0) < 0.06);
+        CHECK(std::fabs(hh4kRt / 0.45 - 1.0) < 0.12);
+
+        // Explicit opt-out remains bit-identical between instances and energy/reset safe.
+        a->SetUseComplementaryDiffuser(false);
+        a->SetUseParaunitaryScatter(false);
+        b->SetUseComplementaryDiffuser(false);
+        b->SetUseParaunitaryScatter(false);
         a->Prepare(kRate);
         b->Prepare(kRate);
         for (int i = 0; i < 2048; ++i)
@@ -3464,10 +3514,10 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         CHECK(std::isfinite(nanL) && std::isfinite(nanR));
     }
 
-    // 2. StudioRoom::DiffuseField: opt-in paraunitary scatter maintains Sabine energy & decay.
+    // 2. StudioRoom::DiffuseField: default-on paraunitary scatter maintains Sabine energy & decay.
     {
         auto field = std::make_unique<reverbs::DiffuseField>();
-        field->SetUseParaunitaryScatter(true);
+        CHECK(field->UseParaunitaryScatter());
         field->Prepare(reverbs::kLivingRoom, kRate);
         double energy = 0.0;
         double tailPeak = 0.0;
@@ -3484,22 +3534,31 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         CHECK(tailPeak < 0.05);
     }
 
-    // 3. MultirateCaptureRoom: opt-in ComplementaryLattice + ParaunitaryScatter.
+    // 3. MultirateCaptureRoom & LongCaptureRoom: default-on ComplementaryLattice + ParaunitaryScatter + exact RT60.
     {
         auto cap = std::make_unique<reverbs::MultirateCaptureRoom>();
-        cap->SetUseComplementaryDiffuser(true);
-        cap->SetUseParaunitaryScatter(true);
+        CHECK(cap->UseComplementaryDiffuser());
+        CHECK(cap->UseParaunitaryScatter());
         cap->Prepare(kRate, true, true);
         double energy = 0.0;
         std::vector<float> refL(2048), refR(2048);
-        for (int i = 0; i < 2048; ++i)
+        std::vector<double> capIr(static_cast<std::size_t>(kRate * 0.8), 0.0);
+        for (std::size_t i = 0; i < capIr.size(); ++i)
         {
-            cap->Process(i == 0 ? 0.8f : 0.0f, refL[static_cast<std::size_t>(i)], refR[static_cast<std::size_t>(i)]);
-            CHECK(std::isfinite(refL[static_cast<std::size_t>(i)]) && std::isfinite(refR[static_cast<std::size_t>(i)]));
-            energy += static_cast<double>(refL[static_cast<std::size_t>(i)]) * refL[static_cast<std::size_t>(i)]
-                    + static_cast<double>(refR[static_cast<std::size_t>(i)]) * refR[static_cast<std::size_t>(i)];
+            float l = 0.0f, r = 0.0f;
+            cap->Process(i == 0 ? 0.8f : 0.0f, l, r);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+            capIr[i] = 0.5 * (static_cast<double>(l) + static_cast<double>(r));
+            if (i < 2048)
+            {
+                refL[i] = l;
+                refR[i] = r;
+                energy += static_cast<double>(l) * l + static_cast<double>(r) * r;
+            }
         }
         CHECK(energy > 1.0e-3 && energy < 20.0);
+        const double capBassRt = measureLowBandRt60(capIr, 300.0, kRate);
+        CHECK(std::fabs(capBassRt / 0.45 - 1.0) < 0.08);
         cap->Reset();
         for (int i = 0; i < 512; ++i)
         {
@@ -3511,28 +3570,50 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         float nl = 0.0f, nr = 0.0f;
         cap->Process(std::numeric_limits<float>::infinity(), nl, nr);
         CHECK(std::isfinite(nl) && std::isfinite(nr));
+
+        auto longRoom = std::make_unique<reverbs::LongCaptureRoom>();
+        longRoom->Prepare(kRate);
+        std::vector<double> longIr(static_cast<std::size_t>(kRate * 1.5), 0.0);
+        for (std::size_t i = 0; i < longIr.size(); ++i)
+        {
+            double l = 0.0, r = 0.0;
+            longRoom->Process(i == 0 ? 0.8 : 0.0, l, r);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+            longIr[i] = 0.5 * (l + r);
+        }
+        const double longBassRt = measureLowBandRt60(longIr, 300.0, kRate);
+        CHECK(std::fabs(longBassRt / 1.1 - 1.0) < 0.08);
     }
 
-    // 4. DiffuseRoom: opt-in ComplementaryLattice + ParaunitaryScatter sleep & Reset parity.
+    // 4. DiffuseRoom: default-on ComplementaryLattice + ParaunitaryScatter sleep, Reset parity & exact RT60.
     {
         auto room = std::make_unique<reverbs::DiffuseRoom>();
         reverbs::DiffuseRoomConfig cfg {};
-        cfg.rt60 = 0.25;
-        cfg.useParaunitaryScatter = true;
-        cfg.useComplementaryDiffuser = true;
+        CHECK(cfg.useParaunitaryScatter);
+        CHECK(cfg.useComplementaryDiffuser);
+        cfg.rt60 = 0.90;
         room->Prepare(cfg, kRate);
         CHECK(room->IsResting());
         double energy = 0.0;
         std::vector<float> refL(2048), refR(2048);
-        for (int i = 0; i < 2048; ++i)
+        std::vector<double> diffIr(static_cast<std::size_t>(kRate * 1.2), 0.0);
+        for (std::size_t i = 0; i < diffIr.size(); ++i)
         {
             const float x = (i == 0) ? 0.7f : 0.0f;
-            room->Process(x, x, refL[static_cast<std::size_t>(i)], refR[static_cast<std::size_t>(i)]);
-            CHECK(std::isfinite(refL[static_cast<std::size_t>(i)]) && std::isfinite(refR[static_cast<std::size_t>(i)]));
-            energy += static_cast<double>(refL[static_cast<std::size_t>(i)]) * refL[static_cast<std::size_t>(i)]
-                    + static_cast<double>(refR[static_cast<std::size_t>(i)]) * refR[static_cast<std::size_t>(i)];
+            float l = 0.0f, r = 0.0f;
+            room->Process(x, x, l, r);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+            diffIr[i] = 0.5 * (static_cast<double>(l) + static_cast<double>(r));
+            if (i < 2048)
+            {
+                refL[i] = l;
+                refR[i] = r;
+                energy += static_cast<double>(l) * l + static_cast<double>(r) * r;
+            }
         }
         CHECK(energy > 1.0e-3 && energy < 20.0);
+        const double diff250Rt = measureBandRt60(diffIr, 250.0, 1.4, kRate);
+        CHECK(std::fabs(diff250Rt / 0.90 - 1.0) < 0.08);
         room->Reset();
         CHECK(room->IsResting());
         for (int i = 0; i < 512; ++i)
@@ -3543,7 +3624,7 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
             CHECK(math::BitsOf(l) == math::BitsOf(refL[static_cast<std::size_t>(i)]));
             CHECK(math::BitsOf(r) == math::BitsOf(refR[static_cast<std::size_t>(i)]));
         }
-        for (int i = 0; i < static_cast<int>(kRate * 3.0); ++i)
+        for (int i = 0; i < static_cast<int>(kRate * 15.0); ++i)
         {
             float l = 0.0f, r = 0.0f;
             room->Process(0.0f, 0.0f, l, r);
@@ -3553,11 +3634,14 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         CHECK(room->IsResting());
     }
 
-    // 5. MultirateCaptureRoom & LongCaptureRoom default paths match pre-Wave-3 arm64 bit-exact FNV-1a hashes,
-    //    ParaunitaryScatter sanitizes +-Inf/NaN, and high-rate DiffuseField (384 kHz) handles scatter cleanly.
+    // 5. MultirateCaptureRoom explicit opt-out matches pre-Wave-3 arm64 bit-exact FNV-1a hashes,
+    //    LongCaptureRoom default-on is deterministic/reset-exact, ParaunitaryScatter sanitizes +-Inf/NaN,
+    //    and high-rate DiffuseField (384 kHz) handles default scatter cleanly.
     {
         auto hashMulti = [](double sr) -> std::uint64_t {
             auto r = std::make_unique<reverbs::MultirateCaptureRoom>();
+            r->SetUseComplementaryDiffuser(false);
+            r->SetUseParaunitaryScatter(false);
             r->Prepare(sr, true, true);
             std::uint64_t h = 14695981039346656037ULL;
             for (int i = 0; i < 8192; ++i)
@@ -3571,24 +3655,56 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
             return h;
         };
         auto l48 = std::make_unique<reverbs::LongCaptureRoom>();
+        auto l48Copy = std::make_unique<reverbs::LongCaptureRoom>();
+        CHECK(l48->UseComplementaryDiffuser() && l48->UseParaunitaryScatter());
         l48->Prepare(48000.0);
-        std::uint64_t hl = 14695981039346656037ULL;
+        l48Copy->Prepare(48000.0, l48.get());
+        std::vector<double> l48RefL(8192), l48RefR(8192);
+        std::uint64_t hlDefault = 14695981039346656037ULL;
         for (int i = 0; i < 8192; ++i)
+        {
+            double l = 0.0, rr = 0.0, cl = 0.0, cr = 0.0;
+            const double x = (i == 0) ? 0.8 : ((i < 64) ? (0.003 * static_cast<double>(i) - 0.1) : 0.0);
+            l48->Process(x, l, rr);
+            l48Copy->Process(x, cl, cr);
+            CHECK(math::BitsOf(l) == math::BitsOf(cl) && math::BitsOf(rr) == math::BitsOf(cr));
+            l48RefL[static_cast<std::size_t>(i)] = l;
+            l48RefR[static_cast<std::size_t>(i)] = rr;
+            hlDefault = (hlDefault ^ static_cast<std::uint64_t>(math::BitsOf(static_cast<float>(l)))) * 1099511628211ULL;
+            hlDefault = (hlDefault ^ static_cast<std::uint64_t>(math::BitsOf(static_cast<float>(rr)))) * 1099511628211ULL;
+        }
+        l48->Reset();
+        for (int i = 0; i < 512; ++i)
         {
             double l = 0.0, rr = 0.0;
             const double x = (i == 0) ? 0.8 : ((i < 64) ? (0.003 * static_cast<double>(i) - 0.1) : 0.0);
             l48->Process(x, l, rr);
-            hl = (hl ^ static_cast<std::uint64_t>(math::BitsOf(static_cast<float>(l)))) * 1099511628211ULL;
-            hl = (hl ^ static_cast<std::uint64_t>(math::BitsOf(static_cast<float>(rr)))) * 1099511628211ULL;
+            CHECK(math::BitsOf(l) == math::BitsOf(l48RefL[static_cast<std::size_t>(i)]));
+            CHECK(math::BitsOf(rr) == math::BitsOf(l48RefR[static_cast<std::size_t>(i)]));
+        }
+        // LongCaptureRoom explicit opt-out recovers pre-Wave-3 bit-exact FNV-1a hash (including isolated Calibration).
+        auto l48Off = std::make_unique<reverbs::LongCaptureRoom>();
+        l48Off->SetUseComplementaryDiffuser(false);
+        l48Off->SetUseParaunitaryScatter(false);
+        l48Off->Prepare(48000.0, l48.get()); // mismatched flags must NOT reuse l48's default-on calibration
+        CHECK(l48Off->ScatterMeanDelay() == 0.0);
+        std::uint64_t hlOff = 14695981039346656037ULL;
+        for (int i = 0; i < 8192; ++i)
+        {
+            double l = 0.0, rr = 0.0;
+            const double x = (i == 0) ? 0.8 : ((i < 64) ? (0.003 * static_cast<double>(i) - 0.1) : 0.0);
+            l48Off->Process(x, l, rr);
+            hlOff = (hlOff ^ static_cast<std::uint64_t>(math::BitsOf(static_cast<float>(l)))) * 1099511628211ULL;
+            hlOff = (hlOff ^ static_cast<std::uint64_t>(math::BitsOf(static_cast<float>(rr)))) * 1099511628211ULL;
         }
 #if defined(__aarch64__) && defined(__clang__)
         CHECK(hashMulti(44100.0) == 0x27889d6097ab39c3ULL);
         CHECK(hashMulti(48000.0) == 0x513d56d3884bc239ULL);
         CHECK(hashMulti(96000.0) == 0xc84f841c86324fbfULL);
         CHECK(hashMulti(192000.0) == 0xf08837a50edaa6c5ULL);
-        CHECK(hl == 0xfd3caf34380c7bfaULL);
+        CHECK(hlOff == 0xfd3caf34380c7bfaULL);
 #endif
-        CHECK(hashMulti(48000.0) != 0ULL && hl != 0ULL);
+        CHECK(hashMulti(48000.0) != 0ULL && hlDefault != 0ULL && hlOff != 0ULL && hlDefault != hlOff);
 
         // ParaunitaryScatter +-Inf / NaN direct sanitization
         reverbs::ParaunitaryScatter<8, 3> scatter;
@@ -3605,9 +3721,8 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         for (float v : badOut)
             CHECK(std::isfinite(v));
 
-        // High-rate DiffuseField (384 kHz) with opt-in scatter remains coupled & bounded.
+        // High-rate DiffuseField (384 kHz) with default scatter remains coupled & bounded.
         auto hiField = std::make_unique<reverbs::DiffuseField>();
-        hiField->SetUseParaunitaryScatter(true);
         hiField->Prepare(reverbs::kLivingRoom, 384000.0);
         double hiEnergy = 0.0;
         for (int i = 0; i < 8192; ++i)
@@ -3619,7 +3734,7 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         }
         CHECK(hiEnergy > 1.0e-3 && hiEnergy < 50.0);
 
-        // 6. HouseholderRoom default bit-exact FNV-1a hashes & late stereo decorrelation (guards arm64 & x86_64 FMA).
+        // 6. HouseholderRoom explicit opt-out bit-exact FNV-1a hashes & late stereo decorrelation (guards arm64 & x86_64 FMA).
         auto hhRun = [](double sr, bool lattice, bool scatter, double& tailDiff) -> std::uint64_t {
             auto r = std::make_unique<reverbs::HouseholderRoom>();
             r->SetUseComplementaryDiffuser(lattice);
@@ -3656,6 +3771,150 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         (void)hhRun(48000.0, false, true, ds);
         (void)hhRun(48000.0, true, true, db);
         CHECK(dt > 5.0e-4 && ds > 5.0e-4 && db > 5.0e-4);
+
+        // 7. HouseholderRoom post-Prepare SetUseParaunitaryScatter parity & multi-rate (22.05/192 kHz) RT60.
+        {
+            auto pre = std::make_unique<reverbs::HouseholderRoom>();
+            pre->SetUseParaunitaryScatter(false);
+            pre->Prepare(48000.0);
+            auto post = std::make_unique<reverbs::HouseholderRoom>();
+            post->Prepare(48000.0);
+            post->SetUseParaunitaryScatter(false);
+            post->Reset();
+            for (int i = 0; i < 1024; ++i)
+            {
+                const double x = (i == 0) ? 0.7 : 0.0;
+                double pl = 0.0, pr = 0.0, ql = 0.0, qr = 0.0;
+                pre->Process(x, pl, pr);
+                post->Process(x, ql, qr);
+                CHECK(math::BitsOf(pl) == math::BitsOf(ql) && math::BitsOf(pr) == math::BitsOf(qr));
+            }
+            for (double sr : {22050.0, 192000.0})
+            {
+                auto r = std::make_unique<reverbs::HouseholderRoom>();
+                r->Prepare(sr);
+                std::vector<double> ir(static_cast<std::size_t>(sr * 1.5), 0.0);
+                for (std::size_t i = 0; i < ir.size(); ++i)
+                {
+                    double l = 0.0, rr = 0.0;
+                    r->Process(i == 0 ? 1.0 : 0.0, l, rr);
+                    ir[i] = 0.5 * (l + rr);
+                }
+                CHECK(std::fabs(measureLowBandRt60(ir, 300.0, sr) / 1.1 - 1.0) < 0.08);
+            }
+        }
+
+        // 8. DiffuseField multi-rate RT60 (8 kHz, 192 kHz), 96 kHz coherence on [2]/[4], and flag latching.
+        {
+            for (double sr : {8000.0, 192000.0})
+            {
+                auto df = std::make_unique<reverbs::DiffuseField>();
+                df->Prepare(reverbs::kLivingRoom, sr);
+                std::vector<double> ir(static_cast<std::size_t>(sr * 1.2), 0.0);
+                for (std::size_t i = 0; i < ir.size(); ++i)
+                {
+                    double f0 = 0.0, f1 = 0.0;
+                    df->Process(i == 0 ? 1.0 : 0.0, f0, f1);
+                    ir[i] = f0;
+                }
+                CHECK(std::fabs(measureLowBandRt60(ir, 300.0, sr) / 0.5 - 1.0) < 0.10);
+            }
+            {
+                auto df96 = std::make_unique<reverbs::DiffuseField>();
+                df96->Prepare(reverbs::kLivingRoom, 96000.0);
+                df96->SetSeparation(0.5);
+                filters::Biquad loA = filters::Design(filters::Shape::LowPass, 60.0, 0.7071, 0.0, 96000.0), loB = loA;
+                filters::Biquad hiA = filters::Design(filters::Shape::HighPass, 2000.0, 0.7071, 0.0, 96000.0), hiB = hiA;
+                math::Random noise(19);
+                double loAB = 0.0, loAA = 0.0, loBB = 0.0, hiAB = 0.0, hiAA = 0.0, hiBB = 0.0;
+                for (int n = 0; n < static_cast<int>(96000 * 6); ++n)
+                {
+                    double f0 = 0.0, f1 = 0.0;
+                    df96->Process(noise.Bipolar(), f0, f1);
+                    const double lx = loA.Process(f0), ly = loB.Process(f1);
+                    const double hx = hiA.Process(f0), hy = hiB.Process(f1);
+                    if (n >= 96000)
+                    {
+                        loAB += lx * ly; loAA += lx * lx; loBB += ly * ly;
+                        hiAB += hx * hy; hiAA += hx * hx; hiBB += hy * hy;
+                    }
+                }
+                CHECK(loAB / std::sqrt(loAA * loBB) > 0.85);
+                CHECK(std::fabs(hiAB / std::sqrt(hiAA * hiBB)) < 0.15);
+            }
+            auto latchedDf = std::make_unique<reverbs::DiffuseField>();
+            latchedDf->Prepare(reverbs::kLivingRoom, 48000.0);
+            std::vector<double> before(512);
+            for (int i = 0; i < 512; ++i)
+            {
+                double f0 = 0.0, f1 = 0.0;
+                latchedDf->Process(i == 0 ? 1.0 : 0.0, f0, f1);
+                before[static_cast<std::size_t>(i)] = f0;
+            }
+            latchedDf->SetUseParaunitaryScatter(false); // takes effect only on next Prepare()
+            latchedDf->Clear();
+            for (int i = 0; i < 512; ++i)
+            {
+                double f0 = 0.0, f1 = 0.0;
+                latchedDf->Process(i == 0 ? 1.0 : 0.0, f0, f1);
+                CHECK(math::BitsOf(f0) == math::BitsOf(before[static_cast<std::size_t>(i)]));
+            }
+        }
+
+        // 9. MultirateCaptureRoom multi-rate RT60 (8 kHz, 192 kHz) and flag latching.
+        {
+            for (double sr : {8000.0, 192000.0})
+            {
+                auto cap = std::make_unique<reverbs::MultirateCaptureRoom>();
+                cap->Prepare(sr, true, true);
+                std::vector<double> ir(static_cast<std::size_t>(sr * 0.8), 0.0);
+                for (std::size_t i = 0; i < ir.size(); ++i)
+                {
+                    float l = 0.0f, r = 0.0f;
+                    cap->Process(i == 0 ? 0.8f : 0.0f, l, r);
+                    ir[i] = 0.5 * (static_cast<double>(l) + static_cast<double>(r));
+                }
+                CHECK(std::fabs(measureLowBandRt60(ir, 300.0, sr) / 0.45 - 1.0) < 0.10);
+            }
+            auto capLatch = std::make_unique<reverbs::MultirateCaptureRoom>();
+            capLatch->Prepare(48000.0, true, true);
+            const double activeMean = capLatch->ScatterMeanDelay();
+            CHECK(activeMean > 0.0);
+            std::vector<float> refL(512);
+            for (int i = 0; i < 512; ++i)
+            {
+                float l = 0.0f, r = 0.0f;
+                capLatch->Process(i == 0 ? 0.8f : 0.0f, l, r);
+                refL[static_cast<std::size_t>(i)] = l;
+            }
+            capLatch->SetUseParaunitaryScatter(false); // must stay latched until next Prepare()
+            CHECK(capLatch->ScatterMeanDelay() == activeMean);
+            capLatch->Reset();
+            for (int i = 0; i < 512; ++i)
+            {
+                float l = 0.0f, r = 0.0f;
+                capLatch->Process(i == 0 ? 0.8f : 0.0f, l, r);
+                CHECK(math::BitsOf(l) == math::BitsOf(refL[static_cast<std::size_t>(i)]));
+            }
+        }
+
+        // 10. DiffuseRoom multi-rate RT60 (8 kHz, 192 kHz).
+        for (double sr : {8000.0, 192000.0})
+        {
+            auto room = std::make_unique<reverbs::DiffuseRoom>();
+            reverbs::DiffuseRoomConfig cfg {};
+            cfg.rt60 = 0.90;
+            room->Prepare(cfg, sr);
+            std::vector<double> ir(static_cast<std::size_t>(sr * 1.2), 0.0);
+            for (std::size_t i = 0; i < ir.size(); ++i)
+            {
+                const float x = (i == 0) ? 0.7f : 0.0f;
+                float l = 0.0f, r = 0.0f;
+                room->Process(x, x, l, r);
+                ir[i] = 0.5 * (static_cast<double>(l) + static_cast<double>(r));
+            }
+            CHECK(std::fabs(measureLowBandRt60(ir, 150.0, sr) / 0.90 - 1.0) < 0.08);
+        }
     }
 }
 

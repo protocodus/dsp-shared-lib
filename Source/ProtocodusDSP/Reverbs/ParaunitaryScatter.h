@@ -137,6 +137,7 @@ public:
         storage_ = storage;
         storageCapacity_ = storageCapacity;
         span_ = 0;
+        totalDelaySamples_ = 0;
 
         const std::size_t required = RequiredSamples(delays, stages_);
         if (required > 0 && (storage_ == nullptr || storageCapacity_ < required))
@@ -167,6 +168,7 @@ public:
                     span_ = d; // conservative upper bound updated below
             }
         }
+        totalDelaySamples_ = offset;
         // Tight impulse-response tail span: sum of max delay per layer.
         std::size_t totalSpan = 0;
         for (std::size_t s = 0; s + 1 < stages_; ++s)
@@ -313,6 +315,20 @@ public:
     }
 
     int Span() const noexcept { return span_; }
+    double MeanDelay() const noexcept
+    {
+        return prepared_
+            ? (static_cast<double>(totalDelaySamples_) / static_cast<double>(Channels))
+            : 0.0;
+    }
+    static double ColorlessMeanDelay(double sampleRate, std::size_t stages = MaxStages) noexcept
+    {
+        const std::size_t nStages = (stages == 0) ? 1u : math::Min(stages, kMaxStages);
+        std::array<int, kMaxStages * Channels> delays {};
+        ColorlessDelays(sampleRate, nStages, delays.data());
+        return static_cast<double>(RequiredSamples(delays.data(), nStages))
+            / static_cast<double>(Channels);
+    }
     std::size_t Stages() const noexcept { return stages_; }
     bool IsPrepared() const noexcept { return prepared_; }
     bool IsSilent() const noexcept { return silent_; }
@@ -373,6 +389,7 @@ private:
     float* storage_ = nullptr;
     std::size_t storageCapacity_ = 0;
     std::size_t stages_ = 0;
+    std::size_t totalDelaySamples_ = 0;
     int span_ = 0;
     int silentTicks_ = 1;
     bool prepared_ = false;

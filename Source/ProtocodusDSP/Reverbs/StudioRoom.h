@@ -116,7 +116,7 @@ public:
     // The longest line, 1.73 mean free paths, is 2287 samples at 192 kHz.
     static constexpr int kLength = 4096;
 
-    // Opt-in paraunitary feedback scatter (adds internal delay; compensate line decay gains for exact T30 if enabled).
+    // Default-on paraunitary feedback scatter (compensated by MeanDelay() for exact T30; applies on Prepare()).
     void SetUseParaunitaryScatter(bool enabled) noexcept { useParaunitaryScatter_ = enabled; }
     bool UseParaunitaryScatter() const noexcept { return useParaunitaryScatter_; }
 
@@ -124,6 +124,22 @@ public:
     void Prepare(const Room& room, double sampleRate) noexcept
     {
         rate = sampleRate;
+        // [estimate] Scale scatter delays by 0.35 relative to 30-50 ms rooms to match
+        // the 5x4x2.5 m living room's ~8.8 ms mean line length (~8% mean delay, fits <= 4096 at 384 kHz).
+        constexpr double kSmallRoomScatterScale = 0.35;
+        const double safeRate = (math::IsFinite(sampleRate) && sampleRate > 0.0)
+            ? math::Clamp(sampleRate, 8000.0, 384000.0)
+            : 48000.0;
+        std::array<int, 3 * kLines> rawDelays {};
+        ParaunitaryScatter<kLines, 3>::ColorlessDelays(safeRate, 3, rawDelays.data());
+        for (int& d : rawDelays)
+            d = (d > 0) ? math::Max(1, math::RoundToInt(static_cast<double>(d) * kSmallRoomScatterScale)) : 0;
+        paraunitaryScatterPrepared_ = paraunitaryScatter_.Prepare(
+            scatterStorage_.data(), scatterStorage_.size(), rawDelays.data(), nullptr, 3);
+        activeParaunitaryScatter_ = useParaunitaryScatter_ && paraunitaryScatterPrepared_;
+        const double scatterMean = activeParaunitaryScatter_
+            ? paraunitaryScatter_.MeanDelay()
+            : 0.0;
         constexpr double kSpread[kLines] = {0.77, 0.89, 1.0, 1.12, 1.26, 1.4, 1.56, 1.73};
         constexpr double kLog2_10 = 3.32192809488736234787;
         const double meanFree = room.MeanFreePath() / speakers::kSoundSpeed * sampleRate;
@@ -141,8 +157,9 @@ public:
                 ? static_cast<int>(math::Clamp(rawLen, 2.0, static_cast<double>(kLength - 1)))
                 : 2;
             length[i] = math::Min(NextPrime(clampedLen), kLength - 1);
-            const double low = math::Exp2((-3.0 * length[i] / (room.reverberation * sampleRate)) * kLog2_10);
-            const double r = math::Exp2((-3.0 * length[i] / (treble * sampleRate)) * kLog2_10) / low;
+            const double effLen = static_cast<double>(length[i]) + scatterMean;
+            const double low = math::Exp2((-3.0 * effLen / (room.reverberation * sampleRate)) * kLog2_10);
+            const double r = math::Exp2((-3.0 * effLen / (treble * sampleRate)) * kLog2_10) / low;
             // |k (1 - p) / (1 - p e^-jw)| = r k at freqRef.
             poleArr[i] = filters::DesignZeroFreeMatchedPole(r, w);
             gainArr[i] = low * (1.0 - poleArr[i]);
@@ -155,11 +172,6 @@ public:
             gain[m] = math::Double2::Of(gainArr[m], gainArr[m + 4]);
             bass[m] = math::Double2::Of(lowArr[m], lowArr[m + 4]);
         }
-        const double scatterRate = math::IsFinite(sampleRate)
-            ? math::Clamp(sampleRate, 8000.0, 256000.0)
-            : 48000.0;
-        paraunitaryScatterPrepared_ = paraunitaryScatter_.PrepareColorless(
-            scatterStorage_.data(), scatterStorage_.size(), scatterRate, 3);
         inputGain = 1.0;
         const double target = math::Sqrt((1.0 - room.MeanAbsorption()) * 16.0 * math::kPi / room.Constant());
         inputGain = target / math::Sqrt(BassEnergy(2.0 * room.reverberation));
@@ -271,7 +283,7 @@ private:
     void Mix(const math::Double2 (&p)[4], double input, double& first, double& second) noexcept
     {
         constexpr double kScale = 0.35355339059327376; // 1 / sqrt(8)
-        if (useParaunitaryScatter_ && paraunitaryScatterPrepared_)
+        if (activeParaunitaryScatter_)
         {
             float work[kLines] {};
             for (int m = 0; m < 4; ++m)
@@ -280,8 +292,8 @@ private:
                 work[m + 4] = static_cast<float>(p[m][1]);
             }
             paraunitaryScatter_.Process(work, work);
-            first = static_cast<double>(work[1]);
-            second = static_cast<double>(work[2]);
+            first = static_cast<double>(work[2]);
+            second = static_cast<double>(work[4]);
             constexpr double kSign[kLines] = { 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0 };
             for (int m = 0; m < 4; ++m)
             {
@@ -344,8 +356,9 @@ private:
     int samplesWritten = 0;
     double inputGain = 1.0;
     Coupling current, previous;
-    bool useParaunitaryScatter_ = false;
+    bool useParaunitaryScatter_ = true;
     bool paraunitaryScatterPrepared_ = false;
+    bool activeParaunitaryScatter_ = false;
     ParaunitaryScatter<kLines, 3> paraunitaryScatter_ {};
     std::array<float, 4096> scatterStorage_ {};
 };

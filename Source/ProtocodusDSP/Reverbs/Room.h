@@ -1444,14 +1444,14 @@ struct DiffuseRoomConfig
     double width = 0.6;          // Coincident cardioid stereo width [0, 1]
     double earlyCornerHz = 2000.0;
     double lateCornerHz = 3000.0;
-    double diffuserGain = 0.7;
+    double diffuserGain = 0.7;   // Acts as on/off switch (> 0 enables fixed 8-stage ComplementaryLattice; 0 disables diffusion); sets allpass feedback when useComplementaryDiffuser == false
     double earCoherenceHz = 0.0; // > 0 enables LF interaural coherence below this corner
     double scatterDepth = 0.0;   // > 0 enables lossless 2x2 Cayley FDN scattering
     bool useMultiAnchor = false;
     std::array<double, 4> anchorHz { 125.0, 500.0, 2000.0, 8000.0 };
     std::array<double, 4> anchorRt60 { 1.03, 0.82, 0.64, 0.45 };
-    bool useParaunitaryScatter = false;    // Opt-in paraunitary feedback scatter (+~4% T30 without gain compensation)
-    bool useComplementaryDiffuser = false;
+    bool useParaunitaryScatter = true;     // Default-on paraunitary feedback scatter (compensated by MeanDelay())
+    bool useComplementaryDiffuser = true;
 };
 
 // Parameterized 16-line Householder FDN + golden-angle drift + 4 Schroeder
@@ -1804,7 +1804,8 @@ public:
         earlyL_ = math::IsFinite(earlyL_) ? math::FlushTiny(earlyL_, kSettled) : 0.0;
         earlyR_ = math::IsFinite(earlyR_) ? math::FlushTiny(earlyR_, kSettled) : 0.0;
 
-        const bool useLattice = config_.useComplementaryDiffuser && complementaryDiffuserPrepared_;
+        const bool useLattice = config_.useComplementaryDiffuser && complementaryDiffuserPrepared_
+            && config_.diffuserGain > 0.0;
         const bool useScatter = config_.useParaunitaryScatter && paraunitaryScatterPrepared_;
         late_ = input + latePole_ * (late_ - input);
         late_ = math::IsFinite(late_) ? math::FlushTiny(late_, kSettled) : 0.0;
@@ -1970,10 +1971,13 @@ private:
     {
         const double rt60 = math::Max(0.05, config_.rt60);
         const double trebleShare = math::Clamp(config_.trebleShare, 0.05, 1.0);
+        const double scatterMean = (config_.useParaunitaryScatter && paraunitaryScatterPrepared_)
+            ? paraunitaryScatter_.MeanDelay()
+            : 0.0;
         for (int i = 0; i < kLines; ++i)
         {
             const std::size_t idx = static_cast<std::size_t>(i);
-            const double seconds = lineLength_[idx] / rate_;
+            const double seconds = (lineLength_[idx] + scatterMean) / rate_;
             const double low = math::Pow(10.0, -3.0 * seconds / rt60);
             const double high = math::Pow(10.0, -3.0 * seconds / (rt60 * trebleShare));
             linePole_[idx] = (low - high) / (low + high);
@@ -1983,8 +1987,8 @@ private:
         {
             for (int p = 0; p < kLines / 2; ++p)
             {
-                const double secA = lineLength_[static_cast<std::size_t>(2 * p)] / rate_;
-                const double secB = lineLength_[static_cast<std::size_t>(2 * p + 1)] / rate_;
+                const double secA = (lineLength_[static_cast<std::size_t>(2 * p)] + scatterMean) / rate_;
+                const double secB = (lineLength_[static_cast<std::size_t>(2 * p + 1)] + scatterMean) / rate_;
                 absorptionPairs_[static_cast<std::size_t>(p)].Design(
                     secA, secB, config_.anchorRt60.data());
             }

@@ -9,6 +9,11 @@
 #include "ProtocodusDSP/Math/Random.h"
 #include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Oversampling/PolyphaseHalfband.h"
+#include "ProtocodusDSP/Reverbs/AcousticCaptureRoom.h"
+#include "ProtocodusDSP/Reverbs/HouseholderRoom.h"
+#include "ProtocodusDSP/Reverbs/LongCaptureRoom.h"
+#include "ProtocodusDSP/Reverbs/Room.h"
+#include "ProtocodusDSP/Reverbs/StudioRoom.h"
 #include "ProtocodusDSP/Tape/TapeMachine.h"
 #include "ProtocodusDSP/Waveshapers/AdaaShaper.h"
 
@@ -266,6 +271,116 @@ void TapeSection()
             std::printf("-");
         std::printf("   [%dx, %dx]\n", row.path == tape::SignalPath::Thru ? 1 : factor[0],
                     row.path == tape::SignalPath::Thru ? 1 : factor[1]);
+    }
+}
+
+void ReverbsSection()
+{
+    std::printf("\nReverbs @ 48 kHz, steady-state Process() ns per stereo frame (default ON vs legacy OFF)\n");
+    constexpr std::size_t kFrames = 1 << 16;
+    std::vector<double> dIn(kFrames);
+    std::vector<float> fIn(kFrames);
+    for (std::size_t i = 0; i < kFrames; ++i)
+    {
+        dIn[i] = 0.25 * std::sin(0.073 * static_cast<double>(i));
+        fIn[i] = static_cast<float>(dIn[i]);
+    }
+
+    auto measure = [&](auto& room, auto resetFn, auto runFn) {
+        double best = 1.0e30;
+        for (int pass = 0; pass < 7; ++pass)
+        {
+            resetFn(*room);
+            const auto start = std::chrono::steady_clock::now();
+            const double acc = runFn(*room);
+            const auto stop = std::chrono::steady_clock::now();
+            sink = sink + acc;
+            const double ns = std::chrono::duration<double, std::nano>(stop - start).count() / static_cast<double>(kFrames);
+            if (pass > 0 && ns < best)
+                best = ns;
+        }
+        return best;
+    };
+
+    auto report = [&](const char* name, double onNs, double offNs) {
+        std::printf("%-24s %7.1f ns (%.2f%%)   legacy %7.1f ns   %5.2fx\n",
+                    name, onNs, onNs * 48000.0 * 1.0e-7, offNs, onNs / offNs);
+    };
+
+    {
+        auto rOn = std::make_unique<protocodus::dsp::reverbs::HouseholderRoom>();
+        rOn->Prepare(48000.0);
+        auto rOff = std::make_unique<protocodus::dsp::reverbs::HouseholderRoom>();
+        rOff->SetUseParaunitaryScatter(false);
+        rOff->SetUseComplementaryDiffuser(false);
+        rOff->Prepare(48000.0);
+        auto resetFn = [](auto& r) { r.Reset(); };
+        auto runFn = [&](auto& r) {
+            double acc = 0.0, l = 0.0, rr = 0.0;
+            for (std::size_t i = 0; i < kFrames; ++i) { r.Process(dIn[i], l, rr); acc += l + rr; }
+            return acc;
+        };
+        report("HouseholderRoom", measure(rOn, resetFn, runFn), measure(rOff, resetFn, runFn));
+    }
+    {
+        auto rOn = std::make_unique<protocodus::dsp::reverbs::DiffuseField>();
+        rOn->Prepare(protocodus::dsp::reverbs::kLivingRoom, 48000.0);
+        auto rOff = std::make_unique<protocodus::dsp::reverbs::DiffuseField>();
+        rOff->SetUseParaunitaryScatter(false);
+        rOff->Prepare(protocodus::dsp::reverbs::kLivingRoom, 48000.0);
+        auto resetFn = [](auto& r) { r.Clear(); };
+        auto runFn = [&](auto& r) {
+            double acc = 0.0, l = 0.0, rr = 0.0;
+            for (std::size_t i = 0; i < kFrames; ++i) { r.Process(dIn[i], l, rr); acc += l + rr; }
+            return acc;
+        };
+        report("StudioRoom::DiffuseField", measure(rOn, resetFn, runFn), measure(rOff, resetFn, runFn));
+    }
+    {
+        auto rOn = std::make_unique<protocodus::dsp::reverbs::MultirateCaptureRoom>();
+        rOn->Prepare(48000.0, true, true);
+        auto rOff = std::make_unique<protocodus::dsp::reverbs::MultirateCaptureRoom>();
+        rOff->SetUseParaunitaryScatter(false);
+        rOff->SetUseComplementaryDiffuser(false);
+        rOff->Prepare(48000.0, true, true);
+        auto resetFn = [](auto& r) { r.Reset(); };
+        auto runFn = [&](auto& r) {
+            double acc = 0.0; float l = 0.0f, rr = 0.0f;
+            for (std::size_t i = 0; i < kFrames; ++i) { r.Process(fIn[i], l, rr); acc += l + rr; }
+            return acc;
+        };
+        report("MultirateCaptureRoom", measure(rOn, resetFn, runFn), measure(rOff, resetFn, runFn));
+    }
+    {
+        auto rOn = std::make_unique<protocodus::dsp::reverbs::LongCaptureRoom>();
+        rOn->Prepare(48000.0);
+        auto rOff = std::make_unique<protocodus::dsp::reverbs::LongCaptureRoom>();
+        rOff->SetUseParaunitaryScatter(false);
+        rOff->SetUseComplementaryDiffuser(false);
+        rOff->Prepare(48000.0);
+        auto resetFn = [](auto& r) { r.Reset(); };
+        auto runFn = [&](auto& r) {
+            double acc = 0.0, l = 0.0, rr = 0.0;
+            for (std::size_t i = 0; i < kFrames; ++i) { r.Process(dIn[i], l, rr); acc += l + rr; }
+            return acc;
+        };
+        report("LongCaptureRoom", measure(rOn, resetFn, runFn), measure(rOff, resetFn, runFn));
+    }
+    {
+        auto rOn = std::make_unique<protocodus::dsp::reverbs::DiffuseRoom>();
+        rOn->Prepare(48000.0);
+        auto rOff = std::make_unique<protocodus::dsp::reverbs::DiffuseRoom>();
+        protocodus::dsp::reverbs::DiffuseRoomConfig cfg {};
+        cfg.useParaunitaryScatter = false;
+        cfg.useComplementaryDiffuser = false;
+        rOff->Prepare(cfg, 48000.0);
+        auto resetFn = [](auto& r) { r.Reset(); };
+        auto runFn = [&](auto& r) {
+            double acc = 0.0; float l = 0.0f, rr = 0.0f;
+            for (std::size_t i = 0; i < kFrames; ++i) { r.Process(fIn[i], fIn[i], l, rr); acc += l + rr; }
+            return acc;
+        };
+        report("DiffuseRoom", measure(rOn, resetFn, runFn), measure(rOff, resetFn, runFn));
     }
 }
 
@@ -678,6 +793,7 @@ int main()
 
     OversamplingSection();
     TapeSection();
+    ReverbsSection();
 
     return 0;
 }
