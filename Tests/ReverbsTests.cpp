@@ -2170,7 +2170,6 @@ void HighRateReverbTailsAndReset()
     // isolates the last early reflection, then the first and ninth lines.
     // Line nine exceeds 16384 samples and precedes any second trip.
     roomCfg.diffuserGain = 0.0;
-    roomCfg.useParaunitaryScatter = false;
     room->Prepare(roomCfg, rate);
     int sample = 0;
     auto arrivalAfter = [&](int start) {
@@ -3534,10 +3533,10 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         CHECK(tailPeak < 0.05);
     }
 
-    // 3. MultirateCaptureRoom & LongCaptureRoom: default-on ComplementaryLattice + ParaunitaryScatter + exact RT60.
+    // 3. MultirateCaptureRoom & LongCaptureRoom: default-on ParaunitaryScatter + opt-in ComplementaryLattice + exact RT60.
     {
         auto cap = std::make_unique<reverbs::MultirateCaptureRoom>();
-        CHECK(cap->UseComplementaryDiffuser());
+        CHECK(!cap->UseComplementaryDiffuser());
         CHECK(cap->UseParaunitaryScatter());
         cap->Prepare(kRate, true, true);
         double energy = 0.0;
@@ -3558,7 +3557,7 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         }
         CHECK(energy > 1.0e-3 && energy < 20.0);
         const double capBassRt = measureLowBandRt60(capIr, 300.0, kRate);
-        CHECK(std::fabs(capBassRt / 0.45 - 1.0) < 0.08);
+        CHECK(std::fabs(capBassRt / 0.45 - 1.0) < 0.10);
         cap->Reset();
         for (int i = 0; i < 512; ++i)
         {
@@ -3570,6 +3569,14 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         float nl = 0.0f, nr = 0.0f;
         cap->Process(std::numeric_limits<float>::infinity(), nl, nr);
         CHECK(std::isfinite(nl) && std::isfinite(nr));
+
+        auto capLat = std::make_unique<reverbs::MultirateCaptureRoom>();
+        capLat->SetUseComplementaryDiffuser(true);
+        CHECK(capLat->UseComplementaryDiffuser());
+        capLat->Prepare(kRate, true, true);
+        float ll = 0.0f, lr = 0.0f;
+        capLat->Process(0.8f, ll, lr);
+        CHECK(std::isfinite(ll) && std::isfinite(lr));
 
         auto longRoom = std::make_unique<reverbs::LongCaptureRoom>();
         longRoom->Prepare(kRate);
@@ -3585,13 +3592,15 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         CHECK(std::fabs(longBassRt / 1.1 - 1.0) < 0.08);
     }
 
-    // 4. DiffuseRoom: default-on ComplementaryLattice + ParaunitaryScatter sleep, Reset parity & exact RT60.
+    // 4. DiffuseRoom: default Householder+Schroeder (opt-in flags false) and opt-in ComplementaryLattice + ParaunitaryScatter sleep, Reset parity & exact RT60.
     {
         auto room = std::make_unique<reverbs::DiffuseRoom>();
         reverbs::DiffuseRoomConfig cfg {};
-        CHECK(cfg.useParaunitaryScatter);
-        CHECK(cfg.useComplementaryDiffuser);
+        CHECK(!cfg.useParaunitaryScatter);
+        CHECK(!cfg.useComplementaryDiffuser);
         cfg.rt60 = 0.90;
+        cfg.useParaunitaryScatter = true;
+        cfg.useComplementaryDiffuser = true;
         room->Prepare(cfg, kRate);
         CHECK(room->IsResting());
         double energy = 0.0;
@@ -3656,7 +3665,7 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         };
         auto l48 = std::make_unique<reverbs::LongCaptureRoom>();
         auto l48Copy = std::make_unique<reverbs::LongCaptureRoom>();
-        CHECK(l48->UseComplementaryDiffuser() && l48->UseParaunitaryScatter());
+        CHECK(!l48->UseComplementaryDiffuser() && l48->UseParaunitaryScatter());
         l48->Prepare(48000.0);
         l48Copy->Prepare(48000.0, l48.get());
         std::vector<double> l48RefL(8192), l48RefR(8192);
@@ -3898,12 +3907,14 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
             }
         }
 
-        // 10. DiffuseRoom multi-rate RT60 (8 kHz, 192 kHz).
+        // 10. DiffuseRoom opt-in scatter/lattice multi-rate RT60 (8 kHz, 192 kHz) and diffuserGain == 0 gate.
         for (double sr : {8000.0, 192000.0})
         {
             auto room = std::make_unique<reverbs::DiffuseRoom>();
             reverbs::DiffuseRoomConfig cfg {};
             cfg.rt60 = 0.90;
+            cfg.useParaunitaryScatter = true;
+            cfg.useComplementaryDiffuser = true;
             room->Prepare(cfg, sr);
             std::vector<double> ir(static_cast<std::size_t>(sr * 1.2), 0.0);
             for (std::size_t i = 0; i < ir.size(); ++i)

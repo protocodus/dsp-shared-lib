@@ -274,8 +274,9 @@ public:
     bool active { false };
     float currentLeft { 0.0f }, currentRight { 0.0f };
 
-    // Default-on paraunitary feedback scatter & complementary lattice diffuser
-    // (compensated by MeanDelay() for exact T30; applies on prepareWet).
+    // Default-on paraunitary feedback scatter (compensated by MeanDelay() for exact T30)
+    // and opt-in complementary lattice input diffuser (allpass diffusers remain default
+    // for chord-neutral capture; applies on prepareWet).
     void SetUseParaunitaryScatter(bool enabled) noexcept { useParaunitaryScatter_ = enabled; }
     bool UseParaunitaryScatter() const noexcept { return useParaunitaryScatter_; }
     void SetUseComplementaryDiffuser(bool enabled) noexcept { useComplementaryDiffuser_ = enabled; }
@@ -348,7 +349,7 @@ private:
     bool useParaunitaryScatter_ { true };
     bool paraunitaryScatterPrepared_ { false };
     bool activeParaunitaryScatter_ { false };
-    bool useComplementaryDiffuser_ { true };
+    bool useComplementaryDiffuser_ { false };
     bool complementaryDiffuserPrepared_ { false };
     bool activeComplementaryDiffuser_ { false };
     ParaunitaryScatter<RoomDesign::kLineCount, 3> paraunitaryScatter_ {};
@@ -703,10 +704,7 @@ inline void AcousticCaptureRoomCore<LongDecay>::step(float input) noexcept
     const auto diffusedInput = [diffA, diffB](std::size_t line) noexcept -> float
     {
         const float sign = ((line >> 1u) & 1u) == 0u ? 1.0f : -1.0f;
-        constexpr float kA = 1.15f;
-        constexpr float kB = 0.82310388f;
-        const float mixed = kA * diffA + ((line & 1u) ? -kB : kB) * diffB;
-        return sign * 0.35355339f * mixed;
+        return sign * 0.5f * ((line & 1u) ? diffB : diffA);
     };
     float lateLeft = 0.0f, lateRight = 0.0f;
     bool silent;

@@ -367,20 +367,20 @@ void ReverbsSection()
         report("LongCaptureRoom", measure(rOn, resetFn, runFn), measure(rOff, resetFn, runFn));
     }
     {
-        auto rOn = std::make_unique<protocodus::dsp::reverbs::DiffuseRoom>();
-        rOn->Prepare(48000.0);
-        auto rOff = std::make_unique<protocodus::dsp::reverbs::DiffuseRoom>();
-        protocodus::dsp::reverbs::DiffuseRoomConfig cfg {};
-        cfg.useParaunitaryScatter = false;
-        cfg.useComplementaryDiffuser = false;
-        rOff->Prepare(cfg, 48000.0);
+        auto rOpt = std::make_unique<protocodus::dsp::reverbs::DiffuseRoom>();
+        protocodus::dsp::reverbs::DiffuseRoomConfig optCfg {};
+        optCfg.useParaunitaryScatter = true;
+        optCfg.useComplementaryDiffuser = true;
+        rOpt->Prepare(optCfg, 48000.0);
+        auto rDef = std::make_unique<protocodus::dsp::reverbs::DiffuseRoom>();
+        rDef->Prepare(48000.0);
         auto resetFn = [](auto& r) { r.Reset(); };
         auto runFn = [&](auto& r) {
             double acc = 0.0; float l = 0.0f, rr = 0.0f;
             for (std::size_t i = 0; i < kFrames; ++i) { r.Process(fIn[i], fIn[i], l, rr); acc += l + rr; }
             return acc;
         };
-        report("DiffuseRoom", measure(rOn, resetFn, runFn), measure(rOff, resetFn, runFn));
+        report("DiffuseRoom (opt-in vs def)", measure(rOpt, resetFn, runFn), measure(rDef, resetFn, runFn));
     }
 }
 

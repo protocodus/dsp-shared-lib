@@ -1444,14 +1444,14 @@ struct DiffuseRoomConfig
     double width = 0.6;          // Coincident cardioid stereo width [0, 1]
     double earlyCornerHz = 2000.0;
     double lateCornerHz = 3000.0;
-    double diffuserGain = 0.7;   // Acts as on/off switch (> 0 enables fixed 8-stage ComplementaryLattice; 0 disables diffusion); sets allpass feedback when useComplementaryDiffuser == false
+    double diffuserGain = 0.7;   // Allpass feedback gain (0 disables input diffusion; acts as on/off gate when useComplementaryDiffuser == true)
     double earCoherenceHz = 0.0; // > 0 enables LF interaural coherence below this corner
     double scatterDepth = 0.0;   // > 0 enables lossless 2x2 Cayley FDN scattering
     bool useMultiAnchor = false;
     std::array<double, 4> anchorHz { 125.0, 500.0, 2000.0, 8000.0 };
     std::array<double, 4> anchorRt60 { 1.03, 0.82, 0.64, 0.45 };
-    bool useParaunitaryScatter = true;     // Default-on paraunitary feedback scatter (compensated by MeanDelay())
-    bool useComplementaryDiffuser = true;
+    bool useParaunitaryScatter = false;    // Opt-in paraunitary feedback scatter (compensated by MeanDelay())
+    bool useComplementaryDiffuser = false; // Opt-in complementary lattice input diffusion
 };
 
 // Parameterized 16-line Householder FDN + golden-angle drift + 4 Schroeder
@@ -1850,9 +1850,8 @@ public:
                 double excitation = input;
                 if (useLattice)
                 {
-                    constexpr float kA = 1.15f;
-                    constexpr float kB = 0.82310388f;
-                    excitation = static_cast<double>(kA * diffA + ((i & 1) ? -kB : kB) * diffB);
+                    constexpr float kSqrt2 = 1.4142135623730950488f;
+                    excitation = static_cast<double>(kSqrt2 * ((i & 1) ? diffB : diffA));
                 }
                 const double scaledIn = excitation * 0.7071067811865476;
                 lineBuffer_[idx][static_cast<std::size_t>(lineWrite_)] =
@@ -1868,9 +1867,8 @@ public:
                 double excitation = input;
                 if (useLattice)
                 {
-                    constexpr float kA = 1.15f;
-                    constexpr float kB = 0.82310388f;
-                    excitation = static_cast<double>(kA * diffA + ((i & 1) ? -kB : kB) * diffB);
+                    constexpr float kSqrt2 = 1.4142135623730950488f;
+                    excitation = static_cast<double>(kSqrt2 * ((i & 1) ? diffB : diffA));
                 }
                 const double scaledIn = excitation * 0.7071067811865476;
                 lineBuffer_[idx][static_cast<std::size_t>(lineWrite_)] =

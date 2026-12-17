@@ -290,13 +290,9 @@ private:
         std::array<double, lineCount> lineIn {};
         if constexpr (UseLattice)
         {
-            constexpr float kA = 1.15f;
-            constexpr float kB = 0.82310388f; // sqrt(2 - 1.15^2) -> unit per-line power without stage-K cancellation
+            constexpr float kSqrt2 = 1.4142135623730950488f;
             for (std::size_t index = 0; index < lineCount; ++index)
-            {
-                const float sgnB = (index & 1u) ? -kB : kB;
-                lineIn[index] = 0.35 * static_cast<double>(kA * diffA + sgnB * diffB);
-            }
+                lineIn[index] = 0.35 * static_cast<double>(kSqrt2 * ((index & 1u) ? diffB : diffA));
         }
         else
         {
