@@ -116,6 +116,18 @@ static_assert(alignof(control::AperiodicLfo<8>) <= 8);
 static_assert(alignof(math::ContractiveBalanceReport) <= 8);
 static_assert(alignof(control::DyadicWarp<64>) <= 8);
 static_assert(alignof(reverbs::RamanujanMesh<8>) <= 8);
+static_assert(alignof(filters::MoogLadder) <= 8);
+static_assert(alignof(filters::MoogLadderPair) <= 8);
+static_assert(alignof(filters::MoogLadderTanh) <= 8);
+static_assert(alignof(filters::MoogLadderTanhPair) <= 8);
+static_assert(alignof(control::BoxSum<double, 64>) <= 8);
+static_assert(alignof(control::BoxStackFilter<double, 64, 4>) <= 8);
+static_assert(alignof(spectral::MixedRadixFft<double, 128>) <= 8);
+static_assert(alignof(spectral::ModifiedRealFft<double, 128>) <= 8);
+static_assert(alignof(spectral::BitstreamPitchDetector<256>) <= 8);
+static_assert(alignof(oversampling::BinomialDecimator2x<double, 4>) <= 8);
+static_assert(alignof(oversampling::BinomialDecimator2x<math::Float4, 5>) <= 8);
+static_assert(alignof(oversampling::BinomialDecimatorChain<math::Double2, 3, 4>) <= 8);
 static_assert(alignof(reverbs::RamanujanMesh<12>) <= 8);
 static_assert(alignof(reverbs::RamanujanMesh<16>) <= 8);
 static_assert(sizeof(filters::OtaCascade) <= 504);
@@ -293,6 +305,13 @@ double ProbeMath(double x, double y, float fx, float fy,
             s += cbRep.balancedSpectralNorm + cbRep.conditionNumber + cbRep.numericalRadius + cbAOut[0] + cbBOut[0] + cbCOut[0]
                 + (fastBal ? fastNorm : 0.0);
         }
+    }
+    {
+        const std::uint32_t u32 = math::BitsOf(fx);
+        const std::uint64_t u64 = math::BitsOf(x);
+        s += static_cast<double>(math::PopCount32(u32) + math::PopCount64(u64)
+                                 + math::detail::PopCount32Portable(u32)
+                                 + math::detail::PopCount64Portable(u64));
     }
     return s;
 }
@@ -490,6 +509,34 @@ double ProbeFilters(double sampleRate, double x,
         llad.SetParameters(1200.0, 3.2, 1.5);
         acc += llad.Process(x) + llad.Energy();
     }
+    {
+        filters::Biquad vic = filters::DesignVicanek(filters::Shape::LowPass, 1500.0, 0.9, 3.0, sampleRate);
+        filters::Biquad one = filters::DesignOneSided(filters::Shape::HighPass, 1200.0, 0.8, 2.0, sampleRate);
+        filters::Biquad notch = filters::DesignWithMethod(
+            filters::BiquadDesignMethod::Cookbook, filters::Shape::Notch, 1000.0, 2.0, 0.0, sampleRate);
+        acc += vic.Process(x) + one.Process(x) + notch.Process(x);
+
+        filters::MoogLadder moog;
+        moog.Prepare(sampleRate);
+        moog.SetCutoff(1200.0);
+        moog.SetResonance(0.65);
+        moog.SetDrive(1.4);
+        moog.SetMode(filters::MoogLadderMode::Lp4);
+        moog.SetQuality(filters::MoogLadderQuality::Relinearized);
+        acc += moog.Process(x) + (moog.IsSilent() ? 1.0 : 0.0);
+        moog.Reset();
+
+        filters::MoogLadderPair moogPair;
+        moogPair.Prepare(sampleRate);
+        moogPair.SetCutoff(1400.0);
+        moogPair.SetResonance(0.5);
+        acc += math::Sum(moogPair.Process(math::Double2::Splat(x)));
+
+        filters::MoogLadderTanh moogTanh;
+        moogTanh.Prepare(sampleRate);
+        moogTanh.SetQuality(filters::MoogLadderQuality::TwoPass);
+        acc += moogTanh.Process(x);
+    }
     return acc;
 }
 
@@ -578,6 +625,25 @@ double ProbeOversampling(double sampleRate, math::Double2 x, float fx,
     {
         firOs->Reset();
         acc += math::Sum(firOs->Process(x, 2, [](math::Double2 s) noexcept { return s; }));
+    }
+    {
+        oversampling::BinomialDecimator2x<float, 2> bd2;
+        oversampling::BinomialDecimator2x<double, 3> bd3;
+        oversampling::BinomialDecimator2x<math::Double2, 4> bd4;
+        oversampling::BinomialDecimator2x<math::Float4, 5> bd5;
+        acc += static_cast<double>(bd2.Process(fx, fx * 0.5f));
+        acc += bd3.Process(x[0], x[1]);
+        acc += math::Sum(bd4.Process(x, x));
+        const math::Float4 vf = math::Float4::Splat(fx);
+        const math::Float4 bf = bd5.Process(vf, vf);
+        acc += static_cast<double>(bf.v[0]);
+
+        oversampling::BinomialDecimatorChain<double, 3, 4> chain;
+        const double in8[8] { x[0], x[1], x[0], x[1], x[0], x[1], x[0], x[1] };
+        double out1 = 0.0;
+        chain.ProcessBlock(in8, &out1, 1u);
+        acc += out1 + chain.GroupDelayInputSamples();
+        chain.Reset();
     }
     return acc;
 }
@@ -1090,6 +1156,9 @@ double ProbeSpectral(double sampleRate, double x, float fx,
                      spectral::GoertzelDetectorPair* goertzel,
                      spectral::Dct<double, 64>* dct,
                      spectral::Mdct<double, 64>* mdct,
+                     spectral::MixedRadixFft<double, 128>* mixedFft,
+                     spectral::ModifiedRealFft<float, 128>* modRealFft,
+                     spectral::BitstreamPitchDetector<256>* pitchDet,
                      double* re, double* im,
                      math::Double2* wolaIn, math::Double2* wolaOut) noexcept
 {
@@ -1137,8 +1206,39 @@ double ProbeSpectral(double sampleRate, double x, float fx,
     if (re != nullptr)
     {
         acc += spectral::BuildKaiserWindow(re, 32u, 6.0);
+        acc += spectral::KaiserBetaForBandwidth(2.0, false);
+        (void)spectral::ForcePerfectReconstruction(re, 32u, 8u, false);
         const auto moments = spectral::ComputeSpectralMoments(re, 32u, sampleRate);
         acc += moments.centroidHz + spectral::HzToBark(440.0) + spectral::HzToMel(440.0);
+    }
+    {
+        acc += spectral::IsSmoothFftSize(60u) ? 1.0 : 0.0;
+        acc += static_cast<double>(spectral::SmoothFftSizeAtLeast(47u) + spectral::SmoothFftSizeAtMost(100u));
+        if (mixedFft != nullptr && re != nullptr && im != nullptr && mixedFft->Prepare(60u))
+        {
+            mixedFft->Forward(re, im);
+            mixedFft->Inverse(re, im);
+            acc += re[0];
+        }
+        if (modRealFft != nullptr && modRealFft->Prepare(60u))
+        {
+            float mIn[60] {};
+            float mSpecRe[30] {};
+            float mSpecIm[30] {};
+            mIn[0] = fx;
+            modRealFft->Forward(mIn, mSpecRe, mSpecIm);
+            modRealFft->Inverse(mSpecRe, mSpecIm, mIn);
+            acc += static_cast<double>(mIn[0]);
+        }
+        if (pitchDet != nullptr)
+        {
+            pitchDet->Prepare(sampleRate, 100.0, 2000.0, -40.0);
+            (void)pitchDet->Process(fx);
+            acc += static_cast<double>(pitchDet->FrequencyHz() + pitchDet->PeriodSamples() + pitchDet->Confidence())
+                 + (pitchDet->IsLocked() ? 1.0 : 0.0)
+                 + (pitchDet->IsSilent() ? 1.0 : 0.0);
+            pitchDet->Reset();
+        }
     }
     return acc;
 }
@@ -1506,6 +1606,16 @@ double ProbeRestOfDomains(double sampleRate, double x, float fx,
     if (control::DyadicWarp<64>::Compose(w0, w1, wComp) && control::DyadicWarp<64>::Invert(wComp, wInv))
     {
         acc += wComp.Evaluate(0.625) + wInv.Inverse(0.375) + wComp.SlopeAt(0.5);
+    }
+    {
+        control::BoxSum<double, 32> boxSum;
+        boxSum.Reset();
+        acc += boxSum.ReadWrite(x, 8u);
+
+        control::BoxStackFilter<double, 32, 3> boxStack;
+        boxStack.Prepare(6u, 3u);
+        acc += boxStack.Process(x);
+        boxStack.Reset();
     }
     return acc;
 }

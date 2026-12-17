@@ -63,3 +63,67 @@ are credited beside the code that uses them.
   > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
   > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
   > THE SOFTWARE.
+
+- **Signalsmith Audio DSP** — Modified real-time mixed-radix / Stockham FFT
+  (`MixedRadixFft`, `ModifiedRealFft` in
+  `Source/ProtocodusDSP/Spectral/MixedRadixFft.h`), Kaiser bandwidth &
+  perfect-reconstruction window scaling (`KaiserBetaForBandwidth`,
+  `ForcePerfectReconstruction` in `Source/ProtocodusDSP/Spectral/Windows.h`),
+  drift-free ring box filter & cascaded box-stack smoother (`BoxSum`,
+  `BoxStackFilter` in `Source/ProtocodusDSP/Control/Smoother.h`), and
+  one-sided / Nyquist-matched biquad designs (`DesignOneSided` in
+  `Source/ProtocodusDSP/Filters/Biquad.h`), adapted from Geraint Luff's
+  Signalsmith Audio C++ DSP library.
+
+  > MIT License — Copyright (c) 2020–2024 Geraint Luff / Signalsmith Audio
+  >
+  > Permission is hereby granted, free of charge, to any person obtaining a copy
+  > of this software and associated documentation files (the "Software"), to deal
+  > in the Software without restriction, including without limitation the rights
+  > to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  > copies of the Software, and to permit persons to whom the Software is
+  > furnished to do so, subject to the following conditions:
+  >
+  > The above copyright notice and this permission notice shall be included in
+  > all copies or substantial portions of the Software.
+  >
+  > THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  > IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  > FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  > AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+  > THE SOFTWARE.
+
+- **Cycfi Q DSP Library** — Bitstream XOR autocorrelation sub-sample pitch
+  detector (`BitstreamPitchDetector` in
+  `Source/ProtocodusDSP/Spectral/PitchDetector.h`) and Pascal binomial
+  FIR 2x decimators (`BinomialDecimator2x`, `BinomialDecimatorChain` in
+  `Source/ProtocodusDSP/Oversampling/BinomialDecimator.h`), adapted from
+  Joel de Guzman's Cycfi Q DSP Library (`zero_crossing_collector.hpp`,
+  `bitstream_acf.hpp`, `bacf_period_detector.hpp`, `fast_downsample.hpp`).
+
+  > MIT License — Copyright (c) 2014–2024 Joel de Guzman / Cycfi Research
+  >
+  > Permission is hereby granted, free of charge, to any person obtaining a copy
+  > of this software and associated documentation files (the "Software"), to deal
+  > in the Software without restriction, including without limitation the rights
+  > to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  > copies of the Software, and to permit persons to whom the Software is
+  > furnished to do so, subject to the following conditions:
+  >
+  > The above copyright notice and this permission notice shall be included in
+  > all copies or substantial portions of the Software.
+  >
+  > THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  > IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  > FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  > AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+  > THE SOFTWARE.
+
+- **MoogLadders (HyperionModel)** — Ratio-gain relinearized ZDF transistor ladder
+  equations (`MoogLadder` in `Source/ProtocodusDSP/Filters/MoogLadder.h`)
+  adapted from Dimitri Diakopoulos's `MoogLadders` (`HyperionModel.h`),
+  released under the Unlicense (public domain).
