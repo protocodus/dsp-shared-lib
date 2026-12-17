@@ -9466,5 +9466,128 @@ int main()
         CHECK(lad.IsSilent());
     }
 
+    // Biquad: Shape::Notch, DesignOneSided, DesignVicanek, and DesignWithMethod
+    {
+        auto biquadMag = [](const Biquad& f, double hz, double fs) {
+            const double w = 2.0 * kPi * hz / fs;
+            const std::complex<double> zm1 = std::polar(1.0, -w);
+            const std::complex<double> zm2 = zm1 * zm1;
+            const std::complex<double> num = f.b0 + f.b1 * zm1 + f.b2 * zm2;
+            const std::complex<double> den = 1.0 + f.a1 * zm1 + f.a2 * zm2;
+            return std::abs(num / den);
+        };
+        auto analogMag = [](Shape s, double f0, double q, double db, double f) {
+            const double u = f / f0;
+            const double u2 = u * u;
+            const double invQ = 1.0 / q;
+            if (s == Shape::LowPass)
+                return 1.0 / std::sqrt((1.0 - u2) * (1.0 - u2) + (u * invQ) * (u * invQ));
+            if (s == Shape::HighPass)
+                return u2 / std::sqrt((1.0 - u2) * (1.0 - u2) + (u * invQ) * (u * invQ));
+            if (s == Shape::BandPass)
+                return (u * invQ) / std::sqrt((1.0 - u2) * (1.0 - u2) + (u * invQ) * (u * invQ));
+            if (s == Shape::Notch)
+                return std::abs(1.0 - u2) / std::sqrt((1.0 - u2) * (1.0 - u2) + (u * invQ) * (u * invQ));
+            if (s == Shape::Peak)
+            {
+                const double a = std::pow(10.0, db / 40.0);
+                const std::complex<double> jw(0.0, u);
+                const std::complex<double> num = jw * jw + jw * (a * invQ) + 1.0;
+                const std::complex<double> den = jw * jw + jw * (invQ / a) + 1.0;
+                return std::abs(num / den);
+            }
+            return 1.0;
+        };
+
+        // 1. RBJ Notch + Vicanek Notch exact zero at f0 and unity DC gain.
+        for (const auto method : { filters::BiquadDesignMethod::Cookbook, filters::BiquadDesignMethod::Vicanek })
+        {
+            const Biquad notch = filters::DesignWithMethod(method, Shape::Notch, 2000.0, 4.0, 0.0, 48000.0);
+            CHECK(std::abs(biquadMag(notch, 0.0, 48000.0) - 1.0) < 1.0e-12);
+            CHECK(biquadMag(notch, 2000.0, 48000.0) < 1.0e-12);
+        }
+
+        // 2. Vicanek beats RBJ Cookbook dramatically near Nyquist (16 kHz / 19 kHz @ 48 kHz).
+        {
+            const double fs = 48000.0;
+            const double f0 = 16000.0;
+            const Biquad rbjLp = filters::Design(Shape::LowPass, f0, 0.7071067811865476, 0.0, fs);
+            const Biquad vicLp = filters::DesignVicanek(Shape::LowPass, f0, 0.7071067811865476, 0.0, fs);
+            const double anaAt16k = analogMag(Shape::LowPass, f0, 0.7071067811865476, 0.0, f0);
+            const double anaAt21k = analogMag(Shape::LowPass, f0, 0.7071067811865476, 0.0, 21000.0);
+            CHECK(std::abs(biquadMag(vicLp, f0, fs) - anaAt16k) < 1.0e-10);
+            CHECK(std::abs(biquadMag(vicLp, 21000.0, fs) - anaAt21k)
+                  < std::abs(biquadMag(rbjLp, 21000.0, fs) - anaAt21k));
+
+            const Biquad rbjPk = filters::Design(Shape::Peak, 18000.0, 2.0, 12.0, fs);
+            const Biquad vicPk = filters::DesignVicanek(Shape::Peak, 18000.0, 2.0, 12.0, fs);
+            const double anaPk = analogMag(Shape::Peak, 18000.0, 2.0, 12.0, 18000.0);
+            const double anaPk22k = analogMag(Shape::Peak, 18000.0, 2.0, 12.0, 22000.0);
+            CHECK(std::abs(biquadMag(vicPk, 18000.0, fs) - anaPk) < 1.0e-10);
+            CHECK(std::abs(biquadMag(vicPk, 22000.0, fs) - anaPk22k)
+                  < 0.25 * std::abs(biquadMag(rbjPk, 22000.0, fs) - anaPk22k));
+
+            const Biquad vicHp = filters::DesignVicanek(Shape::HighPass, 14000.0, 1.2, 0.0, fs);
+            CHECK(std::abs(biquadMag(vicHp, 14000.0, fs) - 1.2) < 1.0e-10);
+            CHECK(biquadMag(vicHp, 0.0, fs) < 1.0e-12);
+
+            const Biquad vicBp = filters::DesignVicanek(Shape::BandPass, 15000.0, 2.5, 0.0, fs);
+            CHECK(std::abs(biquadMag(vicBp, 15000.0, fs) - 1.0) < 1.0e-10);
+            CHECK(biquadMag(vicBp, 0.0, fs) < 1.0e-12);
+
+            const Biquad vicBpSkirt = filters::DesignVicanek(Shape::BandPassConstSkirt, 15000.0, 2.5, 0.0, fs);
+            CHECK(std::abs(biquadMag(vicBpSkirt, 15000.0, fs) - 2.5) < 1.0e-10);
+        }
+
+        // 3. One-sided prewarping preserves the lower -3dB / half-gain frequency better than Cookbook.
+        {
+            const double fs = 48000.0;
+            const double f0 = 14000.0;
+            const double q = 1.5;
+            const double inv2Q = 0.5 / q;
+            const double f1 = f0 * (std::sqrt(inv2Q * inv2Q + 1.0) - inv2Q);
+            const Biquad bpOne = filters::DesignOneSided(Shape::BandPass, f0, q, 0.0, fs);
+            CHECK(std::abs(biquadMag(bpOne, f1, fs) - std::sqrt(0.5)) < 1.0e-6);
+        }
+
+        // 4. Dense stability + extreme Q (including overdamped qPole > 1) + NaN/Inf/rate edges.
+        const double rates[] = { 8000.0, 48000.0, 192000.0 };
+        const double qs[] = { 0.01, 0.25, 0.7071067811865476, 1.0, 10.0, 100.0 };
+        const Shape shapes[] = {
+            Shape::LowPass, Shape::HighPass, Shape::BandPass, Shape::BandPassConstSkirt,
+            Shape::Peak, Shape::LowShelf, Shape::HighShelf, Shape::Notch
+        };
+        for (double fs : rates)
+        {
+            for (Shape sh : shapes)
+            {
+                for (double q : qs)
+                {
+                    for (double ratio : { 0.002, 0.1, 0.35, 0.48 })
+                    {
+                        for (double db : { -18.0, 0.0, 18.0 })
+                        {
+                            const Biquad f = filters::DesignVicanek(sh, ratio * fs, q, db, fs);
+                            CHECK(std::isfinite(f.b0) && std::isfinite(f.b1) && std::isfinite(f.b2));
+                            CHECK(std::isfinite(f.a1) && std::isfinite(f.a2));
+                            CHECK(filters::detail::IsJuryStable(f.a1, f.a2));
+                        }
+                    }
+                }
+            }
+        }
+        const double nanVal = std::numeric_limits<double>::quiet_NaN();
+        const double infVal = std::numeric_limits<double>::infinity();
+        for (const Biquad bad : {
+                 filters::DesignVicanek(Shape::LowPass, nanVal, 1.0, 0.0, 48000.0),
+                 filters::DesignVicanek(Shape::Peak, 1000.0, infVal, 6.0, 48000.0),
+                 filters::DesignVicanek(Shape::Notch, -10.0, 1.0, 0.0, 48000.0),
+                 filters::DesignOneSided(Shape::Peak, 1000.0, 0.0, 6.0, 48000.0),
+                 filters::Design(Shape::Notch, 1000.0, 1.0, 0.0, 0.0) })
+        {
+            CHECK(bad.b0 == 1.0 && bad.b1 == 0.0 && bad.b2 == 0.0 && bad.a1 == 0.0 && bad.a2 == 0.0);
+        }
+    }
+
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Filters");
 }

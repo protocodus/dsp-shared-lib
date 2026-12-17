@@ -783,6 +783,14 @@ enum class Shape
     BandPass,           // 0 dB at the centre
     LowShelf,           // its gain below the corner, Q its slope
     BandPassConstSkirt, // constant skirt gain, Q at the centre
+    Notch,              // 0 at the centre, unity DC and Nyquist
+};
+
+enum class BiquadDesignMethod
+{
+    Cookbook, // RBJ bilinear transform with bandwidth prewarping
+    OneSided, // Bilinear transform preserving the lower band edge
+    Vicanek,  // Martin Vicanek (2016) Nyquist-matched poles & zeros (shelves fall back to OneSided)
 };
 
 // One section as a design: what a fitted curve is written as.
@@ -1200,6 +1208,15 @@ PROTOCODUSDSP_BIQUAD_FORCE_INLINE Biquad DesignFilter(double hertz, double q, do
         f.b1 = 0.0;
         f.b2 = -b0;
     }
+    else if constexpr (S == Shape::Notch)
+    {
+        if (!alive)
+            return {};
+        const double b0 = poleMoved ? 0.5 * (1.0 + a2) : inv;
+        f.b0 = b0;
+        f.b1 = poleMoved ? a1 : (-2.0 * cosW * inv);
+        f.b2 = b0;
+    }
     else // BandPass
     {
         const double b0 = alive ? (0.5 * (1.0 - a2)) : 0.0;
@@ -1357,7 +1374,186 @@ PROTOCODUSDSP_BIQUAD_FORCE_INLINE Biquad Design(Shape shape, double hertz, doubl
     case Shape::HighShelf:          return detail::DesignShelf<Shape::HighShelf>(hertz, q, decibels, sampleRate);
     case Shape::LowShelf:           return detail::DesignShelf<Shape::LowShelf>(hertz, q, decibels, sampleRate);
     case Shape::BandPassConstSkirt: return detail::DesignFilter<Shape::BandPassConstSkirt>(hertz, q, sampleRate);
+    case Shape::Notch:              return detail::DesignFilter<Shape::Notch>(hertz, q, sampleRate);
     default:                        return detail::DesignFilter<Shape::BandPass>(hertz, q, sampleRate);
+    }
+}
+
+// Bilinear design with one-sided bandwidth prewarping (Signalsmith Audio DSP,
+// MIT): preserves the lower half-gain / -3 dB corner f1 below f0 without
+// cramping Q near Nyquist for Peak, BandPass, Notch, and Shelf shapes.
+// LowPass and HighPass match standard bilinear Design directly.
+inline Biquad DesignOneSided(Shape shape, double hertz, double q, double decibels, double sampleRate) noexcept
+{
+    if (!detail::IsNotNaN(hertz) || !detail::IsNotNaN(q) || !detail::IsNotNaN(sampleRate)
+        || !detail::IsNotNaN(decibels)
+        || !(math::IsFinite(hertz) && math::IsFinite(q) && math::IsFinite(sampleRate) && math::IsFinite(decibels))
+        || !(hertz > 0.0 && q > 0.0 && sampleRate > 0.0))
+        return {};
+    if (shape == Shape::LowPass || shape == Shape::HighPass)
+        return Design(shape, hertz, q, decibels, sampleRate);
+
+    const double ratio = math::Clamp(hertz / sampleRate, 1.0e-6, 0.45);
+    const double inv2Q = 0.5 / q;
+    const double f1Factor = math::Sqrt(inv2Q * inv2Q + 1.0) - inv2Q;
+    double s1 = 0.0, c1 = 1.0, s0 = 0.0, c0 = 1.0;
+    math::SinCos(math::kPi * ratio * f1Factor, s1, c1);
+    math::SinCos(math::kPi * ratio, s0, c0);
+    double effectiveQ = q;
+    if (c1 > 1.0e-30 && s0 > 1.0e-30)
+    {
+        const double ctF1Factor = (s1 * c0) / (c1 * s0);
+        if (ctF1Factor > 1.0e-12)
+        {
+            const double compInv2Q = 0.5 / ctF1Factor - 0.5 * ctF1Factor;
+            if (math::IsFinite(compInv2Q) && compInv2Q > 1.0e-12)
+            {
+                const double compQ = 0.5 / compInv2Q;
+                if (math::IsFinite(compQ) && compQ > 0.0)
+                    effectiveQ = compQ;
+            }
+        }
+    }
+    return Design(shape, hertz, effectiveQ, decibels, sampleRate);
+}
+
+// Martin Vicanek (2016) "Matched Second Order Digital Filters" (adapted from
+// Signalsmith Audio DSP, MIT): impulse-invariant analog poles paired with
+// magnitude-matched zeros at DC, f0, and Nyquist. Eliminates bilinear
+// frequency cramping up to 0.4999 * fs without oversampling.
+// LowShelf and HighShelf fall back to DesignOneSided.
+inline Biquad DesignVicanek(Shape shape, double hertz, double q, double decibels, double sampleRate) noexcept
+{
+    if (!detail::IsNotNaN(hertz) || !detail::IsNotNaN(q) || !detail::IsNotNaN(sampleRate)
+        || !detail::IsNotNaN(decibels)
+        || !(math::IsFinite(hertz) && math::IsFinite(q) && math::IsFinite(sampleRate) && math::IsFinite(decibels))
+        || !(hertz > 0.0 && q > 0.0 && sampleRate > 0.0))
+        return {};
+    if (shape == Shape::LowShelf || shape == Shape::HighShelf)
+        return DesignOneSided(shape, hertz, q, decibels, sampleRate);
+    if (shape == Shape::Peak && decibels == 0.0)
+        return {};
+
+    const double ratio = math::Clamp(hertz / sampleRate, 1.0e-6, 0.4999);
+    const double w0 = math::kTwoPi * ratio;
+    double inv2Q = 0.5 / q;
+    if (shape == Shape::Notch)
+        inv2Q *= (1.0 - ratio * 0.5);
+
+    const double sqrtGain = shape == Shape::Peak
+        ? math::Exp2(math::Clamp(decibels, -240.0, 240.0) * 0.08304820237218405870)
+        : 1.0;
+    const double qPole = shape == Shape::Peak ? (inv2Q / sqrtGain) : inv2Q;
+
+    double da1 = 0.0;
+    double da2 = 0.0;
+    if (qPole <= 1.0)
+    {
+        const double expmqw = math::Exp(-qPole * w0);
+        const double cosTerm = math::Cos(math::Sqrt(math::Max(0.0, 1.0 - qPole * qPole)) * w0);
+        da1 = -2.0 * expmqw * cosTerm;
+        da2 = expmqw * expmqw;
+    }
+    else
+    {
+        const double s = math::Sqrt(math::Max(0.0, qPole * qPole - 1.0));
+        const double e1 = math::Exp(-w0 / (qPole + s));
+        const double e2 = math::Exp(-(qPole + s) * w0);
+        da1 = -(e1 + e2);
+        da2 = e1 * e2;
+    }
+
+    if (!math::IsFinite(da1) || !math::IsFinite(da2) || !detail::IsJuryStable(da1, da2))
+        return {};
+
+    double sHalf = 0.0, cHalf = 1.0;
+    math::SinCos(0.5 * w0, sHalf, cHalf);
+    const double p0 = cHalf * cHalf;
+    const double p1 = sHalf * sHalf;
+    if (!(p1 > 1.0e-30))
+        return {};
+    const double p2 = 4.0 * p0 * p1;
+
+    const double sumA0 = detail::DenomSum(da1, da2);
+    const double sumA1 = detail::DenomSum(-da1, da2);
+    const double A0 = sumA0 * sumA0;
+    const double A1 = sumA1 * sumA1;
+    const double A2 = -4.0 * da2;
+
+    Biquad f;
+    f.a1 = da1;
+    f.a2 = da2;
+
+    if (shape == Shape::LowPass)
+    {
+        const double R1 = (A0 * p0 + A1 * p1 + A2 * p2) * (q * q);
+        const double B0 = A0;
+        const double B1 = (R1 - B0 * p0) / p1;
+        const double sqrtB0 = sumA0;
+        f.b0 = 0.5 * (sqrtB0 + math::Sqrt(math::Max(0.0, B1)));
+        f.b1 = sqrtB0 - f.b0;
+        f.b2 = 0.0;
+    }
+    else if (shape == Shape::HighPass)
+    {
+        const double magSq = math::Max(0.0, A0 * p0 + A1 * p1 + A2 * p2);
+        f.b0 = math::Sqrt(magSq) * q / (4.0 * p1);
+        f.b1 = -2.0 * f.b0;
+        f.b2 = f.b0;
+    }
+    else if (shape == Shape::BandPass || shape == Shape::BandPassConstSkirt)
+    {
+        const double R1 = A0 * p0 + A1 * p1 + A2 * p2;
+        const double R2 = -A0 + A1 + 4.0 * (p0 - p1) * A2;
+        const double B2 = (R1 - R2 * p1) / (4.0 * p1 * p1);
+        const double B1 = R2 + 4.0 * (p1 - p0) * B2;
+        f.b1 = -0.5 * math::Sqrt(math::Max(0.0, B1));
+        f.b0 = 0.5 * (math::Sqrt(math::Max(0.0, B2 + 0.25 * B1)) - f.b1);
+        f.b2 = -f.b0 - f.b1;
+        if (shape == Shape::BandPassConstSkirt)
+        {
+            f.b0 *= q;
+            f.b1 *= q;
+            f.b2 *= q;
+        }
+    }
+    else if (shape == Shape::Notch)
+    {
+        const double scale = sumA0 / (4.0 * p1);
+        f.b0 = scale;
+        f.b1 = -2.0 * math::Cos(w0) * scale;
+        f.b2 = scale;
+    }
+    else // Shape::Peak
+    {
+        const double G = sqrtGain * sqrtGain;
+        const double G2 = G * G;
+        const double R1 = (A0 * p0 + A1 * p1 + A2 * p2) * G2;
+        const double R2 = (-A0 + A1 + 4.0 * (p0 - p1) * A2) * G2;
+        const double B0 = A0;
+        const double B2 = (R1 - R2 * p1 - B0) / (4.0 * p1 * p1);
+        const double B1 = R2 + B0 + 4.0 * (p1 - p0) * B2;
+        const double sqrtB0 = sumA0;
+        const double sqrtB1 = math::Sqrt(math::Max(0.0, B1));
+        const double W = 0.5 * (sqrtB0 + sqrtB1);
+        f.b0 = 0.5 * (W + math::Sqrt(math::Max(0.0, W * W + B2)));
+        f.b1 = 0.5 * (sqrtB0 - sqrtB1);
+        f.b2 = f.b0 > 1.0e-30 ? (-B2 / (4.0 * f.b0)) : 0.0;
+    }
+
+    if (!math::IsFinite(f.b0) || !math::IsFinite(f.b1) || !math::IsFinite(f.b2))
+        return {};
+    return f;
+}
+
+inline Biquad DesignWithMethod(BiquadDesignMethod method, Shape shape, double hertz, double q,
+                               double decibels, double sampleRate) noexcept
+{
+    switch (method)
+    {
+    case BiquadDesignMethod::OneSided: return DesignOneSided(shape, hertz, q, decibels, sampleRate);
+    case BiquadDesignMethod::Vicanek:  return DesignVicanek(shape, hertz, q, decibels, sampleRate);
+    default:                           return Design(shape, hertz, q, decibels, sampleRate);
     }
 }
 

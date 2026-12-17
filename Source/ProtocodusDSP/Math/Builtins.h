@@ -148,6 +148,47 @@ inline int LowestBit(std::uint64_t bits) noexcept
 #endif
 }
 
+namespace detail {
+
+// Always-compiled portable SWAR popcount fallbacks used on non-GCC/Clang
+// toolchains (e.g. MSVC) and verified bit-for-bit against the builtin paths.
+inline constexpr int PopCount32Portable(std::uint32_t x) noexcept
+{
+    x -= (x >> 1) & 0x55555555u;
+    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+    x = (x + (x >> 4)) & 0x0f0f0f0fu;
+    return static_cast<int>((x * 0x01010101u) >> 24);
+}
+
+inline constexpr int PopCount64Portable(std::uint64_t x) noexcept
+{
+    x -= (x >> 1) & 0x5555555555555555ull;
+    x = (x & 0x3333333333333333ull) + ((x >> 2) & 0x3333333333333333ull);
+    x = (x + (x >> 4)) & 0x0f0f0f0f0f0f0f0full;
+    return static_cast<int>((x * 0x0101010101010101ull) >> 56);
+}
+
+} // namespace detail
+
+// Number of set bits in a 32-bit or 64-bit unsigned word.
+inline int PopCount32(std::uint32_t x) noexcept
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcount(x);
+#else
+    return detail::PopCount32Portable(x);
+#endif
+}
+
+inline int PopCount64(std::uint64_t x) noexcept
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcountll(x);
+#else
+    return detail::PopCount64Portable(x);
+#endif
+}
+
 // The largest integer not above x, for |x| < 2^31.
 inline int FloorToInt(double x) noexcept
 {

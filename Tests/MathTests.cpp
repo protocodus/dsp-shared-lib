@@ -4631,5 +4631,72 @@ int main()
         CHECK(std::abs(hugeMaxEig - hugePower) <= 1.0e-10 * hugePower);
     }
 
+    // PopCount32 / PopCount64 + PopCount*Portable + subnormal FastMath checks
+    {
+        auto brute32 = [](std::uint32_t v) {
+            int c = 0;
+            while (v != 0u) { c += static_cast<int>(v & 1u); v >>= 1; }
+            return c;
+        };
+        auto brute64 = [](std::uint64_t v) {
+            int c = 0;
+            while (v != 0ull) { c += static_cast<int>(v & 1ull); v >>= 1; }
+            return c;
+        };
+
+        const std::uint32_t edges32[] = {
+            0u, 1u, 0x80000000u, 0xffffffffu, 0x55555555u, 0xaaaaaaaau, 0x0f0f0f0fu, 0x12345678u
+        };
+        for (std::uint32_t v : edges32)
+        {
+            const int expected = brute32(v);
+            CHECK(m::PopCount32(v) == expected);
+            CHECK(m::detail::PopCount32Portable(v) == expected);
+        }
+
+        const std::uint64_t edges64[] = {
+            0ull, 1ull, 0x8000000000000000ull, 0xffffffffffffffffull,
+            0x5555555555555555ull, 0xaaaaaaaaaaaaaaaaull, 0x0123456789abcdefull, 0xfedcba9876543210ull
+        };
+        for (std::uint64_t v : edges64)
+        {
+            const int expected = brute64(v);
+            CHECK(m::PopCount64(v) == expected);
+            CHECK(m::detail::PopCount64Portable(v) == expected);
+        }
+
+        std::uint64_t prng = 0x9e3779b97f4a7c15ull;
+        for (int i = 0; i < 1000; ++i)
+        {
+            prng ^= prng >> 12;
+            prng ^= prng << 25;
+            prng ^= prng >> 27;
+            const std::uint64_t w = prng * 0x2545F4914F6CDD1Dull;
+            CHECK(m::PopCount64(w) == m::detail::PopCount64Portable(w));
+            CHECK(m::PopCount64(w) == brute64(w));
+            const std::uint32_t w32 = static_cast<std::uint32_t>(w ^ (w >> 32));
+            CHECK(m::PopCount32(w32) == m::detail::PopCount32Portable(w32));
+            CHECK(m::PopCount32(w32) == brute32(w32));
+        }
+
+        // Subnormal FastMath Log / Log2 / Exp verification
+        for (double sd : { 1.0e-315, 5.0e-324, 1.0e-309 })
+        {
+            const double ld = m::Log(sd);
+            const double l2d = m::Log2(sd);
+            CHECK(std::isfinite(ld) && std::abs(ld - std::log(sd)) <= 1.0e-12 * std::abs(std::log(sd)));
+            CHECK(std::isfinite(l2d) && std::abs(l2d - std::log2(sd)) <= 1.0e-12 * std::abs(std::log2(sd)));
+        }
+        for (float sf : { 1.0e-42f, 1.4e-45f, 5.0e-39f })
+        {
+            const float lf = m::Log(sf);
+            const float l2f = m::Log2(sf);
+            CHECK(std::isfinite(lf) && std::abs(lf - std::log(sf)) <= 1.0e-5f * std::abs(std::log(sf)));
+            CHECK(std::isfinite(l2f) && std::abs(l2f - std::log2(sf)) <= 1.0e-5f * std::abs(std::log2(sf)));
+        }
+        CHECK(m::Exp(-750.0) == 0.0);
+        CHECK(m::Exp(-110.0f) == 0.0f);
+    }
+
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Math");
 }
