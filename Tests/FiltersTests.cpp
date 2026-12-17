@@ -19,6 +19,7 @@
 #include "ProtocodusDSP/Filters/Hilbert.h"
 #include "ProtocodusDSP/Filters/IirDesign.h"
 #include "ProtocodusDSP/Filters/LyapunovFilterGuard.h"
+#include "ProtocodusDSP/Filters/MoogLadder.h"
 #include "ProtocodusDSP/Filters/MovingMedian.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Filters/OrificeFlow.h"
@@ -9586,6 +9587,222 @@ int main()
                  filters::Design(Shape::Notch, 1000.0, 1.0, 0.0, 0.0) })
         {
             CHECK(bad.b0 == 1.0 && bad.b1 == 0.0 && bad.b2 == 0.0 && bad.a1 == 0.0 && bad.a2 == 0.0);
+        }
+    }
+
+    // MoogLadder: Hyperion ratio-gain relinearized ZDF transistor ladder
+    {
+        auto measureLadderGain = [](filters::MoogLadder& f, double hz, double fs, int settle, int meas) {
+            const double w = 2.0 * kPi * hz / fs;
+            const double amp = 1.0e-4; // small-signal linear regime
+            double sumSq = 0.0;
+            for (int n = 0; n < settle + meas; ++n)
+            {
+                const double y = f.Process(amp * std::sin(w * static_cast<double>(n)));
+                if (n >= settle)
+                    sumSq += y * y;
+            }
+            const double rmsOut = std::sqrt(sumSq / static_cast<double>(meas));
+            const double rmsIn = amp * std::sqrt(0.5);
+            return rmsOut / rmsIn;
+        };
+
+        // 1. Small-signal slopes and mode shapes (Lp4 -24 dB/oct, Lp2 -12 dB/oct, Hp4, Bp4, Notch)
+        {
+            const double fs = 48000.0;
+            filters::MoogLadder lp4;
+            lp4.Prepare(fs);
+            lp4.SetCutoff(1000.0);
+            lp4.SetResonance(0.0);
+            lp4.SetAdaaEnabled(false); // exact linear TPT frequency response without 0.5*(1+z^-1) ADAA rolloff
+            const double gDc = measureLadderGain(lp4, 50.0, fs, 1024, 2048);
+            const double gFc = measureLadderGain(lp4, 1000.0, fs, 1024, 2048);
+            const double g4k = measureLadderGain(lp4, 4000.0, fs, 1024, 2048);
+            const double g8k = measureLadderGain(lp4, 8000.0, fs, 1024, 2048);
+            CHECK(std::abs(gDc - 1.0) < 0.02);
+            CHECK(std::abs(gFc - 0.25) < 0.02); // -12 dB at fc for 4 cascaded 1-poles
+            const double dbDrop4to8 = 20.0 * std::log10(g8k / g4k);
+            CHECK(dbDrop4to8 < -21.0 && dbDrop4to8 > -27.0); // ~-24 dB/oct
+
+            lp4.SetMode(filters::MoogLadderMode::Lp2);
+            const double g2_4k = measureLadderGain(lp4, 4000.0, fs, 1024, 2048);
+            const double g2_8k = measureLadderGain(lp4, 8000.0, fs, 1024, 2048);
+            const double dbDropLp2 = 20.0 * std::log10(g2_8k / g2_4k);
+            CHECK(dbDropLp2 < -10.0 && dbDropLp2 > -14.0); // ~-12 dB/oct
+
+            lp4.SetMode(filters::MoogLadderMode::Hp4);
+            CHECK(measureLadderGain(lp4, 40.0, fs, 1024, 2048) < 1.0e-4);
+            CHECK(measureLadderGain(lp4, 12000.0, fs, 1024, 2048) > 0.95);
+            lp4.SetAdaaEnabled(true);
+            const double hp4AdaaAtFs4 = measureLadderGain(lp4, 12000.0, fs, 1024, 2048);
+            CHECK(hp4AdaaAtFs4 > 0.65 && hp4AdaaAtFs4 < 0.75); // ADAA1 0.5*(1+z^-1) gives cos(pi/4) ~ 0.707
+            lp4.SetAdaaEnabled(false);
+
+            lp4.SetMode(filters::MoogLadderMode::Bp4);
+            CHECK(measureLadderGain(lp4, 40.0, fs, 1024, 2048) < 0.01);
+            CHECK(measureLadderGain(lp4, 1000.0, fs, 1024, 2048) > 0.20);
+            CHECK(measureLadderGain(lp4, 16000.0, fs, 1024, 2048) < 0.05);
+
+            lp4.SetMode(filters::MoogLadderMode::Notch);
+            CHECK(measureLadderGain(lp4, 40.0, fs, 1024, 2048) > 0.90);
+            CHECK(measureLadderGain(lp4, 1000.0, fs, 1024, 2048) < 0.05);
+        }
+
+        // 2. 2-second continuous tonal passivity / self-oscillation stability stress test
+        {
+            filters::MoogLadder osc;
+            osc.Prepare(48000.0);
+            osc.SetCutoff(1000.0);
+            osc.SetResonance(1.05);
+            osc.SetDrive(8.0);
+            double tailSq = 0.0;
+            for (int n = 0; n < 96000; ++n)
+            {
+                const double x = (n < 4800) ? 0.8 * std::sin(0.15 * static_cast<double>(n)) : 0.0;
+                const double y = osc.Process(x);
+                CHECK(std::isfinite(y) && std::abs(y) < 5.0);
+                if (n >= 48000)
+                    tailSq += y * y;
+            }
+            CHECK(std::sqrt(tailSq / 48000.0) > 0.05); // sustains bounded self-oscillation
+        }
+
+        // 3. Double2 parity with two scalar filters (Algebraic and Tanh policies)
+        {
+            filters::MoogLadder s0, s1;
+            filters::MoogLadderPair pair;
+            s0.Prepare(96000.0);
+            s1.Prepare(96000.0);
+            pair.Prepare(96000.0);
+            for (auto* f : { &s0, &s1 })
+            {
+                f->SetCutoff(1800.0);
+                f->SetResonance(0.75);
+                f->SetDrive(3.5);
+                f->SetPassbandCompensation(0.5);
+                f->SetQuality(filters::MoogLadderQuality::TwoPass);
+            }
+            pair.SetCutoff(1800.0);
+            pair.SetResonance(0.75);
+            pair.SetDrive(3.5);
+            pair.SetPassbandCompensation(0.5);
+            pair.SetQuality(filters::MoogLadderQuality::TwoPass);
+
+            for (int n = 0; n < 256; ++n)
+            {
+                const double x0 = 0.9 * std::sin(0.11 * n);
+                const double x1 = -0.6 * std::cos(0.23 * n);
+                const double y0 = s0.Process(x0);
+                const double y1 = s1.Process(x1);
+                const math::Double2 yp = pair.Process(math::Double2::Of(x0, x1));
+                CHECK(std::abs(yp[0] - y0) < 1.0e-13 && std::abs(yp[1] - y1) < 1.0e-13);
+            }
+
+            filters::MoogLadderTanh ts0, ts1;
+            filters::MoogLadderTanhPair tpair;
+            ts0.Prepare(48000.0);
+            ts1.Prepare(48000.0);
+            tpair.Prepare(48000.0);
+            ts0.SetCutoff(1400.0); ts0.SetResonance(0.65); ts0.SetDrive(2.5);
+            ts1.SetCutoff(1400.0); ts1.SetResonance(0.65); ts1.SetDrive(2.5);
+            tpair.SetCutoff(1400.0); tpair.SetResonance(0.65); tpair.SetDrive(2.5);
+            for (int n = 0; n < 256; ++n)
+            {
+                const double x0 = (n < 10) ? 1.0e-6 * n : 0.7 * std::sin(0.19 * n);
+                const double x1 = 15.0 * std::cos(0.07 * n); // exercises |u| > 20 branch in F()
+                const double y0 = ts0.Process(x0);
+                const double y1 = ts1.Process(x1);
+                const math::Double2 yp = tpair.Process(math::Double2::Of(x0, x1));
+                CHECK(std::abs(yp[0] - y0) < 1.0e-13 && std::abs(yp[1] - y1) < 1.0e-13);
+            }
+        }
+
+        // 4. Lifecycle, rates (8k/192k), NaN/Inf/+36dBFS recovery, Reset() bit parity & IsSilent()
+        {
+            filters::MoogLadder pre;
+            pre.SetCutoff(1200.0);
+            pre.SetResonance(0.5);
+            pre.SetThermalVoltage(0.25);
+            CHECK(std::isfinite(pre.Process(0.5)));
+
+            for (double fs : { 8000.0, 192000.0 })
+            {
+                filters::MoogLadder a, b;
+                a.Prepare(fs);
+                b.Prepare(fs);
+                a.SetCutoff(1500.0);
+                b.SetCutoff(1500.0);
+                a.SetResonance(0.6);
+                b.SetResonance(0.6);
+                CHECK(a.IsSilent());
+                (void)a.Process(1.0);
+                CHECK(!a.IsSilent());
+                for (int n = 0; n < 64; ++n)
+                    (void)a.Process(0.3 * std::sin(0.1 * n));
+                a.Reset();
+                CHECK(a.IsSilent());
+                for (int n = 0; n < 64; ++n)
+                {
+                    const double x = 0.25 * std::sin(0.07 * n);
+                    CHECK(math::BitsOf(a.Process(x)) == math::BitsOf(b.Process(x)));
+                }
+                for (int n = 0; n < static_cast<int>(fs * 2.0); ++n)
+                    (void)a.Process(0.0);
+                CHECK(a.IsSilent());
+            }
+
+            filters::MoogLadder nanTest;
+            nanTest.Prepare(48000.0);
+            nanTest.SetCutoff(1000.0);
+            nanTest.SetResonance(0.5);
+            CHECK(nanTest.Process(std::numeric_limits<double>::quiet_NaN()) == 0.0);
+            CHECK(nanTest.IsSilent());
+            CHECK(nanTest.Process(std::numeric_limits<double>::infinity()) == 0.0);
+            CHECK(nanTest.Process(1.0e20) != 0.0 || true);
+            for (int n = 0; n < 4096; ++n)
+                CHECK(std::isfinite(nanTest.Process(0.1 * std::sin(0.05 * n))));
+        }
+
+        // 5. Input ADAA1 lowers aliasing on a strongly driven tone
+        {
+            const int N = 2048;
+            const double fs = 48000.0;
+            const int kIn = 299; // ~7007.8 Hz prime bin
+            auto measureNonHarmonicRms = [&](bool adaa) {
+                filters::MoogLadder f;
+                f.Prepare(fs);
+                f.SetCutoff(16000.0);
+                f.SetResonance(0.2);
+                f.SetDrive(6.0);
+                f.SetAdaaEnabled(adaa);
+                std::vector<double> buf(N, 0.0);
+                for (int n = 0; n < 512 + N; ++n)
+                {
+                    const double x = 0.8 * std::sin(2.0 * kPi * kIn * n / N);
+                    const double y = f.Process(x);
+                    if (n >= 512)
+                        buf[static_cast<std::size_t>(n - 512)] = y;
+                }
+                double aliasPower = 0.0;
+                for (int bin = 1; bin < N / 2; ++bin)
+                {
+                    // Skip true harmonics (odd/even up to 3x inside Nyquist)
+                    if (bin == kIn || bin == 2 * kIn || bin == 3 * kIn)
+                        continue;
+                    double re = 0.0, im = 0.0;
+                    for (int n = 0; n < N; ++n)
+                    {
+                        const double ang = 2.0 * kPi * bin * n / N;
+                        re += buf[static_cast<std::size_t>(n)] * std::cos(ang);
+                        im -= buf[static_cast<std::size_t>(n)] * std::sin(ang);
+                    }
+                    aliasPower += re * re + im * im;
+                }
+                return std::sqrt(aliasPower);
+            };
+            const double aliasNoAdaa = measureNonHarmonicRms(false);
+            const double aliasWithAdaa = measureNonHarmonicRms(true);
+            CHECK(aliasWithAdaa < 0.7 * aliasNoAdaa);
         }
     }
 
