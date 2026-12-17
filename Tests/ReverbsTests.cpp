@@ -756,6 +756,27 @@ void ConcertHallGeometryAndReflectionPaths()
     }
 }
 
+void ConcertHallDiffuserEchoesStayApart()
+{
+    // An echo through two diffuser stages must not land on one through a third:
+    // golden-ratio delays (2.1, 3.4, 5.5, 8.9 ms) do exactly that, twice. 0.15 ms
+    // is a little over one slot of the eighth-millisecond grid the hall's echo
+    // density is counted on.
+    using C = reverbs::ConcertHallConstants;
+    const auto& d = C::kDiffuserSeconds;
+    for (std::size_t i = 0; i < d.size(); ++i)
+    {
+        for (std::size_t j = i + 1; j < d.size(); ++j)
+        {
+            for (std::size_t k = 0; k < d.size(); ++k)
+            {
+                if (k != i && k != j)
+                    CHECK(std::fabs(d[i] + d[j] - d[k]) > 0.15e-3);
+            }
+        }
+    }
+}
+
 void ConcertHallDecayAndSampleRates()
 {
     using C = reverbs::ConcertHallConstants;
@@ -4158,6 +4179,7 @@ int main()
     HouseholderEarlyReflectionsAndReset();
     HouseholderStereoTail();
     ConcertHallGeometryAndReflectionPaths();
+    ConcertHallDiffuserEchoesStayApart();
     ConcertHallDecayAndSampleRates();
     ConcertHallBufferSplitAndGlideInvariance();
     ConcertHallStereoBalanceAndWalshOrthogonality();

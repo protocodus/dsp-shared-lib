@@ -1,4 +1,4 @@
-# Protocodus DSP Catalog (`v0.100.0`)
+# Protocodus DSP Catalog (`v0.103.0`)
 
 Reference guide for choosing, placing, and integrating the 174 headers across 24 folders in `Source/ProtocodusDSP/`. See [llms.txt](../llms.txt) for a compact overview and [README.md](../README.md) for the CI-checked header index and planned modules.
 
@@ -277,7 +277,7 @@ For a mechanical tank, use `Reverbs/SpringReverb.h`. Its three coupled springs m
 | `Reverbs/AcousticCaptureRoom.h` | `5.2 x 4.1 x 2.7 m` capture room (Acustra / Aculele) | 10 image paths to spaced cardioid pair | 4 allpasses + 8 prime-length FDN lines | `AcousticCaptureRoomDesign::Decay` (`Capture`, `Long`); up to `64 kHz` control design / oversampled buffer variants |
 | `Reverbs/LongCaptureRoom.h` | Native-grid capture geometry (Aculyre and Acukoto) | Shared `AcousticCaptureRoomCore<true>` geometry + 150 Hz HPF | 8-line FDN with `-1.10 dB` (`kReturnTrim`) return match | `22.05..192 kHz`; `1.1 s` DC / `0.45 s` @ 4 kHz RT60 |
 | `Reverbs/Church.h` | Cruciform church (Nave + Transept/Crossing) | Geometric Nave + Crossing early reflections + 3-stage Schroeder + `>160 Hz` M/S Side diffuser | Coupled 16+16 Hadamard networks via unitary Givens aperture + freeze | `Church` (`MaxStages=4`, up to 192 kHz), `Church48k` (`MaxStages=1`, `<= 48 kHz`) |
-| `Reverbs/ConcertHall.h` | Golden-ratio (`1 : phi : phi^2`) Concert Hall (Keyra) | 13 geometric reflections (5 walls + canopy + 7 second-order) + 4-stage Fibonacci diffuser | 32-line Hadamard FDN (16 modulated lines, 8 dispersion allpasses, Thue-Morse outputs) | `ConcertHall` (up to 192 kHz), `ConcertHall48k` (`<= 48 kHz`); `0.340 s .. 2.330 s` RT60 |
+| `Reverbs/ConcertHall.h` | Golden-ratio (`1 : phi : phi^2`) Concert Hall (Keyra) | 13 geometric reflections (5 walls + canopy + 7 second-order) + 4-stage diffuser (delays kept off the golden ratio) | 32-line Hadamard FDN (16 modulated lines, 8 dispersion allpasses, Thue-Morse outputs) | `ConcertHall` (up to 192 kHz), `ConcertHall48k` (`<= 48 kHz`); `0.340 s .. 2.330 s` RT60 |
 
 ---
 
