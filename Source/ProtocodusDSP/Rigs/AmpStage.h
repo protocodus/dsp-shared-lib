@@ -417,7 +417,10 @@ public:
         ClearResamplers();
         rig.Reset();
         if (dual)
+        {
             dual->Reset();
+            dual->lastPreampFactor = EffectivePreampFactor(dual->rig.ActiveAmp());
+        }
         lastPreampFactor = EffectivePreampFactor(rig.ActiveAmp());
         ampMix = 0.0;
         coneMix = {};
@@ -505,7 +508,15 @@ public:
             ResetSpringState();
         Apply(wasBypassed || factorChanged);
         if (factorChanged)
+        {
             lastPreampFactor = EffectivePreampFactor(rig.ActiveAmp());
+            if (dual)
+                dual->lastPreampFactor = EffectivePreampFactor(dual->rig.ActiveAmp());
+        }
+        else if (doubleWaking && dual)
+        {
+            dual->lastPreampFactor = EffectivePreampFactor(dual->rig.ActiveAmp());
+        }
         dryAlign.Target(DryDelaySamples());
         if (dual)
             dual->dryAlign.Target(DryDelaySamples());
@@ -768,7 +779,7 @@ public:
                 wetR = scaleL * lr + scaleR * rr;
                 if (config.useCaptureRoom)
                 {
-                    const double roomSendScale = cabScale / micGain;
+                    const double roomSendScale = cabScale;
                     ApplyDualCaptureRoom(roomSendScale * outScaleL * roomSendL,
                                          roomSendScale * outScaleR * roomSendR,
                                          wetL, wetR, micGain);
@@ -1004,6 +1015,7 @@ private:
         int crossDelaySamples = 552;
         int crossWrite = 0;
         int crossWritten = 0;
+        int lastPreampFactor = 2;
 
         void ClearResamplers() noexcept
         {
@@ -1059,8 +1071,13 @@ private:
         const int preampFactor = EffectivePreampFactor(activeAmp);
         if (&targetRig == &rig && preampFactor != lastPreampFactor)
         {
-            ClearResamplers();
+            ClearMainResamplers();
             lastPreampFactor = preampFactor;
+        }
+        else if (dual && &targetRig == &dual->rig && preampFactor != dual->lastPreampFactor)
+        {
+            dual->ClearResamplers();
+            dual->lastPreampFactor = preampFactor;
         }
         if (config.hybridPowerAmpRate && IsGuitarAmp(activeAmp))
         {
@@ -1564,7 +1581,7 @@ private:
         return factor;
     }
 
-    void ClearResamplers() noexcept
+    void ClearMainResamplers() noexcept
     {
         up.Clear();
         down.Clear();
@@ -1574,6 +1591,11 @@ private:
         downDirect2.Clear();
         delay2xVel = 0.0;
         delay2xDirect = 0.0;
+    }
+
+    void ClearResamplers() noexcept
+    {
+        ClearMainResamplers();
         if (dual)
             dual->ClearResamplers();
     }

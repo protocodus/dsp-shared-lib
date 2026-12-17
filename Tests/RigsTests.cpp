@@ -2848,6 +2848,100 @@ void CommercialReleaseFixesTests()
                     rmsHard, rmsCenterComp, dbDiff);
         CHECK(rmsHard > 1.0e-4 && std::fabs(dbDiff) < 0.05);
     }
+
+    // 5. Single-mic Double mode room-to-direct ratio matches non-monoSingleMic hard-panned reference on Left output.
+    {
+        auto measureDualSingleMicLeft = [&](bool monoSingleMic, double panL) {
+            auto run = [&](double roomLevel) {
+                auto stage = std::make_unique<rigs::AmpStage>();
+                rigs::AmpStageConfig singleCfg = cfg;
+                singleCfg.monoSingleMic = monoSingleMic;
+                stage->Prepare(48000.0, singleCfg);
+                rigs::AmpStageSettings s;
+                s.on = true;
+                s.cabinetOn = true;
+                s.oversampling = 1;
+                s.amp = rigs::Amp::BritishCrunch;
+                s.controls = {1, 0.5, 0.5, 0.5, 0.5, 0.5, 0.6, 0.5};
+                s.doubleMode = true;
+                s.room = roomLevel;
+                s.spring = 0.0;
+                s.mics[0] = {true, 5, 0.0, 0.05, 0.0, 1.0, panL, false};
+                s.mics[1] = {false, 5, 0.0, 0.05, 0.0, 1.0, 1.0, false};
+                stage->SetSettings(s);
+                stage->Reset();
+                double directSq = 0.0, tailSq = 0.0;
+                for (int n = 0; n < 19200; ++n)
+                {
+                    const float xL = (n < 4800) ? static_cast<float>(0.3 * std::sin(2.0 * kPi * 196.0 * n / 48000.0)) : 0.0f;
+                    const float xR = 0.0f;
+                    float outL = 0.0f, outR = 0.0f;
+                    stage->ProcessDual(&xL, &xR, &outL, &outR, 1);
+                    if (n < 4800)
+                        directSq += static_cast<double>(outL) * outL;
+                    else if (n >= 9600)
+                        tailSq += static_cast<double>(outL) * outL;
+                }
+                return std::sqrt(roomLevel == 0.0 ? directSq / 4800.0 : tailSq / 9600.0);
+            };
+            const double direct = run(0.0);
+            const double tail = run(0.85);
+            return 20.0 * std::log10(std::max(1.0e-12, tail) / std::max(1.0e-12, direct));
+        };
+        const double monoOn = measureDualSingleMicLeft(true, -0.5);
+        const double hardRef = measureDualSingleMicLeft(false, -1.0);
+        std::printf("DualMode 1-mic CaptureRoom room/direct ratio (L): monoSingleMic=%.2f dB, hardRef=%.2f dB\n",
+                    monoOn, hardRef);
+        CHECK(std::fabs(monoOn - hardRef) < 0.05);
+    }
+
+    // 6. Enabling Double mode while rig is mid-crossfade (HotRod 1x -> CaliforniaLead 2x) preserves dual's resamplers.
+    {
+        auto stage = std::make_unique<rigs::AmpStage>();
+        rigs::AmpStageConfig hybridCfg = cfg;
+        hybridCfg.fastPowerAmp = true;
+        hybridCfg.hybridPowerAmpRate = true;
+        hybridCfg.adaptiveLeadPreamp = true;
+        stage->Prepare(48000.0, hybridCfg);
+        rigs::AmpStageSettings s;
+        s.on = true;
+        s.cabinetOn = true;
+        s.oversampling = 1;
+        s.amp = rigs::Amp::HotRod;
+        s.doubleMode = false;
+        stage->SetSettings(s);
+        stage->Reset();
+        for (int n = 0; n < 64; ++n)
+        {
+            const float x = static_cast<float>(0.2 * std::sin(2.0 * kPi * 220.0 * n / 48000.0));
+            float l = 0.0f, r = 0.0f;
+            stage->Process(&x, &l, &r, 1);
+        }
+        // Start amp switch HotRod -> CaliforniaLead, then mid-crossfade enable doubleMode.
+        s.amp = rigs::Amp::CaliforniaLead;
+        stage->SetSettings(s);
+        for (int n = 0; n < 32; ++n)
+        {
+            const float x = static_cast<float>(0.2 * std::sin(2.0 * kPi * 220.0 * (64 + n) / 48000.0));
+            float l = 0.0f, r = 0.0f;
+            stage->Process(&x, &l, &r, 1);
+        }
+        s.doubleMode = true;
+        stage->SetSettings(s);
+        float maxDelta = 0.0f;
+        float prevR = 0.0f;
+        for (int n = 0; n < 1024; ++n)
+        {
+            const float x = static_cast<float>(0.2 * std::sin(2.0 * kPi * 220.0 * (96 + n) / 48000.0));
+            float l = 0.0f, r = 0.0f;
+            stage->ProcessDual(&x, &x, &l, &r, 1);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+            if (n > 100)
+                maxDelta = std::max(maxDelta, std::fabs(r - prevR));
+            prevR = r;
+        }
+        CHECK(maxDelta < 0.25f);
+    }
 }
 
 void ActiveToneResponse()
