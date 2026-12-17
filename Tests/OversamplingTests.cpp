@@ -6,6 +6,7 @@
 
 #include "Check.h"
 
+#include "ProtocodusDSP/Oversampling/BinomialDecimator.h"
 #include "ProtocodusDSP/Oversampling/LinearPhaseHalfband.h"
 #include "ProtocodusDSP/Oversampling/PolyphaseHalfband.h"
 #include "ProtocodusDSP/Oversampling/PolyphaseResampler.h"
@@ -2755,6 +2756,134 @@ int main()
                 dec.Push(1.0);
                 CHECK(std::isfinite(dec.Output()));
             }
+        }
+    }
+
+    // BinomialDecimator2x & BinomialDecimatorChain: exact |H(w)| = cos^(Taps-1)(w/2),
+    // zero passband ripple, exact group delay, Double2/Float4 parity, 8x chain parity,
+    // O(1) Reset() bit parity, and NaN/Inf recovery.
+    {
+        static_assert(alignof(oversampling::BinomialDecimator2x<float, 4>) <= 8);
+        static_assert(alignof(oversampling::BinomialDecimator2x<double, 5>) <= 8);
+        static_assert(alignof(oversampling::BinomialDecimator2x<math::Double2, 4>) <= 8);
+        static_assert(alignof(oversampling::BinomialDecimator2x<math::Float4, 4>) <= 8);
+        static_assert(alignof(oversampling::BinomialDecimatorChain<double, 3, 4>) <= 8);
+
+        auto measureBinomialGain = [](auto& dec, double normFreq) {
+            using DecimatorType = std::decay_t<decltype(dec)>;
+            DecimatorType decCos, decSin;
+            const int settle = 32;
+            const double w = 2.0 * kPi * normFreq;
+            double magSum = 0.0;
+            const int measure = 64;
+            for (int m = 0; m < settle + measure; ++m)
+            {
+                const int i0 = 2 * m;
+                const int i1 = i0 + 1;
+                const double yc = decCos.Process(std::cos(w * i0), std::cos(w * i1));
+                const double ys = decSin.Process(std::sin(w * i0), std::sin(w * i1));
+                if (m >= settle)
+                    magSum += std::sqrt(yc * yc + ys * ys);
+            }
+            return magSum / static_cast<double>(measure);
+        };
+
+        auto checkTaps = [&](auto tag) {
+            constexpr std::size_t kTaps = decltype(tag)::value;
+            oversampling::BinomialDecimator2x<double, kTaps> dec;
+            CHECK(std::abs(dec.GroupDelayInputSamples() - 0.5 * static_cast<double>(kTaps - 1u)) < 1e-12);
+
+            double prevGain = 2.0;
+            for (double normFreq : { 0.0, 0.125, 0.25, 0.40 })
+            {
+                const double g = measureBinomialGain(dec, normFreq);
+                const double expected = std::pow(std::cos(kPi * normFreq), static_cast<double>(kTaps - 1u));
+                CHECK(std::abs(g - expected) < 1e-9);
+                CHECK(g <= prevGain + 1e-12);
+                prevGain = g;
+            }
+        };
+
+        checkTaps(std::integral_constant<std::size_t, 2>{});
+        checkTaps(std::integral_constant<std::size_t, 3>{});
+        checkTaps(std::integral_constant<std::size_t, 4>{});
+        checkTaps(std::integral_constant<std::size_t, 5>{});
+
+        // Double2 & Float4 parity against scalar double/float
+        {
+            oversampling::BinomialDecimator2x<double, 4> d0, d1;
+            oversampling::BinomialDecimator2x<math::Double2, 4> d2;
+            oversampling::BinomialDecimator2x<float, 5> f0, f1, f2, f3;
+            oversampling::BinomialDecimator2x<math::Float4, 5> f4;
+
+            for (int m = 0; m < 64; ++m)
+            {
+                const double a0 = std::sin(0.19 * m);
+                const double a1 = std::sin(0.19 * m + 0.095);
+                const double b0 = std::cos(0.31 * m);
+                const double b1 = std::cos(0.31 * m + 0.155);
+                const math::Double2 vd = d2.Process(math::Double2::Of(a0, b0), math::Double2::Of(a1, b1));
+                CHECK(std::abs(vd.v[0] - d0.Process(a0, a1)) < 1e-14);
+                CHECK(std::abs(vd.v[1] - d1.Process(b0, b1)) < 1e-14);
+
+                const float c0 = static_cast<float>(a0), c1 = static_cast<float>(a1);
+                const float e0 = static_cast<float>(b0), e1 = static_cast<float>(b1);
+                const float g0 = static_cast<float>(0.5 * a0), g1 = static_cast<float>(0.5 * a1);
+                const float h0 = static_cast<float>(0.25 * b0), h1 = static_cast<float>(0.25 * b1);
+                const math::Float4 vf = f4.Process(math::Float4::Of(c0, e0, g0, h0), math::Float4::Of(c1, e1, g1, h1));
+                CHECK(std::abs(vf.v[0] - f0.Process(c0, c1)) < 1e-6f);
+                CHECK(std::abs(vf.v[1] - f1.Process(e0, e1)) < 1e-6f);
+                CHECK(std::abs(vf.v[2] - f2.Process(g0, g1)) < 1e-6f);
+                CHECK(std::abs(vf.v[3] - f3.Process(h0, h1)) < 1e-6f);
+            }
+        }
+
+        // 8x chain parity with 3 manual cascaded 2x stages + total group delay + Reset + NaN recovery
+        {
+            oversampling::BinomialDecimatorChain<double, 3, 4> chain;
+            oversampling::BinomialDecimator2x<double, 4> s0, s1, s2;
+            CHECK(chain.DecimationFactor() == 8u);
+            CHECK(std::abs(chain.GroupDelayInputSamples() - 1.5 * 7.0) < 1e-12);
+
+            constexpr int kOutFrames = 32;
+            std::vector<double> in(static_cast<std::size_t>(kOutFrames) * 8u);
+            std::vector<double> out(kOutFrames, 0.0);
+            for (std::size_t i = 0; i < in.size(); ++i)
+                in[i] = std::sin(0.073 * static_cast<double>(i));
+
+            chain.ProcessBlock(in.data(), out.data(), kOutFrames);
+            for (int f = 0; f < kOutFrames; ++f)
+            {
+                double st0[4];
+                for (int k = 0; k < 4; ++k)
+                    st0[k] = s0.Process(in[static_cast<std::size_t>(f * 8 + 2 * k)],
+                                        in[static_cast<std::size_t>(f * 8 + 2 * k + 1)]);
+                const double st1a = s1.Process(st0[0], st0[1]);
+                const double st1b = s1.Process(st0[2], st0[3]);
+                const double ref = s2.Process(st1a, st1b);
+                CHECK(math::BitsOf(out[static_cast<std::size_t>(f)]) == math::BitsOf(ref));
+            }
+
+            // NaN / Inf poisoning + Reset() parity
+            double poison[8] = {
+                std::numeric_limits<double>::quiet_NaN(),
+                std::numeric_limits<double>::infinity(),
+                -std::numeric_limits<double>::infinity(),
+                1e305, 0.5, -0.5, 0.25, -0.25
+            };
+            const double yPoison = chain.ProcessSample(poison);
+            CHECK(std::isfinite(yPoison));
+            double zero8[8]{};
+            for (int k = 0; k < 8; ++k)
+                CHECK(std::isfinite(chain.ProcessSample(zero8)));
+
+            chain.Reset();
+            oversampling::BinomialDecimatorChain<double, 3, 4> fresh;
+            std::vector<double> outA(kOutFrames, 0.0), outB(kOutFrames, 0.0);
+            chain.ProcessBlock(in.data(), outA.data(), kOutFrames);
+            fresh.ProcessBlock(in.data(), outB.data(), kOutFrames);
+            for (int f = 0; f < kOutFrames; ++f)
+                CHECK(math::BitsOf(outA[static_cast<std::size_t>(f)]) == math::BitsOf(outB[static_cast<std::size_t>(f)]));
         }
     }
 

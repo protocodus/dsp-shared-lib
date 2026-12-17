@@ -12,6 +12,7 @@
 #include "ProtocodusDSP/Spectral/Goertzel.h"
 #include "ProtocodusDSP/Spectral/MinPhaseCepstrum.h"
 #include "ProtocodusDSP/Spectral/MixedRadixFft.h"
+#include "ProtocodusDSP/Spectral/PitchDetector.h"
 #include "ProtocodusDSP/Spectral/NonUniformConvolver.h"
 #include "ProtocodusDSP/Spectral/PartitionedConvolver.h"
 #include "ProtocodusDSP/Spectral/PrefixAverage.h"
@@ -2373,6 +2374,129 @@ int main()
         badWin[3] = std::numeric_limits<double>::quiet_NaN();
         CHECK(!spectral::ForcePerfectReconstruction(badWin.data(), 16, 4, false));
         std::printf("Spectral: MixedRadixFft, ModifiedRealFft, Windows PR verified\n");
+    }
+
+    // BitstreamPitchDetector: sine + rising/falling sawtooth (< 2 cents across 44.1k..192k),
+    // noise rejection, silence IsSilent() re-entry, NaN/Inf/+36dBFS recovery, pre-Prepare & O(1) Reset().
+    {
+        static_assert(alignof(spectral::BitstreamPitchDetector<4096>) <= 8);
+        static_assert(alignof(spectral::BitstreamPitchDetector<8192>) <= 8);
+
+        // Pre-Prepare safety (no Prepare call before Reset/Process).
+        {
+            auto det = std::make_unique<spectral::BitstreamPitchDetector<4096>>();
+            for (int n = 0; n < 4096; ++n)
+                det->Process(0.25f * std::sin(2.0f * 3.14159265f * 220.0f * static_cast<float>(n) / 48000.0f));
+            CHECK(std::isfinite(det->FrequencyHz()));
+            CHECK(det->IsLocked());
+            CHECK(!det->IsSilent());
+        }
+
+        const double rates[] = { 44100.0, 48000.0, 96000.0, 192000.0 };
+        const double freqs[] = { 82.41, 110.0, 220.0, 440.0, 880.0 };
+
+        auto centsError = [](double measuredHz, double trueHz) -> double {
+            return std::abs(1200.0 * std::log2(measuredHz / trueHz));
+        };
+
+        auto runDetectorTests = [&](auto& det, double sr) {
+            for (double f : freqs)
+            {
+                // Pure sine + rising sawtooth + falling sawtooth
+                for (int mode = 0; mode < 3; ++mode)
+                {
+                    det.Prepare(sr, 50.0, 1200.0, -40.0);
+                    const std::size_t feedSamples = std::max<std::size_t>(det.WindowSize() * 2u, 4096u);
+                    double phase = 0.13;
+                    const double dp = f / sr;
+                    for (std::size_t n = 0; n < feedSamples; ++n)
+                    {
+                        float x = 0.0f;
+                        if (mode == 0)
+                            x = 0.5f * static_cast<float>(std::sin(2.0 * 3.14159265358979323846 * phase));
+                        else if (mode == 1)
+                            x = 0.5f * static_cast<float>(2.0 * phase - 1.0); // rising sawtooth
+                        else
+                            x = 0.5f * static_cast<float>(1.0 - 2.0 * phase); // falling sawtooth
+                        det.Process(x);
+                        phase += dp;
+                        if (phase >= 1.0)
+                            phase -= 1.0;
+                    }
+                    CHECK(det.IsLocked());
+                    CHECK(!det.IsSilent());
+                    CHECK(det.Confidence() > 0.75f);
+                    CHECK(centsError(det.FrequencyHz(), f) < 2.0);
+                    CHECK(std::abs(det.PeriodSamples() - static_cast<float>(sr / f)) < 0.5f);
+                }
+            }
+
+            // Silence unlock and IsSilent() re-entry
+            det.Prepare(sr, 50.0, 1200.0, -40.0);
+            for (std::size_t n = 0; n < det.WindowSize() * 2u; ++n)
+                det.Process(0.4f * static_cast<float>(std::sin(2.0 * 3.14159265358979323846 * 220.0 * static_cast<double>(n) / sr)));
+            CHECK(det.IsLocked());
+            CHECK(!det.IsSilent());
+
+            for (std::size_t n = 0; n < det.WindowSize() * 2u; ++n)
+                det.Process(0.0f);
+            CHECK(det.IsSilent());
+            CHECK(!det.IsLocked());
+            CHECK(det.FrequencyHz() == 0.0f);
+
+            // White noise unlock (LCG deterministic pseudo-random noise)
+            det.Prepare(sr, 50.0, 1200.0, -40.0);
+            std::uint64_t rng = 0x123456789abcdef0ull;
+            for (std::size_t n = 0; n < det.WindowSize() * 2u; ++n)
+            {
+                rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+                const float r = static_cast<float>(static_cast<std::int32_t>(rng >> 32)) / 2147483648.0f;
+                det.Process(0.5f * r);
+            }
+            CHECK(!det.IsLocked());
+        };
+
+        {
+            auto det4k = std::make_unique<spectral::BitstreamPitchDetector<4096>>();
+            for (double sr : { rates[0], rates[1], rates[2] })
+                runDetectorTests(*det4k, sr);
+        }
+        {
+            auto det8k = std::make_unique<spectral::BitstreamPitchDetector<8192>>();
+            runDetectorTests(*det8k, rates[3]);
+        }
+
+        // NaN / Inf / +36 dBFS recovery & Reset() bit-for-bit parity vs fresh instance
+        {
+            auto a = std::make_unique<spectral::BitstreamPitchDetector<4096>>();
+            auto b = std::make_unique<spectral::BitstreamPitchDetector<4096>>();
+            a->Prepare(48000.0, 50.0, 1200.0, -40.0);
+            b->Prepare(48000.0, 50.0, 1200.0, -40.0);
+
+            for (int n = 0; n < 3000; ++n)
+                a->Process(0.6f * std::sin(0.05f * static_cast<float>(n)));
+            a->Process(std::numeric_limits<float>::quiet_NaN());
+            a->Process(std::numeric_limits<float>::infinity());
+            a->Process(1e20f);
+            CHECK(std::isfinite(a->FrequencyHz()));
+            CHECK(std::isfinite(a->PeriodSamples()));
+
+            // After Reset(), a must recover cleanly and match fresh b bit-for-bit.
+            a->Reset();
+            for (std::size_t n = 0; n < a->WindowSize() * 2u; ++n)
+            {
+                const float x = 0.4f * std::sin(2.0f * 3.14159265f * 330.0f * static_cast<float>(n) / 48000.0f);
+                const bool doneA = a->Process(x);
+                const bool doneB = b->Process(x);
+                CHECK(doneA == doneB);
+            }
+            CHECK(a->IsLocked());
+            CHECK(math::BitsOf(a->FrequencyHz()) == math::BitsOf(b->FrequencyHz()));
+            CHECK(math::BitsOf(a->PeriodSamples()) == math::BitsOf(b->PeriodSamples()));
+            CHECK(math::BitsOf(a->Confidence()) == math::BitsOf(b->Confidence()));
+        }
+
+        std::printf("Spectral: BitstreamPitchDetector verified\n");
     }
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Spectral");
