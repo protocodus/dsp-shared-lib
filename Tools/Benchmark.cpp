@@ -302,9 +302,9 @@ void ReverbsSection()
         return best;
     };
 
-    auto report = [&](const char* name, double onNs, double offNs) {
-        std::printf("%-24s %7.1f ns (%.2f%%)   legacy %7.1f ns   %5.2fx\n",
-                    name, onNs, onNs * 48000.0 * 1.0e-7, offNs, onNs / offNs);
+    auto report = [&](const char* name, double onNs, double offNs, const char* baseline = "legacy") {
+        std::printf("%-24s %7.1f ns (%.2f%%)   %-7s %7.1f ns   %5.2fx\n",
+                    name, onNs, onNs * 48000.0 * 1.0e-7, baseline, offNs, onNs / offNs);
     };
 
     {
@@ -380,7 +380,7 @@ void ReverbsSection()
             for (std::size_t i = 0; i < kFrames; ++i) { r.Process(fIn[i], fIn[i], l, rr); acc += l + rr; }
             return acc;
         };
-        report("DiffuseRoom (opt-in vs def)", measure(rOpt, resetFn, runFn), measure(rDef, resetFn, runFn));
+        report("DiffuseRoom (opt-in)", measure(rOpt, resetFn, runFn), measure(rDef, resetFn, runFn), "default");
     }
 }
 

@@ -3557,6 +3557,9 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         }
         CHECK(energy > 1.0e-3 && energy < 20.0);
         const double capBassRt = measureLowBandRt60(capIr, 300.0, kRate);
+        // Four Schroeder allpasses + ParaunitaryScatter shift the early -5..-25 dB
+        // Schroeder slope to ~0.487 s vs 0.45 s asymptotic loop RT60 (~0.475 s legacy);
+        // matches the < 0.10 bound used across 8..192 kHz in section 9.
         CHECK(std::fabs(capBassRt / 0.45 - 1.0) < 0.10);
         cap->Reset();
         for (int i = 0; i < 512; ++i)
@@ -3570,13 +3573,69 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         cap->Process(std::numeric_limits<float>::infinity(), nl, nr);
         CHECK(std::isfinite(nl) && std::isfinite(nr));
 
+        // Opt-in ComplementaryLattice on MultirateCaptureRoom & LongCaptureRoom: energy, RT60, Reset & flat injected power.
         auto capLat = std::make_unique<reverbs::MultirateCaptureRoom>();
         capLat->SetUseComplementaryDiffuser(true);
         CHECK(capLat->UseComplementaryDiffuser());
         capLat->Prepare(kRate, true, true);
-        float ll = 0.0f, lr = 0.0f;
-        capLat->Process(0.8f, ll, lr);
-        CHECK(std::isfinite(ll) && std::isfinite(lr));
+        double capLatE = 0.0;
+        std::vector<float> clRefL(512), clRefR(512);
+        std::vector<double> capLatIr(static_cast<std::size_t>(kRate * 0.8), 0.0);
+        for (std::size_t i = 0; i < capLatIr.size(); ++i)
+        {
+            float l = 0.0f, r = 0.0f;
+            capLat->Process(i == 0 ? 0.8f : 0.0f, l, r);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+            capLatIr[i] = 0.5 * (static_cast<double>(l) + static_cast<double>(r));
+            if (i < 512)
+            {
+                clRefL[i] = l;
+                clRefR[i] = r;
+                capLatE += static_cast<double>(l) * l + static_cast<double>(r) * r;
+            }
+        }
+        CHECK(capLatE > 1.0e-3 && capLatE < 20.0);
+        CHECK(std::fabs(measureLowBandRt60(capLatIr, 300.0, kRate) / 0.45 - 1.0) < 0.08);
+        capLat->Reset();
+        for (int i = 0; i < 512; ++i)
+        {
+            float l = 0.0f, r = 0.0f;
+            capLat->Process(i == 0 ? 0.8f : 0.0f, l, r);
+            CHECK(math::BitsOf(l) == math::BitsOf(clRefL[static_cast<std::size_t>(i)]));
+            CHECK(math::BitsOf(r) == math::BitsOf(clRefR[static_cast<std::size_t>(i)]));
+        }
+
+        // Independent check: sqrt(2)*(diffA, diffB) even/odd injection preserves input power
+        // across 0..4 kHz and equalizes DC drive between even & odd lines (fixes -15.6 dB starvation).
+        {
+            filters::ComplementaryLattice<8> lat;
+            std::array<float, 4096> mem {};
+            lat.SetGeometric(5.3e-3 * kRate, 0.5, 8);
+            for (double freq : {0.0, 200.0, 1000.0, 4000.0})
+            {
+                lat.Reset();
+                double inPow = 0.0, evenPow = 0.0, oddPow = 0.0;
+                for (int n = 0; n < 24000; ++n)
+                {
+                    const float x = (freq == 0.0) ? 1.0f : static_cast<float>(std::sin(2.0 * kPi * freq * n / kRate));
+                    float a = 0.0f, b = 0.0f;
+                    lat.ProcessMono(x, a, b, mem.data());
+                    if (n >= 4000)
+                    {
+                        constexpr float kSqrt2 = 1.4142135623730950488f;
+                        const double ev = static_cast<double>(kSqrt2 * a);
+                        const double od = static_cast<double>(kSqrt2 * b);
+                        inPow += static_cast<double>(x) * x;
+                        evenPow += ev * ev;
+                        oddPow += od * od;
+                    }
+                }
+                const double avgPow = 0.5 * (evenPow + oddPow);
+                CHECK(std::fabs(avgPow / inPow - 1.0) < 5.0e-3);
+                if (freq == 0.0)
+                    CHECK(std::fabs(evenPow - oddPow) < 1.0e-5 * inPow);
+            }
+        }
 
         auto longRoom = std::make_unique<reverbs::LongCaptureRoom>();
         longRoom->Prepare(kRate);
@@ -3590,6 +3649,29 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         }
         const double longBassRt = measureLowBandRt60(longIr, 300.0, kRate);
         CHECK(std::fabs(longBassRt / 1.1 - 1.0) < 0.08);
+
+        auto longLat = std::make_unique<reverbs::LongCaptureRoom>();
+        longLat->SetUseComplementaryDiffuser(true);
+        longLat->Prepare(kRate, longRoom.get()); // mismatched flag must calibrate fresh
+        std::vector<double> longLatRefL(512);
+        std::vector<double> longLatIr(static_cast<std::size_t>(kRate * 1.5), 0.0);
+        for (std::size_t i = 0; i < longLatIr.size(); ++i)
+        {
+            double l = 0.0, r = 0.0;
+            longLat->Process(i == 0 ? 0.8 : 0.0, l, r);
+            CHECK(std::isfinite(l) && std::isfinite(r));
+            longLatIr[i] = 0.5 * (l + r);
+            if (i < 512)
+                longLatRefL[i] = l;
+        }
+        CHECK(std::fabs(measureLowBandRt60(longLatIr, 300.0, kRate) / 1.1 - 1.0) < 0.08);
+        longLat->Reset();
+        for (int i = 0; i < 512; ++i)
+        {
+            double l = 0.0, r = 0.0;
+            longLat->Process(i == 0 ? 0.8 : 0.0, l, r);
+            CHECK(math::BitsOf(l) == math::BitsOf(longLatRefL[static_cast<std::size_t>(i)]));
+        }
     }
 
     // 4. DiffuseRoom: default Householder+Schroeder (opt-in flags false) and opt-in ComplementaryLattice + ParaunitaryScatter sleep, Reset parity & exact RT60.
@@ -3925,6 +4007,25 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
                 ir[i] = 0.5 * (static_cast<double>(l) + static_cast<double>(r));
             }
             CHECK(std::fabs(measureLowBandRt60(ir, 150.0, sr) / 0.90 - 1.0) < 0.08);
+        }
+        {
+            auto latOnZero = std::make_unique<reverbs::DiffuseRoom>();
+            auto latOffZero = std::make_unique<reverbs::DiffuseRoom>();
+            reverbs::DiffuseRoomConfig onCfg {}, offCfg {};
+            onCfg.rt60 = offCfg.rt60 = 0.90;
+            onCfg.diffuserGain = offCfg.diffuserGain = 0.0;
+            onCfg.useComplementaryDiffuser = true;
+            offCfg.useComplementaryDiffuser = false;
+            latOnZero->Prepare(onCfg, kRate);
+            latOffZero->Prepare(offCfg, kRate);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float x = (i == 0) ? 0.7f : 0.0f;
+                float al = 0.0f, ar = 0.0f, bl = 0.0f, br = 0.0f;
+                latOnZero->Process(x, x, al, ar);
+                latOffZero->Process(x, x, bl, br);
+                CHECK(math::BitsOf(al) == math::BitsOf(bl) && math::BitsOf(ar) == math::BitsOf(br));
+            }
         }
     }
 }
