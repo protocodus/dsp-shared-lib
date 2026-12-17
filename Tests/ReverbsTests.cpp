@@ -3456,7 +3456,7 @@ void ReverbsOptInParaunitaryAndComplementaryChecks()
         return ReverberationTime(energy, sr);
     };
 
-    // 1. HouseholderRoom: default-on flags valid/finite/resettable/silent, exact compensated RT60, and opt-out bit-exact parity.
+    // 1. HouseholderRoom: default-on flags valid/finite/resettable/silent, compensated RT60, and opt-out bit-exact parity.
     {
         auto a = std::make_unique<reverbs::HouseholderRoom>();
         auto b = std::make_unique<reverbs::HouseholderRoom>();

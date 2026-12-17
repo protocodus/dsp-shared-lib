@@ -12,13 +12,13 @@
 
 namespace protocodus::dsp::reverbs {
 
-// Aculyre and Acukoto's small room. Six early reflections on each side feed
+// Standalone small room (originally prototyped for Aculyre and Acukoto; shipping products use LongCaptureRoom). Six early reflections on each side feed
 // the stereo output alongside an eight-line FDN. The lines' damping gives a
 // 1.1 s low and 0.45 s at 4 kHz reverberation time. By default, input
 // diffusion uses an 8-stage lossless ComplementaryLattice and loop mixing
 // uses a 3-stage lossless ParaunitaryScatter matrix (compensated by
-// MeanDelay() so low and 4 kHz RT60 remain unchanged). Both upgrades can be
-// opted out via SetUseComplementaryDiffuser(false) /
+// MeanDelay() so low and 4 kHz RT60 remain matched). Both upgrades can be
+// opted out before Process() via SetUseComplementaryDiffuser(false) /
 // SetUseParaunitaryScatter(false) to recover the original four Dattorro
 // allpasses (142, 107, 379, 277 samples at 29.761 kHz, gains 0.75/0.625)
 // and scalar Householder reflection.
@@ -60,7 +60,7 @@ class HouseholderRoom
     std::array<float, 6144> latticeStorage_ {};
 
 public:
-    // Default-on paraunitary feedback scatter (compensated by MeanDelay() for exact T30).
+    // Default-on paraunitary feedback scatter (compensated by MeanDelay() for matched T30).
     void SetUseParaunitaryScatter(bool enabled) noexcept
     {
         useParaunitaryScatter_ = enabled;
