@@ -713,4 +713,63 @@ inline void ApplyWindow(const T* in, const W* window, T* out, std::size_t size) 
         out[i] = static_cast<T>(static_cast<double>(in[i]) * static_cast<double>(window[i]));
 }
 
+// Compute Kaiser shape parameter beta from main-lobe bandwidth (in bins).
+// When `heuristicOptimal` is true, applies Signalsmith Audio DSP's numerical
+// bandwidth adjustment (MIT) to minimize combined peak & total sidelobe energy.
+inline double KaiserBetaForBandwidth(double bandwidth, bool heuristicOptimal = false) noexcept
+{
+    if (!math::IsFinite(bandwidth))
+        return 0.0;
+    double b = bandwidth;
+    if (heuristicOptimal)
+    {
+        const double bClamped = math::Max(b, 0.0);
+        const double denom = bClamped + 3.0;
+        b = bClamped + 8.0 / (denom * denom) + 0.25 * math::Max(3.0 - bClamped, 0.0);
+    }
+    b = math::Max(b, 2.0);
+    const double alpha = math::Sqrt(math::Max(0.0, b * b * 0.25 - 1.0));
+    return math::Clamp(alpha * math::kPi, 0.0, detail::kMaxKaiserBeta);
+}
+
+// Normalize a periodic window `window[0..size-1]` in-place so overlapping frames
+// spaced by `hopSize` satisfy exact Constant Overlap-Add (COLA) unity sum at
+// every sample offset. When `forSynthesisPair` is true, normalizes sum(w^2) == 1
+// (for matched analysis+synthesis sqrt-window pairs).
+// Returns false without modifying `window` if inputs are invalid, non-finite,
+// or any residue sum is zero.
+template <typename T>
+inline bool ForcePerfectReconstruction(T* window, std::size_t size, std::size_t hopSize,
+                                       bool forSynthesisPair = false) noexcept
+{
+    if (window == nullptr || size == 0 || hopSize == 0 || hopSize > size)
+        return false;
+    for (std::size_t r = 0; r < hopSize; ++r)
+    {
+        double acc = 0.0;
+        for (std::size_t i = r; i < size; i += hopSize)
+        {
+            const double v = static_cast<double>(window[i]);
+            if (!math::IsFinite(v))
+                return false;
+            acc += forSynthesisPair ? (v * v) : v;
+        }
+        if (!(acc > 1.0e-30) || !math::IsFinite(acc))
+            return false;
+    }
+    for (std::size_t r = 0; r < hopSize; ++r)
+    {
+        double acc = 0.0;
+        for (std::size_t i = r; i < size; i += hopSize)
+        {
+            const double v = static_cast<double>(window[i]);
+            acc += forSynthesisPair ? (v * v) : v;
+        }
+        const double inv = 1.0 / (forSynthesisPair ? math::Sqrt(acc) : acc);
+        for (std::size_t i = r; i < size; i += hopSize)
+            window[i] = static_cast<T>(static_cast<double>(window[i]) * inv);
+    }
+    return true;
+}
+
 } // namespace protocodus::dsp::spectral

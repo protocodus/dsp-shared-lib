@@ -11,6 +11,7 @@
 #include "ProtocodusDSP/Spectral/Fft.h"
 #include "ProtocodusDSP/Spectral/Goertzel.h"
 #include "ProtocodusDSP/Spectral/MinPhaseCepstrum.h"
+#include "ProtocodusDSP/Spectral/MixedRadixFft.h"
 #include "ProtocodusDSP/Spectral/NonUniformConvolver.h"
 #include "ProtocodusDSP/Spectral/PartitionedConvolver.h"
 #include "ProtocodusDSP/Spectral/PrefixAverage.h"
@@ -2194,6 +2195,184 @@ int main()
         for (int i = 0; i < kBins; ++i)
             CHECK(std::isfinite(out[static_cast<std::size_t>(i)]) && out[static_cast<std::size_t>(i)] >= 0.0);
         std::printf("Spectral: UnbalancedTransport1D verified\n");
+    }
+
+    // MixedRadixFft, ModifiedRealFft, KaiserBetaForBandwidth, ForcePerfectReconstruction
+    {
+        static_assert(alignof(spectral::MixedRadixFft<double, 1536>) <= 8, "MixedRadixFft alignment > 8");
+        static_assert(alignof(spectral::ModifiedRealFft<double, 768>) <= 8, "ModifiedRealFft alignment > 8");
+
+        CHECK(!spectral::IsSmoothFftSize(0) && !spectral::IsSmoothFftSize(1));
+        CHECK(spectral::IsSmoothFftSize(12) && spectral::IsSmoothFftSize(15) && spectral::IsSmoothFftSize(1536));
+        CHECK(!spectral::IsSmoothFftSize(14) && !spectral::IsSmoothFftSize(769));
+        CHECK(spectral::SmoothFftSizeAtLeast(470) == 480);
+        CHECK(spectral::SmoothFftSizeAtMost(470) == 450);
+
+        // 1. Direct O(N^2) DFT reference checks across 5-smooth sizes
+        auto fftD = std::make_unique<spectral::MixedRadixFft<double, 1536>>();
+        auto fftF = std::make_unique<spectral::MixedRadixFft<float, 1536>>();
+        CHECK(!fftD->Prepare(14));
+        CHECK(!fftD->IsPrepared());
+        CHECK(!fftD->Prepare(2048));
+
+        const std::size_t smoothSizes[] = { 12, 15, 24, 30, 48, 60, 96, 120, 192, 240, 384, 480, 768, 960, 1536 };
+        for (const std::size_t N : smoothSizes)
+        {
+            CHECK(fftD->Prepare(N) && fftD->Size() == N && fftD->IsPrepared());
+            CHECK(fftF->Prepare(N) && fftF->Size() == N && fftF->IsPrepared());
+
+            std::vector<double> inRe(N), inIm(N);
+            for (std::size_t n = 0; n < N; ++n)
+            {
+                const double t = static_cast<double>(n);
+                inRe[n] = 0.65 * std::sin(0.21 * t) - 0.35 * std::cos(0.97 * t);
+                inIm[n] = 0.40 * std::cos(0.33 * t) + 0.25 * std::sin(0.71 * t);
+            }
+
+            std::vector<double> reD = inRe, imD = inIm;
+            fftD->Forward(reD.data(), imD.data());
+
+            std::vector<float> reF(N), imF(N);
+            for (std::size_t n = 0; n < N; ++n)
+            {
+                reF[n] = static_cast<float>(inRe[n]);
+                imF[n] = static_cast<float>(inIm[n]);
+            }
+            fftF->Forward(reF.data(), imF.data());
+
+            double timeE = 0.0, freqE = 0.0;
+            for (std::size_t n = 0; n < N; ++n)
+            {
+                timeE += inRe[n] * inRe[n] + inIm[n] * inIm[n];
+                freqE += reD[n] * reD[n] + imD[n] * imD[n];
+            }
+            CHECK(std::abs(freqE / static_cast<double>(N) - timeE) < 1.0e-10 * N);
+
+            // Check a subset of bins (all bins for N <= 240, strided for larger) against direct DFT
+            const std::size_t step = (N <= 240) ? 1 : 17;
+            for (std::size_t k = 0; k < N; k += step)
+            {
+                std::complex<double> ref(0.0, 0.0);
+                for (std::size_t n = 0; n < N; ++n)
+                {
+                    const double ang = -kTwoPi * static_cast<double>(k * n) / static_cast<double>(N);
+                    ref += std::complex<double>(inRe[n], inIm[n]) * std::polar(1.0, ang);
+                }
+                CHECK(std::abs(reD[k] - ref.real()) < 1.0e-10 * std::sqrt(static_cast<double>(N)));
+                CHECK(std::abs(imD[k] - ref.imag()) < 1.0e-10 * std::sqrt(static_cast<double>(N)));
+                CHECK(std::abs(static_cast<double>(reF[k]) - ref.real()) < 5.0e-4 * std::sqrt(static_cast<double>(N)));
+                CHECK(std::abs(static_cast<double>(imF[k]) - ref.imag()) < 5.0e-4 * std::sqrt(static_cast<double>(N)));
+            }
+
+            fftD->Inverse(reD.data(), imD.data());
+            fftF->Inverse(reF.data(), imF.data());
+            for (std::size_t n = 0; n < N; ++n)
+            {
+                CHECK(std::abs(reD[n] - inRe[n]) < 1.0e-11);
+                CHECK(std::abs(imD[n] - inIm[n]) < 1.0e-11);
+                CHECK(std::abs(static_cast<double>(reF[n]) - inRe[n]) < 1.0e-4);
+                CHECK(std::abs(static_cast<double>(imF[n]) - inIm[n]) < 1.0e-4);
+            }
+
+            // Real forward/inverse round-trip
+            std::vector<double> rSpecRe(N / 2 + 1), rSpecIm(N / 2 + 1), rOut(N);
+            fftD->ForwardReal(inRe.data(), rSpecRe.data(), rSpecIm.data());
+            fftD->InverseReal(rSpecRe.data(), rSpecIm.data(), rOut.data());
+            for (std::size_t n = 0; n < N; ++n)
+                CHECK(std::abs(rOut[n] - inRe[n]) < 1.0e-11);
+        }
+
+        // NaN safety in MixedRadixFft
+        CHECK(fftD->Prepare(24));
+        std::vector<double> nanRe(24, 1.0), nanIm(24, 0.0);
+        nanRe[3] = std::numeric_limits<double>::quiet_NaN();
+        nanIm[7] = std::numeric_limits<double>::infinity();
+        fftD->Forward(nanRe.data(), nanIm.data());
+        for (std::size_t i = 0; i < 24; ++i)
+            CHECK(std::isfinite(nanRe[i]) && std::isfinite(nanIm[i]));
+
+        // 2. ModifiedRealFft half-bin shifted DFT reference + round-trip
+        auto mrD = std::make_unique<spectral::ModifiedRealFft<double, 768>>();
+        auto mrF = std::make_unique<spectral::ModifiedRealFft<float, 768>>();
+        CHECK(!mrD->Prepare(28)); // 14 is not smooth
+        CHECK(!mrD->Prepare(2));  // < 4
+        for (const std::size_t N : { std::size_t{24}, std::size_t{30}, std::size_t{48}, std::size_t{60},
+                                     std::size_t{96}, std::size_t{192}, std::size_t{240}, std::size_t{384}, std::size_t{768} })
+        {
+            CHECK(mrD->Prepare(N) && mrD->Bins() == N / 2);
+            CHECK(mrF->Prepare(N) && mrF->Bins() == N / 2);
+
+            std::vector<double> xD(N), outD(N), specReD(N / 2), specImD(N / 2);
+            std::vector<float> xF(N), outF(N), specReF(N / 2), specImF(N / 2);
+            for (std::size_t n = 0; n < N; ++n)
+            {
+                xD[n] = 0.7 * std::sin(0.19 * n) + 0.3 * std::cos(0.83 * n);
+                xF[n] = static_cast<float>(xD[n]);
+            }
+
+            mrD->Forward(xD.data(), specReD.data(), specImD.data());
+            mrF->Forward(xF.data(), specReF.data(), specImF.data());
+
+            const std::size_t step = (N <= 240) ? 1 : 13;
+            for (std::size_t k = 0; k < N / 2; k += step)
+            {
+                std::complex<double> ref(0.0, 0.0);
+                for (std::size_t n = 0; n < N; ++n)
+                {
+                    const double ang = -kTwoPi * (static_cast<double>(k) + 0.5) * static_cast<double>(n)
+                                     / static_cast<double>(N);
+                    ref += xD[n] * std::polar(1.0, ang);
+                }
+                CHECK(std::abs(specReD[k] - ref.real()) < 1.0e-10 * std::sqrt(static_cast<double>(N)));
+                CHECK(std::abs(specImD[k] - ref.imag()) < 1.0e-10 * std::sqrt(static_cast<double>(N)));
+                CHECK(std::abs(static_cast<double>(specReF[k]) - ref.real()) < 5.0e-4 * std::sqrt(static_cast<double>(N)));
+                CHECK(std::abs(static_cast<double>(specImF[k]) - ref.imag()) < 5.0e-4 * std::sqrt(static_cast<double>(N)));
+            }
+
+            mrD->Inverse(specReD.data(), specImD.data(), outD.data());
+            mrF->Inverse(specReF.data(), specImF.data(), outF.data());
+            for (std::size_t n = 0; n < N; ++n)
+            {
+                CHECK(std::abs(outD[n] - xD[n]) < 1.0e-11);
+                CHECK(std::abs(static_cast<double>(outF[n]) - xD[n]) < 1.0e-4);
+            }
+        }
+
+        // 3. KaiserBetaForBandwidth and ForcePerfectReconstruction
+        CHECK(spectral::KaiserBetaForBandwidth(2.0, false) == 0.0);
+        CHECK(spectral::KaiserBetaForBandwidth(4.0, false) > 5.0);
+        CHECK(spectral::KaiserBetaForBandwidth(4.0, true) > spectral::KaiserBetaForBandwidth(4.0, false));
+        CHECK(spectral::KaiserBetaForBandwidth(std::numeric_limits<double>::quiet_NaN(), true) == 0.0);
+
+        for (const std::size_t hop : { std::size_t{40}, std::size_t{30}, std::size_t{24}, std::size_t{45} })
+        {
+            const std::size_t N = 120;
+            std::vector<double> win(N, 0.0);
+            spectral::BuildKaiserWindow(win.data(), N, spectral::KaiserBetaForBandwidth(3.5, true), true);
+            CHECK(spectral::ForcePerfectReconstruction(win.data(), N, hop, false));
+            for (std::size_t r = 0; r < hop; ++r)
+            {
+                double sum = 0.0;
+                for (std::size_t i = r; i < N; i += hop)
+                    sum += win[i];
+                CHECK(std::abs(sum - 1.0) < 1.0e-12);
+            }
+
+            std::vector<double> winPair(N, 0.0);
+            spectral::BuildKaiserWindow(winPair.data(), N, spectral::KaiserBetaForBandwidth(3.5, true), true);
+            CHECK(spectral::ForcePerfectReconstruction(winPair.data(), N, hop, true));
+            for (std::size_t r = 0; r < hop; ++r)
+            {
+                double sumSq = 0.0;
+                for (std::size_t i = r; i < N; i += hop)
+                    sumSq += winPair[i] * winPair[i];
+                CHECK(std::abs(sumSq - 1.0) < 1.0e-12);
+            }
+        }
+        std::vector<double> badWin(16, 1.0);
+        badWin[3] = std::numeric_limits<double>::quiet_NaN();
+        CHECK(!spectral::ForcePerfectReconstruction(badWin.data(), 16, 4, false));
+        std::printf("Spectral: MixedRadixFft, ModifiedRealFft, Windows PR verified\n");
     }
 
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Spectral");
