@@ -38,6 +38,7 @@
 #include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/LinearAlgebra.h"
+#include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Spatial/HeadModel.h"
 #include "ProtocodusDSP/Spectral/Fft.h"
 
@@ -462,7 +463,7 @@ public:
     // O(1) audio-thread-safe reset using validity horizon.
     void Reset() noexcept
     {
-        writePos_ = 0;
+        revPos_ = 0;
         validSamples_ = 0;
         silentTicks_ = static_cast<int>(FirTaps) + 1;
         silent_ = true;
@@ -489,7 +490,8 @@ public:
         float clean[kChannels] {};
         for (int c = 0; c < kChannels; ++c)
         {
-            const float x = math::FlushTiny(shIn[c], 1.0e-24f);
+            const float raw = shIn[c];
+            const float x = math::IsFinite(raw) ? math::FlushTiny(raw, 1.0e-24f) : 0.0f;
             clean[c] = x;
             const float ax = math::Abs(x);
             if (ax > maxIn)
@@ -503,29 +505,76 @@ public:
             return;
         }
 
-        const std::size_t wp = writePos_;
-        for (int c = 0; c < kChannels; ++c)
-            ring_[static_cast<std::size_t>(c)][wp] = clean[c];
-
-        const std::size_t activeLen = math::Min(validSamples_ + 1u, FirTaps);
-        const std::size_t mask = FirTaps - 1u;
-
-        double accL = 0.0;
-        double accR = 0.0;
+        constexpr std::size_t mask = FirTaps - 1u;
+        const std::size_t wp = (revPos_ - 1u) & mask;
         for (int c = 0; c < kChannels; ++c)
         {
-            const auto& r = ring_[static_cast<std::size_t>(c)];
-            const auto& fL = firL_[static_cast<std::size_t>(c)];
-            const auto& fR = firR_[static_cast<std::size_t>(c)];
-            for (std::size_t k = 0; k < activeLen; ++k)
+            auto& r = ring_[static_cast<std::size_t>(c)];
+            const float x = clean[c];
+            r[wp] = x;
+            r[wp + FirTaps] = x;
+        }
+        revPos_ = wp;
+
+        const std::size_t activeLen = math::Min(validSamples_ + 1u, FirTaps);
+
+        math::Float4 accL0 = math::Float4::Splat(0.0f);
+        math::Float4 accL1 = math::Float4::Splat(0.0f);
+        math::Float4 accR0 = math::Float4::Splat(0.0f);
+        math::Float4 accR1 = math::Float4::Splat(0.0f);
+        double remL = 0.0;
+        double remR = 0.0;
+
+        if ((FirTaps & 7u) == 0u && activeLen == FirTaps)
+        {
+            for (int c = 0; c < kChannels; ++c)
             {
-                const float x = r[(wp - k) & mask];
-                accL += static_cast<double>(x) * static_cast<double>(fL[k]);
-                accR += static_cast<double>(x) * static_cast<double>(fR[k]);
+                const float* rp = ring_[static_cast<std::size_t>(c)].data() + wp;
+                const float* fLp = firL_[static_cast<std::size_t>(c)].data();
+                const float* fRp = firR_[static_cast<std::size_t>(c)].data();
+                for (std::size_t k = 0; k < FirTaps; k += 8u)
+                {
+                    const math::Float4 x0 = math::Float4::Load(rp + k);
+                    const math::Float4 x1 = math::Float4::Load(rp + k + 4u);
+                    accL0 = math::MulAdd(accL0, x0, math::Float4::Load(fLp + k));
+                    accL1 = math::MulAdd(accL1, x1, math::Float4::Load(fLp + k + 4u));
+                    accR0 = math::MulAdd(accR0, x0, math::Float4::Load(fRp + k));
+                    accR1 = math::MulAdd(accR1, x1, math::Float4::Load(fRp + k + 4u));
+                }
+            }
+        }
+        else
+        {
+            for (int c = 0; c < kChannels; ++c)
+            {
+                const float* rp = ring_[static_cast<std::size_t>(c)].data() + wp;
+                const float* fLp = firL_[static_cast<std::size_t>(c)].data();
+                const float* fRp = firR_[static_cast<std::size_t>(c)].data();
+                std::size_t k = 0;
+                for (; k + 4u <= activeLen; k += 4u)
+                {
+                    const math::Float4 x0 = math::Float4::Load(rp + k);
+                    accL0 = math::MulAdd(accL0, x0, math::Float4::Load(fLp + k));
+                    accR0 = math::MulAdd(accR0, x0, math::Float4::Load(fRp + k));
+                }
+                for (; k < activeLen; ++k)
+                {
+                    const double x = static_cast<double>(rp[k]);
+                    remL += x * static_cast<double>(fLp[k]);
+                    remR += x * static_cast<double>(fRp[k]);
+                }
             }
         }
 
-        writePos_ = (wp + 1u) & mask;
+        const math::Float4 sumL4 = accL0 + accL1;
+        const math::Float4 sumR4 = accR0 + accR1;
+        const double accL = remL
+            + (static_cast<double>(sumL4[0]) + static_cast<double>(sumL4[1]))
+            + (static_cast<double>(sumL4[2]) + static_cast<double>(sumL4[3]));
+        const double accR = remR
+            + (static_cast<double>(sumR4[0]) + static_cast<double>(sumR4[1]))
+            + (static_cast<double>(sumR4[2]) + static_cast<double>(sumR4[3]));
+
         if (validSamples_ < FirTaps)
             ++validSamples_;
 
@@ -590,13 +639,13 @@ private:
     bool useMagLs_ = true;
     bool prepared_ = false;
     bool silent_ = true;
-    std::size_t writePos_ = 0;
+    std::size_t revPos_ = 0;
     std::size_t validSamples_ = 0;
     int silentTicks_ = static_cast<int>(FirTaps) + 1;
 
     std::array<std::array<float, FirTaps>, kChannels> firL_ {};
     std::array<std::array<float, FirTaps>, kChannels> firR_ {};
-    std::array<std::array<float, FirTaps>, kChannels> ring_ {};
+    std::array<std::array<float, 2u * FirTaps>, kChannels> ring_ {};
 };
 
 } // namespace protocodus::dsp::spatial
