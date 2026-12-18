@@ -2372,6 +2372,8 @@ void HysteresisQuadParityAndSafetyChecks()
     for (int n = 0; n < 48000; ++n)
     {
         const double amp = (n < 12000) ? 0.01 : ((n < 24000) ? 0.15 : ((n < 36000) ? 0.75 : 3.2));
+        const double ds = 1.6 + 0.08 * static_cast<double>(n / 12000);
+        p0.driveScale = p1.driveScale = quad.driveScale = ds;
         const double x0 = amp * std::sin(2.0 * 3.14159265358979323846 * 440.0 * n / 48000.0);
         const double x1 = amp * std::cos(2.0 * 3.14159265358979323846 * 1230.0 * n / 48000.0);
         const double x2 = amp * std::sin(2.0 * 3.14159265358979323846 * 3100.0 * n / 48000.0);

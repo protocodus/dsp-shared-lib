@@ -758,7 +758,6 @@ struct HysteresisQuad
         outScale = math::Float4::Load(outL);
 
         alphaF_ = static_cast<float>(alpha);
-        driveScaleF_ = static_cast<float>(driveScale);
         const math::Float4 one = math::Float4::Splat(1.0f);
         invA_ = one / a;
         msOverA_ = ms * invA_;
@@ -790,7 +789,12 @@ struct HysteresisQuad
 
     inline math::Float4 Process(math::Float4 x) noexcept
     {
-        const math::Float4 h = x * driveScaleF_;
+        if (math::AnyMagBitsExceed(x, 0x7f7fffffu))
+        {
+            const math::Int4 fin = (math::BitsOf(x) & math::UInt4::Splat(0x7fffffffu)) < math::UInt4::Splat(0x7f800000u);
+            x = math::Select(fin, x, math::Float4::Splat(0.0f));
+        }
+        const math::Float4 h = x * static_cast<float>(driveScale);
         const math::Float4 span = math::Abs(h - hPrev) * invA_;
         if (span[0] <= kMaxFieldStep && span[1] <= kMaxFieldStep
             && span[2] <= kMaxFieldStep && span[3] <= kMaxFieldStep)
@@ -1158,7 +1162,6 @@ private:
     }
 
     float alphaF_ = 0.015f;
-    float driveScaleF_ = 2.8f;
     math::Float4 invA_ = math::Float4::Splat(1.0f / 0.48f);
     math::Float4 msOverA_ = math::Float4::Splat(1.0f / 0.48f);
     math::Float4 oneMinusC_ = math::Float4::Splat(0.25f);
