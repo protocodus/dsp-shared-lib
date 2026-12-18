@@ -51,11 +51,72 @@ public:
             }
             bitRev_[i] = static_cast<std::uint32_t>(r);
         }
+        if constexpr (std::is_same_v<T, float>)
+        {
+            std::size_t off = 0;
+            for (std::size_t half = 1; half < Size; half <<= 1)
+            {
+                const std::size_t step = Size / (half << 1);
+                for (std::size_t j = 0; j < half; ++j)
+                {
+                    stageCos_[off + j] = twiddleCos_[j * step];
+                    stageSin_[off + j] = twiddleSin_[j * step];
+                }
+                off += half;
+            }
+        }
     }
 
     // Decimation-in-frequency in-place transform: natural input -> bit-reversed bins.
     void ForwardUnordered(T* re, T* im) const noexcept
     {
+        if constexpr (std::is_same_v<T, float>)
+        {
+            for (std::size_t len = Size; len >= 8; len >>= 1)
+            {
+                const std::size_t half = len >> 1;
+                const float* wRe = stageCos_.data() + (half - 1u);
+                const float* wIm = stageSin_.data() + (half - 1u);
+                for (std::size_t i = 0; i < Size; i += len)
+                {
+                    for (std::size_t j = 0; j < half; j += 4)
+                    {
+                        const math::Float4 ur = math::Float4::Load(re + i + j);
+                        const math::Float4 ui = math::Float4::Load(im + i + j);
+                        const math::Float4 vr = math::Float4::Load(re + i + j + half);
+                        const math::Float4 vi = math::Float4::Load(im + i + j + half);
+                        const math::Float4 tr = ur - vr;
+                        const math::Float4 ti = ui - vi;
+                        const math::Float4 wr = math::Float4::Load(wRe + j);
+                        const math::Float4 wi = math::Float4::Load(wIm + j);
+                        (ur + vr).Store(re + i + j);
+                        (ui + vi).Store(im + i + j);
+                        math::MulSub(tr * wr, ti, wi).Store(re + i + j + half);
+                        math::MulAdd(tr * wi, ti, wr).Store(im + i + j + half);
+                    }
+                }
+            }
+            // Combined final two stages (half = 2, then half = 1) in scalar registers.
+            for (std::size_t i = 0; i < Size; i += 4)
+            {
+                const float x0r = re[i], x0i = im[i];
+                const float x1r = re[i + 1], x1i = im[i + 1];
+                const float x2r = re[i + 2], x2i = im[i + 2];
+                const float x3r = re[i + 3], x3i = im[i + 3];
+
+                const float s0r = x0r + x2r, s0i = x0i + x2i;
+                const float s1r = x1r + x3r, s1i = x1i + x3i;
+                const float t0r = x0r - x2r, t0i = x0i - x2i;
+                const float d1r = x1r - x3r, d1i = x1i - x3i;
+
+                re[i]     = s0r + s1r; im[i]     = s0i + s1i;
+                re[i + 1] = s0r - s1r; im[i + 1] = s0i - s1i;
+                re[i + 2] = t0r + d1i; im[i + 2] = t0i - d1r;
+                re[i + 3] = t0r - d1i; im[i + 3] = t0i + d1r;
+            }
+            return;
+        }
+
         for (std::size_t len = Size; len >= 2; len >>= 1)
         {
             const std::size_t half = len >> 1;
@@ -85,6 +146,59 @@ public:
     // Decimation-in-time in-place inverse transform: bit-reversed bins -> natural output.
     void InverseUnordered(T* re, T* im) const noexcept
     {
+        if constexpr (std::is_same_v<T, float>)
+        {
+            // Combined initial two stages (half = 1, then half = 2) in scalar registers.
+            for (std::size_t i = 0; i < Size; i += 4)
+            {
+                const float x0r = re[i], x0i = im[i];
+                const float x1r = re[i + 1], x1i = im[i + 1];
+                const float x2r = re[i + 2], x2i = im[i + 2];
+                const float x3r = re[i + 3], x3i = im[i + 3];
+
+                const float p0r = x0r + x1r, p0i = x0i + x1i;
+                const float p1r = x0r - x1r, p1i = x0i - x1i;
+                const float q0r = x2r + x3r, q0i = x2i + x3i;
+                const float q1r = x2r - x3r, q1i = x2i - x3i;
+
+                re[i]     = p0r + q0r; im[i]     = p0i + q0i;
+                re[i + 2] = p0r - q0r; im[i + 2] = p0i - q0i;
+                re[i + 1] = p1r - q1i; im[i + 1] = p1i + q1r;
+                re[i + 3] = p1r + q1i; im[i + 3] = p1i - q1r;
+            }
+            for (std::size_t len = 8; len <= Size; len <<= 1)
+            {
+                const std::size_t half = len >> 1;
+                const float* wRe = stageCos_.data() + (half - 1u);
+                const float* wIm = stageSin_.data() + (half - 1u);
+                for (std::size_t i = 0; i < Size; i += len)
+                {
+                    for (std::size_t j = 0; j < half; j += 4)
+                    {
+                        const math::Float4 wr = math::Float4::Load(wRe + j);
+                        const math::Float4 wi = -math::Float4::Load(wIm + j);
+                        const math::Float4 xr = math::Float4::Load(re + i + j + half);
+                        const math::Float4 xi = math::Float4::Load(im + i + j + half);
+                        const math::Float4 vr = math::MulSub(xr * wr, xi, wi);
+                        const math::Float4 vi = math::MulAdd(xr * wi, xi, wr);
+                        const math::Float4 ur = math::Float4::Load(re + i + j);
+                        const math::Float4 ui = math::Float4::Load(im + i + j);
+                        (ur + vr).Store(re + i + j);
+                        (ui + vi).Store(im + i + j);
+                        (ur - vr).Store(re + i + j + half);
+                        (ui - vi).Store(im + i + j + half);
+                    }
+                }
+            }
+            const math::Float4 invS = math::Float4::Splat(1.0f / static_cast<float>(Size));
+            for (std::size_t i = 0; i < Size; i += 4)
+            {
+                (math::Float4::Load(re + i) * invS).Store(re + i);
+                (math::Float4::Load(im + i) * invS).Store(im + i);
+            }
+            return;
+        }
+
         for (std::size_t len = 2; len <= Size; len <<= 1)
         {
             const std::size_t half = len >> 1;
@@ -179,6 +293,8 @@ private:
     std::array<T, Size / 2> twiddleCos_ {};
     std::array<T, Size / 2> twiddleSin_ {};
     std::array<std::uint32_t, Size> bitRev_ {};
+    std::array<float, std::is_same_v<T, float> ? Size : 1> stageCos_ {};
+    std::array<float, std::is_same_v<T, float> ? Size : 1> stageSin_ {};
 };
 
 // Packed real-input FFT using an M = Size / 2 complex FFT.

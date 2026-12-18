@@ -153,6 +153,9 @@ public:
     static constexpr int kChannels = (Order + 1) * (Order + 1);
     static constexpr std::size_t kFirTaps = FirTaps;
     static constexpr std::size_t kBins = FirTaps / 2u + 1u;
+    static constexpr std::size_t kFftSize = 2u * FirTaps;
+    static constexpr std::size_t kConvBins = FirTaps + 1u;
+    static constexpr std::size_t kConvVectors = (kConvBins + 3u) / 4u;
 
     // Prepare from caller-supplied complex HRTF grid of `numDirections` points:
     //   `azimuthRad[q]`, `elevationRad[q]`, `weights[q]`,
@@ -389,6 +392,44 @@ public:
             }
         }
 
+        // Precompute zero-padded overlap-save FFT spectra (size 2 * FirTaps) in packed Float4 SoA layout.
+        convFft_.Prepare();
+        for (std::size_t c = 0; c < static_cast<std::size_t>(kChannels); ++c)
+        {
+            firLSpecRe_[c].fill(math::Float4::Splat(0.0f));
+            firLSpecIm_[c].fill(math::Float4::Splat(0.0f));
+            firRSpecRe_[c].fill(math::Float4::Splat(0.0f));
+            firRSpecIm_[c].fill(math::Float4::Splat(0.0f));
+
+            std::array<float, kFftSize> re {};
+            std::array<float, kFftSize> im {};
+            for (std::size_t t = 0; t < FirTaps; ++t)
+            {
+                re[t] = firL_[c][t];
+                im[t] = firR_[c][t];
+            }
+            convFft_.Forward(re.data(), im.data());
+
+            auto setBin = [&](std::size_t k, float lRe, float lIm, float rRe, float rIm) noexcept {
+                const std::size_t v = k >> 2;
+                const int lane = static_cast<int>(k & 3u);
+                firLSpecRe_[c][v].v[lane] = lRe;
+                firLSpecIm_[c][v].v[lane] = lIm;
+                firRSpecRe_[c][v].v[lane] = rRe;
+                firRSpecIm_[c][v].v[lane] = rIm;
+            };
+            setBin(0u, re[0], 0.0f, im[0], 0.0f);
+            setBin(FirTaps, re[FirTaps], 0.0f, im[FirTaps], 0.0f);
+            for (std::size_t k = 1u; k < FirTaps; ++k)
+            {
+                const std::size_t nk = kFftSize - k;
+                const float ar = re[k], ai = im[k], br = re[nk], bi = im[nk];
+                setBin(k,
+                       0.5f * (ar + br), 0.5f * (ai - bi),
+                       0.5f * (ai + bi), 0.5f * (br - ar));
+            }
+        }
+
         prepared_ = true;
         Reset();
         return true;
@@ -595,6 +636,274 @@ public:
         }
     }
 
+    // Zero-latency block convolution via 2 * FirTaps overlap-save FFT + dual-real channel packing.
+    // Interleaves seamlessly with DecodeSample and preserves O(1) Reset() and IsSilent() contracts.
+    void DecodeBlock(const float* const* shChannels, float* outL, float* outR, std::size_t frames) noexcept
+    {
+        if (outL == nullptr || outR == nullptr || frames == 0u)
+            return;
+        if (shChannels == nullptr || !prepared_)
+        {
+            for (std::size_t i = 0; i < frames; ++i)
+            {
+                outL[i] = 0.0f;
+                outR[i] = 0.0f;
+            }
+            return;
+        }
+
+        std::size_t offset = 0;
+        while (offset < frames)
+        {
+            const std::size_t chunk = math::Min(frames - offset, FirTaps);
+            if (chunk < 16u)
+            {
+                for (std::size_t i = 0; i < chunk; ++i)
+                {
+                    float shSample[kChannels] {};
+                    for (int c = 0; c < kChannels; ++c)
+                    {
+                        const float* chPtr = shChannels[c];
+                        shSample[c] = (chPtr != nullptr) ? chPtr[offset + i] : 0.0f;
+                    }
+                    DecodeSample(shSample, outL[offset + i], outR[offset + i]);
+                }
+                offset += chunk;
+                continue;
+            }
+
+            std::array<float, FirTaps> sampleMaxIn {};
+            float blockMaxIn = 0.0f;
+            for (int c = 0; c < kChannels; ++c)
+            {
+                const float* chPtr = shChannels[c];
+                if (chPtr == nullptr)
+                    continue;
+                for (std::size_t i = 0; i < chunk; ++i)
+                {
+                    const float ax = math::Abs(chPtr[i + offset]);
+                    if (ax > sampleMaxIn[i])
+                        sampleMaxIn[i] = ax;
+                    if (ax > blockMaxIn)
+                        blockMaxIn = ax;
+                }
+            }
+
+            if (silent_ && !(blockMaxIn > 1.0e-18f))
+            {
+                for (std::size_t i = 0; i < chunk; ++i)
+                {
+                    outL[offset + i] = 0.0f;
+                    outR[offset + i] = 0.0f;
+                }
+                offset += chunk;
+                continue;
+            }
+
+            constexpr std::size_t mask = FirTaps - 1u;
+            const std::size_t histLen = math::Min(validSamples_, FirTaps - 1u);
+            const std::size_t zeroHead = FirTaps - histLen;
+            const std::size_t newWp = (revPos_ - chunk) & mask;
+
+            std::array<math::Float4, kConvVectors> yLRe {};
+            std::array<math::Float4, kConvVectors> yLIm {};
+            std::array<math::Float4, kConvVectors> yRRe {};
+            std::array<math::Float4, kConvVectors> yRIm {};
+
+            auto loadChannelFrame = [&](std::size_t c, float* dst) noexcept {
+                for (std::size_t k = 0; k < zeroHead; ++k)
+                    dst[k] = 0.0f;
+                const float* rp = ring_[c].data() + revPos_;
+                for (std::size_t k = 0; k < histLen; ++k)
+                    dst[FirTaps - 1u - k] = rp[k];
+                const float* src = shChannels[c];
+                auto& chRing = ring_[c];
+                if (src != nullptr)
+                {
+                    for (std::size_t i = 0; i < chunk; ++i)
+                    {
+                        const float raw = src[offset + i];
+                        const float x = math::IsFinite(raw) ? math::FlushTiny(raw, 1.0e-24f) : 0.0f;
+                        dst[FirTaps + i] = x;
+                        const std::size_t rIdx = (newWp + (chunk - 1u - i)) & mask;
+                        chRing[rIdx] = x;
+                        chRing[rIdx + FirTaps] = x;
+                    }
+                }
+                else
+                {
+                    for (std::size_t i = 0; i < chunk; ++i)
+                    {
+                        dst[FirTaps + i] = 0.0f;
+                        const std::size_t rIdx = (newWp + (chunk - 1u - i)) & mask;
+                        chRing[rIdx] = 0.0f;
+                        chRing[rIdx + FirTaps] = 0.0f;
+                    }
+                }
+                for (std::size_t i = FirTaps + chunk; i < kFftSize; ++i)
+                    dst[i] = 0.0f;
+            };
+
+            auto accumChannel = [&](std::size_t c, const float* xRe, const float* xIm) noexcept {
+                const auto* hLRe = firLSpecRe_[c].data();
+                const auto* hLIm = firLSpecIm_[c].data();
+                const auto* hRRe = firRSpecRe_[c].data();
+                const auto* hRIm = firRSpecIm_[c].data();
+                for (std::size_t v = 0; v < kConvVectors; ++v)
+                {
+                    const math::Float4 xr = math::Float4::Load(xRe + v * 4u);
+                    const math::Float4 xi = math::Float4::Load(xIm + v * 4u);
+                    const math::Float4 hlR = hLRe[v];
+                    const math::Float4 hlI = hLIm[v];
+                    const math::Float4 hrR = hRRe[v];
+                    const math::Float4 hrI = hRIm[v];
+                    yLRe[v] = math::MulSub(math::MulAdd(yLRe[v], xr, hlR), xi, hlI);
+                    yLIm[v] = math::MulAdd(math::MulAdd(yLIm[v], xr, hlI), xi, hlR);
+                    yRRe[v] = math::MulSub(math::MulAdd(yRRe[v], xr, hrR), xi, hrI);
+                    yRIm[v] = math::MulAdd(math::MulAdd(yRIm[v], xr, hrI), xi, hrR);
+                }
+            };
+
+            auto rev4 = [](math::Float4 v) noexcept -> math::Float4 {
+#if defined(PROTOCODUSDSP_VECTOR_LANES) && defined(__clang__)
+                return {__builtin_shufflevector(v.v, v.v, 3, 2, 1, 0)};
+#else
+                return math::Float4::Of(v[3], v[2], v[1], v[0]);
+#endif
+            };
+
+            std::array<float, kFftSize> fftRe;
+            std::array<float, kFftSize> fftIm;
+            constexpr std::size_t kPadBins = kConvVectors * 4u;
+            const math::Float4 half4 = math::Float4::Splat(0.5f);
+
+            for (std::size_t c0 = 0; c0 < static_cast<std::size_t>(kChannels); c0 += 2u)
+            {
+                const bool hasSecond = (c0 + 1u < static_cast<std::size_t>(kChannels));
+                loadChannelFrame(c0, fftRe.data());
+                if (hasSecond)
+                    loadChannelFrame(c0 + 1u, fftIm.data());
+                else
+                    fftIm.fill(0.0f);
+
+                convFft_.Forward(fftRe.data(), fftIm.data());
+
+                std::array<float, kPadBins> xaRe {};
+                std::array<float, kPadBins> xaIm {};
+                xaRe[0] = fftRe[0];
+                xaRe[FirTaps] = fftRe[FirTaps];
+
+                if (hasSecond)
+                {
+                    std::array<float, kPadBins> xbRe {};
+                    std::array<float, kPadBins> xbIm {};
+                    xbRe[0] = fftIm[0];
+                    xbRe[FirTaps] = fftIm[FirTaps];
+                    std::size_t k = 1u;
+                    for (; k + 4u <= FirTaps; k += 4u)
+                    {
+                        const std::size_t nk = kFftSize - k - 3u;
+                        const math::Float4 ar = math::Float4::Load(fftRe.data() + k);
+                        const math::Float4 ai = math::Float4::Load(fftIm.data() + k);
+                        const math::Float4 br = rev4(math::Float4::Load(fftRe.data() + nk));
+                        const math::Float4 bi = rev4(math::Float4::Load(fftIm.data() + nk));
+                        ((ar + br) * half4).Store(xaRe.data() + k);
+                        ((ai - bi) * half4).Store(xaIm.data() + k);
+                        ((ai + bi) * half4).Store(xbRe.data() + k);
+                        ((br - ar) * half4).Store(xbIm.data() + k);
+                    }
+                    for (; k < FirTaps; ++k)
+                    {
+                        const std::size_t nk = kFftSize - k;
+                        const float ar = fftRe[k], ai = fftIm[k], br = fftRe[nk], bi = fftIm[nk];
+                        xaRe[k] = 0.5f * (ar + br);
+                        xaIm[k] = 0.5f * (ai - bi);
+                        xbRe[k] = 0.5f * (ai + bi);
+                        xbIm[k] = 0.5f * (br - ar);
+                    }
+                    accumChannel(c0, xaRe.data(), xaIm.data());
+                    accumChannel(c0 + 1u, xbRe.data(), xbIm.data());
+                }
+                else
+                {
+                    for (std::size_t k = 1u; k < FirTaps; ++k)
+                    {
+                        xaRe[k] = fftRe[k];
+                        xaIm[k] = fftIm[k];
+                    }
+                    accumChannel(c0, xaRe.data(), xaIm.data());
+                }
+            }
+
+            // Pack conjugate-symmetric YL + j*YR into one inverse complex FFT.
+            std::array<float, kPadBins> yrBufRe {};
+            std::array<float, kPadBins> yrBufIm {};
+            std::array<float, kPadBins> ylBufRe {};
+            std::array<float, kPadBins> ylBufIm {};
+            for (std::size_t v = 0; v < kConvVectors; ++v)
+            {
+                yLRe[v].Store(ylBufRe.data() + v * 4u);
+                yLIm[v].Store(ylBufIm.data() + v * 4u);
+                yRRe[v].Store(yrBufRe.data() + v * 4u);
+                yRIm[v].Store(yrBufIm.data() + v * 4u);
+            }
+            fftRe[0] = ylBufRe[0];
+            fftIm[0] = yrBufRe[0];
+            fftRe[FirTaps] = ylBufRe[FirTaps];
+            fftIm[FirTaps] = yrBufRe[FirTaps];
+            {
+                std::size_t k = 1u;
+                for (; k + 4u <= FirTaps; k += 4u)
+                {
+                    const std::size_t nk = kFftSize - k - 3u;
+                    const math::Float4 r0 = math::Float4::Load(ylBufRe.data() + k);
+                    const math::Float4 i0 = math::Float4::Load(ylBufIm.data() + k);
+                    const math::Float4 r1 = math::Float4::Load(yrBufRe.data() + k);
+                    const math::Float4 i1 = math::Float4::Load(yrBufIm.data() + k);
+                    (r0 - i1).Store(fftRe.data() + k);
+                    (i0 + r1).Store(fftIm.data() + k);
+                    rev4(r0 + i1).Store(fftRe.data() + nk);
+                    rev4(r1 - i0).Store(fftIm.data() + nk);
+                }
+                for (; k < FirTaps; ++k)
+                {
+                    const std::size_t nk = kFftSize - k;
+                    const float r0 = ylBufRe[k], i0 = ylBufIm[k], r1 = yrBufRe[k], i1 = yrBufIm[k];
+                    fftRe[k] = r0 - i1;
+                    fftIm[k] = i0 + r1;
+                    fftRe[nk] = r0 + i1;
+                    fftIm[nk] = r1 - i0;
+                }
+            }
+
+            convFft_.Inverse(fftRe.data(), fftIm.data());
+
+            for (std::size_t i = 0; i < chunk; ++i)
+            {
+                const float yl = math::FlushTiny(fftRe[FirTaps + i], 1.0e-24f);
+                const float yr = math::FlushTiny(fftIm[FirTaps + i], 1.0e-24f);
+                outL[offset + i] = yl;
+                outR[offset + i] = yr;
+                if (sampleMaxIn[i] > 1.0e-15f || math::Abs(yl) > 1.0e-15f || math::Abs(yr) > 1.0e-15f)
+                {
+                    silentTicks_ = 0;
+                    silent_ = false;
+                }
+                else
+                {
+                    if (silentTicks_ <= static_cast<int>(FirTaps))
+                        ++silentTicks_;
+                    if (silentTicks_ > static_cast<int>(FirTaps))
+                        silent_ = true;
+                }
+            }
+
+            revPos_ = newWp;
+            validSamples_ = math::Min(validSamples_ + chunk, FirTaps);
+            offset += chunk;
+        }
+    }
+
     // Evaluate decoded left/right complex frequency response at bin `b` for direction (az, el).
     void EvaluateDecodedResponse(double azimuthRad, double elevationRad, std::size_t bin,
                                  math::Complex& outL, math::Complex& outR) const noexcept
@@ -646,6 +955,11 @@ private:
     std::array<std::array<float, FirTaps>, kChannels> firL_ {};
     std::array<std::array<float, FirTaps>, kChannels> firR_ {};
     std::array<std::array<float, 2u * FirTaps>, kChannels> ring_ {};
+    spectral::ComplexFft<float, kFftSize> convFft_ {};
+    std::array<std::array<math::Float4, kConvVectors>, kChannels> firLSpecRe_ {};
+    std::array<std::array<math::Float4, kConvVectors>, kChannels> firLSpecIm_ {};
+    std::array<std::array<math::Float4, kConvVectors>, kChannels> firRSpecRe_ {};
+    std::array<std::array<math::Float4, kConvVectors>, kChannels> firRSpecIm_ {};
 };
 
 } // namespace protocodus::dsp::spatial

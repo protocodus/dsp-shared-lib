@@ -161,7 +161,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Circuits/RosenbrockSolver.h`: `Rosenbrock23<MaxDim>` (`Step`, `StepAdaptive`, `FiniteDifferenceJacobian`) & `ExponentialRosenbrockStep<MaxDim>` (non-iterative L-stable ROW2 & Padé-13 exponential Rosenbrock-Euler stiff ODE solvers).
   - `Circuits/PiezoBlampTable.h` (`detail`): 129-position 12-sample integrated-sinc BLAMP table for `PiezoPreamp`.
   - `Circuits/StateSpaceCircuit.h`: `MatrixExpPade13<MaxN>` (degree-13 Padé `expm`), `StateSpaceCircuit<MaxStates, MaxInputs, MaxOutputs>` (ramp-invariant `Double2` active-subspace solver).
-  - `Circuits/Transformer.h`: `HysteresisSolver`, `HysteresisCoreSpec`, `IronSpec`, `Langevin`, `HysteresisPair` (`Rk2`/`Rk4`/`Nr4`/`Nr8` Jiles-Atherton pair), `IronPair` (2x sub-stepped coupling transformer magnetising branch).
+  - `Circuits/Transformer.h`: `HysteresisSolver`, `HysteresisCoreSpec`, `IronSpec`, `Langevin`, `HysteresisPair` (`Rk2`/`Rk4`/`Nr4`/`Nr8` Jiles-Atherton pair), `HysteresisQuad` (4-lane `Float4` Jiles-Atherton core for `Nr4`), `IronPair` (2x sub-stepped coupling transformer magnetising branch).
 - **`Semiconductors/`** (`protocodus::dsp::semiconductors`)
   - `Semiconductors/Diode.h`: `DiodeParameters`, `DiodeCurrent`, `DiodeCurrentPair`, `DiodeModel` (`Evaluate`, `EvaluatePair`), `kR3000`, `k1N4148`.
 - **`Tubes/`** (`protocodus::dsp::tubes`)
@@ -256,7 +256,7 @@ Before writing custom math, filters, limiters, circuit solvers, tubes, amps, spe
   - `Spatial/HeadModel.h`: `Vec3`, `kAhead`, `kSpeedOfSound`, `Direction`, `Spread`, `Head`, `MakeHead`, `EarPath`, `ComputeEarPath`, `SpreadingFrom`, `HeadShadowAlpha`, `HeadShadowDiffuseAlpha`, `HeadShadowFlatIncidence`, `HeadShadowCornerHz`, `TorsoReflection`, `ComputeTorsoReflection`, `TorsoShadowAlpha`, `TorsoShadowCornerHz`.
   - `Spatial/NearField.h`: `NearFieldCue`, `NearField`, `NearField::Filter` (rigid-sphere trilinear ILD/spectral/arrival compensation relative to 1.2 m; table in `Spatial/NearFieldData.h`).
   - `Spatial/RoomGeometry.h`: `ShoeboxRoom`, `MakeShoeboxRoom`, `MakeScaledShoeboxRoom`, `ClampedRoomSource`, `ClampRoomSource`, `FirstOrderImageSources`, `DiffuseCoherenceHz`, `DiffuseFieldSettings`, `ComputeDiffuseField`, `Plane`, `FirstOrderMicPair`.
-  - `Spatial/SphericalHarmonics.h`: `EvaluateSn3d`, `AmbisonicEncoder<Order>`, `MagLsDecoder<Order, FirTaps>` (real ACN/SN3D up to order 3 + Magnitude-Least-Squares binaural decoder).
+  - `Spatial/SphericalHarmonics.h`: `EvaluateSn3d`, `AmbisonicEncoder<Order>`, `MagLsDecoder<Order, FirTaps>` (real ACN/SN3D up to order 3 + Magnitude-Least-Squares binaural decoder with `DecodeSample` and overlap-save `DecodeBlock`).
 - **`Timing/`** (`protocodus::dsp::timing`)
   - `Timing/RationalClock.h`: `Gcd64`, `RationalRate`, `ReduceRational`, `ApproximateRationalRate`, `RationalRatioStepper`, `RationalClock` (0.01 ppm crystal trim, bidirectional sub-sample `Position`/`CycleAtPosition`), `ClockDivider` (O(1) `CatchUp`), `EarliestCycle`.
 

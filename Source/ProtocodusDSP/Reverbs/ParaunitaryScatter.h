@@ -137,6 +137,7 @@ public:
         storage_ = storage;
         storageCapacity_ = storageCapacity;
         span_ = 0;
+        maxDelay_ = 0;
         totalDelaySamples_ = 0;
 
         const std::size_t required = RequiredSamples(delays, stages_);
@@ -166,6 +167,8 @@ public:
                 offset += static_cast<std::size_t>(d);
                 if (d > span_)
                     span_ = d; // conservative upper bound updated below
+                if (d > maxDelay_)
+                    maxDelay_ = d;
             }
         }
         totalDelaySamples_ = offset;
@@ -217,6 +220,15 @@ public:
                 rotCos_[s][p] = static_cast<float>(cv);
                 rotSin_[s][p] = static_cast<float>(sv);
             }
+            for (std::size_t ch = 0; ch < kChunks; ++ch)
+            {
+                const std::size_t p0 = ch * 2u;
+                const std::size_t p1 = p0 + 1u;
+                const float c0 = rotCos_[s][p0], s0 = rotSin_[s][p0];
+                const float c1 = rotCos_[s][p1], s1 = rotSin_[s][p1];
+                pairCos_[s][ch] = math::Float4::Of(c0, c0, c1, c1);
+                pairSin_[s][ch] = math::Float4::Of(-s0, s0, -s1, s1);
+            }
         }
     }
 
@@ -231,6 +243,7 @@ public:
                 validCount_[s][c] = 0;
             }
         }
+        primedTicks_ = 0;
         silentTicks_ = span_ + 1;
         silent_ = true;
     }
@@ -252,48 +265,82 @@ public:
         if (in == nullptr || out == nullptr)
             return;
 
-        float work[Channels] {};
-        float maxAbsIn = 0.0f;
-        for (std::size_t c = 0; c < Channels; ++c)
+        const math::UInt4 magMask = math::UInt4::Splat(0x7fffffffu);
+        const math::UInt4 infBits = math::UInt4::Splat(0x7f800000u);
+        const math::UInt4 tinyBits = math::UInt4::Splat(math::BitsOf(1.0e-24f));
+        const math::Float4 zero = math::Float4::Splat(0.0f);
+
+        math::Float4 vWork[kChunks] {};
+        math::Float4 maxInVec = zero;
+        for (std::size_t ch = 0; ch < kChunks; ++ch)
         {
-            const float x = math::IsFinite(in[c]) ? math::FlushTiny(in[c], 1.0e-24f) : 0.0f;
-            work[c] = x;
-            const float ax = math::Abs(x);
-            if (ax > maxAbsIn)
-                maxAbsIn = ax;
+            const math::Float4 raw = math::Float4::Load(in + ch * 4u);
+            const math::UInt4 mag = math::BitsOf(raw) & magMask;
+            const math::Int4 keep = (mag >= tinyBits) & (mag < infBits);
+            const math::Float4 clean = math::Select(keep, raw, zero);
+            vWork[ch] = clean;
+            maxInVec = math::Max(maxInVec, math::Abs(clean));
         }
+        const float maxAbsIn = math::Max(math::Max(maxInVec[0], maxInVec[1]), math::Max(maxInVec[2], maxInVec[3]));
 
         if (!prepared_ || stages_ == 0)
         {
-            for (std::size_t c = 0; c < Channels; ++c)
-                out[c] = work[c];
+            for (std::size_t ch = 0; ch < kChunks; ++ch)
+                vWork[ch].Store(out + ch * 4u);
             silent_ = !(maxAbsIn > 1.0e-15f);
             return;
         }
 
         if (silent_ && !(maxAbsIn > 1.0e-18f))
         {
-            for (std::size_t c = 0; c < Channels; ++c)
-                out[c] = 0.0f;
+            for (std::size_t ch = 0; ch < kChunks; ++ch)
+                zero.Store(out + ch * 4u);
             return;
         }
 
-        for (std::size_t s = 0; s < stages_; ++s)
+        const bool fullyPrimed = (primedTicks_ >= maxDelay_);
+        if (fullyPrimed)
         {
-            ApplyOrthogonalStage(work, s);
-            if (s + 1 < stages_)
-                ApplyDelayStage(work, s);
+            for (std::size_t s = 0; s < stages_; ++s)
+            {
+                ApplyOrthogonalStageVec(vWork, s);
+                if (s + 1 < stages_)
+                {
+                    float work[Channels];
+                    for (std::size_t ch = 0; ch < kChunks; ++ch)
+                        vWork[ch].Store(work + ch * 4u);
+                    ApplyDelayStagePrimed(work, s);
+                    for (std::size_t ch = 0; ch < kChunks; ++ch)
+                        vWork[ch] = math::Float4::Load(work + ch * 4u);
+                }
+            }
+        }
+        else
+        {
+            ++primedTicks_;
+            for (std::size_t s = 0; s < stages_; ++s)
+            {
+                ApplyOrthogonalStageVec(vWork, s);
+                if (s + 1 < stages_)
+                {
+                    float work[Channels];
+                    for (std::size_t ch = 0; ch < kChunks; ++ch)
+                        vWork[ch].Store(work + ch * 4u);
+                    ApplyDelayStage(work, s);
+                    for (std::size_t ch = 0; ch < kChunks; ++ch)
+                        vWork[ch] = math::Float4::Load(work + ch * 4u);
+                }
+            }
         }
 
-        float maxAbsOut = 0.0f;
-        for (std::size_t c = 0; c < Channels; ++c)
+        math::Float4 maxOutVec = zero;
+        for (std::size_t ch = 0; ch < kChunks; ++ch)
         {
-            const float y = math::FlushTiny(work[c], 1.0e-24f);
-            out[c] = y;
-            const float ay = math::Abs(y);
-            if (ay > maxAbsOut)
-                maxAbsOut = ay;
+            const math::Float4 y = math::FlushTiny(vWork[ch], 1.0e-24f);
+            y.Store(out + ch * 4u);
+            maxOutVec = math::Max(maxOutVec, math::Abs(y));
         }
+        const float maxAbsOut = math::Max(math::Max(maxOutVec[0], maxOutVec[1]), math::Max(maxOutVec[2], maxOutVec[3]));
 
         if (maxAbsIn > 1.0e-15f)
         {
@@ -334,34 +381,72 @@ public:
     bool IsSilent() const noexcept { return silent_; }
 
 private:
-    void ApplyOrthogonalStage(float (&v)[Channels], std::size_t stage) const noexcept
+    static constexpr std::size_t kChunks = Channels / 4u;
+
+    static math::Float4 RotLeft1(math::Float4 a, math::Float4 b) noexcept
+    {
+#if defined(PROTOCODUSDSP_VECTOR_LANES) && defined(__clang__)
+        return {__builtin_shufflevector(a.v, b.v, 1, 2, 3, 4)};
+#else
+        return math::Float4::Of(a[1], a[2], a[3], b[0]);
+#endif
+    }
+
+    static math::Float4 RotRight1(math::Float4 a, math::Float4 b) noexcept
+    {
+#if defined(PROTOCODUSDSP_VECTOR_LANES) && defined(__clang__)
+        return {__builtin_shufflevector(a.v, b.v, 3, 4, 5, 6)};
+#else
+        return math::Float4::Of(a[3], b[0], b[1], b[2]);
+#endif
+    }
+
+    void ApplyOrthogonalStageVec(math::Float4 (&v)[kChunks], std::size_t stage) const noexcept
     {
         if constexpr (Channels == 4)
         {
-            const math::Float4 x = math::Float4::Load(v);
-            math::Hadamard4(x).Store(v);
+            v[0] = math::Hadamard4(v[0]);
         }
         else if constexpr (Channels == 8)
         {
-            math::Hadamard8(v);
+            math::Hadamard8(v[0], v[1]);
         }
         else
         {
-            math::Hadamard16(v);
+            math::Hadamard16(v[0], v[1], v[2], v[3]);
         }
 
-        // Alternate pairing offsets on odd stages so every channel couples cleanly.
-        const std::size_t shift = stage & 1u;
-        for (std::size_t p = 0; p < kPairs; ++p)
+        if ((stage & 1u) == 0u)
         {
-            const std::size_t i0 = (2u * p + shift) % Channels;
-            const std::size_t i1 = (i0 + 1u) % Channels;
-            const float c = rotCos_[stage][p];
-            const float s = rotSin_[stage][p];
-            const float a = v[i0];
-            const float b = v[i1];
-            v[i0] = c * a - s * b;
-            v[i1] = s * a + c * b;
+            for (std::size_t ch = 0; ch < kChunks; ++ch)
+                v[ch] = math::MulAdd(pairCos_[stage][ch] * v[ch], pairSin_[stage][ch], math::SwapPairs(v[ch]));
+        }
+        else
+        {
+            math::Float4 rotated[kChunks];
+            for (std::size_t ch = 0; ch < kChunks; ++ch)
+                rotated[ch] = RotLeft1(v[ch], v[(ch + 1u) % kChunks]);
+            for (std::size_t ch = 0; ch < kChunks; ++ch)
+                rotated[ch] = math::MulAdd(pairCos_[stage][ch] * rotated[ch], pairSin_[stage][ch], math::SwapPairs(rotated[ch]));
+            for (std::size_t ch = 0; ch < kChunks; ++ch)
+                v[ch] = RotRight1(rotated[(ch + kChunks - 1u) % kChunks], rotated[ch]);
+        }
+    }
+
+    void ApplyDelayStagePrimed(float (&v)[Channels], std::size_t stage) noexcept
+    {
+        for (std::size_t c = 0; c < Channels; ++c)
+        {
+            const int len = delayLen_[stage][c];
+            if (len <= 0)
+                continue;
+            float* ring = storage_ + delayOffset_[stage][c];
+            const int wp = writePos_[stage][c];
+            const float delayed = ring[wp];
+            ring[wp] = v[c];
+            v[c] = delayed;
+            const int nextWp = wp + 1;
+            writePos_[stage][c] = (nextWp >= len) ? 0 : nextWp;
         }
     }
 
@@ -391,12 +476,16 @@ private:
     std::size_t stages_ = 0;
     std::size_t totalDelaySamples_ = 0;
     int span_ = 0;
+    int maxDelay_ = 0;
+    int primedTicks_ = 0;
     int silentTicks_ = 1;
     bool prepared_ = false;
     bool silent_ = true;
 
     std::array<std::array<float, kPairs>, kMaxStages> rotCos_ {};
     std::array<std::array<float, kPairs>, kMaxStages> rotSin_ {};
+    std::array<std::array<math::Float4, kChunks>, kMaxStages> pairCos_ {};
+    std::array<std::array<math::Float4, kChunks>, kMaxStages> pairSin_ {};
     std::array<std::array<int, Channels>, kMaxStages> delayLen_ {};
     std::array<std::array<std::size_t, Channels>, kMaxStages> delayOffset_ {};
     std::array<std::array<int, Channels>, kMaxStages> writePos_ {};

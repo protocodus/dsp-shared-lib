@@ -67,6 +67,8 @@ static_assert(alignof(circuits::SwitchBusPickupNetwork<>) <= 8);
 static_assert(alignof(circuits::DualVolumePickupNetwork) <= 8);
 static_assert(alignof(circuits::StateSpaceCircuit<6, 2, 1>) <= 8);
 static_assert(alignof(circuits::StateSpaceCircuit<20, 1, 1>) <= 8);
+static_assert(alignof(circuits::HysteresisPair) <= 8);
+static_assert(alignof(circuits::HysteresisQuad) <= 8);
 static_assert(alignof(circuits::CoverEddyFilter) <= 8);
 static_assert(alignof(pickups::MagneticPickup) <= 8);
 static_assert(alignof(pickups::GaussianPluck) <= 8);
@@ -1149,10 +1151,19 @@ double ProbeMagLsDecoder(double sampleRate, const float* shIn,
     decoder->PrepareAnalyticHeadModel(sampleRate, 0.087, 1500.0, true);
     float ol = 0.0f, orr = 0.0f;
     decoder->DecodeSample(shIn, ol, orr);
+    float blockShData[16][4] {};
+    const float* blockShPtrs[16] {};
+    for (std::size_t ch = 0; ch < 16; ++ch)
+    {
+        blockShData[ch][0] = shIn[ch];
+        blockShPtrs[ch] = blockShData[ch];
+    }
+    float outL[4] {}, outR[4] {};
+    decoder->DecodeBlock(blockShPtrs, outL, outR, 4u);
     math::Complex cl {}, cr {};
     decoder->EvaluateDecodedResponse(0.5, 0.1, 8u, cl, cr);
     decoder->Reset();
-    return static_cast<double>(ol + orr) + cl.re + cr.im;
+    return static_cast<double>(ol + orr + outL[3] + outR[3]) + cl.re + cr.im;
 }
 
 // Domain 13: Spectral
@@ -1298,6 +1309,11 @@ double ProbeCircuitsPickupsSpeakersMics(double sampleRate, double x, float fx,
         circuits::HysteresisCoreSpec spec {};
         hyst->Configure(spec);
         acc += math::Sum(hyst->Process(math::Double2::Splat(x)));
+        circuits::HysteresisQuad hystQ;
+        hystQ.Configure(spec, -0.04f, 0.04f, -0.02f, 0.02f);
+        hystQ.Reset();
+        const math::Float4 qOut = hystQ.Process(math::Float4::Splat(fx));
+        acc += static_cast<double>(qOut[0] + qOut[1] + qOut[2] + qOut[3]);
     }
     if (iron != nullptr)
     {

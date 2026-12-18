@@ -2348,6 +2348,86 @@ void ContractiveBalanceStateSpaceAndPickupTests()
     std::printf("Circuits: ContractiveBalance StateSpaceCircuit & PickupNetwork parity verified\n");
 }
 
+void HysteresisQuadParityAndSafetyChecks()
+{
+    using namespace protocodus::dsp;
+    static_assert(alignof(circuits::HysteresisQuad) <= 8, "HysteresisQuad alignment <= 8");
+    const circuits::HysteresisCoreSpec core { 1.0, 0.46, 0.85, 0.72 };
+    circuits::HysteresisPair p0, p1;
+    circuits::HysteresisQuad quad;
+    p0.solver = p1.solver = circuits::HysteresisSolver::Nr4;
+    p0.driveScale = p1.driveScale = quad.driveScale = 2.4;
+    p0.alpha = p1.alpha = quad.alpha = 0.015;
+    p0.Configure(core, -0.06, -0.02);
+    p1.Configure(core, 0.02, 0.06);
+    quad.Configure(core, -0.06f, -0.02f, 0.02f, 0.06f);
+    p0.Reset();
+    p1.Reset();
+    quad.Reset();
+
+    CHECK(quad.Process(math::Float4::Splat(0.0f))[0] == 0.0f);
+
+    // Compare small-signal, 0 VU, +12 VU, and heavy 20 kHz multi-second audio vs HysteresisPair.
+    double sigSq = 0.0, diffSq = 0.0;
+    for (int n = 0; n < 48000; ++n)
+    {
+        const double amp = (n < 12000) ? 0.01 : ((n < 24000) ? 0.15 : ((n < 36000) ? 0.75 : 3.2));
+        const double x0 = amp * std::sin(2.0 * 3.14159265358979323846 * 440.0 * n / 48000.0);
+        const double x1 = amp * std::cos(2.0 * 3.14159265358979323846 * 1230.0 * n / 48000.0);
+        const double x2 = amp * std::sin(2.0 * 3.14159265358979323846 * 3100.0 * n / 48000.0);
+        const double x3 = amp * std::cos(2.0 * 3.14159265358979323846 * 14000.0 * n / 48000.0);
+
+        const math::Double2 r0 = p0.Process(math::Double2::Of(x0, x1));
+        const math::Double2 r1 = p1.Process(math::Double2::Of(x2, x3));
+        const math::Float4 qy = quad.Process(math::Float4::Of(
+            static_cast<float>(x0), static_cast<float>(x1),
+            static_cast<float>(x2), static_cast<float>(x3)));
+
+        const double ref[4] = { r0[0] * p0.outScale[0], r0[1] * p0.outScale[1],
+                                r1[0] * p1.outScale[0], r1[1] * p1.outScale[1] };
+        for (int l = 0; l < 4; ++l)
+        {
+            const double got = static_cast<double>(qy[l] * quad.outScale[l]);
+            CHECK(std::isfinite(got));
+            sigSq += ref[l] * ref[l];
+            diffSq += (got - ref[l]) * (got - ref[l]);
+        }
+    }
+    const double relDb = 10.0 * std::log10((diffSq + 1.0e-30) / (sigSq + 1.0e-30));
+    std::printf("Circuits: HysteresisQuad vs HysteresisPair residual = %.2f dB\n", relDb);
+    CHECK(relDb <= -95.0);
+
+    // Odd symmetry & O(1) Reset equivalence
+    circuits::HysteresisQuad qPos, qNeg;
+    qPos.Configure(core, 0.0f, 0.0f, 0.0f, 0.0f);
+    qNeg.Configure(core, 0.0f, 0.0f, 0.0f, 0.0f);
+    qPos.Reset();
+    qNeg.Reset();
+    for (int n = 0; n < 512; ++n)
+    {
+        const float v = static_cast<float>(0.8 * std::sin(0.07 * n));
+        const math::Float4 yp = qPos.Process(math::Float4::Splat(v));
+        const math::Float4 yn = qNeg.Process(math::Float4::Splat(-v));
+        CHECK(std::fabs(yp[0] + yn[0]) < 1.0e-4);
+    }
+    qPos.Reset();
+    CHECK(qPos.Process(math::Float4::Splat(0.0f))[0] == 0.0f);
+
+    // NaN / Inf resilience & recovery
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    const float infVal = std::numeric_limits<float>::infinity();
+    const math::Float4 badIn = math::Float4::Of(nanVal, infVal, -infVal, 0.4f);
+    const math::Float4 badOut = qPos.Process(badIn);
+    for (int l = 0; l < 4; ++l)
+        CHECK(std::isfinite(badOut[l]));
+    for (int n = 0; n < 32; ++n)
+    {
+        const math::Float4 rec = qPos.Process(math::Float4::Splat(0.25f));
+        for (int l = 0; l < 4; ++l)
+            CHECK(std::isfinite(rec[l]));
+    }
+}
+
 int main()
 {
     LowPassMatchesBilinear();
@@ -2377,5 +2457,6 @@ int main()
     PassACircuitsHardeningRegressions();
     RosenbrockAndExponentialSolverChecks();
     ContractiveBalanceStateSpaceAndPickupTests();
+    HysteresisQuadParityAndSafetyChecks();
     return protocodus::dsp::testing::Finish("ProtocodusDSP.Circuits");
 }

@@ -467,6 +467,71 @@ void SphericalHarmonicsAndMagLsChecks()
     float l = 0.0f, r = 0.0f;
     decMagLs->DecodeSample(sh, l, r);
     CHECK(std::isfinite(l) && std::isfinite(r));
+
+    // 4. DecodeBlock parity vs DecodeSample across arbitrary chunk sizes (1, 7, 16, 32, 64, 128, 256),
+    //    interleaved calls, O(1) Reset(), NaN/Inf recovery, and IsSilent() re-entry.
+    {
+        auto blkDec = std::make_unique<spatial::MagLsDecoder<2, 64>>();
+        auto smpDec = std::make_unique<spatial::MagLsDecoder<2, 64>>();
+        CHECK(blkDec->PrepareAnalyticHeadModel(48000.0, 0.087, 1500.0, true));
+        CHECK(smpDec->PrepareAnalyticHeadModel(48000.0, 0.087, 1500.0, true));
+        blkDec->Clear();
+        smpDec->Clear();
+
+        constexpr int kTotal = 640;
+        std::array<std::array<float, kTotal>, 9> shSeq {};
+        spatial::AmbisonicEncoder<2> enc2;
+        for (int n = 0; n < kTotal; ++n)
+        {
+            const float x = (n < 300) ? static_cast<float>(0.35 * std::sin(0.11 * n) * std::cos(0.03 * n)) : 0.0f;
+            float tmp[9] {};
+            enc2.Encode(x, 0.015 * n, 0.3 * std::sin(0.02 * n), tmp);
+            for (int c = 0; c < 9; ++c)
+                shSeq[static_cast<std::size_t>(c)][static_cast<std::size_t>(n)] = tmp[c];
+        }
+        shSeq[0][40] = std::numeric_limits<float>::quiet_NaN();
+        shSeq[4][41] = std::numeric_limits<float>::infinity();
+
+        // Dirty Reset test before comparing
+        const float* dirtyPtrs[9];
+        for (int c = 0; c < 9; ++c)
+            dirtyPtrs[c] = shSeq[static_cast<std::size_t>(c)].data();
+        std::array<float, kTotal> refL {}, refR {}, outL {}, outR {};
+        blkDec->DecodeBlock(dirtyPtrs, outL.data(), outR.data(), 128);
+        blkDec->Reset();
+        CHECK(blkDec->IsSilent());
+
+        for (int n = 0; n < kTotal; ++n)
+        {
+            float tmp[9] {};
+            for (int c = 0; c < 9; ++c)
+                tmp[c] = shSeq[static_cast<std::size_t>(c)][static_cast<std::size_t>(n)];
+            smpDec->DecodeSample(tmp, refL[static_cast<std::size_t>(n)], refR[static_cast<std::size_t>(n)]);
+        }
+
+        const int chunks[] = { 1, 7, 16, 32, 64, 128, 256, 136 }; // sums to 640
+        int pos = 0;
+        for (int ch : chunks)
+        {
+            const float* ptrs[9];
+            for (int c = 0; c < 9; ++c)
+                ptrs[c] = shSeq[static_cast<std::size_t>(c)].data() + pos;
+            blkDec->DecodeBlock(ptrs, outL.data() + pos, outR.data() + pos, static_cast<std::size_t>(ch));
+            pos += ch;
+        }
+        CHECK(pos == kTotal);
+
+        double maxErr = 0.0;
+        for (int n = 0; n < kTotal; ++n)
+        {
+            CHECK(std::isfinite(outL[static_cast<std::size_t>(n)]) && std::isfinite(outR[static_cast<std::size_t>(n)]));
+            maxErr = std::fmax(maxErr, std::fabs(static_cast<double>(outL[static_cast<std::size_t>(n)] - refL[static_cast<std::size_t>(n)])));
+            maxErr = std::fmax(maxErr, std::fabs(static_cast<double>(outR[static_cast<std::size_t>(n)] - refR[static_cast<std::size_t>(n)])));
+        }
+        CHECK(maxErr < 2.0e-5);
+        CHECK(blkDec->IsSilent() && smpDec->IsSilent());
+    }
+
     std::printf("Spatial: EvaluateSn3d & MagLsDecoder verified (HF RMSE dB: LS=%.2f, MagLS=%.2f)\n",
                 errLsHf, errMagLsHf);
 }

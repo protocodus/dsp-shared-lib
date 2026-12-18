@@ -75,14 +75,15 @@ template <typename T>
 inline T InterpolateLagrange3(T ym1, T y0, T y1, T y2, T t) noexcept
 {
     const T dm1 = t + math::detail::Splat<T>(1.0);
-    const T d0 = t;
     const T d1 = t - math::detail::Splat<T>(1.0);
     const T d2 = t - math::detail::Splat<T>(2.0);
-    const T wm1 = math::detail::Splat<T>(-1.0 / 6.0) * d0 * d1 * d2;
-    const T w0 = math::detail::Splat<T>(0.5) * dm1 * d1 * d2;
-    const T w1 = math::detail::Splat<T>(-0.5) * dm1 * d0 * d2;
-    const T w2 = math::detail::Splat<T>(1.0 / 6.0) * dm1 * d0 * d1;
-    return wm1 * ym1 + w0 * y0 + w1 * y1 + w2 * y2;
+    const T d1d2 = d1 * d2;
+    const T dm1t = dm1 * t;
+    const T wm1 = math::detail::Splat<T>(-1.0 / 6.0) * t * d1d2;
+    const T w0 = math::detail::Splat<T>(0.5) * dm1 * d1d2;
+    const T w1 = math::detail::Splat<T>(-0.5) * dm1t * d2;
+    const T w2 = math::detail::Splat<T>(1.0 / 6.0) * dm1t * d1;
+    return (wm1 * ym1 + w0 * y0) + (w1 * y1 + w2 * y2);
 }
 
 template <typename T>
