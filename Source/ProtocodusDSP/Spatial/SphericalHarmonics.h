@@ -673,13 +673,22 @@ public:
             }
 
             std::array<float, FirTaps> sampleMaxIn {};
+            math::Float4 blockMaxVec = math::Float4::Splat(0.0f);
             float blockMaxIn = 0.0f;
             for (int c = 0; c < kChannels; ++c)
             {
                 const float* chPtr = shChannels[c];
                 if (chPtr == nullptr)
                     continue;
-                for (std::size_t i = 0; i < chunk; ++i)
+                std::size_t i = 0;
+                for (; i + 4u <= chunk; i += 4u)
+                {
+                    const math::Float4 ax = math::Abs(math::Float4::Load(chPtr + offset + i));
+                    const math::Float4 prev = math::Float4::Load(sampleMaxIn.data() + i);
+                    math::Max(prev, ax).Store(sampleMaxIn.data() + i);
+                    blockMaxVec = math::Max(blockMaxVec, ax);
+                }
+                for (; i < chunk; ++i)
                 {
                     const float ax = math::Abs(chPtr[i + offset]);
                     if (ax > sampleMaxIn[i])
@@ -688,6 +697,8 @@ public:
                         blockMaxIn = ax;
                 }
             }
+            blockMaxIn = math::Max(blockMaxIn,
+                math::Max(math::Max(blockMaxVec[0], blockMaxVec[1]), math::Max(blockMaxVec[2], blockMaxVec[3])));
 
             if (silent_ && !(blockMaxIn > 1.0e-18f))
             {
@@ -714,31 +725,81 @@ public:
                 for (std::size_t k = 0; k < zeroHead; ++k)
                     dst[k] = 0.0f;
                 const float* rp = ring_[c].data() + revPos_;
-                for (std::size_t k = 0; k < histLen; ++k)
-                    dst[FirTaps - 1u - k] = rp[k];
+                {
+                    std::size_t k = 0;
+                    for (; k + 4u <= histLen; k += 4u)
+                        math::Reverse(math::Float4::Load(rp + k)).Store(dst + FirTaps - 4u - k);
+                    for (; k < histLen; ++k)
+                        dst[FirTaps - 1u - k] = rp[k];
+                }
+
                 const float* src = shChannels[c];
                 auto& chRing = ring_[c];
+                const math::Float4 zero4 = math::Float4::Splat(0.0f);
+                const std::size_t seg1 = math::Min(chunk, FirTaps - newWp);
                 if (src != nullptr)
                 {
-                    for (std::size_t i = 0; i < chunk; ++i)
+                    const math::UInt4 magMask = math::UInt4::Splat(0x7fffffffu);
+                    const math::UInt4 infBits = math::UInt4::Splat(0x7f800000u);
+                    const math::UInt4 tinyBits = math::UInt4::Splat(math::BitsOf(1.0e-24f));
+                    std::size_t i = 0;
+                    for (; i + 4u <= chunk; i += 4u)
+                    {
+                        const math::Float4 raw = math::Float4::Load(src + offset + i);
+                        const math::UInt4 mag = math::BitsOf(raw) & magMask;
+                        const math::Int4 keep = (mag >= tinyBits) & (mag < infBits);
+                        math::Select(keep, raw, zero4).Store(dst + FirTaps + i);
+                    }
+                    for (; i < chunk; ++i)
                     {
                         const float raw = src[offset + i];
-                        const float x = math::IsFinite(raw) ? math::FlushTiny(raw, 1.0e-24f) : 0.0f;
-                        dst[FirTaps + i] = x;
-                        const std::size_t rIdx = (newWp + (chunk - 1u - i)) & mask;
-                        chRing[rIdx] = x;
-                        chRing[rIdx + FirTaps] = x;
+                        dst[FirTaps + i] = math::IsFinite(raw) ? math::FlushTiny(raw, 1.0e-24f) : 0.0f;
                     }
+
+                    const float* dEnd = dst + FirTaps + chunk;
+                    auto writeRingSeg = [&](std::size_t ringStart, std::size_t segLen, std::size_t srcTailOff) noexcept {
+                        std::size_t t = 0;
+                        for (; t + 4u <= segLen; t += 4u)
+                        {
+                            const math::Float4 rev = math::Reverse(math::Float4::Load(dEnd - srcTailOff - t - 4u));
+                            rev.Store(chRing.data() + ringStart + t);
+                            rev.Store(chRing.data() + ringStart + FirTaps + t);
+                        }
+                        for (; t < segLen; ++t)
+                        {
+                            const float x = dEnd[-static_cast<std::ptrdiff_t>(srcTailOff + t + 1u)];
+                            chRing[ringStart + t] = x;
+                            chRing[ringStart + FirTaps + t] = x;
+                        }
+                    };
+                    writeRingSeg(newWp, seg1, 0u);
+                    if (seg1 < chunk)
+                        writeRingSeg(0u, chunk - seg1, seg1);
                 }
                 else
                 {
-                    for (std::size_t i = 0; i < chunk; ++i)
-                    {
+                    std::size_t i = 0;
+                    for (; i + 4u <= chunk; i += 4u)
+                        zero4.Store(dst + FirTaps + i);
+                    for (; i < chunk; ++i)
                         dst[FirTaps + i] = 0.0f;
-                        const std::size_t rIdx = (newWp + (chunk - 1u - i)) & mask;
-                        chRing[rIdx] = 0.0f;
-                        chRing[rIdx + FirTaps] = 0.0f;
-                    }
+
+                    auto zeroRingSeg = [&](std::size_t ringStart, std::size_t segLen) noexcept {
+                        std::size_t t = 0;
+                        for (; t + 4u <= segLen; t += 4u)
+                        {
+                            zero4.Store(chRing.data() + ringStart + t);
+                            zero4.Store(chRing.data() + ringStart + FirTaps + t);
+                        }
+                        for (; t < segLen; ++t)
+                        {
+                            chRing[ringStart + t] = 0.0f;
+                            chRing[ringStart + FirTaps + t] = 0.0f;
+                        }
+                    };
+                    zeroRingSeg(newWp, seg1);
+                    if (seg1 < chunk)
+                        zeroRingSeg(0u, chunk - seg1);
                 }
                 for (std::size_t i = FirTaps + chunk; i < kFftSize; ++i)
                     dst[i] = 0.0f;
@@ -762,14 +823,6 @@ public:
                     yRRe[v] = math::MulSub(math::MulAdd(yRRe[v], xr, hrR), xi, hrI);
                     yRIm[v] = math::MulAdd(math::MulAdd(yRIm[v], xr, hrI), xi, hrR);
                 }
-            };
-
-            auto rev4 = [](math::Float4 v) noexcept -> math::Float4 {
-#if defined(PROTOCODUSDSP_VECTOR_LANES) && defined(__clang__)
-                return {__builtin_shufflevector(v.v, v.v, 3, 2, 1, 0)};
-#else
-                return math::Float4::Of(v[3], v[2], v[1], v[0]);
-#endif
             };
 
             std::array<float, kFftSize> fftRe;
@@ -805,8 +858,8 @@ public:
                         const std::size_t nk = kFftSize - k - 3u;
                         const math::Float4 ar = math::Float4::Load(fftRe.data() + k);
                         const math::Float4 ai = math::Float4::Load(fftIm.data() + k);
-                        const math::Float4 br = rev4(math::Float4::Load(fftRe.data() + nk));
-                        const math::Float4 bi = rev4(math::Float4::Load(fftIm.data() + nk));
+                        const math::Float4 br = math::Reverse(math::Float4::Load(fftRe.data() + nk));
+                        const math::Float4 bi = math::Reverse(math::Float4::Load(fftIm.data() + nk));
                         ((ar + br) * half4).Store(xaRe.data() + k);
                         ((ai - bi) * half4).Store(xaIm.data() + k);
                         ((ai + bi) * half4).Store(xbRe.data() + k);
@@ -862,8 +915,8 @@ public:
                     const math::Float4 i1 = math::Float4::Load(yrBufIm.data() + k);
                     (r0 - i1).Store(fftRe.data() + k);
                     (i0 + r1).Store(fftIm.data() + k);
-                    rev4(r0 + i1).Store(fftRe.data() + nk);
-                    rev4(r1 - i0).Store(fftIm.data() + nk);
+                    math::Reverse(r0 + i1).Store(fftRe.data() + nk);
+                    math::Reverse(r1 - i0).Store(fftIm.data() + nk);
                 }
                 for (; k < FirTaps; ++k)
                 {
@@ -878,23 +931,43 @@ public:
 
             convFft_.Inverse(fftRe.data(), fftIm.data());
 
-            for (std::size_t i = 0; i < chunk; ++i)
             {
-                const float yl = math::FlushTiny(fftRe[FirTaps + i], 1.0e-24f);
-                const float yr = math::FlushTiny(fftIm[FirTaps + i], 1.0e-24f);
-                outL[offset + i] = yl;
-                outR[offset + i] = yr;
-                if (sampleMaxIn[i] > 1.0e-15f || math::Abs(yl) > 1.0e-15f || math::Abs(yr) > 1.0e-15f)
+                std::size_t i = 0;
+                for (; i + 4u <= chunk; i += 4u)
                 {
-                    silentTicks_ = 0;
-                    silent_ = false;
+                    math::FlushTiny(math::Float4::Load(fftRe.data() + FirTaps + i), 1.0e-24f).Store(outL + offset + i);
+                    math::FlushTiny(math::Float4::Load(fftIm.data() + FirTaps + i), 1.0e-24f).Store(outR + offset + i);
                 }
-                else
+                for (; i < chunk; ++i)
                 {
-                    if (silentTicks_ <= static_cast<int>(FirTaps))
-                        ++silentTicks_;
-                    if (silentTicks_ > static_cast<int>(FirTaps))
-                        silent_ = true;
+                    outL[offset + i] = math::FlushTiny(fftRe[FirTaps + i], 1.0e-24f);
+                    outR[offset + i] = math::FlushTiny(fftIm[FirTaps + i], 1.0e-24f);
+                }
+            }
+
+            if (sampleMaxIn[chunk - 1u] > 1.0e-15f
+                || math::Abs(outL[offset + chunk - 1u]) > 1.0e-15f
+                || math::Abs(outR[offset + chunk - 1u]) > 1.0e-15f)
+            {
+                silentTicks_ = 0;
+                silent_ = false;
+            }
+            else
+            {
+                for (std::size_t i = 0; i < chunk; ++i)
+                {
+                    if (sampleMaxIn[i] > 1.0e-15f || math::Abs(outL[offset + i]) > 1.0e-15f || math::Abs(outR[offset + i]) > 1.0e-15f)
+                    {
+                        silentTicks_ = 0;
+                        silent_ = false;
+                    }
+                    else
+                    {
+                        if (silentTicks_ <= static_cast<int>(FirTaps))
+                            ++silentTicks_;
+                        if (silentTicks_ > static_cast<int>(FirTaps))
+                            silent_ = true;
+                    }
                 }
             }
 

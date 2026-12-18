@@ -157,6 +157,7 @@ public:
         std::size_t offset = 0;
         for (std::size_t s = 0; s + 1 < stages_; ++s)
         {
+            bool allPos = true;
             for (std::size_t c = 0; c < Channels; ++c)
             {
                 const int d = (delays != nullptr)
@@ -165,11 +166,14 @@ public:
                 delayLen_[s][c] = d;
                 delayOffset_[s][c] = offset;
                 offset += static_cast<std::size_t>(d);
+                if (d <= 0)
+                    allPos = false;
                 if (d > span_)
                     span_ = d; // conservative upper bound updated below
                 if (d > maxDelay_)
                     maxDelay_ = d;
             }
+            allDelaysPositive_[s] = allPos;
         }
         totalDelaySamples_ = offset;
         // Tight impulse-response tail span: sum of max delay per layer.
@@ -309,7 +313,10 @@ public:
                     float work[Channels];
                     for (std::size_t ch = 0; ch < kChunks; ++ch)
                         vWork[ch].Store(work + ch * 4u);
-                    ApplyDelayStagePrimed(work, s);
+                    if (allDelaysPositive_[s])
+                        ApplyDelayStagePrimedAllPos(work, s);
+                    else
+                        ApplyDelayStagePrimed(work, s);
                     for (std::size_t ch = 0; ch < kChunks; ++ch)
                         vWork[ch] = math::Float4::Load(work + ch * 4u);
                 }
@@ -333,31 +340,36 @@ public:
             }
         }
 
-        math::Float4 maxOutVec = zero;
-        for (std::size_t ch = 0; ch < kChunks; ++ch)
-        {
-            const math::Float4 y = math::FlushTiny(vWork[ch], 1.0e-24f);
-            y.Store(out + ch * 4u);
-            maxOutVec = math::Max(maxOutVec, math::Abs(y));
-        }
-        const float maxAbsOut = math::Max(math::Max(maxOutVec[0], maxOutVec[1]), math::Max(maxOutVec[2], maxOutVec[3]));
-
         if (maxAbsIn > 1.0e-15f)
         {
+            for (std::size_t ch = 0; ch < kChunks; ++ch)
+                math::FlushTiny(vWork[ch], 1.0e-24f).Store(out + ch * 4u);
             silentTicks_ = 0;
             silent_ = false;
         }
-        else if (maxAbsOut <= 1.0e-15f)
-        {
-            if (silentTicks_ <= span_)
-                ++silentTicks_;
-            if (silentTicks_ > span_)
-                silent_ = true;
-        }
         else
         {
-            if (silentTicks_ <= span_)
-                ++silentTicks_;
+            math::Float4 maxOutVec = zero;
+            for (std::size_t ch = 0; ch < kChunks; ++ch)
+            {
+                const math::Float4 y = math::FlushTiny(vWork[ch], 1.0e-24f);
+                y.Store(out + ch * 4u);
+                maxOutVec = math::Max(maxOutVec, math::Abs(y));
+            }
+            const float maxAbsOut = math::Max(math::Max(maxOutVec[0], maxOutVec[1]), math::Max(maxOutVec[2], maxOutVec[3]));
+
+            if (maxAbsOut <= 1.0e-15f)
+            {
+                if (silentTicks_ <= span_)
+                    ++silentTicks_;
+                if (silentTicks_ > span_)
+                    silent_ = true;
+            }
+            else
+            {
+                if (silentTicks_ <= span_)
+                    ++silentTicks_;
+            }
         }
     }
 
@@ -433,6 +445,22 @@ private:
         }
     }
 
+    void ApplyDelayStagePrimedAllPos(float (&v)[Channels], std::size_t stage) noexcept
+    {
+        float* const base = storage_;
+        for (std::size_t c = 0; c < Channels; ++c)
+        {
+            const int len = delayLen_[stage][c];
+            float* ring = base + delayOffset_[stage][c];
+            const int wp = writePos_[stage][c];
+            const float delayed = ring[wp];
+            ring[wp] = v[c];
+            v[c] = delayed;
+            const int nextWp = wp + 1;
+            writePos_[stage][c] = (nextWp >= len) ? 0 : nextWp;
+        }
+    }
+
     void ApplyDelayStagePrimed(float (&v)[Channels], std::size_t stage) noexcept
     {
         for (std::size_t c = 0; c < Channels; ++c)
@@ -490,6 +518,7 @@ private:
     std::array<std::array<std::size_t, Channels>, kMaxStages> delayOffset_ {};
     std::array<std::array<int, Channels>, kMaxStages> writePos_ {};
     std::array<std::array<int, Channels>, kMaxStages> validCount_ {};
+    std::array<bool, kMaxStages> allDelaysPositive_ {};
 };
 
 } // namespace protocodus::dsp::reverbs
