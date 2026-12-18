@@ -507,7 +507,7 @@ public:
         if (wasBypassed && (clean.on || clean.cabinetOn) && !factorChanged)
             ResetSpringState();
         Apply(wasBypassed || factorChanged);
-        if (factorChanged)
+        if (wasBypassed || factorChanged)
         {
             lastPreampFactor = EffectivePreampFactor(rig.ActiveAmp());
             if (dual)

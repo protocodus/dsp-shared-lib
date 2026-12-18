@@ -65,6 +65,10 @@ public:
             velocity = 0.0f;
         if (!math::IsFinite(alongTop))
             alongTop = 0.0f;
+        if (!math::IsFinite(swing))
+            swing = 0.0f;
+        if (!math::IsFinite(swingTop))
+            swingTop = 0.0f;
         swing = swing * leak + velocity;
         swingTop = swingTop * leak + alongTop;
         if (!math::IsFinite(swing))

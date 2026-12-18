@@ -559,11 +559,13 @@ void MagneticPickupNanInfRecovery()
     out = pickup.Process(fInf, -fInf, 50.0f, 0.0f, 1.0f, swing, swingTop);
     CHECK(std::isfinite(out) && std::isfinite(swing) && std::isfinite(swingTop));
 
-    // Pre-corrupted swing state recovers cleanly too.
+    // Pre-corrupted swing state recovers cleanly and integrates the first valid velocity.
     swing = fNan;
     swingTop = fInf;
     out = pickup.Process(0.1f, 0.05f, 50.0f, 0.0f, 1.0f, swing, swingTop);
     CHECK(std::isfinite(out) && std::isfinite(swing) && std::isfinite(swingTop));
+    CHECK(std::fabs(swing - 0.1f) < 1.0e-6f);
+    CHECK(std::fabs(swingTop - 0.05f) < 1.0e-6f);
     CHECK(std::fabs(out) > 1.0e-4f);
 
     // ProcessTrusted matches Process bit-for-bit on finite inputs.

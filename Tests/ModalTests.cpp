@@ -2606,6 +2606,55 @@ void FretboardAdmittanceLowMode384kAndAdversarial()
                     CHECK(cachedCont.ModeVelocity(m) == uk);
                 }
             }
+            // Force partial pivoting (pivot != c) with strongly off-diagonal couplings.
+            FretboardAdmittance<4, 6> pivCont;
+            pivCont.Prepare(48000.0, specs);
+            const FretboardAdmittance<4, 6>::PortVector q0 { 0.05f, 12.0f, -0.3f, 0.2f };
+            const FretboardAdmittance<4, 6>::PortVector q1 { 15.0f, 0.02f, 0.5f, -0.4f };
+            const FretboardAdmittance<4, 6>::PortVector q2 { 0.1f, -0.2f, 0.04f, 18.0f };
+            double pBand[4] {}, pLow[4] {};
+            for (int n = 0; n < 16; ++n)
+            {
+                const float v0 = n == 0 ? 0.8f : -0.1f * static_cast<float>(n % 3);
+                const float v1 = n == 1 ? -0.6f : 0.07f;
+                const float v2 = 0.05f * static_cast<float>((n & 1) ? 1 : -1);
+                pivCont.BeginContinuous();
+                pivCont.Arrive(q0, 2.5f, v0);
+                pivCont.Arrive(q1, 3.0f, v1);
+                pivCont.Arrive(q2, 4.0f, v2);
+                pivCont.MoveContinuous();
+
+                double load[4][4] {};
+                double push[4] {};
+                const auto acc = [&](const FretboardAdmittance<4, 6>::PortVector& p, float imp, float vel) {
+                    for (std::size_t k = 0; k < 4; ++k)
+                    {
+                        const double w = static_cast<double>(imp) * static_cast<double>(p[k]);
+                        push[k] += 2.0 * w * static_cast<double>(vel);
+                        for (std::size_t l = k; l < 4; ++l)
+                            load[k][l] += w * static_cast<double>(p[l]);
+                    }
+                };
+                acc(q0, 2.5f, v0);
+                acc(q1, 3.0f, v1);
+                acc(q2, 4.0f, v2);
+                double mat[4][4] {}, rhs[4] {}, uRef[4] {};
+                for (std::size_t k = 0; k < 4; ++k)
+                {
+                    for (std::size_t l = 0; l < 4; ++l)
+                        mat[k][l] = direct[k] * ((k <= l) ? load[k][l] : load[l][k]) + (k == l ? 1.0 : 0.0);
+                    rhs[k] = feedback[k] * pBand[k] - direct[k] * pLow[k] + direct[k] * push[k];
+                }
+                CHECK(protocodus::dsp::math::SolveLinearSystem(mat, rhs, uRef, 1.0e-15));
+                for (int m = 0; m < 4; ++m)
+                {
+                    const double uk = protocodus::dsp::math::FlushDenormal(uRef[m]);
+                    pBand[m] = protocodus::dsp::math::FlushDenormal(2.0 * uk - pBand[m]);
+                    pLow[m] = protocodus::dsp::math::FlushDenormal(pLow[m] + lowStep[m] * uk);
+                    CHECK(pivCont.ModeVelocity(m) == uk);
+                }
+            }
+
             // Verify NaN arrival velocity does not corrupt cached LU factor for the next valid sample.
             cachedCont.BeginContinuous();
             cachedCont.Arrive(p0, 0.8f, fNan);
