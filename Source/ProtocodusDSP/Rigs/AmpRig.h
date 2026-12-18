@@ -799,9 +799,9 @@ private:
             filters::OnePole hp;
             hp.Set(240.0, lowGainPreRate);
             heads->highPass[0] = hp.G;
-            hp.Set(180.0, lowGainPreRate);
+            hp.Set(130.0, lowGainPreRate);
             heads->highPass[1] = hp.G;
-            hp.Set(160.0, ampRate);
+            hp.Set(95.0, ampRate);
             heads->highPass[2] = hp.G;
         }
         if (heads->bassAmp)
@@ -999,15 +999,17 @@ private:
     }
 
     // A 4x12 of 8-ohm drivers wired two in series, two such in parallel,
-    // for 8 ohms; 0.03 m^3 of closed box behind each. Bass115 (35 Hz) and
-    // Bass410 (44 Hz) use maximally flat B4 Helmholtz ports; Bass810 is sealed.
+    // for 8 ohms; 0.03 m^3 of closed box behind each on Classic412, and
+    // 0.048 m^3 (oversized 192 L cabinet, Fc ~105 Hz) on Modern412.
+    // Bass115 (35 Hz) and Bass410 (44 Hz) use maximally flat B4 Helmholtz
+    // ports; Bass810 is sealed.
     static speakers::Cabinet Box(Cabinet c) noexcept
     {
         switch (c)
         {
             case Cabinet::OpenCombo: return {};
-            case Cabinet::Classic412:
-            case Cabinet::Modern412: return {2, 2, 0.03};
+            case Cabinet::Classic412: return {2, 2, 0.03};
+            case Cabinet::Modern412: return {2, 2, 0.048};
             case Cabinet::Bass115: return {1, 1, 0.16, 35.0, 3.5};
             case Cabinet::Bass810: return {2, 4, 0.028};
             default: return {2, 2, 0.042, 44.0, 3.5};
@@ -1156,9 +1158,9 @@ private:
             else if (channel == 2)
             {
                 // Compensate for compression progressively in the upper
-                // half of the pot, up to 19 dB less drive on deep tails.
+                // half of the pot, up to 23 dB less drive on deep tails.
                 const double amount = math::Clamp((g - 0.48) / 0.52, 0.0, 1.0);
-                recoveryDepth = 1.0 - math::Exp(-2.20 * amount * amount);
+                recoveryDepth = 1.0 - math::Exp(-2.65 * amount * amount);
                 h.drive = 0.36 + 0.64 * g;
                 driveTrim = 0.016 * math::Exp(g * (1.1 + 3.2 * g));
             }
@@ -1216,7 +1218,7 @@ private:
         {
             const bool modern = roomCabinet == Cabinet::Modern412;
             baffle = filters::Design(filters::Shape::Peak, 1600.0, modern ? 0.91 : 3.0, modern ? -6.8 : -4.5, roomRateHz);
-            boxBody = filters::Design(filters::Shape::Peak, 210.0, 0.9, modern ? 1.8 : 0.9, roomRateHz);
+            boxBody = filters::Design(filters::Shape::Peak, modern ? 115.0 : 185.0, 0.75, modern ? 2.8 : 1.1, roomRateHz);
         }
         // A cabinet swap clears the cone, but the microphones and diffuse
         // tail may still be sounding. Only ClearRoom discards that history.

@@ -80,6 +80,12 @@ void ClosedGuitarCabinets()
                     static_cast<int>(cab), body, mid, edge);
         CHECK(body - mid > 3.0 && body - mid < 8.0);
         CHECK(edge - mid > 4.0 && edge - mid < 9.0);
+        if (cab == rigs::Cabinet::Modern412)
+        {
+            const double low82 = level(82.4), low110 = level(110.0);
+            std::printf("Modern412 oversized low end at 82.4 and 110 Hz: %.2f %.2f dB\n", low82, low110);
+            CHECK(low110 >= body && low82 >= body - 5.0);
+        }
         rig->ClearRoom();
         for (int i = 0; i < 512; ++i)
         {
