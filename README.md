@@ -61,7 +61,7 @@ Source/ProtocodusDSP/   the library (178 headers across 24 active folders)
 Scripts/                the portfolio's build and validation scripts (planned)
 Tests/                  one primary suite per folder (Tests/<Folder>Tests.cpp -> ProtocodusDSP.<Folder>), with optional sub-suites for large domains (AmpsPowerAmp, AmpsBassAmp)
 Tools/                  benchmarks and table generators
-Docs/                   catalog (`CATALOG.md`) and model documentation
+Docs/                   catalog (`CATALOG.md`), model docs (`TAPE_MODEL.md`), cross-instrument audit guide (`ACOUSTIC_CONTINUITY_INVESTIGATION_GUIDE.md`)
 ```
 
 Code lives in `namespace protocodus::dsp::<folder>`, in lower case
