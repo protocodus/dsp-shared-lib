@@ -750,7 +750,7 @@ private:
         double rise, fall, memory, smooth;
         void Set(double rate) noexcept
         {
-            rise = 1.0 - math::Exp(-1.0 / (0.0004 * rate));
+            rise = 1.0 - math::Exp(-1.0 / (0.0040 * rate));
             fall = math::Exp(-1.0 / (0.011 * rate));
             memory = math::Exp(-1.0 / (0.150 * rate));
             smooth = 1.0 - math::Exp(-1.0 / (0.00045 * rate));
@@ -801,7 +801,7 @@ private:
             heads->highPass[0] = hp.G;
             hp.Set(130.0, lowGainPreRate);
             heads->highPass[1] = hp.G;
-            hp.Set(95.0, ampRate);
+            hp.Set(78.0, ampRate);
             heads->highPass[2] = hp.G;
         }
         if (heads->bassAmp)
@@ -1218,7 +1218,7 @@ private:
         {
             const bool modern = roomCabinet == Cabinet::Modern412;
             baffle = filters::Design(filters::Shape::Peak, 1600.0, modern ? 0.91 : 3.0, modern ? -6.8 : -4.5, roomRateHz);
-            boxBody = filters::Design(filters::Shape::Peak, modern ? 115.0 : 185.0, 0.75, modern ? 2.8 : 1.1, roomRateHz);
+            boxBody = filters::Design(filters::Shape::Peak, modern ? 88.0 : 185.0, modern ? 0.88 : 0.75, modern ? 5.4 : 1.1, roomRateHz);
         }
         // A cabinet swap clears the cone, but the microphones and diffuse
         // tail may still be sounding. Only ClearRoom discards that history.

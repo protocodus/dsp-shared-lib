@@ -84,7 +84,7 @@ void ClosedGuitarCabinets()
         {
             const double low82 = level(82.4), low110 = level(110.0);
             std::printf("Modern412 oversized low end at 82.4 and 110 Hz: %.2f %.2f dB\n", low82, low110);
-            CHECK(low110 >= body && low82 >= body - 5.0);
+            CHECK(low110 >= body + 1.0 && low82 >= body - 3.0);
         }
         rig->ClearRoom();
         for (int i = 0; i < 512; ++i)
@@ -2144,6 +2144,40 @@ void DistortionRecoversBetweenStrokes()
                 }
             }
         }
+    }
+    // High-crest 1.5 ms pick spike in front of a palm-muted chug must not falsely
+    // latch RecoverDrive and duck the following 30-60 ms chug body.
+    for (int rate : {48000, 96000})
+    {
+        rig->Prepare(rate, rate, {amps::PowerAmpMode::FastImplicit, true, true, true});
+        rig->SnapState(Amp::CaliforniaLead, {2, 0.85, 0.62, 0.22, 0.64, 0.66, 0.66, 0.5}, rigs::Cabinet::Modern412);
+        auto runCase = [&](bool withSpike) {
+            rig->Reset();
+            double body = 0.0, tail = 0.0;
+            for (int n = 0; n < rate * 160 / 1000; ++n)
+            {
+                const double t = static_cast<double>(n) / rate;
+                const double phase = 2.0 * kPi * 82.4 * t;
+                const double bodyEnv = std::exp(-std::max(0.0, t - 0.025) * 32.0);
+                const double spike = (withSpike && t < 0.002)
+                    ? 1.15 * std::sin(2.0 * kPi * 1200.0 * t)
+                    : 0.0;
+                const double x = spike + 0.14 * bodyEnv * (std::sin(phase) + 0.7 * std::sin(2.0 * phase));
+                double v = 0.0;
+                rig->ProcessAmp(x, &v);
+                if (t >= 0.025 && t < 0.060)
+                    body += v * v;
+                if (t >= 0.125)
+                    tail += v * v;
+            }
+            return std::pair<double, double> {body, tail};
+        };
+        const auto clean = runCase(false);
+        const auto spiked = runCase(true);
+        std::printf("RecoverDrive spike %d Hz: body clean=%.4f spiked=%.4f, tail spiked/body=%.3f\n",
+                    rate, clean.first, spiked.first, spiked.second / (spiked.first + 1e-20));
+        CHECK(spiked.first > 0.75 * clean.first);
+        CHECK(spiked.second < 0.35 * spiked.first);
     }
 }
 
